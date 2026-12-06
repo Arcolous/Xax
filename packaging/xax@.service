@@ -1,0 +1,15 @@
+[Unit]
+Description=Xax Xbox Wireless Adapter on %f
+BindsTo=%i.device
+After=%i.device
+StartLimitIntervalSec=0
+
+[Service]
+Type=exec
+ExecStart=/usr/local/bin/xax serve %f
+Restart=on-failure
+RestartSec=3s
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes

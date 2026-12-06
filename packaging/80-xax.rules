@@ -1,0 +1,5 @@
+# An empty template instance makes systemd use the adapter's escaped sysfs path.
+ACTION!="remove", SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ATTR{idVendor}=="045e", ATTR{idProduct}=="02e6|02fe|02f9|091e", \
+  TAG+="systemd", ENV{SYSTEMD_WANTS}+="xax@.service", RUN{builtin}+="kmod load uinput uhid"
+# The kernel arms USB remote wake on suspend when the device exposes this policy.
+ACTION=="add|change", SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ATTR{idVendor}=="045e", ATTR{idProduct}=="02e6|02fe|02f9|091e", ATTR{power/wakeup}=="disabled", ATTR{power/wakeup}="enabled"

@@ -1,0 +1,546 @@
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Layout {
+    Gamepad,
+    Navigation,
+    Flight,
+    Wheel,
+    Arcade,
+    Chatpad,
+    Headset,
+    Unbound,
+}
+
+impl Layout {
+    pub fn configuration(self) -> Option<(u8, &'static [u8], u8)> {
+        match self {
+            Self::Flight => Some((0, &[], 0)),
+            Self::Wheel => Some((10, &[0, 0, 0], 0x21)),
+            Self::Arcade => Some((10, &[0x21], 0x21)),
+            _ => None,
+        }
+    }
+    pub fn minimum(self) -> usize {
+        match self {
+            Self::Gamepad => 14,
+            Self::Navigation => 2,
+            Self::Flight => 43,
+            Self::Wheel => 17,
+            Self::Arcade => 22,
+            Self::Chatpad | Self::Headset | Self::Unbound => 0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Profile {
+    pub layout: Layout,
+    pub input_max: usize,
+    pub config_max: usize,
+    pub big_endian: bool,
+    pub audio_range: Option<(usize, usize)>,
+    pub hid_range: Option<(usize, usize)>,
+    pub security: bool,
+    pub guide: bool,
+    pub led: bool,
+    pub rumble: bool,
+    pub wheel_force: bool,
+    pub flight_leds: bool,
+    pub share: bool,
+    pub overflow_share: bool,
+    pub overflow_max: usize,
+    pub dli: bool,
+}
+
+const SHARE: [u8; 16] = [
+    0xfe, 0xd2, 0xdd, 0xec, 0x87, 0xd3, 0x94, 0x42, 0xbd, 0x96, 0x1a, 0x71, 0x2e, 0x3d, 0xc7, 0x7d,
+];
+const OVERFLOW_SHARE: [u8; 16] = [
+    0xd0, 0x4b, 0x7d, 0x13, 0x47, 0x93, 0x72, 0x44, 0xaa, 0x26, 0x8c, 0x34, 0xa0, 0x8f, 0xf9, 0xbd,
+];
+const DLI: [u8; 16] = [
+    0x6b, 0xe5, 0xf2, 0x87, 0xbb, 0xc3, 0xb1, 0x49, 0x82, 0x65, 0xff, 0xff, 0xf3, 0x77, 0x99, 0xee,
+];
+
+fn word(bytes: &[u8], offset: usize) -> Option<u16> {
+    Some(u16::from_le_bytes(*bytes.get(offset..)?.first_chunk()?))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Error {
+    Malformed,
+    Unsupported(&'static str),
+}
+impl std::fmt::Display for Error {
+    fn fmt(&self, fmt: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        fmt.write_str(match self {
+            Self::Malformed => "invalid GIP metadata",
+            Self::Unsupported(reason) => reason,
+        })
+    }
+}
+type ParseResult<T> = Result<T, Error>;
+use Error::{Malformed, Unsupported};
+
+/// Offsets in DeviceMetadata are relative to that block, not the outer header.
+/// Stop each list at the next section so a bad count cannot borrow its bytes.
+struct DeviceMetadata<'a> {
+    bytes: &'a [u8],
+    offsets: [usize; 7],
+}
+impl<'a> DeviceMetadata<'a> {
+    fn parse(bytes: &'a [u8]) -> ParseResult<Self> {
+        bytes.get(..22).ok_or(Malformed)?;
+        let mut offsets = [0; 7];
+        for (i, offset) in offsets.iter_mut().enumerate() {
+            *offset = usize::from(word(bytes, 2 + i * 2).ok_or(Malformed)?);
+            if *offset != 0 && !(22..bytes.len()).contains(offset) {
+                return Err(Malformed);
+            }
+        }
+        Ok(Self { bytes, offsets })
+    }
+    fn section(&self, index: usize) -> ParseResult<(usize, &'a [u8])> {
+        let start = self.offsets[index];
+        if start == 0 {
+            return Ok((0, &[]));
+        }
+        let end = self
+            .offsets
+            .iter()
+            .copied()
+            .filter(|&n| n > start)
+            .min()
+            .unwrap_or(self.bytes.len());
+        let (&count, rest) = self.bytes[start..end].split_first().ok_or(Malformed)?;
+        Ok((count.into(), rest))
+    }
+    fn list(&self, index: usize, width: usize) -> ParseResult<&'a [u8]> {
+        let (count, data) = self.section(index)?;
+        data.get(..count * width).ok_or(Malformed)
+    }
+}
+
+pub fn profile(blob: &[u8], major: u16, minor: u16) -> ParseResult<Profile> {
+    if word(blob, 2).ok_or(Malformed)? != 1 {
+        return Err(Unsupported("unsupported GIP metadata version"));
+    }
+    let header = usize::from(word(blob, 0).ok_or(Malformed)?);
+    if header < 16 || usize::from(word(blob, 14).ok_or(Malformed)?) != blob.len() {
+        return Err(Malformed);
+    }
+    let body = blob.get(header..).ok_or(Malformed)?;
+    let size = usize::from(word(body, 0).ok_or(Malformed)?);
+    let (device, mut messages) = body.split_at_checked(size).ok_or(Malformed)?;
+    let device = DeviceMetadata::parse(device)?;
+    if !device
+        .list(0, 4)?
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .any(|v| word(v, 0) == Some(major) && word(v, 2) == Some(minor))
+    {
+        return Err(Unsupported(
+            "metadata does not cover the announced firmware",
+        ));
+    }
+    let (count, mut names) = device.section(4)?;
+    let mut layout = None;
+    for _ in 0..count {
+        let len = usize::from(word(names, 0).ok_or(Malformed)?);
+        let (name, rest) = names[2..].split_at_checked(len).ok_or(Malformed)?;
+        names = rest;
+        layout = layout.or(match name {
+            b"Windows.Xbox.Input.Headset" | b"Windows.Xbox.Input.CustomAudio" => {
+                Some(Layout::Headset)
+            }
+            b"Windows.Xbox.Input.Chatpad" => Some(Layout::Chatpad),
+            b"Microsoft.Xbox.Input.FlightStick" => Some(Layout::Flight),
+            b"Microsoft.Xbox.Input.Wheel" | b"Windows.Xbox.Input.Wheel" => Some(Layout::Wheel),
+            b"Microsoft.Xbox.Input.ArcadeStick" | b"Windows.Xbox.Input.ArcadeStick" => {
+                Some(Layout::Arcade)
+            }
+            b"Windows.Xbox.Input.Gamepad" => Some(Layout::Gamepad),
+            b"Windows.Xbox.Input.NavigationController" => Some(Layout::Navigation),
+            _ => None,
+        });
+    }
+    let layout = layout.unwrap_or(Layout::Unbound);
+    let inbound = device.list(2, 1)?;
+    let outbound = device.list(3, 1)?;
+    if !outbound.contains(&5) {
+        return Err(Unsupported("device does not advertise Set Device State"));
+    }
+    let interfaces = device.list(5, 16)?;
+    let has = |guid: &[u8; 16]| interfaces.as_chunks::<16>().0.contains(guid);
+    let mut profile = Profile {
+        layout,
+        guide: inbound.contains(&7),
+        security: inbound.contains(&6) && outbound.contains(&6),
+        led: outbound.contains(&10),
+        rumble: false,
+        wheel_force: false,
+        flight_leds: false,
+        input_max: 0,
+        config_max: 0,
+        big_endian: false,
+        audio_range: if layout == Layout::Headset {
+            let formats = device.list(1, 2)?;
+            if !inbound.contains(&8)
+                || !outbound.contains(&8)
+                || !inbound.contains(&0x60)
+                || formats.is_empty()
+                || (formats.as_chunks::<2>().0.iter().any(|f| f[1] != 0)
+                    && !outbound.contains(&0x60))
+            {
+                return Err(Unsupported(
+                    "missing advertised headset formats or commands",
+                ));
+            }
+            let start = header + device.offsets[1] + 1;
+            Some((start, start + formats.len()))
+        } else {
+            None
+        },
+        hid_range: if layout == Layout::Chatpad {
+            if !inbound.contains(&0x0b) {
+                return Err(Unsupported("missing chatpad HID report command"));
+            }
+            let hid = device.list(6, 1)?;
+            if hid.len() <= 9
+                || hid[..2] != [9, 0x21]
+                || hid[5..7] != [1, 0x22]
+                || usize::from(word(hid, 7).ok_or(Malformed)?) != hid.len() - 9
+            {
+                return Err(Malformed);
+            }
+            let start = header + device.offsets[6] + 1;
+            Some((start, start + hid.len()))
+        } else {
+            None
+        },
+        overflow_max: 0,
+        share: has(&SHARE),
+        overflow_share: has(&OVERFLOW_SHARE),
+        dli: has(&DLI),
+    };
+    let count = *messages.split_off_first().ok_or(Malformed)?;
+    let mut config_request = false;
+    let mut force_commands = 0;
+    let mut light_commands = 0;
+    for _ in 0..count {
+        let size = usize::from(word(messages, 0).ok_or(Malformed)?);
+        let (msg, rest) = messages.split_at_checked(size).ok_or(Malformed)?;
+        messages = rest;
+        if msg.len() < 23 {
+            return Err(Malformed);
+        }
+        let len = usize::from(word(msg, 3).ok_or(Malformed)?);
+        let flags = msg[7];
+        match msg[2] {
+            0x20 if flags & 0x10 != 0 => {
+                profile.input_max = len;
+                profile.big_endian = flags & 1 != 0;
+            }
+            0 if layout == Layout::Flight && flags & 0x20 != 0 && len >= 4 => {
+                config_request = true;
+                profile.config_max = len;
+            }
+            10 if flags & 8 != 0 => {
+                if layout == Layout::Wheel && len >= 3 {
+                    profile.rumble = true;
+                }
+                config_request |= match layout {
+                    Layout::Wheel => len >= 3,
+                    Layout::Arcade => len >= 1,
+                    _ => false,
+                }
+            }
+            1 if layout == Layout::Flight && flags & 0x20 != 0 && len >= 6 => light_commands |= 1,
+            2 if layout == Layout::Flight && flags & 8 != 0 && len >= 34 => light_commands |= 2,
+            11 if layout == Layout::Wheel && flags & 8 != 0 && len >= 60 => force_commands |= 1,
+            12 if layout == Layout::Wheel && flags & 8 != 0 && len >= 9 => force_commands |= 2,
+            13 if layout == Layout::Wheel && flags & 8 != 0 && len >= 53 => force_commands |= 4,
+            0x21 if flags & 0x10 != 0 => profile.config_max = len,
+            0x26 if flags & 0x10 != 0 => profile.overflow_max = len,
+            9 if layout == Layout::Arcade && flags & 8 != 0 && len >= 2 => profile.rumble = true,
+            9 if layout == Layout::Gamepad && flags & 8 != 0 && len >= 9 => profile.rumble = true,
+            _ => {}
+        }
+    }
+    profile.flight_leds = light_commands == 3;
+    profile.wheel_force = force_commands == 7;
+    if layout.configuration().is_some()
+        && (!config_request || profile.config_max < if layout == Layout::Wheel { 11 } else { 4 })
+    {
+        return Err(Unsupported("missing class configuration messages"));
+    }
+    if profile.input_max < layout.minimum() {
+        return Err(Unsupported("missing compatible upstream input report"));
+    }
+    Ok(profile)
+}
+
+// Published binary example in MS-GIPUSB §2.2.2 (Microsoft, 2024).
+#[cfg(test)]
+pub const SAMPLE: [u8; 182] = [
+    0x10, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xb6, 0x00,
+    0x77, 0x00, 0x16, 0x00, 0x1b, 0x00, 0x1c, 0x00, 0x23, 0x00, 0x29, 0x00, 0x46, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x06, 0x01, 0x02, 0x03,
+    0x04, 0x06, 0x07, 0x05, 0x01, 0x04, 0x05, 0x06, 0x0a, 0x01, 0x1a, 0x00, 0x57, 0x69, 0x6e, 0x64,
+    0x6f, 0x77, 0x73, 0x2e, 0x58, 0x62, 0x6f, 0x78, 0x2e, 0x49, 0x6e, 0x70, 0x75, 0x74, 0x2e, 0x47,
+    0x61, 0x6d, 0x65, 0x70, 0x61, 0x64, 0x03, 0x56, 0xff, 0x76, 0x97, 0xfd, 0x9b, 0x81, 0x45, 0xad,
+    0x45, 0xb6, 0x45, 0xbb, 0xa5, 0x26, 0xd6, 0x2c, 0x40, 0x2e, 0x08, 0xdf, 0x07, 0xe1, 0x45, 0xa5,
+    0xab, 0xa3, 0x12, 0x7a, 0xf1, 0x97, 0xb5, 0xe7, 0x1f, 0xf3, 0xb8, 0x86, 0x73, 0xe9, 0x40, 0xa9,
+    0xf8, 0x2f, 0x21, 0x26, 0x3a, 0xcf, 0xb7, 0x02, 0x17, 0x00, 0x20, 0x0e, 0x00, 0x01, 0x00, 0x10,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x17,
+    0x00, 0x09, 0x09, 0x00, 0x01, 0x00, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn published_metadata_selects_advertised_features() {
+        let profile = profile(&SAMPLE, 1, 0).unwrap();
+        assert_eq!(profile.layout, Layout::Gamepad);
+        assert_eq!(profile.input_max, 14);
+        assert!(profile.guide && profile.led && profile.rumble);
+        assert!(!profile.share);
+        assert!(super::profile(&SAMPLE, 1, 1).is_err());
+    }
+
+    #[test]
+    fn preferred_order_and_report_directions() {
+        let mut blob = SAMPLE.to_vec();
+        // Insert two preferred types before Gamepad, adjusting the two offsets
+        // that follow the list (interfaces and the message table).
+        let classes = 16 + 0x29;
+        let mut prefix = Vec::new();
+        for name in [
+            "Example.Xbox.Device",
+            "Windows.Xbox.Input.NavigationController",
+        ] {
+            prefix.extend((name.len() as u16).to_le_bytes());
+            prefix.extend(name.as_bytes());
+        }
+        for position in [14, 16, 28] {
+            let value = word(&blob, position).unwrap() + prefix.len() as u16;
+            blob[position..position + 2].copy_from_slice(&value.to_le_bytes());
+        }
+        blob[classes] = 3;
+        blob.splice(classes + 1..classes + 1, prefix);
+        let nav = profile(&blob, 1, 0).unwrap();
+        assert_eq!(nav.layout, Layout::Navigation);
+        assert!(!nav.rumble);
+        let mut blob = SAMPLE;
+        let messages = 16 + 0x77 + 1;
+        // Mark the rumble command upstream only.
+        blob[messages + 23 + 7] = 0x10;
+        assert!(!profile(&blob, 1, 0).unwrap().rumble);
+        blob[messages + 7] = 8;
+        assert!(profile(&blob, 1, 0).is_err());
+    }
+
+    #[test]
+    fn malformed_offsets_and_truncation_are_rejected() {
+        for len in 0..SAMPLE.len() {
+            assert!(profile(&SAMPLE[..len], 1, 0).is_err());
+        }
+        for pos in [0, 14, 16, 18, 26, 28, 16 + 0x29 + 1, 16 + 0x77 + 1] {
+            let mut blob = SAMPLE;
+            blob[pos..pos + 2].copy_from_slice(&u16::MAX.to_le_bytes());
+            assert!(profile(&blob, 1, 0).is_err(), "offset {pos}");
+        }
+        let mut blob = SAMPLE;
+        blob[16 + 0x29 + 3] = b'?';
+        assert_eq!(profile(&blob, 1, 0).unwrap().layout, Layout::Unbound);
+    }
+}
+
+// Construct the metadata compiler's seven-section layout for class replay.
+#[cfg(test)]
+pub fn class_example(name: &str, hid: &[u8], audio: &[u8], messages: &[(u8, u16, u8)]) -> Vec<u8> {
+    example(name, hid, audio, messages, (1, 0), &[])
+}
+
+#[cfg(test)]
+pub fn gamepad_example(version: (u16, u16), length: u16, share: bool) -> Vec<u8> {
+    example(
+        "Windows.Xbox.Input.Gamepad",
+        &[],
+        &[],
+        &[(0x20, length, 0x10), (9, 9, 8)],
+        version,
+        if share { &[SHARE] } else { &[] },
+    )
+}
+
+#[cfg(test)]
+pub fn series_example(version: (u16, u16), timestamp: bool) -> Vec<u8> {
+    // MS-GIPUSB 3.1.5.6.1.3.2 lists the four interfaces for a Share gamepad.
+    // In a GUID on the wire the first three fields are little endian.
+    let mut interfaces = vec![
+        0x9776ff56_9bfd_4581_ad45_b645bba526d6u128,
+        0x082e402c_07df_45e1_a5ab_a3127af197b5,
+        0xb8f31fe7_7386_40e9_a9f8_2f21263acfb7,
+        0xecddd2fe_d387_4294_bd96_1a712e3dc77d,
+    ];
+    let length = if timestamp {
+        interfaces.push(0x87f2e56b_c3bb_49b1_8265_fffff37799ee);
+        44 // Four vendor bytes and an eight-byte timestamp around the function map.
+    } else {
+        32
+    };
+    let interfaces: Vec<_> = interfaces
+        .into_iter()
+        .map(|guid| {
+            let mut wire = guid.to_be_bytes();
+            wire[..4].reverse();
+            wire[4..6].reverse();
+            wire[6..8].reverse();
+            wire
+        })
+        .collect();
+    example(
+        "Windows.Xbox.Input.Gamepad",
+        &[],
+        &[],
+        &[(0x20, length, 0x10), (9, 9, 8)],
+        version,
+        &interfaces,
+    )
+}
+
+#[cfg(test)]
+fn example(
+    name: &str,
+    hid: &[u8],
+    audio: &[u8],
+    messages: &[(u8, u16, u8)],
+    version: (u16, u16),
+    interfaces: &[[u8; 16]],
+) -> Vec<u8> {
+    let mut types = (name.len() as u16).to_le_bytes().to_vec();
+    types.extend(name.as_bytes());
+    let firmware = [version.0.to_le_bytes(), version.1.to_le_bytes()];
+    let mut device = vec![0; 22];
+    for (index, (count, data)) in [
+        (1, firmware.as_flattened()),
+        (audio.len() / 2, audio),
+        (9, &[1, 2, 3, 4, 6, 7, 8, 11, 96]),
+        (6, &[1, 4, 5, 6, 8, 96]),
+        (1, &types),
+        (interfaces.len(), interfaces.as_flattened()),
+        (hid.len(), hid),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        if count == 0 {
+            continue;
+        }
+        let offset = (device.len() as u16).to_le_bytes();
+        device[2 + 2 * index..4 + 2 * index].copy_from_slice(&offset);
+        device.push(count as u8);
+        device.extend(data);
+    }
+    let size = (device.len() as u16).to_le_bytes();
+    device[..2].copy_from_slice(&size);
+    device.push(messages.len() as u8);
+    for &(command, length, flags) in messages {
+        let mut msg = [0; 23];
+        msg[0] = 23;
+        msg[2] = command;
+        msg[3..5].copy_from_slice(&length.to_le_bytes());
+        msg[7] = flags;
+        device.extend(msg);
+    }
+    let mut blob = vec![0; 16];
+    blob[0] = 16;
+    blob[2] = 1;
+    blob[14..16].copy_from_slice(&((16 + device.len()) as u16).to_le_bytes());
+    blob.extend(device);
+    blob
+}
+
+#[cfg(test)]
+mod accessory_tests {
+    use super::*;
+    #[test]
+    fn accessory_outputs_require_all_advertised_directions_and_lengths() {
+        let wheel = |messages: &[(u8, u16, u8)]| {
+            let mut base = vec![(32, 17, 16), (33, 11, 16), (10, 3, 8)];
+            base.extend_from_slice(messages);
+            profile(
+                &class_example("Microsoft.Xbox.Input.Wheel", &[], &[], &base),
+                1,
+                0,
+            )
+            .unwrap()
+            .wheel_force
+        };
+        assert!(wheel(&[(11, 60, 8), (12, 9, 8), (13, 53, 8)]));
+        assert!(!wheel(&[(11, 59, 8), (12, 9, 8), (13, 53, 8)]));
+        assert!(!wheel(&[(11, 60, 16), (12, 9, 8), (13, 53, 8)]));
+        assert!(!wheel(&[(11, 60, 8), (13, 53, 8)]));
+        let flight = |length, flags| {
+            profile(
+                &class_example(
+                    "Microsoft.Xbox.Input.FlightStick",
+                    &[],
+                    &[],
+                    &[(32, 43, 16), (0, 4, 32), (1, 6, 32), (2, length, flags)],
+                ),
+                1,
+                0,
+            )
+            .unwrap()
+            .flight_leds
+        };
+        assert!(flight(34, 8));
+        assert!(!flight(33, 8));
+        assert!(!flight(34, 16));
+    }
+    #[test]
+    fn advertised_classes_and_message_contracts() {
+        for (name, layout, max, request, config) in [
+            (
+                "Microsoft.Xbox.Input.FlightStick",
+                Layout::Flight,
+                43,
+                (0, 4, 0x20),
+                (0, 4, 0x20),
+            ),
+            (
+                "Microsoft.Xbox.Input.Wheel",
+                Layout::Wheel,
+                17,
+                (10, 3, 8),
+                (33, 11, 16),
+            ),
+            (
+                "Microsoft.Xbox.Input.ArcadeStick",
+                Layout::Arcade,
+                22,
+                (10, 1, 8),
+                (33, 4, 16),
+            ),
+        ] {
+            let bytes = class_example(name, &[], &[], &[(32, max, 16), request, config]);
+            assert_eq!(profile(&bytes, 1, 0).unwrap().layout, layout);
+            assert!(profile(&class_example(name, &[], &[], &[(32, max, 16)]), 1, 0).is_err());
+        }
+        let desc = [9, 0x21, 0x11, 1, 0, 1, 0x22, 3, 0, 5, 1, 0xc0];
+        let chatpad = class_example("Windows.Xbox.Input.Chatpad", &desc, &[], &[]);
+        let (a, b) = profile(&chatpad, 1, 0).unwrap().hid_range.unwrap();
+        assert_eq!(&chatpad[a..b], &desc);
+        let mut truncated = chatpad;
+        truncated[a + 7] += 1;
+        assert!(profile(&truncated, 1, 0).is_err());
+        let headset = class_example("Windows.Xbox.Input.Headset", &[], &[9, 16, 0, 5], &[]);
+        let (a, b) = profile(&headset, 1, 0).unwrap().audio_range.unwrap();
+        assert_eq!(&headset[a..b], &[9, 16, 0, 5]);
+    }
+}

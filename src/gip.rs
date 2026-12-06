@@ -1,0 +1,542 @@
+use std::{
+    borrow::Cow,
+    time::{Duration, Instant},
+};
+
+pub const SYSTEM: u8 = 0x20;
+const ACME: u8 = 0x10;
+const INITIAL: u8 = 0x40;
+const FRAGMENT: u8 = 0x80;
+const ACK_INTERVAL: Duration = Duration::from_millis(100);
+const TIMEOUT: Duration = Duration::from_secs(1);
+
+// A four-byte base-128 field may be padded to make the header length even.
+fn length(bytes: &mut &[u8]) -> Option<usize> {
+    let mut value = 0;
+    for shift in [0, 7, 14, 21] {
+        let byte = bytes.split_off_first()?;
+        value |= usize::from(byte & 0x7f) << shift;
+        if byte & 0x80 == 0 {
+            return Some(value);
+        }
+    }
+    None
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Frame<'a> {
+    pub command: u8,
+    pub flags: u8,
+    pub sequence: u8,
+    tlo: Option<usize>,
+    pub payload: &'a [u8],
+}
+impl<'a> Frame<'a> {
+    pub fn decode(data: &'a [u8]) -> Option<(Self, &'a [u8])> {
+        let (&[command, flags, sequence], mut bytes) = data.split_first_chunk()?;
+        let size = length(&mut bytes)?;
+        let tlo = if flags & FRAGMENT != 0 {
+            Some(length(&mut bytes)?)
+        } else {
+            None
+        };
+        let (payload, rest) = bytes.split_at_checked(size)?;
+        Some((
+            Self {
+                command,
+                flags,
+                sequence,
+                tlo,
+                payload,
+            },
+            rest,
+        ))
+    }
+
+    pub fn endpoint(self) -> u8 {
+        self.flags & 7
+    }
+
+    pub fn valid_flags(self) -> bool {
+        self.flags & 8 == 0 && (self.flags & INITIAL == 0 || self.tlo.is_some())
+    }
+}
+
+pub type Ack = [u8; 13];
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct MessageId {
+    command: u8,
+    flags: u8,
+    sequence: u8,
+}
+impl MessageId {
+    fn ack(self, received: usize, remaining: usize) -> Ack {
+        let mut ack = [
+            1,
+            SYSTEM | (self.flags & 7),
+            self.sequence,
+            9,
+            0,
+            self.command,
+            self.flags,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+        ];
+        ack[7..11].copy_from_slice(&(received as u32).to_le_bytes());
+        ack[11..].copy_from_slice(&(remaining as u16).to_le_bytes());
+        ack
+    }
+}
+
+struct Transfer {
+    id: MessageId,
+    total: usize,
+    data: Vec<u8>,
+    last_progress: Instant,
+    last_ack: Instant,
+    retries: u8,
+}
+impl Transfer {
+    fn ack(&mut self, now: Instant) -> Ack {
+        self.last_ack = now;
+        self.id.ack(self.data.len(), self.total - self.data.len())
+    }
+}
+
+// Each logical device reassembles its own incoming messages.
+// The length bound also fits the remaining-buffer field in a Protocol Control ACK.
+#[derive(Default)]
+pub struct Receiver {
+    transfer: Option<Transfer>,
+}
+
+#[derive(Default)]
+pub struct Received<'a> {
+    pub ack: Option<Ack>,
+    pub message: Option<Cow<'a, [u8]>>,
+}
+
+impl Receiver {
+    pub fn receive<'a>(&mut self, frame: Frame<'a>, now: Instant) -> Received<'a> {
+        let mut result = Received::default();
+        let id = MessageId {
+            command: frame.command,
+            flags: frame.flags & (SYSTEM | 7),
+            sequence: frame.sequence,
+        };
+        let requested = frame.flags & ACME != 0;
+        let Some(tlo) = frame.tlo else {
+            result.ack = requested.then(|| id.ack(frame.payload.len(), 0));
+            result.message = Some(Cow::Borrowed(frame.payload));
+            return result;
+        };
+        let first = frame.flags & INITIAL != 0;
+        if first {
+            if tlo == 0 || tlo > u16::MAX as usize || frame.payload.len() > tlo {
+                return result;
+            }
+            // Repeated first fragments must not rewind the contiguous offset.
+            if !self
+                .transfer
+                .as_ref()
+                .is_some_and(|t| t.id == id && t.total == tlo)
+            {
+                self.transfer = Some(Transfer {
+                    id,
+                    total: tlo,
+                    data: Vec::new(),
+                    last_progress: now,
+                    last_ack: now,
+                    retries: 0,
+                });
+            }
+        }
+        let Some(t) = self.transfer.as_mut().filter(|t| t.id == id) else {
+            return result;
+        };
+        let offset = if first { 0 } else { tlo };
+        if !first && frame.payload.is_empty() && offset == t.total && t.data.len() == t.total {
+            result.ack = requested.then(|| t.ack(now));
+            result.message = self.transfer.take().map(|t| Cow::Owned(t.data));
+            return result;
+        }
+        if offset == t.data.len()
+            && frame.payload.len() <= t.total - offset
+            && !frame.payload.is_empty()
+        {
+            t.data.extend_from_slice(frame.payload);
+            t.last_progress = now;
+            t.retries = 0;
+        }
+        if first
+            || requested
+            || t.data.len() == t.total
+            || now.duration_since(t.last_ack) >= ACK_INTERVAL
+        {
+            result.ack = Some(t.ack(now));
+        }
+        result
+    }
+
+    pub fn tick(&mut self, now: Instant) -> Option<Ack> {
+        let t = self.transfer.as_mut()?;
+        if now.duration_since(t.last_progress) >= TIMEOUT {
+            self.transfer = None;
+            return None;
+        }
+        if t.retries < 8 && now.duration_since(t.last_ack) >= ACK_INTERVAL {
+            t.retries += 1;
+            return Some(t.ack(now));
+        }
+        None
+    }
+}
+
+/// Build one GIP message, padding its header to start the payload on an even byte.
+pub fn packet(command: u8, flags: u8, sequence: u8, payload: &[u8]) -> Vec<u8> {
+    let mut bytes = vec![command, flags, sequence];
+    encode_length(payload.len(), &mut bytes);
+    if !bytes.len().is_multiple_of(2) {
+        *bytes.last_mut().unwrap() |= 0x80;
+        bytes.push(0);
+    }
+    bytes.extend_from_slice(payload);
+    bytes
+}
+
+// Command-class MTU, including the variable-length GIP header.
+const COMMAND_MTU: usize = 64;
+
+fn encode_length(mut value: usize, bytes: &mut Vec<u8>) {
+    while value >= 128 {
+        bytes.push(value as u8 | 0x80);
+        value >>= 7;
+    }
+    bytes.push(value as u8);
+}
+
+/// A stop-and-wait sender keeps one command fragment in flight per endpoint.
+/// Each fragment requests an ACK, so a stalled receiver can bound the next
+/// write with RemainingBuffer and request a repeat at its contiguous offset.
+pub struct Reliable {
+    id: MessageId,
+    data: Vec<u8>,
+    fragmented: bool,
+    paused: bool,
+    offset: usize,
+    end: usize,
+    packet: Vec<u8>,
+    sent: Instant,
+    progress: Instant,
+}
+
+impl Reliable {
+    pub fn start(
+        command: u8,
+        flags: u8,
+        sequence: u8,
+        data: Vec<u8>,
+        now: Instant,
+    ) -> std::io::Result<Self> {
+        if data.len() > u16::MAX.into() {
+            return Err(std::io::Error::other("GIP command exceeds receive window"));
+        }
+        let mut tx = Self {
+            id: MessageId {
+                command,
+                flags,
+                sequence,
+            },
+            fragmented: data.len() + 4 > COMMAND_MTU,
+            paused: false,
+            data,
+            offset: 0,
+            end: 0,
+            packet: Vec::new(),
+            sent: now,
+            progress: now,
+        };
+        tx.prepare(usize::MAX, now);
+        Ok(tx)
+    }
+
+    fn prepare(&mut self, window: usize, now: Instant) {
+        self.sent = now;
+        let id = self.id;
+        if !self.fragmented {
+            self.packet = packet(id.command, id.flags | ACME, id.sequence, &self.data);
+            self.end = self.data.len();
+            return;
+        }
+        let first = self.offset == 0;
+        let done = self.offset == self.data.len();
+        let mut tlo = Vec::new();
+        encode_length(if first { self.data.len() } else { self.offset }, &mut tlo);
+        let header = (4 + tlo.len()).next_multiple_of(2);
+        let count = (self.data.len() - self.offset)
+            .min(COMMAND_MTU - header)
+            .min(window);
+        let mut flags = id.flags | FRAGMENT;
+        if first {
+            flags |= INITIAL;
+        }
+        if !done {
+            flags |= ACME;
+        }
+        let mut pkt = vec![id.command, flags, id.sequence, count as u8];
+        if header > 4 + tlo.len() {
+            pkt[3] |= 0x80;
+            pkt.push(0);
+        }
+        self.end = self.offset + count;
+        pkt.extend(tlo);
+        pkt.extend_from_slice(&self.data[self.offset..self.end]);
+        self.packet = pkt;
+    }
+
+    pub fn packet(&self) -> &[u8] {
+        &self.packet
+    }
+
+    pub fn acknowledge(&mut self, sequence: u8, ack: &[u8], now: Instant) -> TxAck {
+        let Ok(&[0, command, flags, a, b, c, d, lo, hi]) = <&[u8; 9]>::try_from(ack) else {
+            return TxAck::Ignore;
+        };
+        let next = u32::from_le_bytes([a, b, c, d]) as usize;
+        // Identify the message by its system bit and expansion index. Some
+        // peers also echo ACME and fragment bits in RefMessageFlags.
+        if (sequence, command, flags & (SYSTEM | 0x0f))
+            != (self.id.sequence, self.id.command, self.id.flags)
+            || next < self.offset
+            || next > self.end
+        {
+            return TxAck::Ignore;
+        }
+        if next == self.data.len() && !self.fragmented {
+            return TxAck::Done;
+        }
+        let window = u16::from_le_bytes([lo, hi]) as usize;
+
+        if next > self.offset {
+            self.progress = now;
+        }
+        self.offset = next;
+        self.paused = self.fragmented && next < self.data.len() && window == 0;
+        if self.paused {
+            return TxAck::Ignore;
+        }
+        self.prepare(window, now);
+        if next == self.data.len() {
+            TxAck::CompleteFragment
+        } else {
+            TxAck::Send
+        }
+    }
+
+    pub fn tick(&mut self, now: Instant) -> Retry {
+        if now.duration_since(self.progress) >= TIMEOUT {
+            return Retry::Expired;
+        }
+        if !self.paused
+            && (self.offset < self.data.len() || !self.fragmented)
+            && now.duration_since(self.sent) >= ACK_INTERVAL
+        {
+            self.sent = now;
+            return Retry::Send;
+        }
+        Retry::Wait
+    }
+}
+#[derive(Debug, PartialEq)]
+pub enum TxAck {
+    Ignore,
+    Send,
+    CompleteFragment,
+    Done,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Identity([u8; 28]);
+
+impl Identity {
+    pub fn parse(data: &[u8]) -> Option<Self> {
+        Some(Self(data.try_into().ok()?))
+    }
+    pub fn device_id(self) -> u64 {
+        u64::from_le_bytes(*self.0.first_chunk().unwrap())
+    }
+
+    pub fn vendor(self) -> u16 {
+        u16::from_le_bytes([self.0[8], self.0[9]])
+    }
+    pub fn product(self) -> u16 {
+        u16::from_le_bytes([self.0[10], self.0[11]])
+    }
+    pub fn firmware(self) -> [u16; 4] {
+        std::array::from_fn(|n| u16::from_le_bytes([self.0[12 + 2 * n], self.0[13 + 2 * n]]))
+    }
+}
+
+pub struct RequestTimer {
+    attempts: u8,
+    due: Instant,
+}
+
+pub enum Retry {
+    Wait,
+    Send,
+    Expired,
+}
+
+impl RequestTimer {
+    pub fn new(now: Instant) -> Self {
+        Self {
+            attempts: 1,
+            due: now + Duration::from_millis(500),
+        }
+    }
+
+    pub fn tick(&mut self, now: Instant) -> Retry {
+        if now < self.due {
+            return Retry::Wait;
+        }
+        if self.attempts == 4 {
+            return Retry::Expired;
+        }
+        self.attempts += 1;
+        self.due = now + Duration::from_millis(500);
+        Retry::Send
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn receive<'a>(rx: &mut Receiver, bytes: &'a [u8], now: Instant) -> Received<'a> {
+        let (frame, rest) = Frame::decode(bytes).unwrap();
+        assert!(frame.valid_flags() && rest.is_empty());
+        rx.receive(frame, now)
+    }
+
+    #[test]
+    fn fragments_ack_only_contiguous_data_and_commit_once() {
+        let now = Instant::now();
+        let mut rx = Receiver::default();
+        let first = [4, 0xf2, 73, 0x82, 0, 5, 10, 11];
+        let gap = [4, 0xb2, 73, 1, 4, 14];
+        let last = [4, 0xa2, 73, 3, 0x82, 0, 12, 13, 14];
+        let done = [4, 0xa2, 73, 0, 0x85, 0];
+        let initial_ack = [1, 0x22, 73, 9, 0, 4, 0x22, 2, 0, 0, 0, 3, 0];
+        assert_eq!(receive(&mut rx, &first, now).ack, Some(initial_ack));
+        assert_eq!(receive(&mut rx, &gap, now).ack, Some(initial_ack));
+        assert!(receive(&mut rx, &done, now).message.is_none());
+        // Foreign sequence or namespace cannot complete the pending transfer.
+        for (flags, sequence) in [(0xa2, 72), (0x82, 73), (0xa1, 73)] {
+            let mut other = last;
+            other[1] = flags;
+            other[2] = sequence;
+            assert!(receive(&mut rx, &other, now).ack.is_none());
+        }
+        let full_ack = [1, 0x22, 73, 9, 0, 4, 0x22, 5, 0, 0, 0, 0, 0];
+        assert_eq!(receive(&mut rx, &last, now).ack, Some(full_ack));
+        assert_eq!(receive(&mut rx, &first, now).ack, Some(full_ack));
+        assert_eq!(receive(&mut rx, &last, now).ack, Some(full_ack));
+        assert_eq!(
+            receive(&mut rx, &done, now).message.as_deref(),
+            Some(&[10, 11, 12, 13, 14][..])
+        );
+        assert!(receive(&mut rx, &done, now).message.is_none());
+        assert_eq!(
+            receive(&mut rx, &[9, 0x13, 8, 1, 0], now).ack.unwrap()[..7],
+            [1, 0x23, 8, 9, 0, 9, 3]
+        );
+    }
+
+    #[test]
+    fn incomplete_transfers_have_bounded_retries_and_storage() {
+        let now = Instant::now();
+        let mut rx = Receiver::default();
+        assert!(
+            receive(&mut rx, &[4, 0xf0, 1, 1, 0x80, 0x80, 4, 0], now)
+                .ack
+                .is_none()
+        );
+        assert!(rx.transfer.is_none());
+        receive(&mut rx, &[4, 0xf0, 1, 1, 0x80, 1, 0], now);
+        assert!(rx.tick(now + Duration::from_millis(99)).is_none());
+        for n in 1..=8 {
+            assert!(rx.tick(now + ACK_INTERVAL * n).is_some());
+        }
+        assert!(rx.tick(now + ACK_INTERVAL * 9).is_none());
+        assert!(rx.tick(now + TIMEOUT).is_none() && rx.transfer.is_none());
+        assert!(Frame::decode(&[4, 0xf0, 1, 0, 0x80, 0x80, 0x80, 0x80, 0]).is_none());
+    }
+}
+
+#[cfg(test)]
+mod transmit_tests {
+    use super::*;
+    #[test]
+    fn controller_ack_flags_and_reliable_round_trip() {
+        let now = Instant::now();
+        for len in [0, 58, 60, 61, 128, 825, 16389, 65535] {
+            let data = (0..len).map(|n| n as u8).collect::<Vec<_>>();
+            let mut tx = Reliable::start(6, SYSTEM | 3, 237, data.clone(), now).unwrap();
+            let mut rx = Receiver::default();
+            loop {
+                assert!(tx.packet.len() <= COMMAND_MTU);
+                let (frame, rest) = Frame::decode(tx.packet()).unwrap();
+                assert!(rest.is_empty());
+                assert_eq!((tx.packet.len() - frame.payload.len()) % 2, 0);
+                let echoed = frame.flags;
+                let received = rx.receive(frame, now);
+                if let Some(message) = received.message {
+                    assert_eq!(&*message, data);
+                }
+                let Some(mut ack) = received.ack else {
+                    break;
+                };
+                ack[6] = echoed;
+                assert_eq!(tx.acknowledge(238, &ack[4..], now), TxAck::Ignore);
+                if tx.acknowledge(237, &ack[4..], now) == TxAck::Done {
+                    break;
+                }
+            }
+            assert!(rx.transfer.is_none());
+        }
+        assert!(Reliable::start(6, SYSTEM, 1, vec![0; 65536], now).is_err());
+    }
+
+    #[test]
+    fn advertised_window_and_lost_completion() {
+        let start = Instant::now();
+        let mut tx = Reliable::start(6, SYSTEM, 4, vec![0; 70], start).unwrap();
+        let id = tx.id;
+        assert!(matches!(tx.tick(start + ACK_INTERVAL), Retry::Send));
+        let ack = id.ack(58, 0);
+        assert_eq!(tx.acknowledge(4, &ack[4..], start), TxAck::Ignore);
+        assert!(matches!(tx.tick(start + ACK_INTERVAL * 2), Retry::Wait));
+        let ack = id.ack(58, 5);
+        assert_eq!(tx.acknowledge(4, &ack[4..], start), TxAck::Send);
+        assert_eq!(Frame::decode(tx.packet()).unwrap().0.payload.len(), 5);
+        assert_eq!(
+            tx.acknowledge(4, &id.ack(64, 10)[4..], start),
+            TxAck::Ignore
+        );
+        assert_eq!(tx.acknowledge(4, &id.ack(63, 7)[4..], start), TxAck::Send);
+        for _ in 0..2 {
+            assert_eq!(
+                tx.acknowledge(4, &id.ack(70, 0)[4..], start),
+                TxAck::CompleteFragment
+            );
+        }
+        assert!(Frame::decode(tx.packet()).unwrap().0.payload.is_empty());
+        assert!(matches!(tx.tick(start + TIMEOUT), Retry::Expired));
+    }
+}

@@ -1,0 +1,711 @@
+//! Xbox One input reports and per-controller uinput devices.
+use crate::controls::Controls;
+use crate::metadata::{Layout, Profile};
+use evdev::{
+    AbsInfo, AbsoluteAxisCode as Axis, AbsoluteAxisEvent, AttributeSet, BusType, EventSummary,
+    FFEffectCode, FFEffectData, FFEffectKind, InputEvent, InputId, KeyCode as Key, KeyEvent,
+    UInputCode, UinputAbsSetup, uinput::VirtualDevice,
+};
+use std::{
+    io,
+    time::{Duration, Instant},
+};
+
+const BUTTONS: [(u8, Key); 10] = [
+    (2, Key::BTN_START),
+    (3, Key::BTN_SELECT),
+    (4, Key::BTN_SOUTH),
+    (5, Key::BTN_EAST),
+    (6, Key::BTN_NORTH),
+    (7, Key::BTN_WEST),
+    (12, Key::BTN_TL),
+    (13, Key::BTN_TR),
+    (14, Key::BTN_THUMBL),
+    (15, Key::BTN_THUMBR),
+];
+pub fn report(profile: Profile, command: u8, d: &[u8]) -> Option<Vec<InputEvent>> {
+    let share = |data: &[u8]| *KeyEvent::new(Key::KEY_RECORD, i32::from(data.contains(&1)));
+    if command == 0x26 {
+        if !profile.overflow_share || d.len() != profile.overflow_max {
+            return None;
+        }
+        return Some(vec![share(d.last_chunk::<18>()?)]);
+    }
+    if matches!(
+        profile.layout,
+        Layout::Chatpad | Layout::Headset | Layout::Unbound
+    ) || command != 0x20
+        || d.len() > profile.input_max
+        || d.len() < profile.layout.minimum()
+    {
+        return None;
+    }
+    let word = if profile.big_endian {
+        u16::from_be_bytes
+    } else {
+        u16::from_le_bytes
+    };
+    let buttons = word([d[0], d[1]]);
+    let pressed = |bit: u8| i32::from((buttons >> bit) & 1);
+    let mut events: Vec<_> = BUTTONS
+        .iter()
+        .filter(|&&(bit, _)| bit < 14 || profile.layout == Layout::Gamepad)
+        .map(|&(bit, key)| *KeyEvent::new(key, pressed(bit)))
+        .collect();
+    if profile.share {
+        // MS-GIPUSB 3.1.5.6.1.3 fixes the size of reports with extensions.
+        // A short report would shift vendor bytes into the function map.
+        if d.len() != profile.input_max {
+            return None;
+        }
+        let end = d.len().checked_sub(if profile.dli { 8 } else { 0 })?;
+        let extension = d.get(profile.layout.minimum()..end)?.last_chunk::<18>()?;
+        events.push(share(extension));
+    }
+    if profile.layout == Layout::Gamepad {
+        let axis = |pos| word([d[pos], d[pos + 1]]) as i16;
+        for (code, val) in [
+            (Axis::ABS_X, axis(6)),
+            (Axis::ABS_Y, !axis(8)),
+            (Axis::ABS_RX, axis(10)),
+            (Axis::ABS_RY, !axis(12)),
+            (Axis::ABS_Z, word([d[2], d[3]]).min(1023) as i16),
+            (Axis::ABS_RZ, word([d[4], d[5]]).min(1023) as i16),
+        ] {
+            events.push(*AbsoluteAxisEvent::new(code, i32::from(val)));
+        }
+    }
+    events.push(*AbsoluteAxisEvent::new(
+        Axis::ABS_HAT0X,
+        pressed(11) - pressed(10),
+    ));
+    events.push(*AbsoluteAxisEvent::new(
+        Axis::ABS_HAT0Y,
+        pressed(9) - pressed(8),
+    ));
+    Some(events)
+}
+struct MotorCycle {
+    command: [u8; 9],
+    due: Instant,
+    delay: Duration,
+    duration: Duration,
+    remaining: i32,
+    playing: bool,
+}
+impl MotorCycle {
+    fn next(&mut self, now: Instant) -> Option<[u8; 9]> {
+        if now < self.due || self.remaining <= 0 || self.playing && self.duration.is_zero() {
+            return None;
+        }
+        if self.playing {
+            self.remaining -= 1;
+            self.playing = false;
+            self.due = now + self.delay;
+            Some(stop_rumble())
+        } else {
+            self.playing = true;
+            self.due = now + self.duration;
+            Some(self.command)
+        }
+    }
+}
+
+pub struct Pad {
+    pub profile: Profile,
+    dev: VirtualDevice,
+    controls: Option<Controls>,
+    effect: Option<FFEffectData>,
+    gain: u16,
+    cycle: Option<MotorCycle>,
+    pub wheel: Option<crate::wheel::Wheel>,
+}
+impl Pad {
+    pub fn create(
+        model: &str,
+        vendor: u16,
+        product: u16,
+        version: u16,
+        profile: Profile,
+        controls: Option<Controls>,
+    ) -> io::Result<Self> {
+        let keys = BUTTONS
+            .iter()
+            .filter(|&&(bit, _)| {
+                !matches!(
+                    profile.layout,
+                    Layout::Chatpad | Layout::Headset | Layout::Unbound
+                ) && (bit < 14 || profile.layout == Layout::Gamepad)
+            })
+            .map(|p| p.1)
+            .chain(controls.iter().flat_map(|c| c.buttons.iter().map(|p| p.1)))
+            .chain(profile.guide.then_some(Key::BTN_MODE))
+            .chain((profile.share || profile.overflow_share).then_some(Key::KEY_RECORD))
+            .collect::<AttributeSet<_>>();
+        if profile.layout == Layout::Unbound {
+            return Err(io::Error::other("unbound GIP device has no input layout"));
+        }
+        let suffix = match profile.layout {
+            Layout::Headset | Layout::Chatpad => " Guide",
+            _ => "",
+        };
+        // evdev's builder reserves two bytes in the 80-byte uinput name.
+        let end = model.floor_char_boundary(78 - suffix.len());
+        let name = format!("{}{suffix}", &model[..end]);
+        let mut b = VirtualDevice::builder()?
+            .name(&name)
+            .input_id(InputId::new(BusType::BUS_USB, vendor, product, version))
+            .with_keys(&keys)?;
+        let wheel = controls.as_ref().filter(|_| profile.wheel_force).map(|c| {
+            crate::wheel::Wheel::new(
+                c.force_mask,
+                if profile.rumble { c.motors } else { 0 },
+                Instant::now(),
+            )
+        });
+        let has_rumble = profile.rumble && controls.as_ref().is_none_or(|c| c.motors != 0);
+        if let Some(wheel) = &wheel {
+            let mut ff = AttributeSet::new();
+            if wheel.mask & 1 != 0 {
+                for code in [
+                    FFEffectCode::FF_CONSTANT,
+                    FFEffectCode::FF_RAMP,
+                    FFEffectCode::FF_PERIODIC,
+                    FFEffectCode::FF_SINE,
+                    FFEffectCode::FF_SQUARE,
+                    FFEffectCode::FF_TRIANGLE,
+                    FFEffectCode::FF_SAW_UP,
+                    FFEffectCode::FF_SAW_DOWN,
+                    FFEffectCode::FF_SPRING,
+                    FFEffectCode::FF_FRICTION,
+                    FFEffectCode::FF_DAMPER,
+                    FFEffectCode::FF_INERTIA,
+                ] {
+                    ff.insert(code)
+                }
+            }
+            // Linux exposes RUMBLE on every PERIODIC device. Claim the callback
+            // so ff-core cannot translate rumble into a steering torque. Our
+            // upload handler returns EOPNOTSUPP when no vibration motors exist.
+            if has_rumble || wheel.mask & 1 != 0 {
+                ff.insert(FFEffectCode::FF_RUMBLE)
+            }
+            if wheel.mask & 1 != 0 || has_rumble {
+                ff.insert(FFEffectCode::FF_GAIN);
+                b = b
+                    .with_ff(&ff)?
+                    .with_ff_effects_max(crate::wheel::SLOTS as u32);
+            }
+        } else if profile.rumble {
+            b = b
+                .with_ff(&AttributeSet::from_iter([
+                    FFEffectCode::FF_RUMBLE,
+                    FFEffectCode::FF_GAIN,
+                ]))?
+                .with_ff_effects_max(1);
+        }
+        for (axes, info) in [
+            (
+                &[Axis::ABS_X, Axis::ABS_Y, Axis::ABS_RX, Axis::ABS_RY][..],
+                AbsInfo::new(0, -32768, 32767, 16, 128, 0),
+            ),
+            (
+                &[Axis::ABS_Z, Axis::ABS_RZ][..],
+                AbsInfo::new(0, 0, 1023, 0, 0, 0),
+            ),
+            (
+                &[Axis::ABS_HAT0X, Axis::ABS_HAT0Y][..],
+                AbsInfo::new(0, -1, 1, 0, 0, 0),
+            ),
+        ] {
+            for &a in axes {
+                if matches!(
+                    profile.layout,
+                    Layout::Chatpad | Layout::Headset | Layout::Unbound
+                ) {
+                    continue;
+                }
+                if profile.layout != Layout::Gamepad
+                    && !matches!(a, Axis::ABS_HAT0X | Axis::ABS_HAT0Y)
+                {
+                    continue;
+                }
+                b = b.with_absolute_axis(&UinputAbsSetup::new(a, info))?
+            }
+        }
+        if let Some(class) = &controls {
+            for field in &class.axes {
+                b = b.with_absolute_axis(&UinputAbsSetup::new(
+                    field.code,
+                    AbsInfo::new(0, field.min, field.max, 0, 0, 0),
+                ))?;
+            }
+        }
+        let dev = b.build()?;
+        crate::set_nonblocking(&dev)?;
+        Ok(Self {
+            profile,
+            controls,
+            dev,
+            wheel,
+            effect: None,
+            gain: u16::MAX,
+            cycle: None,
+        })
+    }
+    pub fn input(&mut self, command: u8, data: &[u8]) -> io::Result<bool> {
+        if let Some(mut events) = report(self.profile, command, data) {
+            if command == 0x20
+                && let Some(class) = &self.controls
+                && class
+                    .report(data, self.profile.big_endian, &mut events)
+                    .is_none()
+            {
+                return Ok(false);
+            }
+            if command == 0x20
+                && let Some(w) = &mut self.wheel
+                && let Some(class) = &self.controls
+                && let Some(field) = class.axes.first()
+                && let Some(raw) = data.get(2..4)
+            {
+                let raw = [raw[0], raw[1]];
+                let n = if self.profile.big_endian {
+                    u16::from_be_bytes(raw)
+                } else {
+                    u16::from_le_bytes(raw)
+                };
+                w.power = data.get(15).copied();
+                w.position(
+                    (2. * f32::from(n) / field.max as f32 - 1.).clamp(-1., 1.),
+                    Instant::now(),
+                );
+            }
+            self.dev
+                .emit(&events)
+                .inspect_err(|e| eprintln!("uinput write gamepad report: {e}"))?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+    pub fn guide(&mut self, down: bool) -> io::Result<()> {
+        self.dev
+            .emit(&[*KeyEvent::new(Key::BTN_MODE, down.into())])
+            .inspect_err(|e| eprintln!("uinput write Guide button: {e}"))
+    }
+    pub fn feedback(&mut self) -> io::Result<Option<[u8; 9]>> {
+        let events = match self.dev.fetch_events() {
+            Ok(events) => events.collect::<Vec<_>>(),
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => Vec::new(),
+            Err(e) => {
+                eprintln!("uinput read force-feedback events: {e}");
+                return Err(e);
+            }
+        };
+        let mut command = None;
+        for e in events {
+            match e.destructure() {
+                EventSummary::UInput(ev, UInputCode::UI_FF_UPLOAD, _) => {
+                    if let Some(w) = &mut self.wheel {
+                        crate::wheel_upload::handle(&self.dev, ev.value(), w)?;
+                        continue;
+                    }
+                    let mut req = self
+                        .dev
+                        .process_ff_upload(ev)
+                        .inspect_err(|e| eprintln!("uinput begin force-feedback upload: {e}"))?;
+                    let effect = req.effect();
+                    if matches!(effect.kind, FFEffectKind::Rumble { .. }) {
+                        req.set_effect_id(0);
+                        self.effect = Some(effect);
+                        req.set_retval(0);
+                    } else {
+                        req.set_retval(-nix::libc::EINVAL);
+                    }
+                }
+                EventSummary::UInput(ev, UInputCode::UI_FF_ERASE, _) => {
+                    let mut req = self
+                        .dev
+                        .process_ff_erase(ev)
+                        .inspect_err(|e| eprintln!("uinput begin force-feedback erase: {e}"))?;
+                    req.set_retval(0);
+                    if let Some(w) = &mut self.wheel {
+                        w.erase(req.effect_id());
+                        continue;
+                    }
+                    self.effect = None;
+                    self.cycle = None;
+                    command = Some(stop_rumble());
+                }
+                EventSummary::ForceFeedback(_, FFEffectCode::FF_GAIN, v) => {
+                    if let Some(w) = &mut self.wheel {
+                        w.gain(v)
+                    }
+                    self.gain = v.clamp(0, 65535) as u16
+                }
+                EventSummary::ForceFeedback(_, code, count) if self.wheel.is_some() => self
+                    .wheel
+                    .as_mut()
+                    .unwrap()
+                    .play(code.0, count, Instant::now()),
+                EventSummary::ForceFeedback(_, code, count) if code.0 == 0 => {
+                    if count <= 0 {
+                        self.cycle = None;
+                        command = Some(stop_rumble())
+                    } else if let Some(effect) = self.effect
+                        && let FFEffectKind::Rumble {
+                            strong_magnitude,
+                            weak_magnitude,
+                        } = effect.kind
+                    {
+                        let magnitude = |m| {
+                            (u64::from(m) * u64::from(self.gain) * 100 / (65535u64 * 65535)) as u8
+                        };
+                        let duration = if effect.replay.length == 0 {
+                            255
+                        } else {
+                            effect.replay.length.div_ceil(10).min(255) as u8
+                        };
+                        command = Some([
+                            0,
+                            15,
+                            0,
+                            0,
+                            magnitude(strong_magnitude),
+                            magnitude(weak_magnitude),
+                            duration,
+                            effect.replay.delay.div_ceil(10).min(255) as u8,
+                            (count - 1).min(255) as u8,
+                        ]);
+                        if self.profile.layout != Layout::Gamepad {
+                            let delay = Duration::from_millis(effect.replay.delay.into());
+                            // Class vibration messages set intensity until the
+                            // host changes it; Linux supplies timing and repeats.
+                            self.cycle = Some(MotorCycle {
+                                command: command.take().unwrap(),
+                                due: Instant::now() + delay,
+                                delay,
+                                duration: Duration::from_millis(effect.replay.length.into()),
+                                remaining: count,
+                                playing: false,
+                            });
+                            if !delay.is_zero() {
+                                command = Some(stop_rumble());
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        if let Some(cycle) = &mut self.cycle {
+            if let Some(next) = cycle.next(Instant::now()) {
+                command = Some(next);
+            }
+            if cycle.remaining == 0 {
+                self.cycle = None;
+            }
+        }
+        Ok(command)
+    }
+
+    pub fn vibration(&self, packet: &[u8; 9]) -> (u8, Vec<u8>) {
+        let scale = |v: u8| (u16::from(v) * 255 / 100) as u8;
+        let (mut low, mut high) = (scale(packet[4]), scale(packet[5]));
+        if self.controls.as_ref().is_some_and(|c| c.motors == 1) {
+            low = low.max(high);
+            high = 0;
+        }
+        match self.profile.layout {
+            Layout::Arcade => (9, vec![low, high]),
+            Layout::Wheel => (10, vec![3, low, high]),
+            _ => (9, packet.to_vec()),
+        }
+    }
+}
+pub fn stop_rumble() -> [u8; 9] {
+    [0, 15, 0, 0, 0, 0, 0, 0, 0]
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use evdev::Device;
+    #[test]
+    fn share_extension_ignores_vendor_bytes_and_navigation_has_no_sticks() {
+        let profile = Profile {
+            layout: Layout::Navigation,
+            share: true,
+            overflow_share: true,
+            dli: true,
+            input_max: 42,
+            overflow_max: 24,
+            ..crate::metadata::profile(&crate::metadata::SAMPLE, 1, 0).unwrap()
+        };
+        let mut input = [0; 42];
+        input[4] = 1; // custom data before the function map
+        input[38] = 1; // DLI timestamp after the function map
+        for (function, expected) in [(7, 0), (1, 1)] {
+            input[17] = function;
+            let events = report(profile, 0x20, &input).unwrap();
+            assert!(events.contains(&*KeyEvent::new(Key::KEY_RECORD, expected)));
+            assert!(
+                events
+                    .iter()
+                    .all(|e| e.event_type() != evdev::EventType::ABSOLUTE
+                        || [Axis::ABS_HAT0X.0, Axis::ABS_HAT0Y.0].contains(&e.code()))
+            );
+        }
+        let mut overflow = [0; 24];
+        overflow[7] = 1;
+        assert_eq!(
+            report(profile, 0x26, &overflow).unwrap(),
+            [*KeyEvent::new(Key::KEY_RECORD, 1)]
+        );
+        assert!(report(profile, 0x20, &input[..27]).is_none());
+        assert!(report(profile, 0x20, &input[..41]).is_none());
+        assert!(report(profile, 0x26, &overflow[..23]).is_none());
+    }
+    #[test]
+    fn class_vibration_stops_and_repeats_on_schedule() {
+        let start = Instant::now();
+        let delay = Duration::from_millis(10);
+        let duration = Duration::from_millis(100);
+        let on = [0, 15, 0, 0, 100, 50, 0, 0, 0];
+        let mut cycle = MotorCycle {
+            command: on,
+            due: start + delay,
+            delay,
+            duration,
+            remaining: 2,
+            playing: false,
+        };
+        assert!(cycle.next(start).is_none());
+        assert_eq!(cycle.next(start + delay), Some(on));
+        assert_eq!(cycle.next(start + delay + duration), Some(stop_rumble()));
+        assert_eq!(cycle.next(start + delay * 2 + duration), Some(on));
+        assert_eq!(
+            cycle.next(start + delay * 2 + duration * 2),
+            Some(stop_rumble())
+        );
+        assert!(cycle.next(start + Duration::from_secs(1)).is_none());
+    }
+    #[test]
+    fn stick_trigger_and_hat_ranges() {
+        let mut d = [0; 14];
+        d[1] = 0x09;
+        d[2..4].copy_from_slice(&1023u16.to_le_bytes());
+        d[8..10].copy_from_slice(&i16::MAX.to_le_bytes());
+        let events = report(
+            crate::metadata::profile(&crate::metadata::SAMPLE, 1, 0).unwrap(),
+            0x20,
+            &d,
+        )
+        .unwrap();
+        for (axis, val) in [
+            (Axis::ABS_Y, -32768),
+            (Axis::ABS_Z, 1023),
+            (Axis::ABS_HAT0X, 1),
+            (Axis::ABS_HAT0Y, -1),
+        ] {
+            assert!(
+                events
+                    .iter()
+                    .any(|e| e.event_type() == evdev::EventType::ABSOLUTE
+                        && e.code() == axis.0
+                        && e.value() == val)
+            )
+        }
+        assert!(
+            report(
+                crate::metadata::profile(&crate::metadata::SAMPLE, 1, 0).unwrap(),
+                0x20,
+                &d[..13]
+            )
+            .is_none()
+        )
+    }
+    pub(crate) fn reader(pad: &mut Pad) -> io::Result<Device> {
+        for _ in 0..50 {
+            for node in pad.dev.enumerate_dev_nodes_blocking()? {
+                match Device::open(node?) {
+                    Ok(dev) => {
+                        dev.set_nonblocking(true)?;
+                        return Ok(dev);
+                    }
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied
+                        ) => {}
+                    Err(e) => return Err(e),
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        Err(io::Error::other(
+            "could not open virtual gamepad event node",
+        ))
+    }
+    #[test]
+    #[ignore = "requires writable /dev/uinput and access to the resulting event devices"]
+    fn linux_two_gamepads() -> io::Result<()> {
+        let mut a = Pad::create(
+            "Xbox One Wireless Controller",
+            0x045e,
+            0x02dd,
+            0x100,
+            crate::metadata::profile(&crate::metadata::SAMPLE, 1, 0).unwrap(),
+            None,
+        )?;
+        let mut b = Pad::create(
+            "Xbox Elite Wireless Controller",
+            0x045e,
+            0x02e3,
+            0x100,
+            crate::metadata::profile(&crate::metadata::SAMPLE, 1, 0).unwrap(),
+            None,
+        )?;
+        let (mut da, mut db) = (reader(&mut a)?, reader(&mut b)?);
+        assert_eq!(da.name(), Some("Xbox One Wireless Controller"));
+        assert_eq!(db.name(), Some("Xbox Elite Wireless Controller"));
+        let mut data = [0; 14];
+        data[0] = 0x10;
+        a.input(0x20, &data)?;
+        data[0] = 0x20;
+        b.input(0x20, &data)?;
+        let first = da.fetch_events()?.collect::<Vec<_>>();
+        let second = db.fetch_events()?.collect::<Vec<_>>();
+        let pressed = |ev: &[InputEvent], key: Key| {
+            ev.iter().any(|e| {
+                e.event_type() == evdev::EventType::KEY && e.code() == key.0 && e.value() == 1
+            })
+        };
+        assert!(pressed(&first, Key::BTN_SOUTH) && !pressed(&first, Key::BTN_EAST));
+        assert!(pressed(&second, Key::BTN_EAST) && !pressed(&second, Key::BTN_SOUTH));
+        // The consumer and driver must run concurrently for upload to complete.
+        let (observed, observed_rx) = std::sync::mpsc::channel();
+        let feedback_worker = std::thread::spawn(move || -> io::Result<()> {
+            let end = std::time::Instant::now() + std::time::Duration::from_secs(3);
+            let mut played = false;
+            while std::time::Instant::now() < end {
+                if let Some(packet) = a.feedback()? {
+                    if packet[4] == 100 && packet[5] == 0 && packet[6] == 10 {
+                        played = true;
+                        let _ = observed.send(());
+                    } else if played && packet == stop_rumble() {
+                        return Ok(());
+                    }
+                }
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            Err(io::Error::other("timed out waiting for virtual rumble"))
+        });
+        let mut effect = da.upload_ff_effect(FFEffectData {
+            direction: 0,
+            trigger: Default::default(),
+            replay: evdev::FFReplay {
+                length: 100,
+                delay: 0,
+            },
+            kind: FFEffectKind::Rumble {
+                strong_magnitude: 65535,
+                weak_magnitude: 0,
+            },
+        })?;
+        effect.play(1)?;
+        observed_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .map_err(io::Error::other)?;
+        assert!(b.feedback()?.is_none());
+        effect.stop()?;
+        feedback_worker.join().unwrap()?;
+        drop(effect);
+        b.guide(true)?;
+        assert!(pressed(
+            &db.fetch_events()?.collect::<Vec<_>>(),
+            Key::BTN_MODE
+        ));
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires Linux uinput and evdev force-feedback ioctls"]
+    fn linux_wheel_force_feedback() -> io::Result<()> {
+        use crate::metadata::{class_example, profile};
+        use evdev::{FFEnvelope, FFReplay};
+        let raw = class_example(
+            "Microsoft.Xbox.Input.Wheel",
+            &[],
+            &[],
+            &[
+                (32, 17, 16),
+                (33, 11, 16),
+                (10, 3, 8),
+                (11, 60, 8),
+                (12, 9, 8),
+                (13, 53, 8),
+            ],
+        );
+        let profile = profile(&raw, 1, 0).unwrap();
+        let controls = Controls::parse(Layout::Wheel, &[10, 8, 8, 0, 0, 0, 0, 0, 0, 1, 0]).unwrap();
+        let mut pad = Pad::create("Test wheel", 0xfade, 0x9981, 1, profile, Some(controls))?;
+        let mut device = reader(&mut pad)?;
+        let ff = device.supported_ff().unwrap();
+        assert!(ff.contains(FFEffectCode::FF_CONSTANT) && ff.contains(FFEffectCode::FF_PERIODIC));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || -> io::Result<()> {
+            let end = Instant::now() + Duration::from_secs(4);
+            let mut played = false;
+            while Instant::now() < end {
+                pad.feedback()?;
+                for (cmd, bytes) in pad.wheel.as_mut().unwrap().tick(Instant::now()) {
+                    if cmd == 11 && bytes[2..6] == 1f32.to_le_bytes() && !played {
+                        tx.send(()).unwrap();
+                        played = true
+                    }
+                    if cmd == 12 && bytes[0] == 0x2f && played {
+                        return Ok(());
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            Err(io::Error::other("wheel play/stop did not reach GIP"))
+        });
+        let rumble = device.upload_ff_effect(FFEffectData {
+            direction: 0,
+            trigger: Default::default(),
+            replay: Default::default(),
+            kind: FFEffectKind::Rumble {
+                strong_magnitude: 100,
+                weak_magnitude: 80,
+            },
+        });
+        assert_eq!(
+            rumble.err().and_then(|e| e.raw_os_error()),
+            Some(nix::libc::EOPNOTSUPP)
+        );
+        let mut effect = device.upload_ff_effect(FFEffectData {
+            direction: 0xc000,
+            trigger: Default::default(),
+            replay: FFReplay {
+                delay: 0,
+                length: 0,
+            },
+            kind: FFEffectKind::Constant {
+                level: 32767,
+                envelope: FFEnvelope {
+                    attack_length: 0,
+                    attack_level: 0,
+                    fade_length: 0,
+                    fade_level: 0,
+                },
+            },
+        })?;
+        effect.play(1)?;
+        rx.recv_timeout(Duration::from_secs(2))
+            .map_err(io::Error::other)?;
+        effect.stop()?;
+        worker.join().unwrap()
+    }
+}

@@ -1,0 +1,2278 @@
+//! One event loop owns the radio and all wireless client IDs (WCIDs).
+use crate::{
+    controls::Controls,
+    device_name,
+    gamepad::{Pad, stop_rumble},
+    gip::{self, Frame, Identity, RequestTimer, Retry, SYSTEM},
+    metadata,
+    radio::Radio,
+    security::{Exchange, LinkKey, Reply},
+    trigger_test::TriggerTest,
+    usb::{InputEndpoint, Transfers},
+    wire::{self, Event, Mac},
+};
+use std::{
+    collections::{BTreeMap, VecDeque},
+    io::{self, Write},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
+    thread,
+    time::{Duration, Instant},
+};
+
+struct Pairing {
+    deadline: Option<Instant>,
+    next_scan: Instant,
+}
+impl Pairing {
+    fn start(&mut self, now: Instant) -> bool {
+        self.activity(now);
+        if self.deadline.is_some() {
+            return false;
+        }
+        self.deadline = Some(now + Duration::from_secs(60));
+        true
+    }
+    fn activity(&mut self, now: Instant) {
+        self.next_scan = now + Duration::from_secs(2)
+    }
+    fn led(&self, clients: usize) -> u8 {
+        if self.deadline.is_some() {
+            0
+        } else if clients > 0 {
+            1
+        } else {
+            2
+        }
+    }
+    fn tick(&mut self, now: Instant, has_clients: bool) -> Tick {
+        if self.deadline.is_some_and(|end| now >= end) {
+            self.deadline = None;
+            return Tick::Close;
+        }
+        if self.deadline.is_some() && !has_clients && now >= self.next_scan {
+            self.activity(now);
+            return Tick::Scan;
+        }
+        Tick::Idle
+    }
+}
+#[derive(PartialEq, Debug)]
+enum Tick {
+    Close,
+    Scan,
+    Idle,
+}
+/// The WCID identifies a radio peer. The expansion index inside each GIP
+/// packet identifies the primary device or one of its hot-pluggable functions.
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
+enum Link {
+    #[default]
+    Open,
+    KeyInstalled {
+        sequence: u8,
+        next_retry: Instant,
+        deadline: Instant,
+    },
+    Encrypted,
+}
+
+enum Confirmation {
+    Wait,
+    Repeat(u8),
+    Expired,
+}
+
+impl Link {
+    fn key_installed(sequence: u8, now: Instant) -> Self {
+        Self::KeyInstalled {
+            sequence,
+            next_retry: now + Duration::from_secs(1),
+            deadline: now + Duration::from_secs(4),
+        }
+    }
+
+    fn accepts_confirmation(self, now: Instant) -> bool {
+        match self {
+            Self::KeyInstalled { deadline, .. } => now < deadline,
+            Self::Encrypted => true, // the controller may have missed our reply
+            Self::Open => false,
+        }
+    }
+
+    fn poll_confirmation(&mut self, now: Instant) -> Confirmation {
+        match self {
+            Self::KeyInstalled { deadline, .. } if now >= *deadline => Confirmation::Expired,
+            Self::KeyInstalled {
+                sequence,
+                next_retry,
+                ..
+            } if now >= *next_retry => {
+                *next_retry = now + Duration::from_secs(1);
+                Confirmation::Repeat(*sequence)
+            }
+            _ => Confirmation::Wait,
+        }
+    }
+}
+
+fn security_complete(index: u8, sequence: u8) -> Vec<u8> {
+    gip::packet(6, SYSTEM | index, sequence, &[1, 0])
+}
+
+struct Client {
+    link: Link,
+    retire: bool,
+    mac: Mac,
+    endpoints: BTreeMap<u8, Endpoint>,
+}
+#[derive(Default)]
+struct Endpoint {
+    name: String,
+    rx: gip::Receiver,
+    identity: Option<Identity>,
+    request: Option<RequestTimer>,
+    security: Option<Exchange>,
+    wait_for_status: Option<RequestTimer>,
+    security_sequence: u8,
+    last_security_rx: Option<u8>,
+    key: Option<(LinkKey, u8)>,
+    tx: Option<gip::Reliable>,
+    auth_deadline: Option<Instant>,
+    system_sequence: u8,
+    rumble_sequence: u8,
+    audio: Option<crate::audio::Audio>,
+    audio_sequence: u8,
+    control: Option<crate::control_socket::Server>,
+    lights: Option<crate::accessory::Lights>,
+    hid: Option<crate::hid::Hid>,
+    deferred_input: Option<(metadata::Profile, Vec<u8>)>,
+    protected: bool,
+    config: Option<(metadata::Profile, RequestTimer)>,
+    pad: Option<Pad>,
+    input_seen: bool,
+    battery: crate::battery::Battery,
+    next_rumble: Option<Instant>,
+}
+
+struct Route<'a> {
+    transmit: &'a dyn Fn(&[u8]) -> io::Result<()>,
+    id: u8,
+    index: u8,
+}
+
+impl Route<'_> {
+    fn label(&self, name: &str) -> String {
+        device_name::label(self.id, self.index, name)
+    }
+}
+
+impl Client {
+    fn label(&self, slot: u8) -> String {
+        let name = self.endpoints.get(&0).map_or("", |ep| ep.name.as_str());
+        device_name::label(slot, 0, name)
+    }
+
+    fn receive(
+        &mut self,
+        id: u8,
+        mut data: &[u8],
+        transmit: &dyn Fn(&[u8]) -> io::Result<()>,
+        test: &mut TriggerTest,
+    ) -> io::Result<()> {
+        while let Some((frame, rest)) = Frame::decode(data) {
+            data = rest;
+            if frame.valid_flags() {
+                let index = frame.endpoint();
+                if self.link != Link::Encrypted {
+                    // A primary headset can acknowledge START with capture before authentication.
+                    // Its desktop streams are attached only when encryption is confirmed.
+                    let allowed = match frame.command {
+                        1..=6 | 8 => true,
+                        0x60 => {
+                            frame.flags == SYSTEM
+                                && self.endpoints.get(&0).is_some_and(|ep| ep.audio.is_some())
+                        }
+                        _ => false,
+                    };
+                    if index != 0 || frame.flags & SYSTEM == 0 || !allowed {
+                        continue;
+                    }
+                }
+                let route = Route {
+                    transmit,
+                    id,
+                    index,
+                };
+                let parent = if index != 0 && frame.command == 4 {
+                    self.endpoints.get(&0).and_then(|ep| ep.identity)
+                } else {
+                    None
+                };
+                let endpoint = self.endpoints.entry(index).or_default();
+                let previous = endpoint.identity;
+                endpoint
+                    .receive(&route, frame, parent, test)
+                    .inspect_err(|e| {
+                        eprintln!(
+                            "Slot {id}.{index} handling GIP command {:#04x}: {e}",
+                            frame.command
+                        );
+                    })?;
+                if index == 0 && previous.is_some() && previous != endpoint.identity {
+                    self.retire = self.link != Link::Open;
+                    self.endpoints.retain(|&index, _| index == 0);
+                    if self.retire {
+                        break;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn tick(
+        &mut self,
+        id: u8,
+        transmit: &dyn Fn(&[u8]) -> io::Result<()>,
+        test: &mut TriggerTest,
+    ) -> io::Result<()> {
+        for (&index, endpoint) in &mut self.endpoints {
+            let now = Instant::now();
+            if self.link == Link::Encrypted {
+                endpoint
+                    .battery
+                    .service(self.mac, id, index, &endpoint.name, now);
+            }
+            endpoint.tick(
+                &Route {
+                    transmit,
+                    id,
+                    index,
+                },
+                test,
+                now,
+            )?;
+        }
+        Ok(())
+    }
+}
+
+impl Endpoint {
+    fn send(&mut self, route: &Route, cmd: u8, flags: u8, payload: &[u8]) -> io::Result<()> {
+        let counter = if cmd == 0x60 {
+            &mut self.audio_sequence
+        } else if flags & SYSTEM != 0 {
+            &mut self.system_sequence
+        } else {
+            &mut self.rumble_sequence
+        };
+        *counter = counter.wrapping_add(1).max(1);
+        (route.transmit)(&gip::packet(cmd, flags | route.index, *counter, payload))
+    }
+
+    fn reset(&mut self, route: &Route, test: &mut TriggerTest) {
+        if route.index == 0 {
+            test.disconnected(route.id, &self.name);
+        }
+        *self = Self::default();
+    }
+
+    fn receive(
+        &mut self,
+        route: &Route,
+        frame: Frame<'_>,
+        parent: Option<Identity>,
+        test: &mut TriggerTest,
+    ) -> io::Result<()> {
+        let now = Instant::now();
+        let result = self.rx.receive(frame, now);
+        if let Some(ack) = result.ack {
+            (route.transmit)(&ack)?;
+        }
+        let Some(data) = result.message else {
+            return Ok(());
+        };
+        let id = route.id;
+        let index = route.index;
+        match (frame.flags & SYSTEM != 0, frame.command) {
+            (true, 1) => {
+                if let Some(tx) = &mut self.tx {
+                    let action = tx.acknowledge(frame.sequence, &data, now);
+                    if matches!(action, gip::TxAck::Send | gip::TxAck::CompleteFragment) {
+                        (route.transmit)(tx.packet())?;
+                    }
+                    if action == gip::TxAck::Done {
+                        self.tx = None;
+                    }
+                }
+            }
+            (true, 6) if self.security.is_some() => {
+                if self.last_security_rx == Some(frame.sequence) {
+                    return Ok(());
+                }
+                self.last_security_rx = Some(frame.sequence);
+                let auth = self.security.as_mut().unwrap();
+                match auth.receive(&data) {
+                    Ok(Reply::Data(next)) => self.send_security(route, next)?,
+                    Ok(Reply::VerifiedDeviceKey(next)) => {
+                        println!("{}: verified v2 signed device key", route.label(&self.name));
+                        self.send_security(route, next)?;
+                    }
+                    Ok(Reply::VerifiedCertificate(next)) => {
+                        println!(
+                            "{}: verified accessory certificate",
+                            route.label(&self.name)
+                        );
+                        self.send_security(route, next)?;
+                    }
+                    Ok(Reply::Key(key)) => {
+                        self.security = None;
+                        self.tx = None;
+                        self.auth_deadline = None;
+                        self.security_sequence = self.security_sequence.wrapping_add(1).max(1);
+                        (route.transmit)(&security_complete(index, self.security_sequence))?;
+                        self.key = Some((key, self.security_sequence));
+                        println!("{}: verified security Finished", route.label(&self.name));
+                    }
+                    Ok(Reply::Ignore) => {}
+                    Err(error) => {
+                        eprintln!("{}: security failed: {error}", route.label(&self.name));
+                        self.reset(route, test);
+                    }
+                }
+            }
+            (true, 2) => {
+                if let Some(identity) = Identity::parse(&data) {
+                    if self.identity != Some(identity) {
+                        self.reset(route, test);
+                        self.identity = Some(identity);
+                        self.name =
+                            device_name::hello(identity.vendor(), identity.product(), index == 0);
+                        self.battery.identify(identity);
+                        self.request = Some(RequestTimer::new(now));
+                        println!(
+                            "{}: Hello ({:04x}:{:04x}), requesting metadata",
+                            route.label(&self.name),
+                            identity.vendor(),
+                            identity.product()
+                        );
+                        self.send(route, 4, SYSTEM, &[])?;
+                    } else if self.pad.is_some() || self.config.is_some() {
+                        // The device may have missed our START after identification.
+                        self.send(route, 5, SYSTEM, &[0])?;
+                    }
+                }
+            }
+            (true, 4) if self.request.is_some() => {
+                let Some(identity) = self.identity else {
+                    return Ok(());
+                };
+                let [major, minor, _, _] = identity.firmware();
+                let vendor = identity.vendor();
+                let product = identity.product();
+                let profile = match metadata::profile(&data, major, minor) {
+                    Ok(profile) => profile,
+                    Err(reason) => {
+                        if reason != metadata::Error::Malformed {
+                            self.request = None;
+                        }
+                        eprintln!(
+                            "{}: ({vendor:04x}:{product:04x}): {reason}",
+                            route.label(&self.name)
+                        );
+                        return Ok(());
+                    }
+                };
+                self.request = None;
+                self.name = device_name::resolve(
+                    profile.layout,
+                    vendor,
+                    product,
+                    index == 0,
+                    parent.map(|p| (p.vendor(), p.product())),
+                );
+                println!(
+                    "{}: accepted {} metadata bytes ({vendor:04x}:{product:04x}, {})",
+                    route.label(&self.name),
+                    data.len(),
+                    device_name::class(profile.layout)
+                );
+                self.battery.identify(identity);
+                self.activate(route, identity, profile, &data)?;
+            }
+            (true, 3) if matches!(data.len(), 1 | 4..) => {
+                if data[0] >> 6 == 0 {
+                    println!("{}: powering off or resetting", route.label(&self.name));
+                    self.reset(route, test);
+                } else if data[0] >> 6 == 2 {
+                    if self.wait_for_status.take().is_some() {
+                        let (auth, hello) = Exchange::begin()?;
+                        self.security = Some(auth);
+                        self.send_security(route, hello)?;
+                    }
+                    self.battery.update(data[0], id, index, &self.name);
+                }
+            }
+            (true, 8) if self.audio.is_some() => {
+                let audio = self.audio.as_mut().unwrap();
+                let result = audio.control(&data, now);
+                self.audio_action(route, Ok(result))?;
+            }
+            (true, 0x60) if self.audio.is_some() => {
+                self.audio.as_mut().unwrap().capture(&data, now);
+            }
+            (true, 0x0b) => {
+                if let Some(hid) = &mut self.hid
+                    && let Err(e) = hid.input(&data)
+                {
+                    eprintln!("{}: HID input failed: {e}", route.label(&self.name));
+                    self.reset(route, test);
+                }
+            }
+            (true, 7) if data.get(1) == Some(&0x5b) => {
+                if let Some(pad) = &mut self.pad
+                    && pad.profile.guide
+                {
+                    pad.guide(data[0] != 0)?;
+                }
+            }
+            (false, cmd)
+                if self.config.as_ref().is_some_and(|(p, _)| {
+                    p.layout
+                        .configuration()
+                        .is_some_and(|(_, _, reply)| cmd == reply)
+                }) =>
+            {
+                let (profile, _) = self.config.as_ref().unwrap();
+                if data.len() <= profile.config_max
+                    && let Some(controls) = Controls::parse(profile.layout, &data)
+                {
+                    let mut configured = *profile;
+                    configured.rumble &= controls.motors > 0;
+                    configured.wheel_force &= controls.force_mask != 0;
+                    if configured.wheel_force {
+                        self.open_control(route);
+                    }
+                    if configured.flight_leds && (data[2] != 0 || data[3] != 0) {
+                        self.lights = Some(crate::accessory::Lights::new(data[2], data[3], now));
+                        self.open_control(route);
+                        if data[2] > 0 {
+                            self.send(route, 1, 0, &[0])?
+                        }
+                    }
+                    self.bind_pad(self.identity.unwrap(), configured, Some(controls), route);
+                    self.config = None;
+                }
+            }
+            (false, 1) if self.lights.is_some() => {
+                if let Some(next) = self
+                    .lights
+                    .as_mut()
+                    .unwrap()
+                    .accept(frame.sequence, &data, now)
+                {
+                    self.send(route, 1, 0, &[next])?;
+                }
+            }
+            (false, cmd @ (0x20 | 0x26)) => {
+                if let Some(pad) = &mut self.pad
+                    && pad.input(cmd, &data)?
+                    && cmd == 0x20
+                {
+                    if index == 0
+                        && pad.profile.rumble
+                        && pad.profile.layout == metadata::Layout::Gamepad
+                    {
+                        test.select(id, &self.name, &data, now);
+                    }
+                    if !self.input_seen {
+                        self.input_seen = true;
+                        println!("{}: first input report delivered", route.label(&self.name));
+                    }
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn activate(
+        &mut self,
+        route: &Route,
+        identity: Identity,
+        profile: metadata::Profile,
+        metadata: &[u8],
+    ) -> io::Result<()> {
+        let index = route.index;
+        if index == 0 && !profile.security {
+            eprintln!(
+                "{}: does not advertise wireless security",
+                route.label(&self.name)
+            );
+            return Ok(());
+        }
+        if index == 0 && profile.audio_range.is_none() {
+            self.wait_for_status = Some(RequestTimer::new(Instant::now()));
+        }
+        if profile.layout == metadata::Layout::Unbound {
+            eprintln!(
+                "{}: has no handler for its preferred types",
+                route.label(&self.name)
+            );
+            // START enables standard status reports even without a class handler.
+            return self.send(route, 5, SYSTEM, &[0]);
+        }
+        let descriptor = profile
+            .hid_range
+            .map_or(&[][..], |(start, end)| &metadata[start..end]);
+        if let Some((start, end)) = profile.audio_range {
+            self.audio = crate::audio::Audio::new(
+                &metadata[start..end],
+                (identity.vendor(), identity.product()),
+                Instant::now(),
+            );
+            if self.audio.is_none() {
+                eprintln!(
+                    "{}: has no supported headset PCM format",
+                    route.label(&self.name)
+                );
+            }
+        } else {
+            self.send(route, 5, SYSTEM, &[0])?;
+            if profile.led {
+                self.send(route, 10, SYSTEM, &[0, 1, 20])?;
+            }
+        }
+        if index == 0 {
+            self.deferred_input = Some((profile, descriptor.to_vec()));
+            return Ok(());
+        }
+        self.start_input(route, identity, profile, descriptor)
+    }
+
+    fn start_input(
+        &mut self,
+        route: &Route,
+        identity: Identity,
+        profile: metadata::Profile,
+        descriptor: &[u8],
+    ) -> io::Result<()> {
+        let (id, index) = (route.id, route.index);
+        self.protected = true;
+        if self.audio.is_some() {
+            self.open_control(route);
+        }
+        if let Some(audio) = &mut self.audio {
+            audio.attach(
+                format!("{}.{id}.{index}", std::process::id()),
+                &self.name,
+                Instant::now(),
+            );
+        }
+        if profile.layout == metadata::Layout::Chatpad {
+            match crate::hid::Hid::create(
+                &self.name,
+                identity,
+                &format!("xax/{id}/{index}"),
+                descriptor,
+            ) {
+                Ok(hid) => self.hid = Some(hid),
+                Err(e) => {
+                    eprintln!("{}: could not open chatpad: {e}", route.label(&self.name));
+                    return Ok(());
+                }
+            }
+        }
+        if let Some((command, payload, _)) = profile.layout.configuration() {
+            self.config = Some((profile, RequestTimer::new(Instant::now())));
+            self.send(route, command, 0, payload)?;
+        } else if !matches!(
+            profile.layout,
+            metadata::Layout::Chatpad | metadata::Layout::Headset
+        ) || profile.guide
+        {
+            self.bind_pad(identity, profile, None, route);
+        }
+        if self.pad.as_ref().is_some_and(|p| p.profile.rumble) {
+            self.rumble(route, &stop_rumble())?;
+        }
+        Ok(())
+    }
+
+    fn open_control(&mut self, route: &Route) {
+        let id = format!("{}.{}.{}", std::process::id(), route.id, route.index);
+        match crate::control_socket::Server::new(&id) {
+            Ok(server) => {
+                self.control = Some(server);
+                println!(
+                    "{}: accessory controls available via xax control {id}",
+                    route.label(&self.name)
+                );
+            }
+            Err(e) => eprintln!(
+                "{}: accessory controls unavailable: {e}",
+                route.label(&self.name)
+            ),
+        }
+    }
+
+    fn accessory_command(
+        &mut self,
+        route: &Route,
+        request: &str,
+        now: Instant,
+    ) -> io::Result<String> {
+        let args: Vec<_> = request.split_ascii_whitespace().collect();
+        let error = io::Error::other;
+        match args.as_slice() {
+            ["leds", args @ ..] => self
+                .lights
+                .as_ref()
+                .ok_or(error("no flight-stick LEDs"))?
+                .info(args)
+                .map_err(error),
+            ["led", args @ ..] => {
+                let bytes = self
+                    .lights
+                    .as_ref()
+                    .ok_or(error("no flight-stick LEDs"))?
+                    .set(args)
+                    .map_err(error)?;
+                self.send(route, 2, 0, &bytes)?;
+                Ok("LED command sent".into())
+            }
+            ["power"] => {
+                let power = self
+                    .pad
+                    .as_ref()
+                    .and_then(|p| p.wheel.as_ref())
+                    .and_then(|w| w.power)
+                    .ok_or(error("waiting for a wheel power report"))?;
+                Ok(format!("wheel power {power}/255"))
+            }
+            ["power", level] if self.pad.as_ref().is_some_and(|p| p.wheel.is_some()) => {
+                let level = level
+                    .parse::<u8>()
+                    .map_err(|_| error("power must be 0 to 255"))?;
+                self.send(route, 10, 0, &[2, level, 0])?;
+                Ok("wheel power request sent".into())
+            }
+            ["force"] => self
+                .pad
+                .as_ref()
+                .and_then(|p| p.wheel.as_ref())
+                .map(|w| format!("force axis mask 0x{:02x}", w.mask))
+                .ok_or(error("no wheel force feedback")),
+            ["force", axis, value, ms] => {
+                let w = self
+                    .pad
+                    .as_mut()
+                    .and_then(|p| p.wheel.as_mut())
+                    .ok_or(error("no wheel force feedback"))?;
+                w.direct(
+                    axis.parse().map_err(|_| error("invalid axis"))?,
+                    value.parse().map_err(|_| error("invalid signed force"))?,
+                    ms.parse()
+                        .map_err(|_| error("invalid duration in milliseconds"))?,
+                    now,
+                )
+                .map_err(error)?;
+                Ok("wheel force scheduled".into())
+            }
+            ["mixer"] => self
+                .audio
+                .as_ref()
+                .ok_or(error("no headset mixer"))?
+                .mixer
+                .info()
+                .map_err(error),
+            ["mixer", name, value] => {
+                let bytes = self
+                    .audio
+                    .as_mut()
+                    .ok_or(error("no headset mixer"))?
+                    .mixer_request(name, value, now)
+                    .map_err(error)?;
+                self.send(route, 8, SYSTEM, &bytes)?;
+                Ok("volume request sent".into())
+            }
+            _ => Err(error(
+                "expected leds [index], led gain [index a b c]..., force [axis signed-permille ms], power [level], or mixer [field value]",
+            )),
+        }
+    }
+    fn bind_pad(
+        &mut self,
+        identity: Identity,
+        profile: metadata::Profile,
+        controls: Option<Controls>,
+        route: &Route,
+    ) {
+        let (vendor, product) = (identity.vendor(), identity.product());
+        let [major, minor, build, revision] = identity.firmware();
+        let version = (major << 8) | minor;
+        let result = Pad::create(&self.name, vendor, product, version, profile, controls);
+        let pad = match result {
+            Ok(pad) => pad,
+            Err(error) => {
+                eprintln!(
+                    "{}: creating Linux input device failed: {error}",
+                    route.label(&self.name)
+                );
+                self.identity = None;
+                return;
+            }
+        };
+        self.pad = Some(pad);
+        println!(
+            "{}: input ready ({vendor:04x}:{product:04x}, firmware {major}.{minor}.{build}.{revision}, {})",
+            route.label(&self.name),
+            device_name::class(profile.layout)
+        );
+    }
+
+    fn audio_action(
+        &mut self,
+        route: &Route,
+        result: io::Result<Option<crate::audio::Action>>,
+    ) -> io::Result<()> {
+        use crate::audio::Action;
+        match result {
+            Ok(Some(Action::Configure(request))) => {
+                self.send(route, 5, SYSTEM, &[1])?;
+                self.send(route, 8, SYSTEM, &request)
+            }
+            Ok(Some(Action::Start)) => {
+                if route.index == 0
+                    && !self.protected
+                    && self.security.is_none()
+                    && self.auth_deadline.is_none()
+                {
+                    self.wait_for_status
+                        .get_or_insert_with(|| RequestTimer::new(Instant::now()));
+                }
+                self.send(route, 5, SYSTEM, &[0])
+            }
+            Ok(Some(Action::Render(pcm))) => self.send(route, 0x60, SYSTEM, &pcm),
+            Ok(None) => Ok(()),
+            Err(e) => {
+                eprintln!("{}: audio stopped: {e}", route.label(&self.name));
+                self.audio = None;
+                self.send(route, 5, SYSTEM, &[1])
+            }
+        }
+    }
+
+    fn send_security(&mut self, route: &Route, data: Vec<u8>) -> io::Result<()> {
+        let now = Instant::now();
+        self.security_sequence = self.security_sequence.wrapping_add(1).max(1);
+        let tx = gip::Reliable::start(6, SYSTEM | route.index, self.security_sequence, data, now)?;
+        (route.transmit)(tx.packet())?;
+        self.tx = Some(tx);
+        self.auth_deadline = Some(now + Duration::from_secs(4));
+        Ok(())
+    }
+    fn rumble(&mut self, route: &Route, payload: &[u8; 9]) -> io::Result<()> {
+        let Some(pad) = &self.pad else {
+            return Ok(());
+        };
+        let (cmd, bytes) = pad.vibration(payload);
+        self.send(route, cmd, 0, &bytes)?;
+        self.next_rumble = Some(Instant::now() + Duration::from_millis(10));
+        Ok(())
+    }
+
+    fn tick(&mut self, route: &Route, test: &mut TriggerTest, now: Instant) -> io::Result<()> {
+        if let Some(lights) = &mut self.lights
+            && lights.expired(now)
+        {
+            eprintln!(
+                "{}: flight-stick LED descriptor query timed out",
+                route.label(&self.name)
+            );
+            lights.stop_discovery();
+        }
+        if let Some(server) = &mut self.control
+            && let Some((mut peer, request)) = server.poll(now).inspect_err(|e| {
+                eprintln!(
+                    "{} polling accessory control socket: {e}",
+                    route.label(&self.name)
+                );
+            })?
+        {
+            let reply = match self.accessory_command(route, &request, now) {
+                Ok(text) => format!("OK {text}"),
+                Err(e) => format!("ERR {e}"),
+            };
+            let _ = peer.write_all(reply.as_bytes());
+        }
+        if let Some(audio) = &mut self.audio {
+            let result = audio.tick(now);
+            self.audio_action(route, result)?;
+        }
+        if let Some(hid) = &mut self.hid
+            && let Err(e) = hid.service(None)
+        {
+            eprintln!("{}: UHID failed: {e}", route.label(&self.name));
+            self.reset(route, test);
+        }
+        if let Some(ack) = self.rx.tick(now) {
+            (route.transmit)(&ack)?;
+        }
+        if let Some(tx) = &mut self.tx {
+            match tx.tick(now) {
+                Retry::Send => (route.transmit)(tx.packet())?,
+                Retry::Expired => {
+                    self.tx = None;
+                }
+                Retry::Wait => {}
+            }
+        }
+        if self.auth_deadline.is_some_and(|due| now >= due) {
+            eprintln!("{}: security exchange timed out", route.label(&self.name));
+            self.reset(route, test);
+        }
+        if let Some(wait) = &mut self.wait_for_status {
+            match wait.tick(now) {
+                Retry::Send => self.send(route, 5, SYSTEM, &[0])?,
+                Retry::Expired => {
+                    eprintln!(
+                        "{}: timed out awaiting active status",
+                        route.label(&self.name)
+                    );
+                    self.reset(route, test);
+                }
+                Retry::Wait => {}
+            }
+        }
+        if let Some((profile, request)) = &mut self.config {
+            match request.tick(now) {
+                Retry::Wait => {}
+                Retry::Send => {
+                    let (cmd, payload, _) = profile.layout.configuration().unwrap();
+                    self.send(route, cmd, 0, payload)?;
+                }
+                Retry::Expired => {
+                    eprintln!("{}: class configuration timed out", route.label(&self.name));
+                    self.config = None;
+                }
+            }
+        }
+        if let Some(request) = &mut self.request {
+            match request.tick(now) {
+                Retry::Wait => {}
+                Retry::Send => self.send(route, 4, SYSTEM, &[])?,
+                Retry::Expired => {
+                    self.request = None;
+                    self.rx = gip::Receiver::default();
+                    eprintln!(
+                        "{}: timed out waiting for metadata",
+                        route.label(&self.name)
+                    );
+                    self.reset(route, test);
+                }
+            }
+        }
+        if self.next_rumble.is_some_and(|t| now < t) {
+            return Ok(());
+        }
+        let Some(pad) = &mut self.pad else {
+            return Ok(());
+        };
+        if !pad.profile.rumble && pad.wheel.is_none() {
+            return Ok(());
+        }
+        let feedback = pad.feedback().inspect_err(|e| {
+            eprintln!(
+                "{} processing Linux force feedback: {e}",
+                route.label(&self.name)
+            );
+        })?;
+        if let Some(w) = &mut pad.wheel {
+            for (cmd, payload) in w.tick(now) {
+                self.send(route, cmd, 0, &payload)?
+            }
+            return Ok(());
+        }
+        if route.index == 0 && test.owns(route.id) {
+            if let Some((label, payload)) = test.next(route.id, now) {
+                self.rumble(route, &payload)?;
+                println!("{}: trigger test {label}", route.label(&self.name));
+            }
+        } else if let Some(payload) = feedback {
+            self.rumble(route, &payload)?;
+        }
+        Ok(())
+    }
+}
+#[derive(Default)]
+struct Clients(BTreeMap<u8, Client>);
+impl Clients {
+    fn slot(&self, mac: Mac) -> Option<u8> {
+        self.0
+            .iter()
+            .find(|(_, c)| c.mac == mac)
+            .map(|(&id, _)| id)
+            .or_else(|| (1..=16).find(|id| !self.0.contains_key(id)))
+    }
+    fn matched(&mut self, id: u8, mac: Mac) -> Option<&mut Client> {
+        self.0.get_mut(&id).filter(|c| c.mac == mac)
+    }
+}
+// Keep the last 16 dropped encrypted peers (the radio's slot count). A peer
+// can get a different slot on reassociation, so recovery follows its MAC.
+#[derive(Default)]
+struct Reconnects(VecDeque<DroppedPeer>);
+struct DroppedPeer {
+    mac: Mac,
+    reset_at: Option<Instant>,
+}
+impl Reconnects {
+    fn forget(&mut self, mac: Mac) {
+        self.0.retain(|p| p.mac != mac);
+    }
+    fn lost(&mut self, mac: Mac) {
+        self.forget(mac);
+        if self.0.len() == 16 {
+            self.0.pop_front();
+        }
+        self.0.push_back(DroppedPeer {
+            mac,
+            reset_at: None,
+        });
+    }
+    fn confirmation_expired(&mut self, mac: Mac, now: Instant) -> bool {
+        let Some(peer) = self.0.iter_mut().find(|p| p.mac == mac) else {
+            return false;
+        };
+        // Give a fresh association and authentication time to complete. A
+        // second confirmation timeout on that attempt exhausts the retry.
+        peer.reset_at = Some(if peer.reset_at.is_some() {
+            now
+        } else {
+            now + Duration::from_secs(15)
+        });
+        true
+    }
+    fn reset_due(&mut self, clients: &Clients, now: Instant) -> bool {
+        for peer in &mut self.0 {
+            if peer.reset_at.is_none_or(|at| now < at) {
+                continue;
+            }
+            // Consume the deadline even when another controller prevents
+            // reset, so its later departure cannot trigger a stale reset.
+            peer.reset_at = None;
+            if clients.0.values().all(|c| c.mac == peer.mac) {
+                return true;
+            }
+            eprintln!(
+                "Skipping USB reset after reconnect timeout while another controller is connected"
+            );
+        }
+        false
+    }
+}
+struct Session<'a, 'b> {
+    r: &'a mut Radio<'b>,
+    clients: Clients,
+    reconnects: Reconnects,
+    pair: Pairing,
+    trigger_test: TriggerTest,
+}
+impl<'a, 'b> Session<'a, 'b> {
+    fn new(r: &'a mut Radio<'b>, test_triggers: bool, now: Instant) -> Self {
+        Self {
+            r,
+            clients: Clients::default(),
+            reconnects: Reconnects::default(),
+            trigger_test: TriggerTest::new(test_triggers),
+            pair: Pairing {
+                deadline: None,
+                next_scan: now,
+            },
+        }
+    }
+    fn poll_timeout(&self, now: Instant) -> Duration {
+        self.clients
+            .0
+            .values()
+            .flat_map(|c| c.endpoints.values())
+            .filter_map(|ep| ep.audio.as_ref()?.render_deadline())
+            .map(|deadline| deadline.saturating_duration_since(now))
+            .fold(Duration::from_millis(5), Duration::min)
+    }
+
+    fn set_pairing(&mut self, on: bool) -> io::Result<()> {
+        self.r.pairing(on)?;
+        self.r.led(self.pair.led(self.clients.0.len()))?;
+        println!("Pairing {}", if on { "open" } else { "closed" });
+        Ok(())
+    }
+    fn event(&mut self, data: &[u8]) -> io::Result<()> {
+        let now = Instant::now();
+        match wire::decode(data, self.r.mac) {
+            Some(Event::Button) => {
+                if self.pair.start(now) {
+                    self.set_pairing(true)?
+                }
+            }
+            Some(Event::Pair(mac)) if self.pair.deadline.is_some() => {
+                self.r.pair(mac)?;
+                println!("Wireless device pairing request answered");
+                self.pair.deadline = None;
+                self.set_pairing(false)?;
+            }
+            Some(Event::Associate(mac)) => {
+                self.pair.activity(now);
+                if let Some(id) = self.clients.slot(mac) {
+                    if self
+                        .clients
+                        .matched(id, mac)
+                        .is_some_and(|c| c.link != Link::Open)
+                    {
+                        self.link_lost(id, "controller reassociated")?;
+                    }
+                    self.r.associate(id, mac)?;
+                    self.clients.0.entry(id).or_insert_with(|| Client {
+                        link: Link::Open,
+                        retire: false,
+                        mac,
+                        endpoints: BTreeMap::new(),
+                    });
+                    self.r.led(self.pair.led(self.clients.0.len()))?;
+                    println!("Slot {id}.0: wireless device associated");
+                }
+            }
+            Some(Event::Gip(id, mac, protected, bytes)) => {
+                if let Some(client) = self.clients.matched(id, mac) {
+                    self.pair.activity(now);
+                    let secure = client.link == Link::Encrypted;
+                    if protected == secure {
+                        client.receive(
+                            id,
+                            bytes,
+                            &|data| self.r.gip(id, mac, secure, data),
+                            &mut self.trigger_test,
+                        )?;
+                        if let Some((key, sequence)) =
+                            client.endpoints.get_mut(&0).and_then(|ep| ep.key.take())
+                        {
+                            self.r.install_key(id, &key)?;
+                            client.link = Link::key_installed(sequence, Instant::now());
+                        }
+                    }
+                }
+                if self.clients.matched(id, mac).is_some_and(|c| c.retire) {
+                    self.reconnects.forget(mac);
+                    self.remove(id, "controller session reset")?;
+                }
+            }
+            Some(Event::Encrypt(id, mac)) => {
+                if let Some(client) = self.clients.matched(id, mac)
+                    && client.link.accepts_confirmation(now)
+                {
+                    self.r.enable_encryption(id, mac)?;
+                    let first = matches!(client.link, Link::KeyInstalled { .. });
+                    client.link = Link::Encrypted;
+                    self.reconnects.forget(mac);
+                    if first {
+                        println!("{}: enabled wireless encryption", client.label(id));
+                        if let Some(ep) = client.endpoints.get_mut(&0)
+                            && let Some((profile, descriptor)) = ep.deferred_input.take()
+                            && let Some(identity) = ep.identity
+                        {
+                            let route = Route {
+                                id,
+                                index: 0,
+                                transmit: &|data| self.r.gip(id, mac, true, data),
+                            };
+                            // Ask for the current state on the protected link. A
+                            // control may already have been held during pairing.
+                            if profile.audio_range.is_none() {
+                                ep.send(&route, 5, SYSTEM, &[1])?;
+                                ep.send(&route, 5, SYSTEM, &[0])?;
+                            }
+                            ep.start_input(&route, identity, profile, &descriptor)?;
+                        }
+                    }
+                }
+            }
+            Some(Event::Disassociate(id, mac)) if self.clients.matched(id, mac).is_some() => {
+                self.link_lost(id, "wireless disassociation")?
+            }
+            Some(Event::Lost(id)) => self.link_lost(id, "adapter reported link loss")?,
+            _ => {}
+        }
+        Ok(())
+    }
+    fn link_lost(&mut self, id: u8, reason: &str) -> io::Result<()> {
+        if let Some(client) = self.clients.0.get(&id)
+            && client.link == Link::Encrypted
+        {
+            self.reconnects.lost(client.mac);
+        }
+        self.remove(id, reason)
+    }
+    fn remove(&mut self, id: u8, reason: &str) -> io::Result<()> {
+        if let Some(client) = self.clients.0.remove(&id) {
+            println!("{}: disconnected ({reason})", client.label(id));
+            self.trigger_test.disconnected(
+                id,
+                client.endpoints.get(&0).map_or("", |ep| ep.name.as_str()),
+            );
+            self.r.remove(id)?;
+            self.r.led(self.pair.led(self.clients.0.len()))?;
+        }
+        Ok(())
+    }
+    fn power_off_clients(&mut self, rx: &mpsc::Receiver<io::Result<Vec<u8>>>) -> io::Result<()> {
+        for (&id, client) in &mut self.clients.0 {
+            if client.link == Link::Encrypted
+                && let Some(ep) = client.endpoints.get_mut(&0)
+            {
+                let tx = |data: &[u8]| self.r.gip(id, client.mac, true, data);
+                if let Err(e) = ep.send(
+                    &Route {
+                        id,
+                        index: 0,
+                        transmit: &tx,
+                    },
+                    5,
+                    SYSTEM,
+                    &[4],
+                ) {
+                    if crate::usb::disconnected(&e) {
+                        return Err(e);
+                    }
+                    eprintln!("Slot {id}: power-off request failed: {e}");
+                }
+            }
+        }
+        // Consume departures before removing keys, without admitting new clients.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !self.clients.0.is_empty() && Instant::now() < deadline {
+            let Ok(packet) = rx.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            else {
+                break;
+            };
+            match wire::decode(&packet?, self.r.mac) {
+                Some(Event::Lost(id)) => self.remove(id, "system suspend")?,
+                Some(Event::Disassociate(id, mac)) if self.clients.matched(id, mac).is_some() => {
+                    self.remove(id, "system suspend")?
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    fn tick(&mut self) -> io::Result<()> {
+        match self.pair.tick(Instant::now(), !self.clients.0.is_empty()) {
+            Tick::Close => self.set_pairing(false)?,
+            Tick::Scan => self.r.next_channel()?,
+            Tick::Idle => {}
+        }
+        let mut expired = Vec::new();
+        let now = Instant::now();
+        for (&id, client) in &mut self.clients.0 {
+            match client.link.poll_confirmation(now) {
+                Confirmation::Repeat(sequence) => {
+                    self.r
+                        .gip(id, client.mac, false, &security_complete(0, sequence))?;
+                }
+                Confirmation::Expired => expired.push(id),
+                Confirmation::Wait => {}
+            }
+        }
+        for id in expired {
+            let mac = self.clients.0[&id].mac;
+            eprintln!(
+                "{}: timed out enabling wireless encryption",
+                self.clients.0[&id].label(id)
+            );
+            if self.reconnects.confirmation_expired(mac, now) {
+                println!(
+                    "Slot {id}: requesting fresh wireless association after encryption timeout"
+                );
+                self.r.disassociate(mac)?;
+            }
+            self.remove(id, "encryption confirmation timed out")?;
+        }
+        for (&id, client) in &mut self.clients.0 {
+            let mac = client.mac;
+            let secure = client.link == Link::Encrypted;
+            client.tick(
+                id,
+                &|data| self.r.gip(id, mac, secure, data),
+                &mut self.trigger_test,
+            )?;
+        }
+        Ok(())
+    }
+}
+// Retry only reads. Replaying a write could send the same radio command twice.
+fn read_endpoint<T>(
+    ep: u8,
+    length: usize,
+    mut read: impl FnMut() -> io::Result<T>,
+) -> io::Result<T> {
+    const MAX_RETRIES: u32 = 4;
+    let mut retries = 0;
+    loop {
+        match read() {
+            Err(e) if e.raw_os_error() == Some(nix::libc::ENOMEM) && retries < MAX_RETRIES => {
+                if retries == 0 {
+                    eprintln!("USB bulk IN {ep:#04x} ({length} bytes): {e}, retrying");
+                }
+                thread::sleep(Duration::from_millis(5 << retries));
+                retries += 1;
+            }
+            Ok(bytes) => {
+                if retries > 0 {
+                    eprintln!("USB bulk IN {ep:#04x} recovered after {retries} retries");
+                }
+                return Ok(bytes);
+            }
+            Err(e) => {
+                if !matches!(
+                    e.kind(),
+                    io::ErrorKind::TimedOut | io::ErrorKind::Interrupted
+                ) {
+                    eprintln!(
+                        "USB bulk IN {ep:#04x} ({length} bytes) failed after {retries} retries: {e}"
+                    );
+                }
+                return Err(e);
+            }
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum SessionEnd {
+    Stopped,
+    Suspend,
+    Reset,
+}
+
+pub fn run(
+    usb: &dyn Transfers,
+    r: &mut Radio,
+    stop: &AtomicBool,
+    test_triggers: bool,
+    mut sleep_requested: impl FnMut() -> bool,
+) -> io::Result<SessionEnd> {
+    let now = Instant::now();
+    let mut session = Session::new(r, test_triggers, now);
+    if test_triggers {
+        println!(
+            "Trigger test armed. When input is ready, rest a finger on each trigger and tap A to begin."
+        );
+    }
+    session.pair.start(now);
+    session.set_pairing(true)?;
+    let done = AtomicBool::new(false);
+    let result = thread::scope(|scope| {
+        let (tx, rx) = mpsc::sync_channel(128);
+        for ep in [InputEndpoint::Wlan, InputEndpoint::Command] {
+            let tx = tx.clone();
+            let done = &done;
+            scope.spawn(move || {
+                while !done.load(Ordering::Relaxed) {
+                    match read_endpoint(ep as u8, ep.capacity(), || usb.receive(ep, 200)) {
+                        Ok(packet) if packet.is_empty() => {}
+                        Ok(packet) => {
+                            if tx.send(Ok(packet)).is_err() {
+                                break;
+                            }
+                        }
+                        Err(e)
+                            if matches!(
+                                e.kind(),
+                                io::ErrorKind::TimedOut | io::ErrorKind::Interrupted
+                            ) => {}
+                        Err(e) => {
+                            let _ = tx.send(Err(e));
+                            break;
+                        }
+                    }
+                }
+            });
+        }
+        drop(tx);
+        let result = (|| {
+            let mut check_sleep = Instant::now();
+            while !stop.load(Ordering::Relaxed) {
+                if Instant::now() >= check_sleep {
+                    if sleep_requested() {
+                        session.power_off_clients(&rx)?;
+                        return Ok(SessionEnd::Suspend);
+                    }
+                    check_sleep = Instant::now() + crate::power::POLL;
+                }
+                match rx.recv_timeout(session.poll_timeout(Instant::now())) {
+                    Ok(data) => session.event(&data?)?,
+                    Err(mpsc::RecvTimeoutError::Timeout) => {}
+                    Err(_) => return Err(io::Error::other("USB readers stopped")),
+                }
+                session.tick()?;
+                if session
+                    .reconnects
+                    .reset_due(&session.clients, Instant::now())
+                {
+                    return Ok(SessionEnd::Reset);
+                }
+            }
+            Ok(SessionEnd::Stopped)
+        })();
+        done.store(true, Ordering::Relaxed);
+        drop(rx);
+        result
+    });
+    if !result.as_ref().is_err_and(crate::usb::disconnected) {
+        for (&id, client) in &mut session.clients.0 {
+            if client.link == Link::Encrypted && !matches!(result, Ok(SessionEnd::Suspend)) {
+                let tx = |data: &[u8]| session.r.gip(id, client.mac, true, data);
+                for (&index, ep) in &mut client.endpoints {
+                    if ep.pad.as_ref().is_some_and(|p| p.wheel.is_some()) {
+                        let _ = ep.send(
+                            &Route {
+                                transmit: &tx,
+                                id,
+                                index,
+                            },
+                            5,
+                            SYSTEM,
+                            &[5],
+                        );
+                    }
+                }
+            }
+            let _ = session.r.remove(id);
+        }
+    }
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn encryption_timeout_after_loss_requests_reassociation_and_cancels_reset_on_success()
+    -> io::Result<()> {
+        crate::radio::synthetic_slim::with_original_radio(|radio, writes| {
+            let start = Instant::now();
+            let station = [2; 6];
+            let ap = radio.mac;
+            let packet = |kind, body: &[u8]| {
+                let mut bytes = wire::tests::incoming(1, station, kind, body, false);
+                bytes[40..46].copy_from_slice(&ap);
+                bytes
+            };
+            let assoc = packet(0, &[]);
+            let confirm = packet(0x70, &wire::ENCRYPT_CONFIRM);
+            let mut s = Session::new(radio, false, start);
+            s.event(&assoc)?;
+            // Stand in for the completed, verified key exchange at each association.
+            s.clients.0.get_mut(&1).unwrap().link = Link::key_installed(3, start);
+            s.event(&confirm)?;
+            assert!(s.clients.0[&1].link == Link::Encrypted);
+            s.event(&[0, 0, 0xe0, 8, 1, 0, 0, 0, 0, 0, 0, 0])?;
+            assert!(s.clients.0.is_empty());
+            s.event(&assoc)?;
+            s.clients.0.get_mut(&1).unwrap().link =
+                Link::key_installed(4, start - Duration::from_secs(5));
+            s.tick()?;
+            assert!(s.clients.0.is_empty());
+            let retry = wire::frame(0xa0, ap, station, &[1, 0]);
+            assert!(
+                writes
+                    .try_iter()
+                    .any(|p| p.get(24..24 + retry.len()) == Some(&retry))
+            );
+            assert!(!s.reconnects.reset_due(&s.clients, start));
+
+            s.event(&assoc)?;
+            s.event(&confirm)?; // a stale confirmation cannot finish the new association
+            assert!(s.clients.0[&1].link == Link::Open);
+            s.clients.0.get_mut(&1).unwrap().link = Link::key_installed(5, Instant::now());
+            s.event(&confirm)?;
+            assert!(s.clients.0[&1].link == Link::Encrypted);
+            assert!(
+                !s.reconnects
+                    .reset_due(&s.clients, start + Duration::from_secs(60))
+            );
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn reset_requires_a_failed_reconnect_and_spares_other_controllers() {
+        let now = Instant::now();
+        let peer = [2; 6];
+        let mut recovery = Reconnects::default();
+        let mut clients = Clients::default();
+        assert!(!recovery.confirmation_expired(peer, now));
+        recovery.lost(peer);
+        assert!(!recovery.reset_due(&clients, now + Duration::from_secs(60)));
+        assert!(recovery.confirmation_expired(peer, now));
+        assert!(!recovery.reset_due(&clients, now + Duration::from_secs(14)));
+        assert!(recovery.reset_due(&clients, now + Duration::from_secs(15)));
+        assert!(!recovery.reset_due(&clients, now + Duration::from_secs(16)));
+
+        recovery.lost(peer);
+        recovery.confirmation_expired(peer, now);
+        recovery.confirmation_expired(peer, now + Duration::from_secs(6));
+        assert!(recovery.reset_due(&clients, now + Duration::from_secs(6)));
+
+        recovery.lost(peer);
+        recovery.confirmation_expired(peer, now);
+        clients.0.insert(
+            1,
+            Client {
+                mac: [4; 6],
+                link: Link::Encrypted,
+                retire: false,
+                endpoints: BTreeMap::new(),
+            },
+        );
+        assert!(!recovery.reset_due(&clients, now + Duration::from_secs(15)));
+        clients.0.clear();
+        assert!(!recovery.reset_due(&clients, now + Duration::from_secs(20)));
+    }
+
+    #[test]
+    fn bulk_read_survives_transient_enomem() {
+        let mut reads = [Err(io::Error::from_raw_os_error(nix::libc::ENOMEM)), Ok(17)].into_iter();
+        assert_eq!(
+            read_endpoint(0x84, 0x8400, || reads.next().unwrap()).unwrap(),
+            17
+        );
+    }
+
+    #[test]
+    fn bulk_read_limits_retries_and_preserves_errno() {
+        for (errno, expected_attempts) in [
+            (nix::libc::ENOMEM, 5),
+            (nix::libc::ENODEV, 1),
+            (nix::libc::ETIMEDOUT, 1),
+            (nix::libc::EINTR, 1),
+            (nix::libc::EPIPE, 1),
+        ] {
+            let mut attempts = 0;
+            let result: io::Result<usize> = read_endpoint(0x85, 0x0654, || {
+                attempts += 1;
+                assert!(attempts <= expected_attempts);
+                Err(io::Error::from_raw_os_error(errno))
+            });
+            assert_eq!(result.unwrap_err().raw_os_error(), Some(errno));
+            assert_eq!(attempts, expected_attempts);
+        }
+    }
+
+    #[test]
+    fn lost_security_completion_reuses_its_sequence_until_confirmation_or_expiry() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let mut open = Link::Open;
+        assert!(!open.accepts_confirmation(start));
+        assert!(matches!(
+            open.poll_confirmation(at(1000)),
+            Confirmation::Wait
+        ));
+
+        let mut pending = Link::key_installed(10, start);
+        assert!(matches!(
+            pending.poll_confirmation(at(999)),
+            Confirmation::Wait
+        ));
+        // These six bytes are the host completion in both Windows recordings.
+        let recorded = [6, SYSTEM, 10, 2, 1, 0];
+        for ms in [1000, 2000, 3000] {
+            let Confirmation::Repeat(sequence) = pending.poll_confirmation(at(ms)) else {
+                panic!("missing retry")
+            };
+            assert_eq!(security_complete(0, sequence), recorded);
+            assert!(matches!(
+                pending.poll_confirmation(at(ms)),
+                Confirmation::Wait
+            ));
+        }
+        assert!(pending.accepts_confirmation(at(3999)));
+        assert!(!pending.accepts_confirmation(at(4000)));
+        assert!(matches!(
+            pending.poll_confirmation(at(4000)),
+            Confirmation::Expired
+        ));
+
+        let mut encrypted = Link::Encrypted;
+        assert!(encrypted.accepts_confirmation(at(5000)));
+        assert!(matches!(
+            encrypted.poll_confirmation(at(5000)),
+            Confirmation::Wait
+        ));
+    }
+
+    fn hello(index: u8, vendor: u16, product: u16, firmware: [u16; 4]) -> Vec<u8> {
+        let mut payload = [0; 28];
+        payload[..6].copy_from_slice(&[99, 1, 2, 3, 0xfb, 0xff]);
+        payload[8..10].copy_from_slice(&vendor.to_le_bytes());
+        payload[10..12].copy_from_slice(&product.to_le_bytes());
+        for (field, value) in payload[12..20]
+            .as_chunks_mut::<2>()
+            .0
+            .iter_mut()
+            .zip(firmware)
+        {
+            field.copy_from_slice(&value.to_le_bytes());
+        }
+        payload[22..28].copy_from_slice(&[1, 0, 1, 0, 1, 0]);
+        gip::packet(2, SYSTEM | index, 1, &payload)
+    }
+
+    #[test]
+    fn unsupported_expansion_and_vendor_commands_leave_primary_discovery_running() -> io::Result<()>
+    {
+        let writes = std::cell::RefCell::new(Vec::new());
+        let tx = |data: &[u8]| {
+            writes.borrow_mut().push(data.to_vec());
+            Ok(())
+        };
+        let mut test = TriggerTest::new(false);
+        let mut peer = Client {
+            link: Link::Encrypted,
+            retire: false,
+            mac: [2; 6],
+            endpoints: BTreeMap::new(),
+        };
+        let primary = hello(0, 0x1234, 0xbabe, [1, 0, 2, 3]);
+        let accessory = hello(3, 0x2345, 0x42, [1, 0, 0, 0]);
+        peer.receive(
+            1,
+            &[primary.clone(), accessory.clone(), accessory].concat(),
+            &tx,
+            &mut test,
+        )?;
+        assert_eq!(*writes.borrow(), [[4, 0x20, 1, 0], [4, 0x23, 1, 0]]);
+        let mut unknown = metadata::SAMPLE;
+        unknown[16 + 0x29 + 3] = b'?';
+        let mut blob = vec![4, 0x23, 8, 0xb6, 1];
+        blob.extend(unknown);
+        // Vendor messages may use the same opcode as system power status.
+        blob.extend([3, 0, 1, 4, 0, 0, 0, 0]);
+        peer.receive(1, &blob, &tx, &mut test)?;
+        assert!(peer.endpoints[&0].request.is_some());
+        assert!(peer.endpoints[&3].request.is_none() && peer.endpoints[&3].pad.is_none());
+        assert_eq!(
+            &writes.borrow()[2..],
+            &[gip::packet(5, SYSTEM | 3, 2, &[0])]
+        );
+        peer.receive(1, &[3, 0x20, 2, 4, 0, 0, 0, 0], &tx, &mut test)?;
+        assert_eq!(peer.endpoints.len(), 1);
+        peer.receive(1, &primary, &tx, &mut test)?;
+        assert_eq!(writes.borrow().last().unwrap(), &[4, 0x20, 1, 0]);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires writable /dev/uhid, HID battery support and running UPower"]
+    fn linux_upower_battery_lifecycle() {
+        use std::process::Command;
+        let (tx, rx) = mpsc::channel::<Vec<u8>>();
+        // Replay an encrypted radio peer. Keep serving UHID reads while
+        // upowerd discovers both logical devices and observes their changes.
+        let worker = thread::spawn(move || -> io::Result<()> {
+            let mut peer = Client {
+                link: Link::Encrypted,
+                retire: false,
+                mac: [2; 6],
+                endpoints: BTreeMap::new(),
+            };
+            let mut test = TriggerTest::new(false);
+            let transmit = |_: &[u8]| Ok(());
+            loop {
+                match rx.recv_timeout(Duration::from_millis(5)) {
+                    Ok(packet) => peer.receive(1, &packet, &transmit, &mut test)?,
+                    Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(()),
+                    Err(mpsc::RecvTimeoutError::Timeout) => {}
+                }
+                peer.tick(1, &transmit, &mut test)?;
+            }
+        });
+        for (index, name, messages) in [
+            (
+                1,
+                "Microsoft.Xbox.Input.Wheel",
+                &[(32, 17, 16), (33, 11, 16), (10, 3, 8)][..],
+            ),
+            (2, "Example.UnknownAccessory", &[][..]),
+        ] {
+            let mut announce = hello(index, 0xfade, 0xbeef, [1, 0, 0, 0]);
+            announce[4..12].copy_from_slice(&u64::from(std::process::id()).to_le_bytes());
+            tx.send(announce).unwrap();
+            tx.send(gip::packet(
+                4,
+                SYSTEM | index,
+                2,
+                &metadata::class_example(name, &[], &[], messages),
+            ))
+            .unwrap();
+        }
+        let wheel = "Racing wheel (fade:beef)";
+        let expansion = "GIP device (fade:beef)";
+        let wait = |expected: &[(&str, Option<(&str, &str)>)]| {
+            let deadline = Instant::now() + Duration::from_secs(8);
+            loop {
+                let out = Command::new("upower")
+                    .env("LC_ALL", "C")
+                    .arg("-d")
+                    .output()
+                    .unwrap();
+                assert!(
+                    out.status.success(),
+                    "{}",
+                    String::from_utf8_lossy(&out.stderr)
+                );
+                let dump = String::from_utf8(out.stdout).unwrap();
+                if expected.iter().all(|(name, values)| {
+                    let dev = dump.split("Device: ").find(|dev| dev.contains(name));
+                    match (dev, values) {
+                        (None, None) => true,
+                        (Some(dev), Some((percent, state))) => [
+                            ("percentage:", *percent),
+                            ("state:", *state),
+                            ("power supply:", "no"),
+                        ]
+                        .iter()
+                        .all(|(key, val)| {
+                            dev.lines().any(|line| {
+                                line.trim()
+                                    .strip_prefix(key)
+                                    .is_some_and(|v| v.trim() == *val)
+                            })
+                        }),
+                        _ => false,
+                    }
+                }) {
+                    return;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "UPower did not reach {expected:?}"
+                );
+                thread::sleep(Duration::from_millis(50));
+            }
+        };
+        tx.send(gip::packet(3, SYSTEM | 1, 3, &[0x86])).unwrap();
+        tx.send(gip::packet(3, SYSTEM | 2, 3, &[0x99, 0, 0, 0]))
+            .unwrap();
+        wait(&[
+            (wheel, Some(("50%", "discharging"))),
+            (expansion, Some(("25%", "charging"))),
+        ]);
+        tx.send(gip::packet(3, SYSTEM | 2, 4, &[0x89])).unwrap();
+        wait(&[(expansion, Some(("25%", "discharging")))]);
+        tx.send(gip::packet(3, SYSTEM | 1, 5, &[0x80])).unwrap();
+        wait(&[(wheel, None), (expansion, Some(("25%", "discharging")))]);
+        tx.send(gip::packet(3, SYSTEM | 1, 6, &[0x84])).unwrap();
+        wait(&[(wheel, Some(("5%", "discharging")))]);
+        tx.send(gip::packet(3, SYSTEM | 1, 7, &[0x87])).unwrap();
+        wait(&[(wheel, Some(("85%", "discharging")))]);
+        tx.send(gip::packet(3, SYSTEM | 2, 7, &[0x08])).unwrap();
+        wait(&[(wheel, Some(("85%", "discharging"))), (expansion, None)]);
+        drop(tx);
+        worker.join().unwrap().unwrap();
+        wait(&[(wheel, None), (expansion, None)]);
+    }
+
+    #[test]
+    #[ignore = "requires writable /dev/uinput"]
+    fn linux_gip_metadata_session() -> io::Result<()> {
+        let mut peer = Client {
+            link: Link::Encrypted,
+            retire: false,
+            mac: [2; 6],
+            endpoints: BTreeMap::new(),
+        };
+        let writes = std::cell::RefCell::new(Vec::new());
+        let tx = |data: &[u8]| {
+            writes.borrow_mut().push(data.to_vec());
+            Ok(())
+        };
+        let mut test = TriggerTest::new(false);
+        let index = 2;
+        let hello = hello(index, 0x045e, 0x0b12, [1, 0, 42, 3]);
+        peer.receive(7, &hello, &tx, &mut test)?;
+        let mut chunks = vec![4, 0xf2, 23, 58, 0xb6, 1];
+        chunks.extend(&metadata::SAMPLE[..58]);
+        chunks.extend([4, 0xa2, 23, 0xba, 0, 58]);
+        chunks.extend(&metadata::SAMPLE[58..116]);
+        chunks.extend([4, 0xa2, 23, 0xba, 0, 116]);
+        chunks.extend(&metadata::SAMPLE[116..174]);
+        chunks.extend([4, 0xb2, 23, 8, 0xae, 1]);
+        chunks.extend(&metadata::SAMPLE[174..]);
+        peer.receive(7, &chunks, &tx, &mut test)?;
+        assert!(peer.endpoints[&index].pad.is_none());
+        peer.receive(7, &[4, 0xa2, 23, 0, 0xb6, 1], &tx, &mut test)?;
+        assert_eq!(writes.borrow()[0], [4, 0x22, 1, 0]);
+        assert_eq!(
+            writes.borrow()[1],
+            [1, 0x22, 23, 9, 0, 4, 0x22, 58, 0, 0, 0, 124, 0]
+        );
+        assert_eq!(
+            writes.borrow()[2],
+            [1, 0x22, 23, 9, 0, 4, 0x22, 182, 0, 0, 0, 0, 0]
+        );
+        assert_eq!(writes.borrow()[3], [5, 0x22, 2, 1, 0]);
+        assert_eq!(writes.borrow()[4], [10, 0x22, 3, 3, 0, 1, 20]);
+        assert_eq!(writes.borrow()[5], gip::packet(9, 2, 1, &stop_rumble()));
+        peer.receive(
+            7,
+            &gip::packet(0x20, index, 44, &[0x10; 14]),
+            &tx,
+            &mut test,
+        )?;
+        assert!(peer.endpoints[&index].input_seen);
+        assert_eq!(
+            peer.endpoints[&index].name,
+            "Xbox Wireless Controller (Series X|S)"
+        );
+        assert!(!peer.endpoints.contains_key(&0));
+        peer.receive(7, &[3, SYSTEM | index, 24, 4, 0, 0, 0, 0], &tx, &mut test)?;
+        assert!(peer.endpoints[&index].pad.is_none());
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires writable /dev/uinput"]
+    fn linux_class_configuration_and_input() -> io::Result<()> {
+        for (layout, name, config_cmd, config_request, config, input_len) in [
+            (
+                metadata::Layout::Wheel,
+                "Microsoft.Xbox.Input.Wheel",
+                10,
+                &[0, 0, 0][..],
+                &[12, 8, 8, 0, 0, 0, 0, 0, 0, 0, 0][..],
+                17,
+            ),
+            (
+                metadata::Layout::Flight,
+                "Microsoft.Xbox.Input.FlightStick",
+                0,
+                &[][..],
+                &[6, 4, 2, 9][..],
+                43,
+            ),
+            (
+                metadata::Layout::Arcade,
+                "Microsoft.Xbox.Input.ArcadeStick",
+                10,
+                &[0x21][..],
+                &[16, 0, 0, 8][..],
+                22,
+            ),
+        ] {
+            let index = 2;
+            let mut peer = Client {
+                link: Link::Encrypted,
+                retire: false,
+                mac: [2; 6],
+                endpoints: BTreeMap::new(),
+            };
+            let writes = std::cell::RefCell::new(Vec::new());
+            let tx = |data: &[u8]| {
+                writes.borrow_mut().push(data.to_vec());
+                Ok(())
+            };
+            let mut test = TriggerTest::new(false);
+            peer.receive(1, &hello(index, 0xfade, 0x24, [1, 0, 4, 2]), &tx, &mut test)?;
+            let mut messages = vec![(32, input_len, 16)];
+            let (_, _, response) = layout.configuration().unwrap();
+            if layout == metadata::Layout::Flight {
+                messages.extend([(0, 4, 0x20), (1, 6, 0x20), (2, 34, 8)]);
+            } else {
+                messages.extend([(config_cmd, 3, 8), (response, config.len() as u16, 16)]);
+            }
+            let blob = metadata::class_example(name, &[], &[], &messages);
+            peer.receive(1, &gip::packet(4, SYSTEM | index, 2, &blob), &tx, &mut test)?;
+            assert!(peer.endpoints[&index].pad.is_none());
+            assert!(
+                writes
+                    .borrow()
+                    .contains(&gip::packet(config_cmd, index, 1, config_request))
+            );
+            peer.receive(1, &gip::packet(response, index, 3, config), &tx, &mut test)?;
+            assert!(peer.endpoints[&index].pad.is_some());
+            if layout == metadata::Layout::Flight {
+                assert_eq!(
+                    Frame::decode(writes.borrow().last().unwrap())
+                        .unwrap()
+                        .0
+                        .payload,
+                    &[0]
+                );
+                peer.receive(
+                    1,
+                    &gip::packet(1, index, 4, &[1, 1, 255, 0, 0, 12]),
+                    &tx,
+                    &mut test,
+                )?;
+                let last = writes.borrow().last().unwrap().clone();
+                let (frame, _) = Frame::decode(&last).unwrap();
+                assert_eq!(
+                    (frame.command, frame.flags, frame.payload),
+                    (1, index, &[1][..])
+                );
+                peer.receive(
+                    1,
+                    &gip::packet(1, index, 5, &[2, 3, 16, 20, 30, 0]),
+                    &tx,
+                    &mut test,
+                )?;
+                let route = Route {
+                    id: 1,
+                    index,
+                    transmit: &tx,
+                };
+                let ep = peer.endpoints.get_mut(&index).unwrap();
+                exercise_control(ep, &route, &mut test, "led 9 0 12 0 0 1 16 20 30")?;
+                let last = writes.borrow().last().unwrap().clone();
+                let (frame, _) = Frame::decode(&last).unwrap();
+                assert_eq!(
+                    (frame.command, frame.flags, frame.payload.len()),
+                    (2, index, 34)
+                );
+                assert_eq!(&frame.payload[..10], &[9, 2, 0, 12, 0, 0, 1, 16, 20, 30]);
+            }
+            peer.receive(
+                1,
+                &gip::packet(32, index, 4, &vec![0; input_len as usize]),
+                &tx,
+                &mut test,
+            )?;
+            assert!(peer.endpoints[&index].input_seen);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn synthetic_headset_duplex_audio() -> io::Result<()> {
+        use nix::{fcntl::OFlag, unistd::pipe2};
+        use std::{cell::RefCell, fs::File, io::Read};
+
+        let index = 2;
+        let flags = SYSTEM | index;
+        let mut client = Client {
+            link: Link::Encrypted,
+            retire: false,
+            mac: [6; 6],
+            endpoints: BTreeMap::new(),
+        };
+        let writes = RefCell::new(Vec::new());
+        let tx = |bytes: &[u8]| {
+            writes.borrow_mut().push(bytes.to_vec());
+            Ok(())
+        };
+        let route = Route {
+            id: 6,
+            index,
+            transmit: &tx,
+        };
+        let mut test = TriggerTest::new(false);
+        client.receive(
+            6,
+            &hello(index, 0x045e, 0x0b17, [1, 0, 0, 0]),
+            &tx,
+            &mut test,
+        )?;
+        let desc = metadata::class_example("Windows.Xbox.Input.Headset", &[], &[9, 16], &[]);
+        client.receive(6, &gip::packet(4, flags, 2, &desc), &tx, &mut test)?;
+        let now = Instant::now();
+        let ep = client.endpoints.get_mut(&index).unwrap();
+        ep.tick(&route, &mut test, now)?;
+        assert!(
+            writes
+                .borrow()
+                .ends_with(&[vec![5, flags, 2, 1, 1], vec![8, flags, 3, 3, 2, 9, 16]])
+        );
+        client.receive(6, &[8, flags, 3, 3, 2, 9, 16], &tx, &mut test)?;
+        assert_eq!(writes.borrow().last().unwrap(), &[5, flags, 4, 1, 0]);
+
+        let pipe = || -> io::Result<(File, File)> {
+            let (r, w) = pipe2(OFlag::O_NONBLOCK | OFlag::O_CLOEXEC)?;
+            Ok((r.into(), w.into()))
+        };
+        let (mut microphone, capture) = pipe()?;
+        let (playback, mut speakers) = pipe()?;
+        client
+            .endpoints
+            .get_mut(&index)
+            .unwrap()
+            .audio
+            .as_mut()
+            .unwrap()
+            .attach_test_pipes(Some(capture), Some(playback), now);
+
+        // 24 kHz mono capture and 48 kHz stereo playback have independent sizes.
+        // Request one extra stereo frame. Only the microphone samples belong in the pipe.
+        let mic: Vec<_> = (0..192i16)
+            .flat_map(|n| (n * 8 - 768).to_le_bytes())
+            .collect();
+        let speaker: Vec<_> = (0..385i16)
+            .flat_map(|n| [n, -n])
+            .flat_map(i16::to_le_bytes)
+            .collect();
+        let mut packet = vec![0x60, flags, 1, 0x82, 0x83, 0, 4, 6];
+        packet.extend(&mic);
+        let mut usb = wire::tests::incoming(6, client.mac, 0x4188, &packet, true);
+        usb[6] |= 1; // RX descriptor marks the protected payload as decrypted.
+        let Some(Event::Gip(slot, mac, true, data)) = wire::decode(&usb, wire::tests::AP) else {
+            panic!("missing protected microphone packet")
+        };
+        assert_eq!((slot, mac), (6, client.mac));
+        client.receive(slot, data, &tx, &mut test)?;
+        let mut received = [0; 384];
+        microphone.read_exact(&mut received)?;
+        assert_eq!(&received[..], mic);
+        speakers.write_all(&speaker)?;
+        let ep = client.endpoints.get_mut(&index).unwrap();
+        ep.tick(&route, &mut test, now)?;
+        let rendered = writes.borrow_mut().pop().unwrap();
+        assert_eq!(&rendered[..6], &[0x60, flags, 1, 0x84, 0x8c, 0]);
+        assert_eq!(&rendered[6..], speaker);
+        let count = writes.borrow().len();
+        ep.tick(&route, &mut test, now + Duration::from_millis(7))?;
+        assert_eq!(writes.borrow().len(), count);
+
+        // A short capture packet cannot change the flow request. A split stereo
+        // frame spans two pipe reads, and idle output is whole frames of silence.
+        client.receive(6, &[0x60, flags, 2, 3, 0xfc, 5, 99], &tx, &mut test)?;
+        assert_eq!(
+            microphone.read(&mut received).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        speakers.write_all(&[1, 2, 3])?;
+        let ep = client.endpoints.get_mut(&index).unwrap();
+        ep.tick(&route, &mut test, now + Duration::from_millis(8))?;
+        let idle = writes.borrow_mut().pop().unwrap();
+        assert_eq!(&idle[..6], &[0x60, flags, 2, 0x84, 0x8c, 0]);
+        assert_eq!(idle[6..], [0; 1540]);
+        speakers.write_all(&[4, 5, 6, 7, 8])?;
+        ep.tick(&route, &mut test, now + Duration::from_millis(16))?;
+        let resumed = writes.borrow_mut().pop().unwrap();
+        assert_eq!(&resumed[6..14], &[1, 2, 3, 4, 5, 6, 7, 8]);
+        assert!(resumed[14..].iter().all(|v| *v == 0));
+
+        client.receive(6, &[3, flags, 5, 1, 0], &tx, &mut test)?;
+        assert!(client.endpoints[&index].audio.is_none());
+        // A process forked by a parallel test can retain the write end until
+        // exec closes its CLOEXEC descriptors. Still require EOF after teardown.
+        use nix::poll::{PollFd, PollFlags, poll};
+        use std::os::fd::AsFd;
+        let mut events = [PollFd::new(microphone.as_fd(), PollFlags::POLLIN)];
+        assert_eq!(
+            poll(&mut events, 1000u16)?,
+            1,
+            "microphone pipe stayed open"
+        );
+        assert_eq!(microphone.read(&mut received)?, 0);
+        Ok(())
+    }
+
+    fn exercise_control(
+        ep: &mut Endpoint,
+        route: &Route,
+        test: &mut TriggerTest,
+        request: &str,
+    ) -> io::Result<()> {
+        let id = format!("{}.{}.{}", std::process::id(), route.id, route.index);
+        let args = request
+            .split_whitespace()
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
+        let client = std::thread::spawn(move || crate::control_socket::command(&id, &args));
+        let end = Instant::now() + Duration::from_secs(3);
+        while !client.is_finished() && Instant::now() < end {
+            ep.tick(route, test, Instant::now())?;
+            thread::sleep(Duration::from_millis(2));
+        }
+        client.join().unwrap()
+    }
+    #[test]
+    #[ignore = "requires Linux accessory socket and a PipeWire server"]
+    fn linux_headset_mixer_control() -> io::Result<()> {
+        let index = 3;
+        let mut client = Client {
+            link: Link::Encrypted,
+            retire: false,
+            mac: [4; 6],
+            endpoints: BTreeMap::new(),
+        };
+        let writes = std::cell::RefCell::new(Vec::new());
+        let tx = |data: &[u8]| {
+            writes.borrow_mut().push(data.to_vec());
+            Ok(())
+        };
+        let mut test = TriggerTest::new(false);
+        client.receive(
+            4,
+            &hello(index, 0x1532, 0x0a25, [1, 0, 5, 6]),
+            &tx,
+            &mut test,
+        )?;
+        let desc = metadata::class_example("Windows.Xbox.Input.Headset", &[], &[9, 10], &[]);
+        client.receive(4, &gip::packet(4, SYSTEM | index, 2, &desc), &tx, &mut test)?;
+        let route = Route {
+            id: 4,
+            index,
+            transmit: &tx,
+        };
+        client
+            .endpoints
+            .get_mut(&index)
+            .unwrap()
+            .tick(&route, &mut test, Instant::now())?;
+        client.receive(
+            4,
+            &gip::packet(8, SYSTEM | index, 3, &[2, 9, 10]),
+            &tx,
+            &mut test,
+        )?;
+        client.receive(
+            4,
+            &gip::packet(8, SYSTEM | index, 4, &[3, 132, 168, 178, 228, 130, 0, 0]),
+            &tx,
+            &mut test,
+        )?;
+        let ep = client.endpoints.get_mut(&index).unwrap();
+        assert_eq!(ep.name, "Razer Kaira Pro");
+        exercise_control(ep, &route, &mut test, "mixer speaker 25")?;
+        assert!(
+            writes.borrow().iter().any(|data| Frame::decode(data)
+                .is_some_and(|(f, _)| f.command == 8
+                    && f.flags == SYSTEM | index
+                    && f.payload == [3, 4, 25, 50, 100, 2, 0, 0]))
+        );
+        client.receive(
+            4,
+            &gip::packet(8, SYSTEM | index, 5, &[3, 132, 153, 178, 228, 130, 0, 0]),
+            &tx,
+            &mut test,
+        )?;
+        assert!(
+            client.endpoints[&index]
+                .audio
+                .as_ref()
+                .unwrap()
+                .mixer
+                .info()
+                .unwrap()
+                .contains("speaker=25")
+        );
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires writable /dev/uhid and access to the resulting event device"]
+    fn linux_chatpad_hid_input() -> io::Result<()> {
+        use evdev::{Device, EventType, KeyCode};
+        let mut peer = Client {
+            link: Link::Encrypted,
+            retire: false,
+            mac: [2; 6],
+            endpoints: BTreeMap::new(),
+        };
+        let tx = |_: &[u8]| Ok(());
+        let mut test = TriggerTest::new(false);
+        let index = 2;
+        let id = 0xc7ad;
+        let keyboard = [
+            0x05, 1, 0x09, 6, 0xa1, 1, 0x05, 7, 0x09, 4, 0x15, 0, 0x25, 1, 0x75, 1, 0x95, 1, 0x81,
+            2, 0x75, 7, 0x95, 1, 0x81, 1, 0xc0,
+        ];
+        let navigation = [
+            5, 1, 9, 5, 0xa1, 1, 5, 9, 0x19, 1, 0x29, 4, 0x15, 0, 0x25, 1, 0x75, 1, 0x95, 4, 0x81,
+            2, 0x75, 4, 0x95, 1, 0x81, 1, 5, 1, 9, 0x30, 9, 0x31, 0x15, 0x81, 0x25, 0x7f, 0x75, 8,
+            0x95, 2, 0x81, 2, 0xc0,
+        ];
+        for (keyboard_mode, report) in [(true, &keyboard[..]), (false, &navigation[..])] {
+            let mut hid = vec![9, 0x21, 0x11, 1, 0, 1, 0x22, report.len() as u8, 0];
+            hid.extend(report);
+            let blob = metadata::class_example("Windows.Xbox.Input.Chatpad", &hid, &[], &[]);
+            peer.receive(1, &hello(index, 0xface, id, [1, 0, 0, 0]), &tx, &mut test)?;
+            peer.receive(1, &gip::packet(4, SYSTEM | index, 2, &blob), &tx, &mut test)?;
+            assert!(peer.endpoints[&index].hid.is_some());
+            if keyboard_mode {
+                // sysfs exposes the kernel's parsed keyboard map without access
+                // to a user's keyboard event stream.
+                let due = Instant::now() + Duration::from_secs(3);
+                loop {
+                    let registered =
+                        std::fs::read_dir("/sys/class/input")?
+                            .flatten()
+                            .any(|entry| {
+                                let dev = entry.path().join("device");
+                                if std::fs::read_to_string(dev.join("name"))
+                                    .is_ok_and(|name| name.trim() == "Chatpad (face:c7ad)")
+                                    && std::fs::read_to_string(dev.join("id/product"))
+                                        .is_ok_and(|p| p.trim() == "c7ad")
+                                {
+                                    return std::fs::read_to_string(dev.join("capabilities/key"))
+                                        .ok()
+                                        .and_then(|bits| {
+                                            u64::from_str_radix(bits.split_whitespace().last()?, 16)
+                                                .ok()
+                                        })
+                                        .is_some_and(|bits| bits & (1 << KeyCode::KEY_A.0) != 0);
+                                }
+                                false
+                            });
+                    if registered {
+                        break;
+                    }
+                    if Instant::now() >= due {
+                        return Err(io::Error::other(
+                            "kernel did not register chatpad keyboard map",
+                        ));
+                    }
+                    thread::sleep(Duration::from_millis(20));
+                }
+                peer.receive(
+                    1,
+                    &gip::packet(3, SYSTEM | index, 9, &[0; 4]),
+                    &tx,
+                    &mut test,
+                )?;
+            }
+        }
+        let end = Instant::now() + Duration::from_secs(3);
+        let mut reader: Device = loop {
+            if let Some((_, dev)) = evdev::enumerate().find(|(_, d)| {
+                d.input_id().vendor() == 0xface
+                    && d.input_id().product() == id
+                    && d.name() == Some("Chatpad (face:c7ad)")
+                    && d.supported_keys()
+                        .is_some_and(|keys| keys.contains(KeyCode::BTN_SOUTH))
+            }) {
+                break dev;
+            }
+            if Instant::now() >= end {
+                return Err(io::Error::other("chatpad input device did not appear"));
+            }
+            thread::sleep(Duration::from_millis(20));
+        };
+        reader.grab()?;
+        reader.set_nonblocking(true)?;
+        for state in [1, 0] {
+            peer.receive(
+                1,
+                &gip::packet(11, SYSTEM | index, 3 + state, &[state, 0, 0]),
+                &tx,
+                &mut test,
+            )?;
+            let deadline = Instant::now() + Duration::from_secs(1);
+            loop {
+                match reader.fetch_events() {
+                    Ok(mut events) => {
+                        if events.any(|e| {
+                            e.event_type() == EventType::KEY
+                                && e.code() == KeyCode::BTN_SOUTH.0
+                                && e.value() == i32::from(state)
+                        }) {
+                            break;
+                        }
+                    }
+                    Err(e) if e.kind() != io::ErrorKind::WouldBlock => return Err(e),
+                    _ => {}
+                }
+                if Instant::now() >= deadline {
+                    return Err(io::Error::other("chatpad key transition missing"));
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn metadata_is_required_for_every_controller() -> io::Result<()> {
+        let mut test = TriggerTest::new(false);
+        for (pid, fw) in [
+            (0x02d1, [1, 1, 279, 2]),
+            (0x02d1, [1, 1, 279, 3]),
+            (0x02dd, [1, 1, 279, 2]),
+        ] {
+            let writes = std::cell::RefCell::new(Vec::new());
+            let tx = |data: &[u8]| {
+                writes.borrow_mut().push(data.to_vec());
+                Ok(())
+            };
+            let route = Route {
+                id: 1,
+                index: 0,
+                transmit: &tx,
+            };
+            let mut endpoint = Endpoint::default();
+            let bytes = hello(0, 0x045e, pid, fw);
+            endpoint.receive(&route, Frame::decode(&bytes).unwrap().0, None, &mut test)?;
+            let now = Instant::now();
+            for attempt in 1..=4 {
+                endpoint.tick(
+                    &route,
+                    &mut test,
+                    now + Duration::from_millis(500 * attempt),
+                )?;
+            }
+            assert_eq!(writes.borrow().iter().filter(|p| p[0] == 4).count(), 4);
+            assert!(endpoint.pad.is_none() && endpoint.identity.is_none());
+            assert!(writes.borrow().iter().all(|packet| packet[0] == 4));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn windows_and_leds() {
+        let start = Instant::now();
+        let mut p = Pairing {
+            deadline: None,
+            next_scan: start,
+        };
+        assert_eq!(p.led(0), 2);
+        assert!(p.start(start));
+        assert_eq!(p.led(2), 0);
+        assert!(!p.start(start + Duration::from_secs(1)));
+        assert_eq!(p.tick(start + Duration::from_secs(2), false), Tick::Idle);
+        assert_eq!(p.tick(start + Duration::from_secs(3), false), Tick::Scan);
+        assert_eq!(p.tick(start + Duration::from_secs(6), true), Tick::Idle);
+        assert_eq!(p.tick(start + Duration::from_secs(60), true), Tick::Close);
+        assert_eq!(p.led(1), 1);
+        assert_eq!(p.led(0), 2);
+    }
+    #[test]
+    fn client_slots_are_independent() {
+        let mut table = Clients::default();
+        for n in 1..=16 {
+            let mac = [n; 6];
+            assert_eq!(table.slot(mac), Some(n));
+            table.0.insert(
+                n,
+                Client {
+                    link: Link::Open,
+                    retire: false,
+                    mac,
+                    endpoints: BTreeMap::new(),
+                },
+            );
+        }
+        assert_eq!(table.slot([8; 6]), Some(8));
+        assert_eq!(table.slot([42; 6]), None);
+        assert!(table.matched(3, [4; 6]).is_none());
+        table.0.remove(&3);
+        assert_eq!(table.slot([42; 6]), Some(3));
+        assert_eq!(table.matched(4, [4; 6]).unwrap().mac, [4; 6]);
+    }
+}

@@ -1,0 +1,13 @@
+[Unit]
+Description=Prepare Xbox Wireless Adapters for system sleep
+DefaultDependencies=no
+Before=sleep.target
+StopWhenUnneeded=yes
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+RuntimeDirectory=xax-sleep
+# Keep the sleep marker until resume even if an adapter misses the deadline.
+ExecStart=-/usr/local/bin/xax prepare-sleep
+TimeoutStartSec=30s

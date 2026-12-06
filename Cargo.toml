@@ -1,0 +1,19 @@
+[package]
+name = "xax"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100.0"
+license = "GPL-2.0-or-later"
+description = "Linux userspace driver for the Xbox Wireless Adapter"
+
+exclude = ["/.xax-local", "/target", "/tests/fixtures", "/packaging/*.pem"]
+
+[dependencies]
+evdev = "0.13.2"
+nix = { version = "0.29.0", features = ["ioctl", "fs", "mman", "poll", "user"] }
+openssl = "0.10.82"
+openssl-sys = "0.9.118"
+# OpenSSL's X509 and Stack types implement the foreign-types 0.3 traits.
+foreign-types = "0.3.2"
+signal-hook = { version = "0.4.6", default-features = false }
+zeroize = "1.9.2"

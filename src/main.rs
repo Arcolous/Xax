@@ -1,0 +1,278 @@
+mod accessory;
+mod attestation;
+mod audio;
+mod battery;
+mod control_socket;
+mod controls;
+mod device_name;
+mod firmware;
+mod gamepad;
+mod gip;
+mod hid;
+mod metadata;
+mod power;
+mod radio;
+mod registers;
+mod security;
+mod session;
+mod trigger_test;
+mod trust;
+mod usb;
+mod watch;
+mod wheel;
+mod wheel_upload;
+mod wire;
+
+use signal_hook::{
+    consts::{SIGINT, SIGTERM},
+    flag,
+};
+use std::{
+    env,
+    fs::OpenOptions,
+    io,
+    path::Path,
+    process::ExitCode,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    thread,
+    time::Duration,
+};
+
+const USAGE: &str = "Xax — Linux Xbox Wireless Adapter driver\n\n  xax probe\n  xax run [PORT] [--takeover]\n  xax serve SYSFS_DEVICE\n  xax control PID.SLOT.INDEX leds|led|mixer|force|power [ARGS...]\n  xax test-triggers PORT\n\nprobe lists supported USB IDs and firmware without claiming a device.\nrun waits for a supported adapter and reconnects after unplug until Ctrl-C.
+Omit PORT to follow the adapter across ports. --takeover permits detaching the current kernel driver from the adapter.
+serve runs one adapter session with takeover for the systemd device service.";
+
+fn set_nonblocking(file: &impl std::os::fd::AsFd) -> io::Result<()> {
+    use nix::fcntl::{FcntlArg, OFlag, fcntl};
+    use std::os::fd::AsRawFd;
+
+    let fd = file.as_fd().as_raw_fd();
+    let flags = OFlag::from_bits_retain(fcntl(fd, FcntlArg::F_GETFL)?);
+    fcntl(fd, FcntlArg::F_SETFL(flags | OFlag::O_NONBLOCK))?;
+    Ok(())
+}
+
+fn hex(bytes: &[u8]) -> String {
+    use std::fmt::Write;
+
+    let mut text = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        write!(text, "{byte:02x}").unwrap();
+    }
+    text
+}
+
+fn probe() -> io::Result<()> {
+    let adapters = usb::adapters()?;
+    if adapters.is_empty() {
+        println!("No supported Xbox Wireless Adapter detected.");
+    }
+    for a in adapters {
+        println!(
+            "{}   {}   045e:{}   {}   driver {}",
+            a.port,
+            a.name(),
+            a.pid,
+            a.node.display(),
+            a.driver.as_deref().unwrap_or("unbound")
+        );
+        match firmware::load(&a, false) {
+            Ok(image) => println!(
+                "  Firmware {} ({} bytes, SHA-256 and section lengths verified)",
+                a.firmware().display(),
+                image.len()
+            ),
+            Err(e) => println!("  Firmware unavailable: {e}"),
+        }
+    }
+    Ok(())
+}
+fn find(port: &str) -> io::Result<usb::Adapter> {
+    usb::adapters()?
+        .into_iter()
+        .find(|a| a.port == port)
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("no Xbox Wireless Adapter at {port}; see xax probe"),
+            )
+        })
+}
+fn run(port: Option<&str>, takeover: bool) -> io::Result<()> {
+    let stop = stop_signals()?;
+    watch::run(port, &stop, |adapter| {
+        serve(adapter, takeover, false, &stop)
+    });
+    Ok(())
+}
+fn serve_device(path: &str) -> io::Result<()> {
+    let stop = stop_signals()?;
+    let adapter = usb::adapter_at(path.as_ref())?
+        .ok_or_else(|| io::Error::other(format!("{path} is not a supported Xbox adapter")))?;
+    serve(adapter, true, false, &stop)
+}
+fn stop_signals() -> io::Result<Arc<AtomicBool>> {
+    let stop = Arc::new(AtomicBool::new(false));
+    for sig in [SIGINT, SIGTERM] {
+        flag::register(sig, stop.clone())?;
+    }
+    Ok(stop)
+}
+// Keep the same USB claim across a recovery reset. session::run joins both
+// endpoint readers and drops all client keys before it returns.
+fn run_claimed<'a>(
+    device: &'a dyn usb::Transfers,
+    pid: &str,
+    image: &[u8],
+    stop: &AtomicBool,
+    test_triggers: bool,
+    mut sleep_requested: impl FnMut() -> bool,
+) -> io::Result<Option<radio::Radio<'a>>> {
+    loop {
+        let mut radio = radio::Radio::init(device, pid, image, stop)?;
+        match session::run(
+            device,
+            &mut radio,
+            stop,
+            test_triggers,
+            &mut sleep_requested,
+        ) {
+            Ok(session::SessionEnd::Stopped) => {
+                radio.shutdown()?;
+                return Ok(None);
+            }
+            Ok(session::SessionEnd::Suspend) => return Ok(Some(radio)),
+            Ok(session::SessionEnd::Reset) => {
+                if stop.load(Ordering::Relaxed) {
+                    radio.shutdown()?;
+                    return Ok(None);
+                }
+                if sleep_requested() {
+                    return Ok(Some(radio));
+                }
+                eprintln!(
+                    "Controller reconnect failed after encryption timeout. Resetting USB device."
+                );
+                device.reset()?;
+            }
+            Err(e) => {
+                if !usb::disconnected(&e) {
+                    let _ = radio.shutdown();
+                }
+                return Err(e);
+            }
+        }
+    }
+}
+
+fn serve(
+    mut adapter: usb::Adapter,
+    takeover: bool,
+    test_triggers: bool,
+    stop: &AtomicBool,
+) -> io::Result<()> {
+    let image = firmware::load(&adapter, true)?;
+    trust::load()?;
+    OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("/dev/uinput")
+        .map_err(|e| io::Error::new(e.kind(), format!("open /dev/uinput: {e}")))?;
+    let marker = Path::new(power::SLEEP);
+    let mut cold_retry = test_triggers;
+    loop {
+        let sysfs = adapter.sysfs();
+        let Some(active) = power::active_lock(&sysfs, marker, stop)? else {
+            return Ok(());
+        };
+        let device = usb::Usb::open(&adapter, takeover)?;
+        println!(
+            "Claimed {} on {} (045e:{}), initializing radio",
+            adapter.name(),
+            adapter.port,
+            adapter.pid
+        );
+        match run_claimed(&device, &adapter.pid, &image, stop, test_triggers, || {
+            marker.is_dir()
+        }) {
+            Ok(None) => return Ok(()),
+            Ok(Some(radio)) => {
+                if !power::await_resume(&radio, active, &sysfs, marker, stop)? {
+                    return Ok(());
+                }
+                drop(device);
+                let resumed = find(&adapter.port)?;
+                if resumed.pid != adapter.pid {
+                    return Err(io::Error::other("adapter model changed during suspend"));
+                }
+                adapter = resumed;
+                println!("Resuming adapter on {}", adapter.port);
+            }
+            Err(_) if stop.load(Ordering::Relaxed) => return Ok(()),
+            Err(e) if cold_retry && usb::disconnected(&e) => {
+                cold_retry = false;
+                // Some cold adapters re-enumerate when firmware starts.
+                drop(device);
+                let pid = adapter.pid.clone();
+                let mut replacement = None;
+                for _ in 0..50 {
+                    if stop.load(Ordering::Relaxed) {
+                        return Ok(());
+                    }
+                    thread::sleep(Duration::from_millis(100));
+                    if let Ok(a) = find(&adapter.port)
+                        && a.pid == pid
+                        && a.node != adapter.node
+                    {
+                        replacement = Some(a);
+                        break;
+                    }
+                }
+                adapter = replacement.ok_or(e)?;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+fn main() -> ExitCode {
+    let args: Vec<String> = env::args().skip(1).collect();
+    let result = match args.as_slice() {
+        [] => {
+            println!("{USAGE}");
+            Ok(())
+        }
+        [s] if matches!(&**s, "-h" | "--help") => {
+            println!("{USAGE}");
+            Ok(())
+        }
+        [s, id, args @ ..] if s == "control" && !args.is_empty() => {
+            control_socket::command(id, args)
+        }
+        [s] if s == "probe" => probe(),
+        [s] if s == "prepare-sleep" => power::wait_for_adapters(),
+        [s, path] if s == "serve" => serve_device(path),
+        [s] if s == "run" => run(None, false),
+        [s, opt] if s == "run" && opt == "--takeover" => run(None, true),
+        [s, port] if s == "run" && !port.starts_with('-') => run(Some(port), false),
+        [s, port, opt] if s == "run" && !port.starts_with('-') && opt == "--takeover" => {
+            run(Some(port), true)
+        }
+        [s, port] if s == "test-triggers" => {
+            stop_signals().and_then(|stop| serve(find(port)?, false, true, &stop))
+        }
+        _ => {
+            eprintln!("{USAGE}");
+            return ExitCode::from(2);
+        }
+    };
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("xax: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}

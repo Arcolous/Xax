@@ -1,0 +1,293 @@
+//! Adapter lifecycle and controller traffic over the Xax USB interface.
+use crate::{
+    registers::MAC_DEFAULTS,
+    usb::Transfers,
+    wire::{self, Mac},
+};
+use calibration::Tuning;
+pub use loader::firmware_parts;
+use std::{io, sync::atomic::AtomicBool, time::Duration};
+use transport::{Destination, Port, Register::Radio as Reg};
+
+mod calibration;
+mod loader;
+mod transport;
+
+fn prepare_link(bus: Port) -> io::Result<Mac> {
+    bus.words(Destination::Start, [1, 1])?;
+    bus.power(true)?;
+    bus.words(Destination::Mode, [2])?;
+    for (offset, value) in MAC_DEFAULTS {
+        Reg(offset).put(bus, value)?;
+    }
+    calibration::trim(bus)?;
+    for offset in [0x2320, 0x2324] {
+        Reg(offset).put(bus, 0x18365efa)?;
+    }
+
+    let mac = calibration::address(bus)?;
+    for offset in [0x1008, 0x1010] {
+        bus.memory(offset, &mac)?;
+    }
+    bus.send(Destination::Adapter, &[&[0; 4], &mac])?;
+    bus.words(Destination::Adapter, [5, 64])?;
+
+    for offset in [0x1004, 0x504, 0x50c] {
+        Reg(offset).put(bus, 0)?;
+    }
+    for params in [[2, 0], [3, 1], [4, 0]] {
+        bus.words(Destination::Calibrate, params)?;
+    }
+    Reg(0x1004).put(bus, 12)?;
+    Ok(mac)
+}
+
+pub struct Radio<'a> {
+    bus: Port<'a>,
+    pub mac: Mac,
+    tuning: Tuning,
+}
+
+enum Operation {
+    Active,
+    Listening,
+    Off,
+}
+
+impl<'a> Radio<'a> {
+    pub fn init(
+        usb: &'a dyn Transfers,
+        pid: &str,
+        image: &[u8],
+        stop: &AtomicBool,
+    ) -> io::Result<Self> {
+        let (code, data) = firmware_parts(image)?;
+        let firmware = loader::Image {
+            code,
+            data,
+            slim: pid == "02fe",
+        };
+        let bus = Port(usb);
+        firmware.boot(bus, stop, || {
+            let mac = prepare_link(bus)?;
+            let tuning = Tuning::scan(bus)?;
+            let radio = Self { bus, mac, tuning };
+            std::thread::sleep(Duration::from_secs(1));
+            radio.transition(Operation::Active)?;
+            Ok(radio)
+        })
+    }
+
+    pub fn led(&self, mode: u8) -> io::Result<()> {
+        self.bus.words(Destination::Indicator, [mode.into()])
+    }
+
+    pub fn next_channel(&mut self) -> io::Result<()> {
+        self.tuning.advance(self.bus)?;
+        self.pairing(true)
+    }
+
+    pub fn pairing(&self, enabled: bool) -> io::Result<()> {
+        calibration::filter(self.bus, enabled)?;
+        let beacon = wire::beacon(self.mac, self.tuning.current(), enabled);
+        self.bus.memory(0xc000, &beacon)?;
+        Reg(0x1114).put(self.bus, 0x1f0640)
+    }
+
+    fn transition(&self, mode: Operation) -> io::Result<()> {
+        let channel = u32::from(self.tuning.current()) << 8;
+        // Arm the wake channel before enabling wake routing.
+        // On resume restore firmware routing before clearing the channel flag.
+        match mode {
+            Operation::Active => {
+                self.bus.words(Destination::Wake, [3, 0])?;
+                self.bus.words(Destination::Wake, [1, channel])
+            }
+            Operation::Listening => {
+                self.led(2)?;
+                Reg(0x1004).put(self.bus, 0)?;
+                self.bus.words(Destination::Wake, [1, channel | 1])?;
+                self.bus.words(Destination::Wake, [3, 1])
+            }
+            Operation::Off => {
+                self.led(2)?;
+                self.bus.power(false)
+            }
+        }
+    }
+
+    pub fn suspend(&self, wake: bool) -> io::Result<()> {
+        self.pairing(false)?;
+        self.transition(if wake {
+            Operation::Listening
+        } else {
+            Operation::Off
+        })
+    }
+
+    pub fn shutdown(&self) -> io::Result<()> {
+        self.transition(Operation::Off)
+    }
+}
+
+// Firmware numbers queues from zero. The same controller occupies the
+// following row in each hardware table because row zero is reserved.
+struct Station(u8);
+impl Station {
+    fn new(id: u8) -> io::Result<Self> {
+        id.checked_sub(1)
+            .map(Self)
+            .ok_or_else(|| io::Error::other("reserved broadcast ID"))
+    }
+
+    fn write(&self, bus: Port, base: u32, stride: u32, data: &[u8]) -> io::Result<()> {
+        bus.memory(base + stride * (1 + u32::from(self.0)), data)
+    }
+
+    fn transmit(&self, bus: Port, mut header: Vec<u8>, payload: &[u8]) -> io::Result<()> {
+        let queue = if payload.first() == Some(&0x60) { 2 } else { 0 };
+        let route = [0, 0, queue, self.0, 0, 0, 0, 0];
+        let descriptor = wire::txwi(self.0, header.len() + payload.len(), false);
+        header.resize(header.len().next_multiple_of(4), 0);
+        bus.send(
+            Destination::Station,
+            &[&route, &descriptor, &header, payload],
+        )
+    }
+}
+
+impl Radio<'_> {
+    fn management(&self, peer: Mac, kind: u16, body: &[u8]) -> io::Result<()> {
+        let frame = wire::frame(kind, self.mac, peer, body);
+        let descriptor = wire::txwi(255, frame.len(), false);
+        self.bus
+            .send(Destination::Management, &[&descriptor, &frame])
+    }
+
+    pub fn pair(&self, peer: Mac) -> io::Result<()> {
+        self.management(
+            peer,
+            0x70,
+            &[0x70, 2, 0, 0x45, 0x55, 1, 15, 0x8f, 255, 0x87, 31],
+        )
+    }
+
+    pub fn associate(&self, id: u8, peer: Mac) -> io::Result<()> {
+        let station = Station::new(id)?;
+        station.write(self.bus, 0x1800, 8, &peer)?;
+        self.bus
+            .words(Destination::Adapter, [1, station.0.into(), 8000])?;
+        let mut response = [0; 14];
+        response[2..6].copy_from_slice(&[16, 1, 0, 15]);
+        self.management(peer, 0x10, &response)
+    }
+
+    pub fn disassociate(&self, peer: Mac) -> io::Result<()> {
+        self.management(peer, 0xa0, &[1, 0])
+    }
+
+    pub fn remove(&self, id: u8) -> io::Result<()> {
+        let station = Station::new(id)?;
+        self.bus
+            .words(Destination::Adapter, [2, station.0.into()])?;
+        station.write(self.bus, 0x1800, 8, &[0; 6])?;
+        station.write(self.bus, 0xa000, 8, &[0; 8])?;
+        station.write(self.bus, 0xa800, 4, &[0; 4])?;
+        station.write(self.bus, 0x8000, 32, &[0; 16])
+    }
+
+    pub fn install_key(&self, id: u8, key: &[u8; 16]) -> io::Result<()> {
+        let station = Station::new(id)?;
+        station.write(self.bus, 0x8000, 32, key)?;
+        station.write(self.bus, 0xa000, 8, &0x20000001u64.to_le_bytes())?;
+        station.write(self.bus, 0xa800, 4, &9u32.to_le_bytes())
+    }
+
+    pub fn enable_encryption(&self, id: u8, peer: Mac) -> io::Result<()> {
+        let frame = wire::frame(0x70, self.mac, peer, &wire::ENCRYPT_CONFIRM);
+        Station::new(id)?.transmit(self.bus, frame, &[])
+    }
+
+    pub fn gip(&self, id: u8, peer: Mac, secure: bool, data: &[u8]) -> io::Result<()> {
+        let control = if secure { 0x4288 } else { 0x0288 };
+        let mut header = wire::frame(control, self.mac, peer, &[0, 0]);
+        header[2] = 144;
+        Station::new(id)?.transmit(self.bus, header, data)
+    }
+}
+
+#[cfg(test)]
+use {loader::retry_warm_start, std::sync::atomic::Ordering};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn warm_start_recovers_after_a_timeout() {
+        let mut attempts = 0;
+        let result = retry_warm_start::<()>(&AtomicBool::new(false), || {
+            attempts += 1;
+            if attempts == 1 {
+                return Err(io::Error::from_raw_os_error(nix::libc::ETIMEDOUT));
+            }
+            Ok(())
+        });
+        result.unwrap();
+        assert_eq!(attempts, 2);
+    }
+
+    #[test]
+    fn persistent_warm_timeout_returns_after_three_attempts() {
+        let mut attempts = 0;
+        let error = retry_warm_start::<()>(&AtomicBool::new(false), || {
+            attempts += 1;
+            Err(io::Error::from_raw_os_error(nix::libc::ETIMEDOUT))
+        })
+        .unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(nix::libc::ETIMEDOUT));
+        assert_eq!(attempts, 3);
+    }
+
+    #[test]
+    fn warm_start_propagates_device_loss_immediately() {
+        let mut attempts = 0;
+        let error = retry_warm_start::<()>(&AtomicBool::new(false), || {
+            attempts += 1;
+            Err(io::Error::from_raw_os_error(nix::libc::ENODEV))
+        })
+        .unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(nix::libc::ENODEV));
+        assert_eq!(attempts, 1);
+    }
+
+    #[test]
+    fn warm_start_honors_stop_before_retry() {
+        let stop = AtomicBool::new(false);
+        let mut attempts = 0;
+        let result = retry_warm_start::<()>(&stop, || {
+            attempts += 1;
+            stop.store(true, Ordering::Relaxed);
+            Err(io::ErrorKind::TimedOut.into())
+        });
+        assert!(result.is_err());
+        assert_eq!(attempts, 1);
+    }
+
+    #[test]
+    fn firmware_sections_require_exact_lengths() {
+        let mut image = vec![0; 40];
+        image[0] = 4;
+        image[4] = 4;
+        image[36] = 0xfe;
+        assert_eq!(firmware_parts(&image).unwrap().1, &[0xfe, 0, 0, 0]);
+        for len in 0..40 {
+            assert!(firmware_parts(&image[..len]).is_err())
+        }
+        image[..4].fill(255);
+        assert!(firmware_parts(&image).is_err());
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod synthetic_slim;
