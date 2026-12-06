@@ -10,7 +10,7 @@ Xax supports wireless pairing, encrypted reconnects and local multiplayer. Avail
 - **LEDs** — Adapter pairing and connection lights, controller startup indicators and adjustable lighting on compatible flight sticks.
 - **Battery** — Four estimated charge levels and charging status on devices that report them.
 - **Audio** — Microphone capture, playback and mixer controls for compatible headsets through PipeWire. Physical headset testing is pending.
-- **Power management** — Xax arms wireless wake before systemd suspend and restarts the radio after resume. An original Xbox One controller and adapter woke a PC from deep sleep with the Xbox button and delivered fresh input after reconnecting. Other systems need a wake-capable USB port and platform.
+- **Power management** — Xax inhibits automatic sleep during controller use. It arms wireless wake before systemd suspend and restarts the radio after resume. An original Xbox One controller and adapter woke a PC from deep sleep with the Xbox button and delivered fresh input after reconnecting. Other systems need a wake-capable USB port and platform.
 
 ## Install
 
@@ -45,6 +45,14 @@ Each connected dongle gets its own system service. Plug it into any USB port, in
 | Follow the driver log | `journalctl -b -f -u 'xax@*.service'` |
 
 Both install modes prepare the release before replacing the running driver. An update briefly disconnects active controllers. Xax installs its executable, systemd units, udev rule and USB module aliases under `/usr/local`. The uninstaller uses `/var/lib/xax/installed-files` to remove those files and its verified Microsoft firmware in `/usr/lib/firmware/xax/`. It preserves firmware that was present before installation and administrator settings in `/etc`. After uninstalling, replug the dongle to let Linux probe it with the system's normal configuration.
+
+## Sleep during play
+
+Xax asks systemd-logind to block idle actions while you use a controller. You can still manually suspend or hibernate the PC at any time. Buttons, the D-pad, sticks and triggers outside their dead zones, and movement on supported accessory axes count as activity. A connected controller at rest, battery updates and rumble alone do not keep the PC awake.
+
+Each adapter shares one lock across its controllers. Xax releases it after 60 seconds without activity or when the last active controller disconnects. Desktop power managers that handle automatic sleep independently must honor logind’s idle inhibitor for this to work.
+
+Run `systemd-inhibit --list` during play and look for **Xax** with `idle` in the **WHAT** column. If `systemd-inhibit`, `cat` or logind is unavailable, input continues working and Xax retries during use.
 
 ## Hardware checklist
 
@@ -154,7 +162,7 @@ To exercise virtual input, battery and audio devices on Linux, run the following
 cargo test --locked linux_ -- --ignored
 ```
 
-The default suite simulates suspend with wireless wake enabled and disabled, firmware loss during sleep and controller reconnect after resume. The installed udev rule enables USB wake on supported adapters that expose the setting. To check a physical system, install the updated driver, pair a controller and suspend the PC. Once it is asleep, press the Xbox button. Verify that the PC wakes and a game receives fresh input without pairing again. If the PC stays asleep, wake it with its power button and check reconnect separately. The log below shows whether Xax armed the radio. The USB port and platform must also support wake from the selected sleep state. [Linux USB power management](https://docs.kernel.org/driver-api/usb/power-management.html#what-is-remote-wakeup)
+The default suite simulates suspend with wireless wake enabled and disabled, firmware loss during sleep and controller reconnect after resume. The installed udev rule enables USB wake on supported adapters that expose the setting. To check a physical system, install the updated driver, pair a controller, move a stick and manually suspend the PC while the Xax idle inhibitor is active. Once it is asleep, press the Xbox button. Verify that the PC wakes and a game receives fresh input without pairing again. If the PC stays asleep, wake it with its power button and check reconnect separately. The log below shows whether Xax armed the radio. The USB port and platform must also support wake from the selected sleep state. [Linux USB power management](https://docs.kernel.org/driver-api/usb/power-management.html#what-is-remote-wakeup)
 
 ```sh
 journalctl -b -u xax-sleep.service -u 'xax@*.service'

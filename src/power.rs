@@ -2,6 +2,7 @@ use std::{
     fs::{self, File},
     io,
     path::Path,
+    process::{Child, Command, Stdio},
     sync::atomic::{AtomicBool, Ordering},
     thread,
     time::{Duration, Instant},
@@ -9,6 +10,91 @@ use std::{
 
 pub const SLEEP: &str = "/run/xax-sleep";
 pub const POLL: Duration = Duration::from_millis(100);
+
+/// One logind lock per adapter. The pipe keeps cat alive while input is
+/// active, and also releases the lock if Xax exits without running Drop.
+/// The helper handles the D-Bus round trip outside the radio thread.
+#[derive(Default)]
+pub struct Inhibitor {
+    helper: Option<Child>,
+    retry: Option<Instant>,
+}
+
+impl Inhibitor {
+    fn command() -> Command {
+        let mut command = Command::new("systemd-inhibit");
+        command
+            .args([
+                // A sleep lock would also veto explicit suspend requests.
+                "--what=idle",
+                "--mode=block",
+                "--who=Xax",
+                "--why=Wireless controller in use",
+                "--no-ask-password",
+                "cat",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null());
+        command
+    }
+
+    pub fn update(&mut self, active: bool, now: Instant) {
+        self.update_with(active, now, || Self::command().spawn());
+    }
+
+    fn update_with(
+        &mut self,
+        active: bool,
+        now: Instant,
+        start: impl FnOnce() -> io::Result<Child>,
+    ) {
+        if let Some(child) = &mut self.helper {
+            if !active {
+                // Signal EOF and reap on a later poll without blocking input.
+                child.stdin.take();
+            }
+            match child.try_wait() {
+                Ok(None) => return,
+                Ok(Some(status)) => {
+                    if child.stdin.is_some() {
+                        eprintln!("Idle inhibitor exited unexpectedly: {status}");
+                        self.retry = Some(now + Duration::from_secs(30));
+                    }
+                    self.helper = None;
+                }
+                Err(e) => {
+                    eprintln!("Cannot check idle inhibitor: {e}");
+                    self.stop();
+                    self.retry = Some(now + Duration::from_secs(30));
+                }
+            }
+        }
+        if active && self.retry.is_none_or(|deadline| now >= deadline) {
+            match start() {
+                Ok(child) => self.helper = Some(child),
+                Err(e) => {
+                    eprintln!("Cannot inhibit idle actions: {e}");
+                    self.retry = Some(now + Duration::from_secs(30));
+                }
+            }
+        }
+    }
+
+    fn stop(&mut self) {
+        if let Some(mut child) = self.helper.take() {
+            child.stdin.take();
+            // Don't stall shutdown or suspend waiting for a hung system bus.
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+impl Drop for Inhibitor {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
 
 pub fn active_lock(device: &Path, marker: &Path, stop: &AtomicBool) -> io::Result<Option<File>> {
     while !stop.load(Ordering::Relaxed) {
@@ -105,6 +191,57 @@ pub fn await_resume(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn controller_activity_only_inhibits_idle() {
+        let command = Inhibitor::command();
+        let targets: Vec<_> = command
+            .get_args()
+            .filter_map(|arg| arg.to_str()?.strip_prefix("--what="))
+            .collect();
+        assert_eq!(targets, ["idle"]);
+    }
+
+    #[test]
+    fn inhibitor_follows_activity_and_reaps_helper() {
+        let now = Instant::now();
+        let mut lock = Inhibitor::default();
+        let unexpected = || panic!("unexpected inhibitor acquisition");
+        lock.update_with(false, now, unexpected);
+        lock.update_with(true, now, || {
+            Command::new("cat").stdin(Stdio::piped()).spawn()
+        });
+        lock.update_with(true, now + POLL, unexpected);
+        assert!(lock.helper.is_some());
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while lock.helper.is_some() {
+            lock.update_with(false, Instant::now(), unexpected);
+            assert!(Instant::now() < deadline, "helper did not exit on EOF");
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn inhibitor_retries_missing_or_failed_helper_with_backoff() {
+        let now = Instant::now();
+        let mut lock = Inhibitor::default();
+        lock.update_with(true, now, || Err(io::ErrorKind::NotFound.into()));
+        lock.update_with(true, now + POLL, || panic!("retried too early"));
+        let retry = now + Duration::from_secs(30);
+        lock.update_with(true, retry, || {
+            Command::new("false").stdin(Stdio::piped()).spawn()
+        });
+        let deadline = Instant::now() + Duration::from_secs(2);
+        assert!(lock.helper.is_some());
+        while lock.helper.is_some() {
+            lock.update_with(true, retry + POLL, || {
+                panic!("retried failed helper too early")
+            });
+            assert!(Instant::now() < deadline, "helper did not exit");
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(lock.retry.unwrap() > retry + POLL);
+    }
 
     #[test]
     fn sleep_barrier_and_wake_policy() -> io::Result<()> {

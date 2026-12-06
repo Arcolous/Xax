@@ -1304,6 +1304,7 @@ pub fn run(
         }
         drop(tx);
         let result = (|| {
+            let mut inhibitor = crate::power::Inhibitor::default();
             let mut check_sleep = Instant::now();
             while !stop.load(Ordering::Relaxed) {
                 if Instant::now() >= check_sleep {
@@ -1311,7 +1312,16 @@ pub fn run(
                         session.power_off_clients(&rx)?;
                         return Ok(SessionEnd::Suspend);
                     }
-                    check_sleep = Instant::now() + crate::power::POLL;
+                    let now = Instant::now();
+                    let active = session
+                        .clients
+                        .0
+                        .values()
+                        .flat_map(|client| client.endpoints.values())
+                        .filter_map(|ep| ep.pad.as_ref())
+                        .any(|pad| pad.active(now));
+                    inhibitor.update(active, now);
+                    check_sleep = now + crate::power::POLL;
                 }
                 match rx.recv_timeout(session.poll_timeout(Instant::now())) {
                     Ok(data) => session.event(&data?)?,

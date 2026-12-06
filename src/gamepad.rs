@@ -111,7 +111,58 @@ impl MotorCycle {
     }
 }
 
+// Track only decoded controls. In particular, report timestamps, vendor
+// extensions and the inverted Y axes' resting value of -1 are not input.
+#[derive(Default)]
+struct Activity {
+    last: Option<Instant>,
+    // Wheel, pedal and flight axes can rest anywhere in their configured range.
+    baselines: Vec<i32>,
+}
+
+impl Activity {
+    fn observe(&mut self, events: &[InputEvent], controls: Option<&Controls>, now: Instant) {
+        let mut active = false;
+        let mut axes = controls.into_iter().flat_map(|c| &c.axes).enumerate();
+        for event in events {
+            active |= match event.destructure() {
+                EventSummary::Key(_, _, value)
+                | EventSummary::AbsoluteAxis(_, Axis::ABS_HAT0X | Axis::ABS_HAT0Y, value) => {
+                    value != 0
+                }
+                EventSummary::AbsoluteAxis(_, _, value) if controls.is_some() => {
+                    // Controls::report emits these in configuration order. Compare
+                    // with the last significant position so slow motion adds up.
+                    let Some((i, field)) = axes.next() else {
+                        continue;
+                    };
+                    if self.baselines.len() == i {
+                        self.baselines.push(value);
+                    }
+                    let moved = (value - self.baselines[i]).abs() > (field.max - field.min) / 32;
+                    if moved {
+                        self.baselines[i] = value;
+                    }
+                    moved
+                }
+                EventSummary::AbsoluteAxis(_, Axis::ABS_Z | Axis::ABS_RZ, value) => value > 30,
+                EventSummary::AbsoluteAxis(_, _, value) => value.abs() > 8000,
+                _ => false,
+            };
+        }
+        if active {
+            self.last = Some(now);
+        }
+    }
+
+    fn recent(&self, now: Instant) -> bool {
+        self.last
+            .is_some_and(|last| now.duration_since(last) < Duration::from_secs(60))
+    }
+}
+
 pub struct Pad {
+    activity: Activity,
     pub profile: Profile,
     dev: VirtualDevice,
     controls: Option<Controls>,
@@ -244,6 +295,7 @@ impl Pad {
         let dev = b.build()?;
         crate::set_nonblocking(&dev)?;
         Ok(Self {
+            activity: Activity::default(),
             profile,
             controls,
             dev,
@@ -284,14 +336,23 @@ impl Pad {
             self.dev
                 .emit(&events)
                 .inspect_err(|e| eprintln!("uinput write gamepad report: {e}"))?;
+            self.activity
+                .observe(&events, self.controls.as_ref(), Instant::now());
             return Ok(true);
         }
         Ok(false)
     }
+    pub fn active(&self, now: Instant) -> bool {
+        self.activity.recent(now)
+    }
+
     pub fn guide(&mut self, down: bool) -> io::Result<()> {
+        let events = [*KeyEvent::new(Key::BTN_MODE, down.into())];
         self.dev
-            .emit(&[*KeyEvent::new(Key::BTN_MODE, down.into())])
-            .inspect_err(|e| eprintln!("uinput write Guide button: {e}"))
+            .emit(&events)
+            .inspect_err(|e| eprintln!("uinput write Guide button: {e}"))?;
+        self.activity.observe(&events, None, Instant::now());
+        Ok(())
     }
     pub fn feedback(&mut self) -> io::Result<Option<[u8; 9]>> {
         let events = match self.dev.fetch_events() {
@@ -431,6 +492,60 @@ pub fn stop_rumble() -> [u8; 9] {
 pub(crate) mod tests {
     use super::*;
     use evdev::Device;
+    #[test]
+    fn activity_filters_resting_reports_and_expires_after_last_use() {
+        let now = Instant::now();
+        let profile = crate::metadata::profile(&crate::metadata::SAMPLE, 1, 0).unwrap();
+        let mut activity = Activity::default();
+        let mut data = [0; 14];
+        data[2] = 12;
+        data[6..8].copy_from_slice(&(-3500i16).to_le_bytes());
+        let idle = report(profile, 0x20, &data).unwrap();
+        activity.observe(&idle, None, now);
+        assert!(!activity.recent(now));
+
+        for (offset, value) in [(0, 16), (1, 1), (2, 90), (9, 128)] {
+            let mut pressed = data;
+            pressed[offset] = value;
+            let events = report(profile, 0x20, &pressed).unwrap();
+            activity.observe(&events, None, now);
+            assert!(activity.recent(now));
+            let later = now + Duration::from_secs(50);
+            activity.observe(&events, None, later);
+            activity.observe(&idle, None, later + Duration::from_secs(59));
+            assert!(activity.recent(later + Duration::from_secs(59)));
+            assert!(!activity.recent(later + Duration::from_secs(60)));
+            activity = Activity::default();
+        }
+        for key in [Key::BTN_MODE, Key::KEY_RECORD] {
+            activity.observe(&[*KeyEvent::new(key, 1)], None, now);
+            assert!(activity.recent(now));
+            activity = Activity::default();
+        }
+    }
+
+    #[test]
+    fn wheel_activity_accumulates_motion_and_ignores_parked_axes() {
+        let now = Instant::now();
+        let wheel = Controls::parse(Layout::Wheel, &[10, 8, 8, 0, 0, 0, 0, 0, 0, 0, 0]).unwrap();
+        let mut activity = Activity::default();
+        for (seconds, position, active) in [
+            (0, 512u16, false),
+            (1, 532, false),
+            (2, 552, true),
+            (62, 551, false),
+        ] {
+            let mut data = [0; 17];
+            data[2..4].copy_from_slice(&position.to_le_bytes());
+            data[4] = 255;
+            let mut events = Vec::new();
+            wheel.report(&data, false, &mut events).unwrap();
+            let time = now + Duration::from_secs(seconds);
+            activity.observe(&events, Some(&wheel), time);
+            assert_eq!(activity.recent(time), active);
+        }
+    }
+
     #[test]
     fn share_extension_ignores_vendor_bytes_and_navigation_has_no_sticks() {
         let profile = Profile {
