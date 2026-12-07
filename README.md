@@ -12,7 +12,7 @@ Available features depend on the device. See the [hardware checklist](#hardware-
 - **LEDs** — Adapter pairing and connection lights, controller startup indicators and adjustable lighting on compatible flight sticks.
 - **Battery** — Four estimated charge levels and charging status on devices that report them.
 - **Audio** — Microphone capture, playback and mixer controls for compatible headsets through PipeWire. Physical headset testing is pending.
-- **Power management** — Xax inhibits automatic sleep during controller use. It arms wireless wake before systemd suspend and restarts the radio after resume. An original Xbox One controller and adapter woke a PC from deep sleep with the Xbox button and delivered fresh input after reconnecting. Other systems need a wake-capable USB port and platform.
+- **Power management** — Xax inhibits automatic sleep during controller use. It arms wireless wake before systemd suspend and restarts the radio after resume.
 
 ## Install
 
