@@ -1,4 +1,4 @@
-//! The adapter button authorizes one new credential. A radio address only
+//! Each pairing window authorizes one new credential. A radio address only
 //! selects a candidate record, never sufficient proof of a reconnect.
 use crate::wire::Mac;
 use nix::unistd::Uid;
@@ -80,6 +80,11 @@ impl Bonds {
         self.pending = Some((mac, now + Duration::from_secs(60)));
     }
 
+    pub fn cancel_invitation(&mut self, now: Instant) -> Option<Mac> {
+        let (mac, until) = self.pending.take()?;
+        (now < until).then_some(mac)
+    }
+
     pub fn admits(&self, mac: Mac, now: Instant) -> bool {
         self.records.contains_key(&mac) || self.invited(mac, now)
     }
@@ -106,6 +111,21 @@ impl Bonds {
         }
         let mut updated = self.records.clone();
         updated.insert(mac, bond);
+        self.commit(updated, mac)?;
+        Ok(true)
+    }
+
+    pub fn paired(&self) -> &BTreeMap<Mac, Bond> {
+        &self.records
+    }
+
+    pub fn forget(&mut self, mac: Mac) -> io::Result<()> {
+        let mut updated = self.records.clone();
+        updated.remove(&mac);
+        self.commit(updated, mac)
+    }
+
+    fn commit(&mut self, updated: BTreeMap<Mac, Bond>, mac: Mac) -> io::Result<()> {
         let tmp = self.file.with_extension("new");
         let mut out = OpenOptions::new()
             .write(true)
@@ -118,10 +138,12 @@ impl Bonds {
         out.flush()?;
         out.sync_all()?;
         fs::rename(tmp, &self.file)?;
-        File::open(self.file.parent().unwrap())?.sync_all()?;
+        // The rename is visible even if syncing the directory fails.
         self.records = updated;
-        self.pending = None;
-        Ok(true)
+        if self.pending.is_some_and(|(peer, _)| peer == mac) {
+            self.pending = None;
+        }
+        File::open(self.file.parent().unwrap())?.sync_all()
     }
 
     #[cfg(test)]
@@ -190,6 +212,12 @@ mod tests {
         )?);
         b.invite(mac, now);
         assert!(!b.authorize(mac, Bond { version: 1, ..bond }, now)?);
+        // A failed write must not revoke a working controller or its invitation.
+        fs::create_dir(b.file.with_extension("new"))?;
+        assert!(b.forget(mac).is_err());
+        assert!(b.invited(mac, now));
+        assert!(b.authorize(mac, bond, now)?);
+        assert!(Bonds::load(&dir, [4; 6])?.admits(mac, now));
         let alias = dir.join(crate::hex(&[8; 6]));
         std::os::unix::fs::symlink(&b.file, alias)?;
         assert!(Bonds::load(&dir, [8; 6]).is_err());

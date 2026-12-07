@@ -61,8 +61,8 @@ impl Clients {
                     Link::Open { .. } if authenticating => State::Authenticating,
                     Link::Open { .. } => State::Identifying,
                     Link::KeyInstalled { .. } => State::Encrypting,
-                    Link::Encrypted if client.validating() => State::Encrypting,
-                    Link::Encrypted => State::Connected,
+                    Link::Encrypted if client.connected() => State::Connected,
+                    Link::Encrypted => State::Encrypting,
                 };
                 Device {
                     slot,

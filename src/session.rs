@@ -2,6 +2,7 @@
 mod snapshot;
 use crate::{
     bonds::{Bond, Bonds},
+    control_socket,
     controls::Controls,
     device_name,
     gamepad::{Pad, stop_rumble},
@@ -76,10 +77,10 @@ impl Pairing {
         if now >= self.until {
             let was_open = self.open;
             self.close(now);
-            return match (has_clients, was_open) {
-                (false, _) => Tick::RestorePreferred,
-                (true, true) => Tick::Close,
-                (true, false) => Tick::Idle,
+            return if was_open || !has_clients {
+                Tick::Close
+            } else {
+                Tick::Idle
             };
         }
         if !has_clients && now >= next_scan {
@@ -91,7 +92,6 @@ impl Pairing {
 }
 #[derive(PartialEq, Debug)]
 enum Tick {
-    RestorePreferred,
     Close,
     Scan,
     Idle,
@@ -211,7 +211,7 @@ struct Endpoint {
     rumble_sequence: u8,
     audio: Option<crate::audio::Audio>,
     audio_sequence: u8,
-    control: Option<crate::control_socket::Server>,
+    control: Option<control_socket::Server>,
     lights: Option<crate::accessory::Lights>,
     hid: Option<crate::hid::Hid>,
     recent: VecDeque<[u8; 32]>,
@@ -254,7 +254,7 @@ impl Route<'_> {
     }
 
     fn address(&self) -> String {
-        crate::control_socket::id(self.id, self.index)
+        control_socket::id(self.id, self.index)
     }
     fn label(&self, name: &str) -> String {
         device_name::label(self.id, self.index, name)
@@ -274,6 +274,10 @@ impl Client {
             endpoints: BTreeMap::new(),
             counters: None,
         }
+    }
+
+    fn connected(&self) -> bool {
+        self.link == Link::Encrypted && !self.validating()
     }
 
     fn validating(&self) -> bool {
@@ -800,7 +804,7 @@ impl Endpoint {
 
     fn open_control(&mut self, route: &Route) {
         let id = route.address();
-        match crate::control_socket::Server::new(&id) {
+        match control_socket::accessory(&id).and_then(control_socket::Server::new) {
             Ok(server) => {
                 self.control = Some(server);
                 println!(
@@ -998,18 +1002,14 @@ impl Endpoint {
             lights.stop_discovery();
         }
         if let Some(server) = &mut self.control
-            && let Some((mut peer, request)) = server.poll(now).inspect_err(|e| {
+            && let Some((peer, request)) = server.poll(now).inspect_err(|e| {
                 eprintln!(
                     "{} polling accessory control socket: {e}",
                     route.label(&self.name)
                 );
             })?
         {
-            let reply = match self.accessory_command(route, &request, now) {
-                Ok(text) => format!("OK {text}"),
-                Err(e) => format!("ERR {e}"),
-            };
-            let _ = peer.write_all(reply.as_bytes());
+            control_socket::reply(peer, self.accessory_command(route, &request, now));
         }
         if let Some(audio) = &mut self.audio {
             let result = audio.tick(now);
@@ -1125,13 +1125,50 @@ impl Endpoint {
 #[derive(Default)]
 struct Clients(BTreeMap<u8, Client>);
 pub const MAX_SLOTS: u8 = 16;
+
+pub enum UnpairTarget {
+    Slot(u8),
+    Device(Mac),
+}
+
+impl UnpairTarget {
+    pub fn parse(value: &str) -> Option<Self> {
+        // Even an all-decimal 12-character ID always names a saved device.
+        if value.len() == 12 && value.bytes().all(|b| b.is_ascii_hexdigit()) {
+            let mut mac = [0; 6];
+            for (i, byte) in mac.iter_mut().enumerate() {
+                *byte = u8::from_str_radix(&value[2 * i..2 * i + 2], 16).ok()?;
+            }
+            return Some(Self::Device(mac));
+        }
+        let slot = value.parse::<u8>().ok()?;
+        (value.len() <= 2
+            && value.bytes().all(|b| b.is_ascii_digit())
+            && (1..=MAX_SLOTS).contains(&slot))
+        .then_some(Self::Slot(slot))
+    }
+
+    fn resolve(self, clients: &Clients) -> Option<Mac> {
+        match self {
+            Self::Slot(slot) => clients
+                .0
+                .get(&slot)
+                .filter(|c| c.connected())
+                .map(|c| c.mac),
+            Self::Device(mac) => Some(mac),
+        }
+    }
+}
+
 impl Clients {
     fn slot(&self, mac: Mac) -> Option<u8> {
+        self.existing_slot(mac)
+            .or_else(|| (1..=MAX_SLOTS).find(|id| !self.0.contains_key(id)))
+    }
+    fn existing_slot(&self, mac: Mac) -> Option<u8> {
         self.0
             .iter()
-            .find(|(_, c)| c.mac == mac)
-            .map(|(&id, _)| id)
-            .or_else(|| (1..=MAX_SLOTS).find(|id| !self.0.contains_key(id)))
+            .find_map(|(&id, c)| (c.mac == mac).then_some(id))
     }
     // Unauthenticated management frames cannot end a protected session.
     fn accepts_disassociation(&self, id: u8, mac: Mac) -> bool {
@@ -1231,14 +1268,100 @@ impl<'a, 'b> Session<'a, 'b> {
         println!("Pairing {}", if on { "open" } else { "closed" });
         Ok(())
     }
+    fn start_pairing(&mut self, now: Instant) -> io::Result<()> {
+        if self.pair.start(now) {
+            self.set_pairing(true)?;
+        }
+        Ok(())
+    }
+
+    // An idle scan can end on a channel the controller never searches.
+    // Keep the current channel for active clients and successful invitations.
+    fn finish_scan(&mut self) -> io::Result<()> {
+        if self.clients.0.is_empty() {
+            self.r.restore_preferred_channel()?;
+        }
+        self.set_pairing(false)
+    }
+
+    fn disconnect_unpaired(&mut self, mac: Mac, reason: &str) -> io::Result<()> {
+        if !self.bonds.paired().contains_key(&mac)
+            && let Some(slot) = self.clients.existing_slot(mac)
+        {
+            self.r.disassociate(mac)?;
+            self.remove(slot, reason)?;
+        }
+        Ok(())
+    }
+
+    fn adapter_command(&mut self, request: &str, now: Instant, peer: impl Write) -> io::Result<()> {
+        let result = match request {
+            "pair" => {
+                self.start_pairing(now)?;
+                Ok("Pairing open. Hold the device's pairing button or run xax pair --stop to cancel.".into())
+            }
+            "pair --stop" => {
+                // The window closes on the first request, before authentication finishes.
+                let invited = self.bonds.cancel_invitation(now);
+                if self.pair.open || invited.is_some() {
+                    if let Some(mac) = invited {
+                        self.disconnect_unpaired(mac, "pairing cancelled")?;
+                    }
+                    if self.pair.open || self.clients.0.is_empty() {
+                        self.pair.close(now);
+                        self.finish_scan()?;
+                    }
+                    Ok("Pairing stopped.".into())
+                } else {
+                    Ok("Pairing already stopped.".into())
+                }
+            }
+            "paired" => {
+                let mut devices = Vec::new();
+                for (mac, bond) in self.bonds.paired() {
+                    let state = match self.clients.existing_slot(*mac) {
+                        Some(id) if self.clients.0[&id].connected() => format!("slot {id}"),
+                        Some(_) => "pending".into(),
+                        None => "offline".into(),
+                    };
+                    devices.push(format!(
+                        "{}  {state:8}  {}",
+                        crate::hex(mac),
+                        device_name::hello(bond.vendor, bond.product, true)
+                    ));
+                }
+                Ok(if devices.is_empty() {
+                    "No paired devices.".into()
+                } else {
+                    devices.join("\n")
+                })
+            }
+            _ if let Some(value) = request.strip_prefix("unpair ")
+                && let Some(mac) =
+                    UnpairTarget::parse(value).and_then(|t| t.resolve(&self.clients))
+                && self.bonds.paired().contains_key(&mac) =>
+            {
+                let result = self.bonds.forget(mac);
+                // A directory sync error can follow a successful rename.
+                if !self.bonds.admits(mac, now) {
+                    self.reconnects.forget(mac);
+                    self.disconnect_unpaired(mac, "unpaired")?;
+                }
+                result.map(|()| format!("Unpaired {}", crate::hex(&mac)))
+            }
+            _ if request.starts_with("unpair ") => Err(io::Error::other(
+                "use a connected slot (1–16) or a saved device ID from xax paired",
+            )),
+            _ => Err(io::Error::other("invalid adapter command")),
+        };
+        control_socket::reply(peer, result);
+        Ok(())
+    }
+
     fn event(&mut self, data: &[u8]) -> io::Result<()> {
         let now = Instant::now();
         match wire::decode(data, self.r.mac) {
-            Some(Event::Button) => {
-                if self.pair.start(now) {
-                    self.set_pairing(true)?
-                }
-            }
+            Some(Event::Button) => self.start_pairing(now)?,
             Some(Event::Pair(mac)) if self.pair.accepts(now) => {
                 self.r.pair(mac)?;
                 self.bonds.invite(mac, now);
@@ -1429,13 +1552,7 @@ impl<'a, 'b> Session<'a, 'b> {
 
     fn tick(&mut self) -> io::Result<()> {
         match self.pair.tick(Instant::now(), !self.clients.0.is_empty()) {
-            Tick::RestorePreferred => {
-                // An idle scan can expire on a channel the controller never
-                // searches. Retune only on timeout, never on a successful invite.
-                self.r.restore_preferred_channel()?;
-                self.set_pairing(false)?;
-            }
-            Tick::Close => self.set_pairing(false)?,
+            Tick::Close => self.finish_scan()?,
             Tick::Scan => self.r.next_channel(self.pair.open)?,
             Tick::Idle => {}
         }
@@ -1542,11 +1659,22 @@ pub fn run(
     bonds: Bonds,
     stop: &AtomicBool,
     test_triggers: bool,
-    mut status: Option<crate::status::Server>,
+    port: Option<&str>,
     mut sleep_requested: impl FnMut() -> bool,
 ) -> io::Result<SessionEnd> {
     let now = Instant::now();
     let mut session = Session::new(r, test_triggers, now, bonds);
+    let mut status = port.and_then(|port| {
+        crate::status::Server::bind(port)
+            .inspect_err(|e| eprintln!("Status unavailable on {port}: {e}"))
+            .ok()
+    });
+    let mut control = port.and_then(|port| {
+        control_socket::adapter(port)
+            .and_then(control_socket::Server::new)
+            .inspect_err(|e| eprintln!("Adapter controls unavailable on {port}: {e}"))
+            .ok()
+    });
     if test_triggers {
         println!(
             "Trigger test armed. When input is ready, rest a finger on each trigger and tap A to begin."
@@ -1609,6 +1737,11 @@ pub fn run(
                 }
                 session.tick()?;
                 let now = Instant::now();
+                if let Some(server) = &mut control
+                    && let Ok(Some((peer, request))) = server.poll(now)
+                {
+                    session.adapter_command(&request, now, peer)?;
+                }
                 if let Some(server) = &mut status {
                     server.poll(now, || session.clients.snapshot(&session.pair, now));
                 }
@@ -1704,7 +1837,7 @@ mod tests {
     }
 
     #[test]
-    fn pairing_requires_button_even_during_startup_scan() -> io::Result<()> {
+    fn startup_scan_does_not_open_pairing() -> io::Result<()> {
         crate::radio::synthetic_slim::with_original_radio(|radio, writes| {
             let mut request = wire::tests::incoming(255, [2; 6], 0x70, &[0x70, 1], false);
             request[40..46].copy_from_slice(&radio.mac);
@@ -2408,8 +2541,11 @@ mod tests {
                         assert!(old != host);
                         assert!(protected_frame(&old, &device, ap, 1, &identify).is_err());
                     }
+                    assert!(command(&mut s, "unpair 1")?.starts_with("ERR "));
                     s.event(&pkt(0x70, &wire::ENCRYPT_CONFIRM))?;
                     s.event(&pkt(0x88, &identify))?;
+                    assert!(command(&mut s, "paired")?.contains("pending"));
+                    assert!(command(&mut s, "unpair 1")?.starts_with("ERR "));
                     assert_eq!(s.clients.snapshot(&s.pair, Instant::now()).connected, 0);
                     s.event(&protected_frame(&host, &device, ap, 1, &identify)?)?;
                     let view = s.clients.snapshot(&s.pair, Instant::now());
@@ -2420,6 +2556,18 @@ mod tests {
                     let input = gip::packet(0x20, 0, 4, &report);
                     s.event(&protected_frame(&host, &device, ap, 2, &input)?)?;
                     assert!(s.clients.0[&1].endpoints[&0].input_seen);
+                    if reconnect {
+                        writes.try_iter().for_each(drop);
+                        assert_eq!(command(&mut s, "unpair 1")?, "OK Unpaired 020202020202");
+                        assert!(
+                            writes.try_iter().any(
+                                |p| p[4..8] == 0x418020u32.to_le_bytes() && p[8..24] == [0; 16]
+                            )
+                        );
+                        s.event(&pkt(0, &[]))?;
+                        assert!(s.clients.0.is_empty());
+                        assert!(Bonds::load(&dir, ap)?.paired().is_empty());
+                    }
                     previous = Some(host);
                 }
             }
@@ -2515,8 +2663,190 @@ mod tests {
         })
     }
 
+    fn command(s: &mut Session, request: &str) -> io::Result<String> {
+        let mut reply = Vec::new();
+        s.adapter_command(request, Instant::now(), &mut reply)?;
+        Ok(String::from_utf8(reply).unwrap())
+    }
+
     #[test]
-    fn unknown_peer_needs_a_button_and_matching_pair_request() -> io::Result<()> {
+    fn unpair_targets_distinguish_slots_from_numeric_ids() {
+        use UnpairTarget::*;
+        for slot in 1..=MAX_SLOTS {
+            assert!(matches!(UnpairTarget::parse(&slot.to_string()), Some(Slot(id)) if id == slot));
+        }
+        assert!(matches!(
+            UnpairTarget::parse("000000000001"),
+            Some(Device([0, 0, 0, 0, 0, 1]))
+        ));
+        for value in [
+            "",
+            "0",
+            "17",
+            "256",
+            "001",
+            "+1",
+            "-1",
+            "1 ",
+            "1.0",
+            "abcdef12345",
+            "é1234567890",
+        ] {
+            assert!(UnpairTarget::parse(value).is_none(), "{value:?}");
+        }
+    }
+
+    #[test]
+    fn stopping_pairing_cancels_only_unfinished_enrollment() -> io::Result<()> {
+        crate::radio::synthetic_slim::with_original_radio(|radio, writes| {
+            let pkt = controller_packets(radio.mac);
+            let mut s = Session::new(radio, false, Instant::now(), Bonds::fixture([[4; 6]]));
+            let request = pkt(0x70, &[0x70, 1]);
+            let associate = pkt(0, &[]);
+            let scan = s.pair.next_scan;
+            assert_eq!(
+                command(&mut s, "pair --stop")?,
+                "OK Pairing already stopped."
+            );
+            assert_eq!(s.pair.next_scan, scan);
+            assert!(command(&mut s, "pair")?.contains("pair --stop"));
+            s.pair.next_scan = Some(Instant::now());
+            s.tick()?;
+            writes.try_iter().for_each(drop);
+            assert_eq!(command(&mut s, "pair --stop")?, "OK Pairing stopped.");
+            let view = s.clients.snapshot(&s.pair, Instant::now());
+            assert!(!view.pairing && view.pairing_seconds == 0);
+            let beacon = writes
+                .try_iter()
+                .find(|p| p[4..8] == 0x41c000u32.to_le_bytes())
+                .unwrap();
+            assert_eq!((beacon[74], beacon[78]), (0, 36));
+            writes.try_iter().for_each(drop);
+            s.event(&request)?;
+            s.event(&associate)?;
+            assert!(s.clients.0.is_empty());
+            assert_eq!(
+                command(&mut s, "pair --stop")?,
+                "OK Pairing already stopped."
+            );
+            assert!(writes.try_recv().is_err());
+
+            s.clients.0.insert(2, Client::new([4; 6], Link::Encrypted));
+            for associated in [false, true] {
+                command(&mut s, "pair")?;
+                s.event(&request)?;
+                if associated {
+                    s.event(&associate)?;
+                    assert!(s.clients.0.contains_key(&1));
+                }
+                assert_eq!(command(&mut s, "pair --stop")?, "OK Pairing stopped.");
+                s.event(&associate)?;
+                assert_eq!(s.clients.0.len(), 1);
+                assert!(s.clients.0[&2].connected());
+                assert!(s.bonds.admits([4; 6], Instant::now()));
+            }
+            // A renewed invitation for an existing bond must not evict that player.
+            s.bonds.invite([4; 6], Instant::now());
+            assert_eq!(command(&mut s, "pair --stop")?, "OK Pairing stopped.");
+            assert!(s.clients.0[&2].connected());
+            assert!(!writes.try_iter().any(|p| p[2..4] == [0xe0, 0x51]));
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn software_pairing_and_targeted_unpair_survive_restart() -> io::Result<()> {
+        let mut salt = [0; 8];
+        openssl::rand::rand_bytes(&mut salt)?;
+        let dir = std::env::temp_dir().join(format!("xax-pair-{}", crate::hex(&salt)));
+        crate::radio::synthetic_slim::with_original_radio(|radio, writes| {
+            let ap = radio.mac;
+            let pkt = controller_packets(ap);
+            let now = Instant::now();
+            let mut s = Session::new(radio, false, now, Bonds::load(&dir, ap)?);
+            assert_eq!(command(&mut s, "paired")?, "OK No paired devices.");
+            assert!(command(&mut s, "pair")?.starts_with("OK "));
+            let deadline = s.pair.until;
+            assert!(s.pair.accepts(now));
+            s.event(&[0, 0, 0x40, 8, 0, 0, 0, 0])?;
+            assert_eq!(s.pair.until, deadline);
+            s.event(&pkt(0x70, &[0x70, 1]))?;
+            assert!(!s.pair.open);
+            s.event(&pkt(0, &[]))?;
+            let bond = Bond {
+                version: 2,
+                vendor: 0x045e,
+                product: 0x02ea,
+                fingerprint: [7; 32],
+            };
+            assert!(s.bonds.authorize([2; 6], bond, Instant::now())?);
+            assert!(command(&mut s, "unpair 1")?.starts_with("ERR "));
+            s.clients.0.get_mut(&1).unwrap().link = Link::Encrypted;
+            for mac in [[4; 6], [0xab; 6]] {
+                s.bonds.invite(mac, now);
+                assert!(s.bonds.authorize(mac, bond, now)?);
+            }
+            s.clients.0.insert(2, Client::new([4; 6], Link::Encrypted));
+            let list = command(&mut s, "paired")?;
+            assert!(
+                list.contains("020202020202  slot 1") && list.contains("abababababab  offline")
+            );
+            assert!(list.contains("Xbox One S Wireless Controller"));
+            writes.try_iter().for_each(drop);
+            for request in [
+                "unpair 3",
+                "unpair 1 2",
+                "unpair 000000000001",
+                "unpair +20202020202",
+                "unpair 060606060606",
+                "pair extra",
+            ] {
+                assert!(command(&mut s, request)?.starts_with("ERR "));
+            }
+            // A failed save must leave the selected controller connected.
+            let tmp = dir.join(crate::hex(&ap)).with_extension("new");
+            std::fs::create_dir(&tmp)?;
+            assert!(command(&mut s, "unpair 1")?.starts_with("ERR "));
+            assert!(s.clients.0[&1].connected());
+            std::fs::remove_dir(tmp)?;
+            s.bonds.invite([2; 6], now);
+            s.reconnects.lost([2; 6]);
+            assert!(command(&mut s, "unpair ABABABABABAB")?.starts_with("OK "));
+            assert!(writes.try_recv().is_err());
+            assert_eq!(command(&mut s, "unpair 1")?, "OK Unpaired 020202020202");
+            assert!(command(&mut s, "unpair 1")?.starts_with("ERR "));
+            assert!(writes.try_recv().is_ok());
+            assert!(s.reconnects.0.is_empty());
+            s.event(&pkt(0, &[]))?;
+            assert_eq!(s.clients.0.len(), 1);
+            assert_eq!(s.clients.0[&2].mac, [4; 6]);
+            let saved = Bonds::load(&dir, ap)?;
+            assert_eq!(saved.paired().keys().copied().collect::<Vec<_>>(), [[4; 6]]);
+            // Move the remaining controller to the highest slot and reuse its old slot.
+            let other = s.clients.0.remove(&2).unwrap();
+            s.clients.0.insert(16, other);
+            let numeric = [0, 0, 0, 0, 0, 2];
+            s.bonds.invite(numeric, now);
+            assert!(s.bonds.authorize(numeric, bond, now)?);
+            s.clients.0.insert(2, Client::new(numeric, Link::Encrypted));
+            assert_eq!(command(&mut s, "unpair 16")?, "OK Unpaired 040404040404");
+            assert!(s.clients.0[&2].connected());
+            assert_eq!(
+                command(&mut s, "unpair 000000000002")?,
+                "OK Unpaired 000000000002"
+            );
+            assert!(s.clients.0.is_empty());
+            command(&mut s, "pair")?;
+            s.event(&pkt(0x70, &[0x70, 1]))?;
+            s.event(&pkt(0, &[]))?;
+            assert_eq!(s.clients.existing_slot([2; 6]), Some(1));
+            Ok(())
+        })?;
+        std::fs::remove_dir_all(dir)
+    }
+
+    #[test]
+    fn unknown_peer_needs_an_open_window_and_matching_pair_request() -> io::Result<()> {
         crate::radio::synthetic_slim::with_original_radio(|radio, writes| {
             let pkt = controller_packets(radio.mac);
             let mut s = Session::new(radio, false, Instant::now(), Bonds::fixture([]));
@@ -3216,11 +3546,9 @@ mod tests {
         request: &str,
     ) -> io::Result<()> {
         let id = route.address();
-        let args = request
-            .split_whitespace()
-            .map(str::to_owned)
-            .collect::<Vec<_>>();
-        let client = std::thread::spawn(move || crate::control_socket::command(&id, &args));
+        let addr = control_socket::accessory(&id)?;
+        let request = request.to_owned();
+        let client = std::thread::spawn(move || control_socket::command(addr, &request));
         let end = Instant::now() + Duration::from_secs(3);
         while !client.is_finished() && Instant::now() < end {
             ep.tick(route, test, Instant::now())?;

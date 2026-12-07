@@ -1,4 +1,4 @@
-//! A bounded, same-user command channel per attached accessory.
+//! A bounded, same-user command channel for adapters and accessories.
 use nix::{
     sys::socket::{getsockopt, sockopt::PeerCredentials},
     unistd::Uid,
@@ -17,7 +17,11 @@ pub fn id(slot: u8, index: u8) -> String {
     format!("{}.{slot}.{index}", std::process::id())
 }
 
-fn address(id: &str) -> io::Result<SocketAddr> {
+pub fn adapter(port: &str) -> io::Result<SocketAddr> {
+    SocketAddr::from_abstract_name(format!("xax.adapter.{port}"))
+}
+
+pub fn accessory(id: &str) -> io::Result<SocketAddr> {
     if id.is_empty() || id.len() > 42 || !id.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
         return Err(io::Error::other("expected PID.SLOT.INDEX"));
     }
@@ -26,16 +30,19 @@ fn address(id: &str) -> io::Result<SocketAddr> {
 fn same_user(stream: &UnixStream) -> io::Result<bool> {
     Ok(getsockopt(stream, PeerCredentials)?.uid() == Uid::effective().as_raw())
 }
-pub fn command(id: &str, args: &[String]) -> io::Result<()> {
-    let mut s = UnixStream::connect_addr(&address(id)?)?;
+pub fn command(address: SocketAddr, request: &str) -> io::Result<()> {
+    let mut s = UnixStream::connect_addr(&address)?;
     if !same_user(&s)? {
         return Err(io::Error::other("driver runs under another user"));
     }
     s.set_read_timeout(Some(Duration::from_secs(2)))?;
-    s.write_all(args.join(" ").as_bytes())?;
+    s.write_all(request.as_bytes())?;
     s.shutdown(Shutdown::Write)?;
     let mut reply = String::new();
-    s.take(2048).read_to_string(&mut reply)?;
+    s.take(128 * 1024).read_to_string(&mut reply)?;
+    if reply.len() == 128 * 1024 {
+        return Err(io::Error::other("control reply too large"));
+    }
     let text = reply.strip_prefix("OK ").ok_or_else(|| {
         io::Error::other(
             reply
@@ -46,13 +53,21 @@ pub fn command(id: &str, args: &[String]) -> io::Result<()> {
     println!("{text}");
     Ok(())
 }
+pub fn reply(mut peer: impl Write, result: io::Result<String>) {
+    let message = match result {
+        Ok(text) => format!("OK {text}"),
+        Err(e) => format!("ERR {e}"),
+    };
+    let _ = peer.write_all(message.as_bytes());
+}
+
 pub struct Server {
     listener: UnixListener,
     peer: Option<(UnixStream, Vec<u8>, Instant)>,
 }
 impl Server {
-    pub fn new(id: &str) -> io::Result<Self> {
-        let listener = UnixListener::bind_addr(&address(id)?)?;
+    pub fn new(address: SocketAddr) -> io::Result<Self> {
+        let listener = UnixListener::bind_addr(&address)?;
         listener.set_nonblocking(true)?;
         Ok(Self {
             listener,

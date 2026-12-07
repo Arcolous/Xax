@@ -43,7 +43,7 @@ use std::{
     time::Duration,
 };
 
-const USAGE: &str = "Xax — Linux Xbox Wireless Adapter driver\n\n  xax probe\n  xax status [SLOT] [--port PORT] [--watch] [--json]\n  xax run [PORT] [--takeover]\n  xax serve SYSFS_DEVICE\n  xax control PID.SLOT.INDEX leds|led|mixer|force|power [ARGS...]\n  xax test-triggers PORT\n\nprobe lists supported USB IDs and firmware without claiming a device.\nstatus shows live wireless devices. Use a slot for details and --watch for updates every second.
+const USAGE: &str = "Xax — Linux Xbox Wireless Adapter driver\n\n  xax probe\n  xax pair [--stop] [--port PORT]\n  xax paired [--port PORT]\n  xax unpair SLOT|DEVICE_ID [--port PORT]\n  xax status [SLOT] [--port PORT] [--watch] [--json]\n  xax run [PORT] [--takeover]\n  xax serve SYSFS_DEVICE\n  xax control PID.SLOT.INDEX leds|led|mixer|force|power [ARGS...]\n  xax test-triggers PORT\n\nprobe lists supported USB IDs and firmware without claiming a device.\npair opens pairing for one device. Hold the controller pairing button within 60 seconds or use pair --stop to cancel.\npaired lists saved devices. Use unpair 2 for connected slot 2 or supply a saved device ID.\nstatus shows live wireless devices. Use a slot for details and --watch for updates every second.
 run waits for a supported adapter and reconnects after unplug until Ctrl-C.
 Omit PORT to follow the adapter across ports. --takeover permits detaching the current kernel driver from the adapter.
 serve runs one adapter session with takeover for the systemd device service.";
@@ -141,9 +141,7 @@ fn run_claimed<'a>(
             bonds,
             stop,
             test_triggers,
-            status::Server::bind(&adapter.port)
-                .inspect_err(|e| eprintln!("Status unavailable on {}: {e}", adapter.port))
-                .ok(),
+            Some(&adapter.port),
             &mut sleep_requested,
         ) {
             Ok(session::SessionEnd::Stopped) => {
@@ -243,6 +241,50 @@ fn serve(
         }
     }
 }
+
+fn adapter_command(args: &[String]) -> io::Result<()> {
+    let (request, port) = match args {
+        [request @ .., flag, port] if flag == "--port" => (request, Some(port)),
+        _ => (args, None),
+    };
+    match request {
+        [cmd] if matches!(cmd.as_str(), "pair" | "paired") => {}
+        [cmd, option] if cmd == "pair" && option == "--stop" => {}
+        [cmd, id] if cmd == "unpair" && session::UnpairTarget::parse(id).is_some() => {}
+        _ => {
+            return Err(io::Error::other(
+                "expected pair [--stop], paired or unpair SLOT|DEVICE_ID followed by optional --port PORT",
+            ));
+        }
+    }
+    let adapter = if let Some(port) = port {
+        find(port)?
+    } else {
+        let mut adapters = usb::adapters()?.into_iter();
+        let first = adapters
+            .next()
+            .ok_or_else(|| io::Error::other("no Xbox Wireless Adapter detected"))?;
+        if adapters.next().is_some() {
+            return Err(io::Error::other(
+                "multiple adapters, specify --port PORT from xax probe",
+            ));
+        }
+        first
+    };
+    control_socket::command(control_socket::adapter(&adapter.port)?, &request.join(" ")).map_err(
+        |e| {
+            if e.kind() == io::ErrorKind::ConnectionRefused {
+                io::Error::other(format!(
+                    "no adapter controls on {}. Check that the updated Xax driver is running",
+                    adapter.port
+                ))
+            } else {
+                e
+            }
+        },
+    )
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
     let result = match args.as_slice() {
@@ -254,9 +296,9 @@ fn main() -> ExitCode {
             println!("{USAGE}");
             Ok(())
         }
-        [s, id, args @ ..] if s == "control" && !args.is_empty() => {
-            control_socket::command(id, args)
-        }
+        [s, id, args @ ..] if s == "control" && !args.is_empty() => control_socket::accessory(id)
+            .and_then(|addr| control_socket::command(addr, &args.join(" "))),
+        [s, ..] if matches!(s.as_str(), "pair" | "paired" | "unpair") => adapter_command(&args),
         [s, args @ ..] if s == "status" => {
             let Some(options) = status::Options::parse(args.iter().map(String::as_str)) else {
                 eprintln!("Usage: xax status [SLOT] [--port PORT] [--watch] [--json]");

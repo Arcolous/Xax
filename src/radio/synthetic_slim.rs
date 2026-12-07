@@ -587,16 +587,14 @@ fn linux_status_follows_a_running_adapter_session() -> io::Result<()> {
     let stop = AtomicBool::new(false);
     let mut radio = Radio::init(&usb, "02fe", &firmware(), &stop)?;
     let port = format!("synthetic-{}", std::process::id());
-    let server = status::Server::bind(&port)?;
+
     thread::scope(|scope| {
         let name = &port;
         let reader = scope.spawn(move || -> io::Result<()> {
             host.led(2);
             let initial = status::read(name)?;
             assert!(!initial.pairing && initial.devices.is_empty());
-            host.events
-                .send(vec![4, 0, 0x40, 0x4a, 0x30, 0, 0, 0, 4, 0, 0x40, 0x4a])
-                .unwrap();
+            crate::control_socket::command(crate::control_socket::adapter(name)?, "pair")?;
             host.led(0);
             let pairing = status::read(name)?;
             assert!(pairing.pairing && (1..=60).contains(&pairing.pairing_seconds));
@@ -628,7 +626,7 @@ fn linux_status_follows_a_running_adapter_session() -> io::Result<()> {
             crate::bonds::Bonds::fixture([PEER]),
             &stop,
             false,
-            Some(server),
+            Some(&port),
             || false,
         );
         reader.join().unwrap()?;

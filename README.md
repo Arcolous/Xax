@@ -45,6 +45,46 @@ To check the adapter in Konsole, run `/var/lib/xax/xax probe`. Use `/var/lib/xax
 
 Xax should survive normal SteamOS updates. If you installed an earlier version, run `./install.sh` once from the latest source before your next SteamOS update.
 
+## Hardware checklist
+
+Checked models have been tested on physical hardware, including earlier driver versions. See the [development plan](PLAN.md) for results, simulated tests and remaining checks.
+
+### Wireless adapters
+
+- [x] Original Xbox Wireless Adapter (`045e:02e6`)
+- [ ] Xbox Wireless Adapter v2 (slim, model 1790, `045e:02fe`) — implemented and tested with simulated USB transfers and a Windows capture. Physical verification is pending.
+- [ ] Integrated Xbox Wireless receiver (`045e:02f9`)
+- [ ] Integrated Xbox Wireless receiver (`045e:091e`)
+
+### Controllers and gamepads
+
+- [x] Original Xbox One Wireless Controller (`045e:02d1`)
+- [ ] Revised Xbox One Wireless Controller (model 1697)
+- [ ] Xbox One S Wireless Controller (model 1708) - Simulated Tests, needs an actual hardware test.
+- [ ] Xbox Elite Wireless Controller (Series 1, `045e:02e3`) — simulated tests passed for encrypted input, paddles, Guide, battery status, startup lighting, rumble commands and reconnects. Physical verification is still needed.
+- [ ] Xbox Elite Wireless Controller Series 2 (`045e:0b00`) — simulated input, paddle and profile tests passed. Physical verification is pending.
+- [ ] Xbox Wireless Controller for Series X|S - Simulated Tests, needs an actual hardware test.
+- [ ] Xbox Adaptive Controller
+- [ ] Third-party gamepads that connect through Xbox Wireless
+
+#### Elite paddles
+
+Xax reports P1–P4 as Linux `BTN_GRIPR`, `BTN_GRIPR2`, `BTN_GRIPL` and `BTN_GRIPL2`, respectively. Applications need to recognize these buttons to bind them. Xax does not edit saved profiles.
+
+**Original Elite** — Unmap the paddles in the active controller profile to bind them independently. When the controller reports different mapped and raw button states, Xax releases all four independent buttons and keeps the mapped input. This model does not report a profile slot.
+
+**Elite Series 2** — Select the default profile (all three profile lights off) to bind P1–P4 independently. The active slot appears as `ABS_PROFILE` (0–3). Selecting a custom slot (1–3) releases the independent buttons and leaves the controller's saved mappings in effect.
+
+### Accessories
+
+- [ ] Xbox One Chatpad
+- [ ] Xbox One Chat Headset
+- [ ] Xbox One Stereo Headset Adapter with a headset
+- [ ] Racing wheel and pedals
+- [ ] Flight stick
+- [ ] Arcade stick
+- [ ] Navigation controller
+
 ### Manual dependency installation
 
 Run the commands for your distribution from the Xax directory. `--skip-deps` skips only system package installation.
@@ -75,9 +115,17 @@ On other distributions, install a C toolchain, `pkg-config`, OpenSSL development
 
 Plug in the adapter. Xax starts a service for each adapter and stops it when you unplug it.
 
-1. Press the adapter’s pairing button. The light blinks for up to 60 seconds.
+1. Run `sudo xax pair` or press the adapter’s pairing button. The light blinks for up to 60 seconds.
 2. Hold the controller’s pairing button until the light stays on. Repeat both steps for each new controller.
 3. To reconnect a paired controller, press the Xbox button.
+
+To stop early, run `sudo xax pair --stop`. This closes the pairing window and cancels any unfinished invitation. Already paired devices stay paired. With multiple adapters, use the same port for both commands, for example `sudo xax pair --stop --port 1-3`.
+
+Run `sudo xax paired` to see saved devices and their current slots. To disconnect and forget the controller in slot 2, run `sudo xax unpair 2`. Slots 1–16 select the device connected at the time the command runs. Slots can change after reconnecting.
+
+For an offline or pending device, or to target a specific controller regardless of slot changes, run `sudo xax unpair DEVICE_ID` with the 12-digit hexadecimal ID from the first column. Pair the device again to reconnect.
+
+With multiple adapters, append `--port PORT` to these commands, for example `sudo xax pair --port 1-3`. Find the port with `xax probe`. Run commands as the user running the driver. On SteamOS, use `sudo /var/lib/xax/xax` in place of `sudo xax`.
 
 | Task | Command |
 | --- | --- |
@@ -130,46 +178,6 @@ bash packaging/fetch-trust.sh > .xax-local/trust.tmp && mv .xax-local/trust.tmp 
 Controller input blocks automatic sleep on desktops that honor systemd-logind’s idle lock. Xax releases the lock after 60 seconds of inactivity or when the last active controller disconnects. Manual suspend still works.
 
 During play, look for **Xax** and **idle** in `systemd-inhibit --list`. For wake issues, check `journalctl -b -u xax-sleep.service -u 'xax@*.service'`.
-
-## Hardware checklist
-
-Checked models have been tested on physical hardware, including earlier driver versions. See the [development plan](PLAN.md) for results, simulated tests and remaining checks.
-
-### Wireless adapters
-
-- [x] Original Xbox Wireless Adapter (`045e:02e6`)
-- [ ] Xbox Wireless Adapter v2 (slim, model 1790, `045e:02fe`) — implemented and tested with simulated USB transfers and a Windows capture. Physical verification is pending.
-- [ ] Integrated Xbox Wireless receiver (`045e:02f9`)
-- [ ] Integrated Xbox Wireless receiver (`045e:091e`)
-
-### Controllers and gamepads
-
-- [x] Original Xbox One Wireless Controller (`045e:02d1`)
-- [ ] Revised Xbox One Wireless Controller (model 1697)
-- [ ] Xbox One S Wireless Controller (model 1708) - Simulated Tests, needs an actual hardware test.
-- [ ] Xbox Elite Wireless Controller (Series 1, `045e:02e3`) — simulated tests passed for encrypted input, paddles, Guide, battery status, startup lighting, rumble commands and reconnects. Physical verification is still needed.
-- [ ] Xbox Elite Wireless Controller Series 2 (`045e:0b00`) — simulated input, paddle and profile tests passed. Physical verification is pending.
-- [ ] Xbox Wireless Controller for Series X|S - Simulated Tests, needs an actual hardware test.
-- [ ] Xbox Adaptive Controller
-- [ ] Third-party gamepads that connect through Xbox Wireless
-
-#### Elite paddles
-
-Xax reports P1–P4 as Linux `BTN_GRIPR`, `BTN_GRIPR2`, `BTN_GRIPL` and `BTN_GRIPL2`, respectively. Applications need to recognize these buttons to bind them. Xax does not edit saved profiles.
-
-**Original Elite** — Unmap the paddles in the active controller profile to bind them independently. When the controller reports different mapped and raw button states, Xax releases all four independent buttons and keeps the mapped input. This model does not report a profile slot.
-
-**Elite Series 2** — Select the default profile (all three profile lights off) to bind P1–P4 independently. The active slot appears as `ABS_PROFILE` (0–3). Selecting a custom slot (1–3) releases the independent buttons and leaves the controller's saved mappings in effect.
-
-### Accessories
-
-- [ ] Xbox One Chatpad
-- [ ] Xbox One Chat Headset
-- [ ] Xbox One Stereo Headset Adapter with a headset
-- [ ] Racing wheel and pedals
-- [ ] Flight stick
-- [ ] Arcade stick
-- [ ] Navigation controller
 
 ## Foreground testing
 
