@@ -171,12 +171,12 @@ impl Drop for Receiver {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nix::sys::memfd::{MemFdCreateFlag, memfd_create};
+    use nix::sys::memfd::{MFdFlags, memfd_create};
     use std::{fs::File, os::fd::AsFd};
 
     #[test]
     fn mapped_completions_preserve_capacity_and_packet_ownership() -> io::Result<()> {
-        let file = File::from(memfd_create(c"wlan-test", MemFdCreateFlag::MFD_CLOEXEC)?);
+        let file = File::from(memfd_create(c"wlan-test", MFdFlags::MFD_CLOEXEC)?);
         file.set_len(CAPACITY as u64)?;
         let fd = file.as_fd();
         let mut rx = Receiver::new(fd)?;

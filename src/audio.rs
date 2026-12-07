@@ -281,7 +281,6 @@ mod tests {
         use std::{
             fs::File,
             io::{Read, Write},
-            os::fd::AsRawFd,
         };
 
         let now = Instant::now();
@@ -307,7 +306,7 @@ mod tests {
         let (r, w) = pipe()?;
         crate::set_nonblocking(&r)?;
         let mut writer = File::from(w);
-        let flags = fcntl(r.as_raw_fd(), FcntlArg::F_GETFL)?;
+        let flags = fcntl(&r, FcntlArg::F_GETFL)?;
         assert!(OFlag::from_bits_retain(flags).contains(OFlag::O_NONBLOCK));
         speaker.attach_test_pipes(None, Some(r.into()), now);
         speaker.capture(&254u16.to_le_bytes(), now);
