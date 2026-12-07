@@ -1,4 +1,6 @@
-# Xax
+<h1 align="center">
+  <img src="assets/xax.svg" alt="Xax" width="312">
+</h1>
 
 Xax is a Linux userspace driver for the Microsoft Xbox Wireless Adapter. It connects Xbox controllers to Linux games through `uinput` and sends rumble back to the controller. It uses standard Linux USB and input interfaces and is intended to work across distributions.
 
