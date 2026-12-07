@@ -16,7 +16,7 @@ fuzz_target!(|bytes: &[u8]| {
     if let Some(mac) = bytes.get(40..46) {
         let _ = wire::decode(bytes, mac.try_into().unwrap());
     }
-    let _ = metadata::profile(bytes, 1, 0);
+    let _ = metadata::profile(bytes, (0, 0), (1, 0));
     let mut rx = gip::Receiver::default();
     let mut remaining = bytes;
     let now = Instant::now();
@@ -27,7 +27,7 @@ fuzz_target!(|bytes: &[u8]| {
             && let Some(data) = rx.receive(frame, now).message
         {
             let _ = gip::Identity::parse(&data);
-            let _ = metadata::profile(&data, 1, 0);
+            let _ = metadata::profile(&data, (0, 0), (1, 0));
         }
     }
 });

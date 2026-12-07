@@ -1,6 +1,6 @@
 //! Xbox One input reports and per-controller uinput devices.
 use crate::controls::Controls;
-use crate::metadata::{Layout, Profile};
+use crate::metadata::{Layout, Paddles, Profile};
 use evdev::{
     AbsInfo, AbsoluteAxisCode as Axis, AbsoluteAxisEvent, AttributeSet, BusType, EventSummary,
     FFEffectCode, FFEffectData, FFEffectKind, InputEvent, InputId, KeyCode as Key, KeyEvent,
@@ -23,7 +23,35 @@ const BUTTONS: [(u8, Key); 10] = [
     (14, Key::BTN_THUMBL),
     (15, Key::BTN_THUMBR),
 ];
+
+// Linux input-event-codes.h, in Elite P1..P4 order. evdev 0.13 lacks these names.
+const GRIPS: [Key; 4] = [
+    Key(0x225), // BTN_GRIPR
+    Key(0x227), // BTN_GRIPR2
+    Key(0x224), // BTN_GRIPL
+    Key(0x226), // BTN_GRIPL2
+];
+const ABS_PROFILE: Axis = Axis(0x21);
+
+fn paddle_events(bits: u8, slot: u8) -> impl Iterator<Item = InputEvent> {
+    // Custom slots already apply their mappings to the main input report.
+    // Send releases on a slot change even if a paddle is still held.
+    let keys = GRIPS
+        .into_iter()
+        .enumerate()
+        .map(move |(bit, key)| *KeyEvent::new(key, i32::from(slot == 0 && bits & (1 << bit) != 0)));
+    // An invalid slot must still release held grips. Keep the last valid axis value.
+    keys.chain((slot <= 3).then(|| *AbsoluteAxisEvent::new(ABS_PROFILE, slot.into())))
+}
+
 pub fn report(profile: Profile, command: u8, d: &[u8]) -> Option<Vec<InputEvent>> {
+    if command == 0x0c {
+        // The first 14 bytes are unmapped controls. Only 0x20 owns those axes and buttons.
+        if profile.paddles != Some(Paddles::Separate) || d.len() != 17 {
+            return None;
+        }
+        return Some(paddle_events(d[14], d[15]).collect());
+    }
     let share = |data: &[u8]| *KeyEvent::new(Key::KEY_RECORD, i32::from(data.contains(&1)));
     if command == 0x26 {
         if !profile.overflow_share || d.len() != profile.overflow_max {
@@ -61,6 +89,12 @@ pub fn report(profile: Profile, command: u8, d: &[u8]) -> Option<Vec<InputEvent>
         let end = d.len().checked_sub(if profile.dli { 8 } else { 0 })?;
         let extension = d.get(profile.layout.minimum()..end)?.last_chunk::<18>()?;
         events.push(share(extension));
+    }
+    if let Some(Paddles::Inline(offset)) = profile.paddles
+        && d.len() == profile.input_max
+        && let Some(&[bits, slot]) = d.get(offset..offset + 2)
+    {
+        events.extend(paddle_events(bits, slot));
     }
     if profile.layout == Layout::Gamepad {
         let axis = |pos| word([d[pos], d[pos + 1]]) as i16;
@@ -161,10 +195,37 @@ impl Activity {
     }
 }
 
+enum Output {
+    Uinput(VirtualDevice),
+    #[cfg(test)]
+    Recording(Vec<InputEvent>),
+}
+
+impl Output {
+    fn uinput(&mut self) -> Option<&mut VirtualDevice> {
+        match self {
+            Self::Uinput(dev) => Some(dev),
+            #[cfg(test)]
+            Self::Recording(_) => None,
+        }
+    }
+
+    fn emit(&mut self, events: &[InputEvent]) -> io::Result<()> {
+        match self {
+            Self::Uinput(dev) => dev.emit(events),
+            #[cfg(test)]
+            Self::Recording(recorded) => {
+                recorded.extend_from_slice(events);
+                Ok(())
+            }
+        }
+    }
+}
+
 pub struct Pad {
     activity: Activity,
     pub profile: Profile,
-    dev: VirtualDevice,
+    dev: Output,
     controls: Option<Controls>,
     effect: Option<FFEffectData>,
     gain: u16,
@@ -192,6 +253,7 @@ impl Pad {
             .chain(controls.iter().flat_map(|c| c.buttons.iter().map(|p| p.1)))
             .chain(profile.guide.then_some(Key::BTN_MODE))
             .chain((profile.share || profile.overflow_share).then_some(Key::KEY_RECORD))
+            .chain(profile.paddles.into_iter().flat_map(|_| GRIPS))
             .collect::<AttributeSet<_>>();
         if profile.layout == Layout::Unbound {
             return Err(io::Error::other("unbound GIP device has no input layout"));
@@ -284,6 +346,12 @@ impl Pad {
                 b = b.with_absolute_axis(&UinputAbsSetup::new(a, info))?
             }
         }
+        if profile.paddles.is_some() {
+            b = b.with_absolute_axis(&UinputAbsSetup::new(
+                ABS_PROFILE,
+                AbsInfo::new(0, 0, 3, 0, 0, 0),
+            ))?;
+        }
         if let Some(class) = &controls {
             for field in &class.axes {
                 b = b.with_absolute_axis(&UinputAbsSetup::new(
@@ -294,7 +362,16 @@ impl Pad {
         }
         let dev = b.build()?;
         crate::set_nonblocking(&dev)?;
-        Ok(Self {
+        Ok(Self::new(Output::Uinput(dev), profile, controls, wheel))
+    }
+
+    fn new(
+        dev: Output,
+        profile: Profile,
+        controls: Option<Controls>,
+        wheel: Option<crate::wheel::Wheel>,
+    ) -> Self {
+        Self {
             activity: Activity::default(),
             profile,
             controls,
@@ -303,7 +380,20 @@ impl Pad {
             effect: None,
             gain: u16::MAX,
             cycle: None,
-        })
+        }
+    }
+
+    #[cfg(test)]
+    pub fn recording(profile: Profile) -> Self {
+        Self::new(Output::Recording(Vec::new()), profile, None, None)
+    }
+
+    #[cfg(test)]
+    pub fn take_events(&mut self) -> Vec<InputEvent> {
+        match &mut self.dev {
+            Output::Recording(events) => std::mem::take(events),
+            Output::Uinput(_) => panic!("expected a recording pad"),
+        }
     }
     pub fn input(&mut self, command: u8, data: &[u8]) -> io::Result<bool> {
         if let Some(mut events) = report(self.profile, command, data) {
@@ -355,7 +445,10 @@ impl Pad {
         Ok(())
     }
     pub fn feedback(&mut self) -> io::Result<Option<[u8; 9]>> {
-        let events = match self.dev.fetch_events() {
+        let Some(dev) = self.dev.uinput() else {
+            return Ok(None);
+        };
+        let events = match dev.fetch_events() {
             Ok(events) => events.collect::<Vec<_>>(),
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => Vec::new(),
             Err(e) => {
@@ -368,11 +461,10 @@ impl Pad {
             match e.destructure() {
                 EventSummary::UInput(ev, UInputCode::UI_FF_UPLOAD, _) => {
                     if let Some(w) = &mut self.wheel {
-                        crate::wheel_upload::handle(&self.dev, ev.value(), w)?;
+                        crate::wheel_upload::handle(dev, ev.value(), w)?;
                         continue;
                     }
-                    let mut req = self
-                        .dev
+                    let mut req = dev
                         .process_ff_upload(ev)
                         .inspect_err(|e| eprintln!("uinput begin force-feedback upload: {e}"))?;
                     let effect = req.effect();
@@ -385,8 +477,7 @@ impl Pad {
                     }
                 }
                 EventSummary::UInput(ev, UInputCode::UI_FF_ERASE, _) => {
-                    let mut req = self
-                        .dev
+                    let mut req = dev
                         .process_ff_erase(ev)
                         .inspect_err(|e| eprintln!("uinput begin force-feedback erase: {e}"))?;
                     req.set_retval(0);
@@ -495,7 +586,7 @@ pub(crate) mod tests {
     #[test]
     fn activity_filters_resting_reports_and_expires_after_last_use() {
         let now = Instant::now();
-        let profile = crate::metadata::profile(&crate::metadata::SAMPLE, 1, 0).unwrap();
+        let profile = crate::metadata::profile(&crate::metadata::SAMPLE, (0, 0), (1, 0)).unwrap();
         let mut activity = Activity::default();
         let mut data = [0; 14];
         data[2] = 12;
@@ -547,6 +638,24 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn elite_inline_paddles_do_not_alias_share_or_disrupt_standard_input() {
+        let blob = crate::metadata::gamepad_example((4, 8), 50, true);
+        let profile = crate::metadata::profile(&blob, (0x045e, 0x0b00), (4, 8)).unwrap();
+        let mut data = [0; 50];
+        data[0] = 0x10;
+        data[14] = 1;
+        for (slot, share) in [(0, 0), (0, 1), (1, 1), (4, 0)] {
+            data[15] = slot;
+            data[32] = share;
+            let events = report(profile, 0x20, &data).unwrap();
+            assert!(events.contains(&*KeyEvent::new(Key::BTN_SOUTH, 1)));
+            assert!(events.contains(&*KeyEvent::new(Key::KEY_RECORD, share.into())));
+            assert!(events.contains(&*KeyEvent::new(GRIPS[0], i32::from(slot == 0))));
+        }
+        assert!(report(profile, 0x20, &data[..49]).is_none());
+    }
+
+    #[test]
     fn share_extension_ignores_vendor_bytes_and_navigation_has_no_sticks() {
         let profile = Profile {
             layout: Layout::Navigation,
@@ -555,7 +664,7 @@ pub(crate) mod tests {
             dli: true,
             input_max: 42,
             overflow_max: 24,
-            ..crate::metadata::profile(&crate::metadata::SAMPLE, 1, 0).unwrap()
+            ..crate::metadata::profile(&crate::metadata::SAMPLE, (0, 0), (1, 0)).unwrap()
         };
         let mut input = [0; 42];
         input[4] = 1; // custom data before the function map
@@ -612,7 +721,7 @@ pub(crate) mod tests {
         d[2..4].copy_from_slice(&1023u16.to_le_bytes());
         d[8..10].copy_from_slice(&i16::MAX.to_le_bytes());
         let events = report(
-            crate::metadata::profile(&crate::metadata::SAMPLE, 1, 0).unwrap(),
+            crate::metadata::profile(&crate::metadata::SAMPLE, (0, 0), (1, 0)).unwrap(),
             0x20,
             &d,
         )
@@ -633,7 +742,7 @@ pub(crate) mod tests {
         }
         assert!(
             report(
-                crate::metadata::profile(&crate::metadata::SAMPLE, 1, 0).unwrap(),
+                crate::metadata::profile(&crate::metadata::SAMPLE, (0, 0), (1, 0)).unwrap(),
                 0x20,
                 &d[..13]
             )
@@ -641,8 +750,9 @@ pub(crate) mod tests {
         )
     }
     pub(crate) fn reader(pad: &mut Pad) -> io::Result<Device> {
+        let dev = pad.dev.uinput().expect("expected a uinput pad");
         for _ in 0..50 {
-            for node in pad.dev.enumerate_dev_nodes_blocking()? {
+            for node in dev.enumerate_dev_nodes_blocking()? {
                 match Device::open(node?) {
                     Ok(dev) => {
                         dev.set_nonblocking(true)?;
@@ -670,7 +780,7 @@ pub(crate) mod tests {
             0x045e,
             0x02dd,
             0x100,
-            crate::metadata::profile(&crate::metadata::SAMPLE, 1, 0).unwrap(),
+            crate::metadata::profile(&crate::metadata::SAMPLE, (0, 0), (1, 0)).unwrap(),
             None,
         )?;
         let mut b = Pad::create(
@@ -678,7 +788,7 @@ pub(crate) mod tests {
             0x045e,
             0x02e3,
             0x100,
-            crate::metadata::profile(&crate::metadata::SAMPLE, 1, 0).unwrap(),
+            crate::metadata::profile(&crate::metadata::SAMPLE, (0, 0), (1, 0)).unwrap(),
             None,
         )?;
         let (mut da, mut db) = (reader(&mut a)?, reader(&mut b)?);
@@ -762,7 +872,7 @@ pub(crate) mod tests {
                 (13, 53, 8),
             ],
         );
-        let profile = profile(&raw, 1, 0).unwrap();
+        let profile = profile(&raw, (0, 0), (1, 0)).unwrap();
         let controls = Controls::parse(Layout::Wheel, &[10, 8, 8, 0, 0, 0, 0, 0, 0, 1, 0]).unwrap();
         let mut pad = Pad::create("Test wheel", 0xfade, 0x9981, 1, profile, Some(controls))?;
         let mut device = reader(&mut pad)?;

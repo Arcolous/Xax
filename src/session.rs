@@ -181,11 +181,15 @@ struct Endpoint {
     deferred_input: Option<(metadata::Profile, Vec<u8>)>,
     protected: bool,
     config: Option<(metadata::Profile, RequestTimer)>,
+    #[cfg(test)]
+    record_input: bool,
     pad: Option<Pad>,
     input_seen: bool,
     battery: crate::battery::Battery,
     next_rumble: Option<Instant>,
 }
+
+const ENABLE_PADDLES: u8 = 0x4d;
 
 struct Route<'a> {
     transmit: &'a dyn Fn(&[u8]) -> io::Result<()>,
@@ -194,6 +198,25 @@ struct Route<'a> {
 }
 
 impl Route<'_> {
+    fn send_reliable(&self, tx: &gip::Reliable) -> io::Result<()> {
+        // Only the optional paddle request can wait for the next GIP retry
+        // after a transient write failure. Disconnects and auth errors propagate.
+        match (self.transmit)(tx.packet()) {
+            Err(e)
+                if tx.command() == ENABLE_PADDLES
+                    && matches!(
+                        e.kind(),
+                        io::ErrorKind::TimedOut
+                            | io::ErrorKind::Interrupted
+                            | io::ErrorKind::WouldBlock
+                    ) =>
+            {
+                Ok(())
+            }
+            result => result,
+        }
+    }
+
     fn label(&self, name: &str) -> String {
         device_name::label(self.id, self.index, name)
     }
@@ -339,7 +362,7 @@ impl Endpoint {
                 if let Some(tx) = &mut self.tx {
                     let action = tx.acknowledge(frame.sequence, &data, now);
                     if matches!(action, gip::TxAck::Send | gip::TxAck::CompleteFragment) {
-                        (route.transmit)(tx.packet())?;
+                        route.send_reliable(tx)?;
                     }
                     if action == gip::TxAck::Done {
                         self.tx = None;
@@ -410,7 +433,7 @@ impl Endpoint {
                 let [major, minor, _, _] = identity.firmware();
                 let vendor = identity.vendor();
                 let product = identity.product();
-                let profile = match metadata::profile(&data, major, minor) {
+                let profile = match metadata::profile(&data, (vendor, product), (major, minor)) {
                     Ok(profile) => profile,
                     Err(reason) => {
                         if reason != metadata::Error::Malformed {
@@ -514,7 +537,7 @@ impl Endpoint {
                     self.send(route, 1, 0, &[next])?;
                 }
             }
-            (false, cmd @ (0x20 | 0x26)) => {
+            (false, cmd @ (0x0c | 0x20 | 0x26)) => {
                 if let Some(pad) = &mut self.pad
                     && pad.input(cmd, &data)?
                     && cmd == 0x20
@@ -590,6 +613,19 @@ impl Endpoint {
         self.start_input(route, identity, profile, descriptor)
     }
 
+    fn enable_paddles(&mut self, route: &Route, profile: metadata::Profile) -> io::Result<()> {
+        if profile.paddles == Some(metadata::Paddles::Separate) {
+            let mut tx =
+                gip::Reliable::start(ENABLE_PADDLES, route.index, 1, vec![7, 0], Instant::now())?;
+            route.send_reliable(&tx)?;
+            // The first USB write can consume the entire GIP timeout. Start
+            // the ACK window after it returns, without extending it on retries.
+            tx.initial_write_completed(Instant::now());
+            self.tx = Some(tx);
+        }
+        Ok(())
+    }
+
     fn start_input(
         &mut self,
         route: &Route,
@@ -599,6 +635,7 @@ impl Endpoint {
     ) -> io::Result<()> {
         let (id, index) = (route.id, route.index);
         self.protected = true;
+        self.enable_paddles(route, profile)?;
         if self.audio.is_some() {
             self.open_control(route);
         }
@@ -748,6 +785,11 @@ impl Endpoint {
         controls: Option<Controls>,
         route: &Route,
     ) {
+        #[cfg(test)]
+        if self.record_input {
+            self.pad = Some(Pad::recording(profile));
+            return;
+        }
         let (vendor, product) = (identity.vendor(), identity.product());
         let [major, minor, build, revision] = identity.firmware();
         let version = (major << 8) | minor;
@@ -807,7 +849,7 @@ impl Endpoint {
         let now = Instant::now();
         self.security_sequence = self.security_sequence.wrapping_add(1).max(1);
         let tx = gip::Reliable::start(6, SYSTEM | route.index, self.security_sequence, data, now)?;
-        (route.transmit)(tx.packet())?;
+        route.send_reliable(&tx)?;
         self.tx = Some(tx);
         self.auth_deadline = Some(now + Duration::from_secs(4));
         Ok(())
@@ -861,8 +903,14 @@ impl Endpoint {
         }
         if let Some(tx) = &mut self.tx {
             match tx.tick(now) {
-                Retry::Send => (route.transmit)(tx.packet())?,
+                Retry::Send => route.send_reliable(tx)?,
                 Retry::Expired => {
+                    if tx.command() == ENABLE_PADDLES {
+                        eprintln!(
+                            "{}: paddle request was not acknowledged",
+                            route.label(&self.name)
+                        );
+                    }
                     self.tx = None;
                 }
                 Retry::Wait => {}
@@ -1843,6 +1891,195 @@ mod tests {
         drop(tx);
         worker.join().unwrap().unwrap();
         wait(&[(wheel, None), (expansion, None)]);
+    }
+
+    fn elite_split_metadata() -> Vec<u8> {
+        metadata::example(
+            "Windows.Xbox.Input.Gamepad",
+            &[],
+            &[],
+            &[(0x20, 47, 0x10), (0x0c, 17, 0x10), (0x4d, 64, 0x1a)],
+            (5, 23),
+            &[],
+        )
+    }
+
+    #[test]
+    fn synthetic_elite_paddle_initialization_and_reconnect() -> io::Result<()> {
+        use evdev::{AbsoluteAxisCode, AbsoluteAxisEvent, KeyCode, KeyEvent};
+
+        crate::radio::synthetic_slim::with_original_radio(|radio, writes| {
+            let ap = radio.mac;
+            let packet = |kind, body: &[u8]| {
+                let mut bytes = wire::tests::incoming(1, [2; 6], kind, body, false);
+                bytes[40..46].copy_from_slice(&ap);
+                if kind == 0x4188 {
+                    bytes[6] |= 1; // Adapter successfully decrypted the frame.
+                }
+                bytes
+            };
+            let mut session = Session::new(radio, false, Instant::now());
+            let announce = hello(0, 0x045e, 0x0b00, [5, 23, 0, 0]);
+            let identify = gip::packet(4, SYSTEM, 2, &elite_split_metadata());
+            let confirm = packet(0x70, &wire::ENCRYPT_CONFIRM);
+            let ack = gip::packet(1, SYSTEM, 1, &[0, 0x4d, 0, 2, 0, 0, 0, 0, 0]);
+            let requests = || writes.try_iter().filter(|p| p.get(60) == Some(&0x4d));
+            writes.try_iter().for_each(drop);
+            for _ in 0..2 {
+                session.event(&packet(0, &[]))?;
+                session.event(&packet(0x88, &announce))?;
+                session.event(&packet(0x88, &identify))?;
+                assert_eq!(requests().count(), 0);
+
+                // Stand in for key exchange and the Linux event device only.
+                let client = session.clients.0.get_mut(&1).unwrap();
+                client.link = Link::key_installed(3, Instant::now());
+                client.endpoints.get_mut(&0).unwrap().record_input = true;
+                session.event(&confirm)?;
+                session.event(&confirm)?;
+                let sent: Vec<_> = requests().collect();
+                assert_eq!(sent.len(), 1);
+                assert_eq!(&sent[0][32..34], &[0x88, 0x42]);
+                assert_eq!(&sent[0][60..66], &[0x4d, 0x10, 1, 2, 7, 0]);
+                assert!(session.clients.0[&1].endpoints[&0].tx.is_some());
+                session.event(&packet(0x4188, &ack))?;
+                assert!(session.clients.0[&1].endpoints[&0].tx.is_none());
+
+                for slot in [0, 2] {
+                    let mut data = [0; 17];
+                    data[14] = 1;
+                    data[15] = slot;
+                    let input = gip::packet(0x0c, 0, slot + 1, &data);
+                    session.event(&packet(0x4188, &input))?;
+                    let ep = session
+                        .clients
+                        .0
+                        .get_mut(&1)
+                        .unwrap()
+                        .endpoints
+                        .get_mut(&0)
+                        .unwrap();
+                    let events = ep.pad.as_mut().unwrap().take_events();
+                    assert_eq!(events.len(), 5);
+                    assert!(events.contains(&*KeyEvent::new(KeyCode(0x225), i32::from(slot == 0))));
+                    assert!(events.contains(&*AbsoluteAxisEvent::new(
+                        AbsoluteAxisCode(0x21),
+                        slot.into()
+                    )));
+                    assert!(!ep.input_seen);
+                }
+                session.event(&packet(0xa0, &[]))?;
+                assert!(session.clients.0.is_empty());
+            }
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn synthetic_elite_paddle_timeouts_are_bounded_and_isolated() -> io::Result<()> {
+        let profile =
+            metadata::profile(&elite_split_metadata(), (0x045e, 0x0b00), (5, 23)).unwrap();
+        let mut ep = Endpoint::default();
+        let mut test = TriggerTest::new(false);
+        let attempts = std::cell::Cell::new(0);
+        let first_timeout = std::cell::Cell::new(None);
+        let route = Route {
+            id: 1,
+            index: 0,
+            transmit: &|bytes| {
+                assert_eq!(bytes, [0x4d, 0x10, 1, 2, 7, 0]);
+                attempts.set(attempts.get() + 1);
+                if attempts.get() == 1 {
+                    first_timeout.set(Some(Instant::now()));
+                }
+                Err(io::ErrorKind::TimedOut.into())
+            },
+        };
+        let announce = hello(0, 0x045e, 0x0b00, [5, 23, 0, 0]);
+        let identity = Identity::parse(Frame::decode(&announce).unwrap().0.payload).unwrap();
+        ep.record_input = true;
+        ep.start_input(&route, identity, profile, &[])?;
+        assert!(ep.pad.is_some());
+        // Measure from the sender's timestamp even if this thread was descheduled.
+        let completed = ep.tx.as_ref().unwrap().last_sent();
+        assert!(completed >= first_timeout.get().unwrap());
+        ep.tick(&route, &mut test, completed + Duration::from_millis(99))?;
+        assert_eq!(attempts.get(), 1);
+        ep.tick(&route, &mut test, completed + Duration::from_millis(100))?;
+        assert_eq!(attempts.get(), 2);
+
+        // A zero-byte acknowledgement requests another send without progress.
+        let repeat = gip::packet(1, SYSTEM, 1, &[0, 0x4d, 0, 0, 0, 0, 0, 0, 0]);
+        ep.receive(&route, Frame::decode(&repeat).unwrap().0, None, &mut test)?;
+        assert_eq!(attempts.get(), 3);
+        ep.tick(&route, &mut test, completed + Duration::from_secs(1))?;
+        assert!(ep.tx.is_none());
+        assert_eq!(attempts.get(), 3);
+        let main = gip::packet(0x20, 0, 1, &[0; 47]);
+        ep.receive(&route, Frame::decode(&main).unwrap().0, None, &mut test)?;
+        assert!(ep.input_seen);
+
+        let disconnected = Route {
+            transmit: &|_| Err(io::Error::from_raw_os_error(nix::libc::ENODEV)),
+            ..route
+        };
+        assert!(crate::usb::disconnected(
+            &ep.enable_paddles(&disconnected, profile).unwrap_err()
+        ));
+        let timeout = Route {
+            transmit: &|_| Err(io::ErrorKind::TimedOut.into()),
+            ..route
+        };
+        assert_eq!(
+            ep.send_security(&timeout, vec![1]).unwrap_err().kind(),
+            io::ErrorKind::TimedOut
+        );
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires writable /dev/uinput and evdev event access"]
+    fn linux_elite_series_2_split_input() -> io::Result<()> {
+        use evdev::EventType;
+
+        let route = Route {
+            id: 1,
+            index: 0,
+            transmit: &|_| Ok(()),
+        };
+        let mut ep = Endpoint::default();
+        let mut test = TriggerTest::new(false);
+        let announce = hello(0, 0x045e, 0x0b00, [5, 23, 0, 0]);
+        let identity = Identity::parse(Frame::decode(&announce).unwrap().0.payload).unwrap();
+        let profile =
+            metadata::profile(&elite_split_metadata(), (0x045e, 0x0b00), (5, 23)).unwrap();
+        ep.start_input(&route, identity, profile, &[])?;
+        let pad = ep
+            .pad
+            .as_mut()
+            .ok_or_else(|| io::Error::other("could not create Elite Series 2 uinput device"))?;
+        let mut dev = crate::gamepad::tests::reader(pad)?;
+        let axis = dev.get_abs_state()?[0x21];
+        assert_eq!((axis.minimum, axis.maximum), (0, 3));
+        for slot in [0, 2] {
+            let mut payload = [0; 17];
+            payload[14] = 15;
+            payload[15] = slot;
+            let packet = gip::packet(0x0c, 0, slot + 1, &payload);
+            ep.receive(&route, Frame::decode(&packet).unwrap().0, None, &mut test)?;
+            let events: Vec<_> = dev
+                .fetch_events()?
+                .map(|e| (e.event_type(), e.code(), e.value()))
+                .collect();
+            for code in 0x224..=0x227 {
+                assert!(events.contains(&(EventType::KEY, code, i32::from(slot == 0))));
+            }
+            if slot != 0 {
+                assert!(events.contains(&(EventType::ABSOLUTE, 0x21, slot.into())));
+            }
+            assert!(!ep.input_seen);
+        }
+        Ok(())
     }
 
     #[test]

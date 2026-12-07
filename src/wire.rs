@@ -170,7 +170,7 @@ pub(crate) mod tests {
             let (packet, rest) = crate::gip::Frame::decode(data).unwrap();
             assert!(rest.is_empty());
             let events = crate::gamepad::report(
-                crate::metadata::profile(&crate::metadata::SAMPLE, 1, 0).unwrap(),
+                crate::metadata::profile(&crate::metadata::SAMPLE, (0, 0), (1, 0)).unwrap(),
                 packet.command,
                 packet.payload,
             )

@@ -130,12 +130,13 @@ fn connect() -> io::Result<(LinkKey, LinkKey)> {
 fn protected_input(
     host: &LinkKey,
     device: &LinkKey,
+    command: u8,
     sequence: u8,
     report: &[u8],
 ) -> io::Result<Vec<u8>> {
     let ap = wire::tests::AP;
     let station = [2; 6];
-    let packet = gip::packet(0x20, 0, sequence, report);
+    let packet = gip::packet(command, 0, sequence, report);
     let mut aad = vec![0x88, 0x41]; // Protected QoS Data, To DS, priority zero
     aad.extend(ap);
     aad.extend(station);
@@ -181,7 +182,7 @@ fn protected_input(
     };
     let (frame, rest) = gip::Frame::decode(body).unwrap();
     assert!(rest.is_empty());
-    assert_eq!((frame.command, frame.sequence), (0x20, sequence));
+    assert_eq!((frame.command, frame.sequence), (command, sequence));
     Ok(frame.payload.to_vec())
 }
 
@@ -204,7 +205,7 @@ impl GamepadCase {
                 self.function_offset.is_some(),
             )
         };
-        metadata::profile(&bytes, self.version.0, self.version.1).unwrap()
+        metadata::profile(&bytes, (0x045e, self.pid), self.version).unwrap()
     }
 
     fn report(&self, pressed: bool) -> Vec<u8> {
@@ -236,7 +237,7 @@ fn gamepad_case(case: &GamepadCase) -> io::Result<()> {
     );
     let (host, device) = connect()?;
     for (sequence, pressed) in [(1, true), (2, false)] {
-        let clear = protected_input(&host, &device, sequence, &case.report(pressed))?;
+        let clear = protected_input(&host, &device, 0x20, sequence, &case.report(pressed))?;
         let events = gamepad::report(p, 0x20, &clear).unwrap();
         assert!(events.contains(&*KeyEvent::new(KeyCode::BTN_SOUTH, pressed.into())));
         for (axis, active, resting) in [
@@ -299,6 +300,87 @@ fn synthetic_v2_elite_series_2() -> io::Result<()> {
     gamepad_case(&ELITE_2)
 }
 #[test]
+fn synthetic_v2_elite_paddles_and_profile_changes() -> io::Result<()> {
+    // Exercise both inline layouts and the separate unmapped state report.
+    for (version, length, command, offset) in [
+        ((4, 8), 50, 0x20, 14),
+        ((5, 10), 46, 0x20, 18),
+        ((5, 11), 46, 0x0c, 14),
+        ((5, 23), 47, 0x0c, 14),
+    ] {
+        let descriptor = metadata::example(
+            "Windows.Xbox.Input.Gamepad",
+            &[],
+            &[],
+            &[(0x20, length, 0x10), (0x0c, 17, 0x10), (0x4d, 64, 0x1a)],
+            version,
+            &[],
+        );
+        let profile = metadata::profile(&descriptor, (0x045e, ELITE_2.pid), version).unwrap();
+        let (host, device) = connect()?;
+        let mut data = vec![0; if command == 0x0c { 17 } else { length.into() }];
+        data[0] = 0x10;
+        let grips = [
+            KeyCode(0x225),
+            KeyCode(0x227),
+            KeyCode(0x224),
+            KeyCode(0x226),
+        ];
+        let axis = AbsoluteAxisCode(0x21);
+        for (seq, (bits, slot, expected)) in [
+            (1, 0, 1),
+            (2, 0, 2),
+            (4, 0, 4),
+            (8, 0, 8),
+            (0xff, 0, 15),
+            (15, 1, 0),
+            (15, 2, 0),
+            (15, 3, 0),
+            (15, 0, 15),
+            (0, 255, 0),
+            (15, 0, 15),
+            (15, 4, 0),
+            (15, 0, 15),
+            (0, 0, 0),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            data[offset] = bits;
+            data[offset + 1] = slot;
+            let clear = protected_input(&host, &device, command, seq as u8 + 1, &data)?;
+            let events = gamepad::report(profile, command, &clear).unwrap();
+            for (bit, key) in grips.into_iter().enumerate() {
+                assert!(events.contains(&*KeyEvent::new(key, (expected >> bit) & 1)));
+            }
+            if slot <= 3 {
+                assert!(events.contains(&*AbsoluteAxisEvent::new(axis, slot.into())));
+            } else {
+                assert!(events.iter().all(|e| e.event_type() != evdev::EventType::ABSOLUTE || e.code() != axis.0));
+            }
+            if command == 0x0c {
+                assert_eq!(events.len(), 4 + usize::from(slot <= 3));
+                // Interleaved standard reports must not release held paddles.
+                let main = gamepad::report(profile, 0x20, &vec![0; length.into()]).unwrap();
+                assert!(
+                    main.iter()
+                        .all(|e| e.code() != axis.0 && !grips.contains(&KeyCode(e.code())))
+                );
+            } else {
+                assert!(events.contains(&*KeyEvent::new(KeyCode::BTN_SOUTH, 1)));
+                assert!(gamepad::report(profile, 0x0c, &[0; 17]).is_none());
+            }
+        }
+        if command == 0x0c {
+            for size in [0, 14, 16, 18, 46] {
+                assert!(gamepad::report(profile, command, &vec![0; size]).is_none());
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn synthetic_v2_series_5_13() -> io::Result<()> {
     gamepad_case(&SERIES_5_13)
 }
@@ -322,9 +404,12 @@ fn synthetic_v2_two_controller_keys_are_isolated() -> io::Result<()> {
     let (host_b, device_b) = connect()?;
     let mut report = [0; 14];
     report[0] = 0x20;
-    assert!(protected_input(&host_a, &device_b, 1, &report).is_err());
-    assert!(protected_input(&host_b, &device_a, 1, &report).is_err());
-    assert_eq!(protected_input(&host_b, &device_b, 2, &report)?, report);
+    assert!(protected_input(&host_a, &device_b, 0x20, 1, &report).is_err());
+    assert!(protected_input(&host_b, &device_a, 0x20, 1, &report).is_err());
+    assert_eq!(
+        protected_input(&host_b, &device_b, 0x20, 2, &report)?,
+        report
+    );
     Ok(())
 }
 
@@ -364,13 +449,13 @@ fn synthetic_v2_accessory_class_input() -> io::Result<()> {
             &[],
             &[&[(0x20, size, 16)][..], &messages].concat(),
         );
-        let profile = metadata::profile(&descriptor, 1, 0).unwrap();
+        let profile = metadata::profile(&descriptor, (0, 0), (1, 0)).unwrap();
         assert!(profile.security);
         let controls = Controls::parse(profile.layout, config).unwrap();
         let (host, device) = connect()?;
         let mut report = vec![0; usize::from(size)];
         report[offset..offset + 2].copy_from_slice(&1543u16.to_le_bytes());
-        let clear = protected_input(&host, &device, 1, &report)?;
+        let clear = protected_input(&host, &device, 0x20, 1, &report)?;
         let mut events = gamepad::report(profile, 0x20, &clear).unwrap();
         controls
             .report(&clear, profile.big_endian, &mut events)
@@ -409,7 +494,7 @@ fn linux_synthetic_v2_gamepads() -> io::Result<()> {
         for (seq, down) in [(1, true), (2, false)] {
             assert!(pad.input(
                 0x20,
-                &protected_input(&host, &device, seq, &case.report(down))?
+                &protected_input(&host, &device, 0x20, seq, &case.report(down))?
             )?);
             let events: Vec<_> = evdev.fetch_events()?.collect();
             let expected = |key: KeyCode| {

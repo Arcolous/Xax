@@ -299,6 +299,20 @@ impl Reliable {
         self.packet = pkt;
     }
 
+    pub fn command(&self) -> u8 {
+        self.id.command
+    }
+
+    pub fn initial_write_completed(&mut self, now: Instant) {
+        self.sent = now;
+        self.progress = now;
+    }
+
+    #[cfg(test)]
+    pub fn last_sent(&self) -> Instant {
+        self.sent
+    }
+
     pub fn packet(&self) -> &[u8] {
         &self.packet
     }
@@ -482,6 +496,18 @@ mod tests {
 #[cfg(test)]
 mod transmit_tests {
     use super::*;
+
+    #[test]
+    fn full_length_initial_write_preserves_the_retry_window() {
+        let start = Instant::now();
+        let mut tx = Reliable::start(0x4d, 0, 1, vec![7, 0], start).unwrap();
+        let completed = start + TIMEOUT;
+        tx.initial_write_completed(completed);
+        assert!(matches!(tx.tick(completed), Retry::Wait));
+        assert!(matches!(tx.tick(completed + ACK_INTERVAL), Retry::Send));
+        assert!(matches!(tx.tick(completed + TIMEOUT), Retry::Expired));
+    }
+
     #[test]
     fn controller_ack_flags_and_reliable_round_trip() {
         let now = Instant::now();

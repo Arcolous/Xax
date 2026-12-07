@@ -126,7 +126,12 @@ fn one_s_v2_capture() -> io::Result<()> {
         fingerprint(&metadata),
         "216f6ea5bd891c9b1f50ea740143420bad0b39aebb0d3bb00fa86c5fe6288e0c"
     );
-    let profile = crate::metadata::profile(&metadata, major, minor).unwrap();
+    let profile = crate::metadata::profile(
+        &metadata,
+        (identity.vendor(), identity.product()),
+        (major, minor),
+    )
+    .unwrap();
     assert_eq!(&packets[570][60..66], &[6, crate::gip::SYSTEM, 10, 2, 1, 0]);
     assert_eq!(
         wire::decode(packets[586], ap),

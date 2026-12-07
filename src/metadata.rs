@@ -32,8 +32,15 @@ impl Layout {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Paddles {
+    Inline(usize),
+    Separate,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Profile {
     pub layout: Layout,
+    pub paddles: Option<Paddles>,
     pub input_max: usize,
     pub config_max: usize,
     pub big_endian: bool,
@@ -120,7 +127,11 @@ impl<'a> DeviceMetadata<'a> {
     }
 }
 
-pub fn profile(blob: &[u8], major: u16, minor: u16) -> ParseResult<Profile> {
+pub fn profile(
+    blob: &[u8],
+    hardware: (u16, u16),
+    (major, minor): (u16, u16),
+) -> ParseResult<Profile> {
     if word(blob, 2).ok_or(Malformed)? != 1 {
         return Err(Unsupported("unsupported GIP metadata version"));
     }
@@ -174,6 +185,7 @@ pub fn profile(blob: &[u8], major: u16, minor: u16) -> ParseResult<Profile> {
     let has = |guid: &[u8; 16]| interfaces.as_chunks::<16>().0.contains(guid);
     let mut profile = Profile {
         layout,
+        paddles: None,
         guide: inbound.contains(&7),
         security: inbound.contains(&6) && outbound.contains(&6),
         led: outbound.contains(&10),
@@ -227,6 +239,8 @@ pub fn profile(blob: &[u8], major: u16, minor: u16) -> ParseResult<Profile> {
     let mut config_request = false;
     let mut force_commands = 0;
     let mut light_commands = 0;
+    let mut paddle_report = false;
+    let mut paddle_enable = false;
     for _ in 0..count {
         let size = usize::from(word(messages, 0).ok_or(Malformed)?);
         let (msg, rest) = messages.split_at_checked(size).ok_or(Malformed)?;
@@ -237,6 +251,10 @@ pub fn profile(blob: &[u8], major: u16, minor: u16) -> ParseResult<Profile> {
         let len = usize::from(word(msg, 3).ok_or(Malformed)?);
         let flags = msg[7];
         match msg[2] {
+            0x0c if layout == Layout::Gamepad && flags & 0x10 != 0 && len == 17 => {
+                paddle_report = true
+            }
+            0x4d if flags & 8 != 0 && len >= 2 => paddle_enable = true,
             0x20 if flags & 0x10 != 0 => {
                 profile.input_max = len;
                 profile.big_endian = flags & 1 != 0;
@@ -277,6 +295,18 @@ pub fn profile(blob: &[u8], major: u16, minor: u16) -> ParseResult<Profile> {
     if profile.input_max < layout.minimum() {
         return Err(Unsupported("missing compatible upstream input report"));
     }
+    if hardware == (0x045e, 0x0b00) && layout == Layout::Gamepad {
+        // Elite Series 2 offsets are relative to the GIP payload. Never
+        // interpret the function map or DLI timestamp as paddle data.
+        let extensions = 18 * usize::from(profile.share) + 8 * usize::from(profile.dli);
+        let body = profile.input_max.saturating_sub(extensions);
+        profile.paddles = match (major, minor) {
+            (4, _) if body >= 16 => Some(Paddles::Inline(14)),
+            (5, 0..=10) if body >= 20 => Some(Paddles::Inline(18)),
+            (5, 11..) if paddle_report && paddle_enable => Some(Paddles::Separate),
+            _ => None,
+        };
+    }
     Ok(profile)
 }
 
@@ -302,13 +332,61 @@ mod tests {
     use super::*;
 
     #[test]
+    fn elite_paddles_require_matching_hardware_and_report_contracts() {
+        let elite = (0x045e, 0x0b00);
+        let gamepad = "Windows.Xbox.Input.Gamepad";
+        let parse = |id, name, version, length, extra: &[(u8, u16, u8)]| {
+            let mut messages = vec![(0x20, length, 0x10)];
+            messages.extend_from_slice(extra);
+            let blob = example(name, &[], &[], &messages, version, &[SHARE, DLI]);
+            profile(&blob, id, version).unwrap().paddles
+        };
+        let split = [(0x0c, 17, 0x10), (0x4d, 64, 0x1a)];
+        for id in [(0x045e, 0x02e3), (0x045e, 0x0b12), (0x1234, 0x0b00)] {
+            assert_eq!(parse(id, gamepad, (4, 8), 50, &split), None);
+            assert_eq!(parse(id, gamepad, (5, 11), 46, &split), None);
+        }
+        assert_eq!(
+            parse(
+                elite,
+                "Windows.Xbox.Input.NavigationController",
+                (5, 11),
+                46,
+                &split
+            ),
+            None
+        );
+        // A function map or timestamp cannot supply missing vendor bytes.
+        assert_eq!(parse(elite, gamepad, (4, 8), 41, &split), None);
+        assert_eq!(parse(elite, gamepad, (5, 10), 45, &split), None);
+        assert_eq!(
+            parse(elite, gamepad, (5, 10), 46, &split),
+            Some(Paddles::Inline(18))
+        );
+        assert_eq!(
+            parse(elite, gamepad, (5, 11), 46, &split),
+            Some(Paddles::Separate)
+        );
+        for extra in [
+            &[split[0]][..],
+            &[split[1]],
+            &[(0x0c, 16, 0x10), split[1]],
+            &[(0x0c, 17, 8), split[1]],
+            &[split[0], (0x4d, 1, 8)],
+            &[split[0], (0x4d, 64, 0x10)],
+        ] {
+            assert_eq!(parse(elite, gamepad, (5, 11), 46, extra), None);
+        }
+    }
+
+    #[test]
     fn published_metadata_selects_advertised_features() {
-        let profile = profile(&SAMPLE, 1, 0).unwrap();
+        let profile = profile(&SAMPLE, (0, 0), (1, 0)).unwrap();
         assert_eq!(profile.layout, Layout::Gamepad);
         assert_eq!(profile.input_max, 14);
         assert!(profile.guide && profile.led && profile.rumble);
         assert!(!profile.share);
-        assert!(super::profile(&SAMPLE, 1, 1).is_err());
+        assert!(super::profile(&SAMPLE, (0, 0), (1, 1)).is_err());
     }
 
     #[test]
@@ -331,31 +409,34 @@ mod tests {
         }
         blob[classes] = 3;
         blob.splice(classes + 1..classes + 1, prefix);
-        let nav = profile(&blob, 1, 0).unwrap();
+        let nav = profile(&blob, (0, 0), (1, 0)).unwrap();
         assert_eq!(nav.layout, Layout::Navigation);
         assert!(!nav.rumble);
         let mut blob = SAMPLE;
         let messages = 16 + 0x77 + 1;
         // Mark the rumble command upstream only.
         blob[messages + 23 + 7] = 0x10;
-        assert!(!profile(&blob, 1, 0).unwrap().rumble);
+        assert!(!profile(&blob, (0, 0), (1, 0)).unwrap().rumble);
         blob[messages + 7] = 8;
-        assert!(profile(&blob, 1, 0).is_err());
+        assert!(profile(&blob, (0, 0), (1, 0)).is_err());
     }
 
     #[test]
     fn malformed_offsets_and_truncation_are_rejected() {
         for len in 0..SAMPLE.len() {
-            assert!(profile(&SAMPLE[..len], 1, 0).is_err());
+            assert!(profile(&SAMPLE[..len], (0, 0), (1, 0)).is_err());
         }
         for pos in [0, 14, 16, 18, 26, 28, 16 + 0x29 + 1, 16 + 0x77 + 1] {
             let mut blob = SAMPLE;
             blob[pos..pos + 2].copy_from_slice(&u16::MAX.to_le_bytes());
-            assert!(profile(&blob, 1, 0).is_err(), "offset {pos}");
+            assert!(profile(&blob, (0, 0), (1, 0)).is_err(), "offset {pos}");
         }
         let mut blob = SAMPLE;
         blob[16 + 0x29 + 3] = b'?';
-        assert_eq!(profile(&blob, 1, 0).unwrap().layout, Layout::Unbound);
+        assert_eq!(
+            profile(&blob, (0, 0), (1, 0)).unwrap().layout,
+            Layout::Unbound
+        );
     }
 }
 
@@ -414,7 +495,7 @@ pub fn series_example(version: (u16, u16), timestamp: bool) -> Vec<u8> {
 }
 
 #[cfg(test)]
-fn example(
+pub(crate) fn example(
     name: &str,
     hid: &[u8],
     audio: &[u8],
@@ -475,8 +556,8 @@ mod accessory_tests {
             base.extend_from_slice(messages);
             profile(
                 &class_example("Microsoft.Xbox.Input.Wheel", &[], &[], &base),
-                1,
-                0,
+                (0, 0),
+                (1, 0),
             )
             .unwrap()
             .wheel_force
@@ -493,8 +574,8 @@ mod accessory_tests {
                     &[],
                     &[(32, 43, 16), (0, 4, 32), (1, 6, 32), (2, length, flags)],
                 ),
-                1,
-                0,
+                (0, 0),
+                (1, 0),
             )
             .unwrap()
             .flight_leds
@@ -529,18 +610,31 @@ mod accessory_tests {
             ),
         ] {
             let bytes = class_example(name, &[], &[], &[(32, max, 16), request, config]);
-            assert_eq!(profile(&bytes, 1, 0).unwrap().layout, layout);
-            assert!(profile(&class_example(name, &[], &[], &[(32, max, 16)]), 1, 0).is_err());
+            assert_eq!(profile(&bytes, (0, 0), (1, 0)).unwrap().layout, layout);
+            assert!(
+                profile(
+                    &class_example(name, &[], &[], &[(32, max, 16)]),
+                    (0, 0),
+                    (1, 0)
+                )
+                .is_err()
+            );
         }
         let desc = [9, 0x21, 0x11, 1, 0, 1, 0x22, 3, 0, 5, 1, 0xc0];
         let chatpad = class_example("Windows.Xbox.Input.Chatpad", &desc, &[], &[]);
-        let (a, b) = profile(&chatpad, 1, 0).unwrap().hid_range.unwrap();
+        let (a, b) = profile(&chatpad, (0, 0), (1, 0))
+            .unwrap()
+            .hid_range
+            .unwrap();
         assert_eq!(&chatpad[a..b], &desc);
         let mut truncated = chatpad;
         truncated[a + 7] += 1;
-        assert!(profile(&truncated, 1, 0).is_err());
+        assert!(profile(&truncated, (0, 0), (1, 0)).is_err());
         let headset = class_example("Windows.Xbox.Input.Headset", &[], &[9, 16, 0, 5], &[]);
-        let (a, b) = profile(&headset, 1, 0).unwrap().audio_range.unwrap();
+        let (a, b) = profile(&headset, (0, 0), (1, 0))
+            .unwrap()
+            .audio_range
+            .unwrap();
         assert_eq!(&headset[a..b], &[9, 16, 0, 5]);
     }
 }
