@@ -1,0 +1,44 @@
+#!/usr/bin/env bash
+# Only the package manager needs root. Keep Rustup and Cargo in the user's account.
+set -euo pipefail
+
+. "$(dirname -- "$0")/layout.sh"
+
+case ${ID:-} in
+    fedora)
+        packages=(gcc glibc-devel pkgconf-pkg-config openssl-devel ca-certificates
+                  bsdtar pipewire-utils util-linux-core systemd systemd-udev)
+        # Fedora's curl-minimal also supports the HTTPS downloads we use.
+        command -v curl >/dev/null || packages+=(curl)
+        installed() { rpm -q --quiet "$1"; }
+        ;;
+    ubuntu)
+        packages=(build-essential pkg-config libssl-dev ca-certificates curl
+                  libarchive-tools pipewire-bin util-linux systemd udev)
+        installed() {
+            [[ $(dpkg-query -W -f='${db:Status-Status}' "$1" 2>/dev/null) == installed ]]
+        }
+        ;;
+    *) exit 0 ;;
+esac
+
+missing=()
+for pkg in "${packages[@]}"; do
+    installed "$pkg" || missing+=("$pkg")
+done
+(( ${#missing[@]} )) || exit 0
+
+echo "Installing missing Xax dependencies: ${missing[*]}"
+as_root=()
+if (( EUID != 0 )); then
+    as_root=(sudo --)
+fi
+case $ID in
+    fedora)
+        "${as_root[@]}" dnf install -y "${missing[@]}"
+        ;;
+    ubuntu)
+        "${as_root[@]}" apt-get update
+        "${as_root[@]}" apt-get install -y --no-remove "${missing[@]}"
+        ;;
+esac

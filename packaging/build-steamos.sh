@@ -1,0 +1,26 @@
+#!/usr/bin/env bash
+# Stream only the build inputs into a disposable container. No host mounts,
+# package changes or privileged container are needed.
+set -euo pipefail
+cd -- "$(dirname -- "$0")/.."
+required=$(sed -nE 's/^rust-version[[:space:]]*=[[:space:]]*"([0-9.]+)".*/\1/p' Cargo.toml)
+[[ -n $required ]] || { echo 'Missing Rust version in Cargo.toml.' >&2; exit 1; }
+if ! command -v podman >/dev/null; then
+    echo 'SteamOS builds need Podman. Update SteamOS and run ./install.sh in Desktop Mode.' >&2
+    exit 1
+fi
+
+echo "Building Xax with Rust $required in Podman." >&2
+tar -cf - Cargo.toml Cargo.lock src packaging/{firmware.list,fetch-firmware.sh,fetch-trust.sh} |
+    podman run --rm -i "docker.io/library/rust:$required-bookworm" bash -euc '
+        mkdir /build
+        cd /build
+        tar -xf -
+        # Keep the executable independent of the SteamOS OpenSSL version.
+        export OPENSSL_STATIC=1 OPENSSL_LIB_DIR=$(pkg-config --variable=libdir openssl)
+        export OPENSSL_INCLUDE_DIR=/usr/include
+        cargo build --release --locked >&2
+        cat target/release/xax
+    ' > "$1"
+chmod 0755 "$1"
+"$1" --help >/dev/null

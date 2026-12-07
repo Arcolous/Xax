@@ -6,15 +6,17 @@ fi
 umask 022
 cd -- "$(dirname -- "$0")"
 mode=$1
-state=/var/lib/xax
+. ./layout.sh
 receipt=$state/installed-files
-rules=/usr/local/lib/udev/rules.d/80-xax.rules
-unit=/usr/local/lib/systemd/system/xax@.service
-licenses=/usr/local/share/licenses/xax
-trust=/usr/local/share/xax/xax-trust.pem
+rules=$config/udev/rules.d/80-xax.rules
+unit=$config/systemd/system/xax@.service
 files=("$licenses/LICENSE"
-    "$trust" /usr/local/bin/xax /usr/local/lib/modprobe.d/80-xax-adapter.conf "$unit"
+    "$trust" "$binary" "$config/modprobe.d/80-xax-adapter.conf" "$unit"
     "${unit%/*}/xax-sleep.service" "${unit%/*}/sleep.target.d/80-xax-sleep.conf")
+
+if [[ $ID == steamos ]]; then
+    files+=(/etc/atomic-update.conf.d/xax.conf)
+fi
 
 exec 9>/run/xax-install.lock
 flock 9
@@ -33,7 +35,8 @@ refresh_devices() {
         # SYSTEMD_WANTS only activates a unit when its device first becomes active.
         while IFS= read -r path; do
             [[ -d $path ]] || continue
-            wants=$(udevadm info --query=property --property=SYSTEMD_WANTS --value "$path") || continue
+            # Older Ubuntu releases lack udevadm info --property and --value.
+            wants=$(udevadm info --query=property "$path" | sed -n 's/^SYSTEMD_WANTS=//p') || continue
             [[ " $wants " == *' xax@.service '* ]] || continue
             instance=$(systemd-escape --path --template=xax@.service "$path")
             systemctl --no-block start "$instance"
@@ -57,10 +60,9 @@ remove_installation() {
     systemctl daemon-reload
     rm -- "$receipt"
     rmdir --ignore-fail-on-non-empty "$state"
-    for dir in "$licenses" "${trust%/*}"; do
+    for dir in "$licenses" "${trust%/*}" "$firmware_dir"; do
         if [[ -d $dir ]]; then rmdir --ignore-fail-on-non-empty "$dir"; fi
     done
-    if [[ -d /usr/lib/firmware/xax ]]; then rmdir --ignore-fail-on-non-empty /usr/lib/firmware/xax; fi
 }
 
 case $mode in
@@ -71,7 +73,7 @@ esac
 
 while read -r pid member digest url; do
     [[ $pid == '#' ]] && continue
-    dest="/usr/lib/firmware/xax/${pid}.bin"
+    dest="$firmware_dir/${pid}.bin"
     # An administrator may have provisioned the pinned image before installation.
     if [[ -f $dest ]] && ! owns "$dest" && sha256sum --check --status <<< "$digest  $dest"; then
         continue
@@ -104,7 +106,7 @@ for dest in "${files[@]}"; do
     mkdir -p -- "$dir"
     pending=$(mktemp --tmpdir="$dir" .xax-XXXXXXXX)
     perm=0644
-    if [[ $dest == /usr/local/bin/xax ]]; then perm=0755; fi
+    if [[ $dest == "$binary" ]]; then perm=0755; fi
     install -m "$perm" -- "$stage/${dest##*/}" "$pending"
     # Record ownership first so an interrupted installation is always removable.
     if ! owns "$dest"; then printf '%s\n' "$dest" >> "$receipt"; fi

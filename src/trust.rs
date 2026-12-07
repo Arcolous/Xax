@@ -53,7 +53,12 @@ pub fn load() -> io::Result<&'static Bundle> {
     if let Some(bundle) = BUNDLE.get() {
         return Ok(bundle);
     }
-    let installed = "/usr/local/share/xax/xax-trust.pem";
+    let local = std::path::Path::new("/var/lib/xax/xax-trust.pem");
+    let installed = if local.is_file() {
+        local
+    } else {
+        std::path::Path::new("/usr/local/share/xax/xax-trust.pem")
+    };
     let bytes = match std::fs::read(installed) {
         Ok(bytes) => bytes,
         Err(e) if e.kind() == io::ErrorKind::NotFound => {

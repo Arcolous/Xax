@@ -5,11 +5,13 @@ repo=$(cd -- "$(dirname -- "$0")/.." && pwd)
 bwrap --unshare-user --uid 0 --gid 0 --unshare-pid --die-with-parent \
     --ro-bind / / --dev /dev --proc /proc --tmpfs /run --tmpfs /tmp \
     --tmpfs /sys --tmpfs /usr/local --tmpfs /usr/lib/firmware --tmpfs /var/lib \
+    --tmpfs /etc \
     --ro-bind "$repo" /tmp/src --chdir /tmp -- bash -euo pipefail <<'TEST'
 mkdir -p checkout/bin /sys/devices/hub/{2-1,2-2} /usr/local/bin
 cd checkout
 cp /tmp/src/{install.sh,uninstall.sh,Cargo.toml,LICENSE} .
 cp -r /tmp/src/packaging .
+echo ID=fedora > /etc/os-release
 mkdir -p .xax-local
 printf 'test trust bundle\n' > .xax-local/xax-trust.pem
 read -r pin _ < <(sha256sum .xax-local/xax-trust.pem)
@@ -18,6 +20,12 @@ sed -i "s/^readonly digest=.*/readonly digest=$pin/" packaging/fetch-trust.sh
 trust=/usr/local/share/xax/xax-trust.pem
 licenses=/usr/local/share/licenses/xax
 export PATH="$PWD/bin:$PATH"
+# Never call a real package manager in the disposable system.
+for tool in apt-get dnf; do
+    printf '#!/bin/sh\nexit 99\n' > "bin/$tool"
+done
+printf '#!/bin/sh\necho installed\n' > bin/dpkg-query
+printf '#!/bin/sh\nexit 0\n' > bin/rpm
 cat > bin/rustc <<'EOF'
 #!/bin/sh
 echo 'rustc 999.0.0'
@@ -40,7 +48,8 @@ if [ "$1" = trigger ] && [ -f /tmp/plugged ]; then
         --attr-match=idProduct=02fe) echo /sys/devices/hub/2-2 ;;
     esac
 elif [ "$1" = info ]; then
-    echo 'xax@.service'
+    echo 'OTHER_PROPERTY=1'
+    echo 'SYSTEMD_WANTS=other.service xax@.service'
 fi
 EOF
 cat > bin/curl <<'EOF'
@@ -135,5 +144,68 @@ cmp member.bin /usr/lib/firmware/xax/02e6.bin
 echo unrelated > /usr/local/bin/xax
 if ./install.sh; then exit 1; fi
 [[ $(cat /usr/local/bin/xax) == unrelated && ! -e $unit && ! -e /var/lib/xax ]]
+keep=/etc/atomic-update.conf.d/xax.conf
+[[ ! -e $keep ]]
+# SteamOS must leave /usr alone and run both units from root-owned storage.
+echo ID=steamos > /etc/os-release
+mkdir src
+touch Cargo.lock
+cat > bin/podman <<'EOF'
+#!/bin/bash
+set -eu
+[[ $* == 'run --rm -i docker.io/library/rust:'*'-bookworm bash '* ]]
+tar -tf - > /tmp/build-inputs
+grep -qx Cargo.lock /tmp/build-inputs
+cat build-input
+EOF
+chmod +x bin/podman
+# Respect a configuration file placed here by the administrator.
+mkdir -p /etc/atomic-update.conf.d
+echo unrelated > "$keep"
+if ./install.sh; then exit 1; fi
+[[ $(cat "$keep") == unrelated && ! -e /var/lib/xax ]]
+mv "$keep" /etc/atomic-update.conf.d/other.conf
+./install.sh
+deck=/var/lib/xax
+[[ $("$deck/xax") == two && $(cat /usr/local/bin/xax) == unrelated ]]
+cmp member.bin "$deck/02fe.bin"
+cmp .xax-local/xax-trust.pem "$deck/xax-trust.pem"
+cmp packaging/80-xax.rules /etc/udev/rules.d/80-xax.rules
+cmp packaging/80-xax-adapter.conf /etc/modprobe.d/80-xax-adapter.conf
+grep -Fxq 'ExecStart=/var/lib/xax/xax serve %f' /etc/systemd/system/xax@.service
+grep -Fxq 'ExecStart=-/var/lib/xax/xax prepare-sleep' /etc/systemd/system/xax-sleep.service
+if grep -q '^/usr/' "$deck/installed-files"; then exit 1; fi
+# Model two successive SteamOS /etc migrations using holo-sync-var's filters.
+# Omit Valve's built-in list so Xax must retain every one of its own files.
+grep -Fxq "$keep" "$deck/installed-files"
+touch /etc/udev/rules.d/unrelated.rules
+from=/etc
+for to in /tmp/update1 /tmp/update2; do
+    sed 's|^/etc||' "$from/atomic-update.conf.d/xax.conf" > /tmp/filter
+    rsync -a --prune-empty-dirs --include='*/' --include-from=/tmp/filter --exclude='*' "$from/" "$to/"
+    while read -r path; do
+        [[ $path == /etc/* ]] || continue
+        cmp "$path" "$to/${path#/etc/}"
+    done < "$deck/installed-files"
+    [[ ! -e $to/udev/rules.d/unrelated.rules && ! -e $to/atomic-update.conf.d/other.conf ]]
+    from=$to
+done
+# Upgrade a pre-keep-list installation after a partial /etc migration.
+sed -i '\|^/etc/atomic-update.conf.d/xax.conf$|d' "$deck/installed-files"
+rm "$keep" /etc/udev/rules.d/80-xax.rules /etc/modprobe.d/80-xax-adapter.conf
+./install.sh
+cmp packaging/xax.conf "$keep"
+cmp packaging/80-xax.rules /etc/udev/rules.d/80-xax.rules
+cmp packaging/80-xax-adapter.conf /etc/modprobe.d/80-xax-adapter.conf
+# Reuse the installed trust and firmware even when downloads are unavailable.
+mv .xax-local/xax-trust.pem saved-trust
+mv fixture.tar saved.tar
+./install.sh --reinstall
+cmp saved-trust "$deck/xax-trust.pem"
+cmp packaging/xax.conf "$keep"
+./uninstall.sh
+[[ ! -e $keep && $(cat /etc/atomic-update.conf.d/other.conf) == unrelated ]]
+[[ ! -e $deck && ! -e /etc/udev/rules.d/80-xax.rules && ! -e /etc/systemd/system/xax@.service ]]
+[[ ! -e /etc/modprobe.d/80-xax-adapter.conf && ! -e /etc/systemd/system/xax-sleep.service ]]
 echo 'Installation lifecycle passed.'
 TEST

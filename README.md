@@ -14,19 +14,63 @@ Xax supports wireless pairing, encrypted reconnects and local multiplayer. Avail
 
 ## Install
 
-On Linux with systemd and udev, run this from the source directory as your regular user. Close any foreground `xax run` first so it releases the dongle.
+For Steam Deck, follow the [SteamOS instructions](#steamos-setup). On Linux with systemd and udev, run this from the source directory as your regular user. Close any foreground `xax run` first so it releases the dongle.
 
 ```sh
 ./install.sh
 ```
 
-The build needs a C toolchain, `pkg-config` and the OpenSSL development headers. The installer uses your existing Rust and Cargo if they meet the minimum in `Cargo.toml`. If either is missing or too old, it uses Rustup to obtain the required version. If Rustup is also missing, the installer downloads it with `curl` and caches it under `${XDG_CACHE_HOME:-$HOME/.cache}/xax/rust` for future builds.
+On **Fedora** and **Ubuntu**, the installer uses `sudo` to install missing system packages with DNF or APT, including the PipeWire tools for headset audio. It skips this step when all packages are present. If you use a distribution other than Fedora, Ubuntu or SteamOS, install the [system dependencies](#manual-dependency-installation) first.
 
-The installer uses `sudo` for the system changes. It keeps verified images for all four supported adapter IDs under `/usr/lib/firmware/xax/`. For missing or damaged images, it uses `curl` and `bsdtar` (libarchive) to download Microsoft's driver packages and checks each extracted image against its pinned SHA-256. [Microsoft firmware terms](https://www.microsoft.com/en-us/legal/terms-of-use) · [Firmware sources and checksums](packaging/firmware.list)
+You don't need to install Rust separately. Outside SteamOS, the installer uses your existing Rust and Cargo if they meet the minimum in `Cargo.toml`. If either is missing or too old, it uses Rustup to obtain the required version. If Rustup is also missing, the installer downloads it with `curl` and caches it under `${XDG_CACHE_HOME:-$HOME/.cache}/xax/rust` for future builds.
+
+### SteamOS setup
+
+Steam Deck support is experimental. You’ll need an internet connection for installation.
+
+1. Switch to **Desktop Mode** and open Konsole in the Xax source directory.
+2. If you haven’t set a password for `sudo`, run `passwd`.
+3. Run `./install.sh` as your regular user.
+4. Connect the Xbox Wireless Adapter through a USB-C adapter or dock. Press the adapter’s pairing button, then hold the controller’s pairing button until the light stays on.
+5. Return to Gaming Mode and check **Settings → Controller**.
+
+To check the adapter in Konsole, run `/var/lib/xax/xax probe`. Use `/var/lib/xax/xax` in place of `xax` throughout this guide.
+
+Xax should survive normal SteamOS updates. If you installed an earlier version, run `./install.sh` once from the latest source before your next SteamOS update.
+
+### Manual dependency installation
+
+To manage system packages yourself, run the commands for your distribution from the source directory. The `--skip-deps` flag skips only system package installation. Rust setup, the build, firmware downloads and service installation still run.
+
+**Fedora**
+
+```sh
+sudo dnf install gcc glibc-devel pkgconf-pkg-config openssl-devel ca-certificates \
+    bsdtar pipewire-utils util-linux-core systemd systemd-udev
+command -v curl >/dev/null || sudo dnf install curl
+./install.sh --skip-deps
+```
+
+**Ubuntu**
+
+Ubuntu provides `libarchive-tools` in Universe. If you disabled that repository, re-enable it with `sudo add-apt-repository universe` before running either installation method.
+
+```sh
+sudo apt update
+sudo apt install build-essential pkg-config libssl-dev ca-certificates curl \
+    libarchive-tools pipewire-bin util-linux systemd udev
+./install.sh --skip-deps
+```
+
+On other distributions, install a C toolchain, `pkg-config`, OpenSSL development headers, CA certificates, `curl`, `bsdtar`, `flock`, systemd and udev. Install `pw-cat` for headset audio. Then run `./install.sh`.
+
+### Firmware and service setup
+
+The installer uses `sudo` for the system changes. The paths below apply outside SteamOS. It keeps verified images for all four supported adapter IDs under `/usr/lib/firmware/xax/`. For missing or damaged images, it uses `curl` and `bsdtar` (libarchive) to download Microsoft's driver packages and checks each extracted image against its pinned SHA-256.
 
 The installer also obtains the public accessory certificates and issuer key from Microsoft. It checks the source files and the assembled bundle against pinned SHA-256 digests, then stores the bundle at `/usr/local/share/xax/xax-trust.pem`. The driver checks that digest again before claiming the adapter. The installed bundle works offline. Upgrades reuse an intact copy. The extraction script uses Bash, curl and GNU coreutils. [Microsoft sources and checks](packaging/fetch-trust.sh)
 
-For an offline installation, prepare the verified trust bundle in the checkout on a connected machine and provision the catalog firmware and build dependencies locally. The foreground driver can also use the local bundle when the installed copy is absent. Without either copy, it fetches the bundle for that process. A damaged installed copy fails verification. Rerun the installer to repair it.
+For an offline installation outside SteamOS, use `./install.sh --skip-deps` with the required Rust toolchain and Cargo crates already cached. Prepare the verified trust bundle in the checkout on a connected machine and provision the catalog firmware and build dependencies locally. The foreground driver can also use the local bundle when the installed copy is absent. Without either copy, it fetches the bundle for that process. A damaged installed copy fails verification. Rerun the installer to repair it.
 
 ```sh
 mkdir -p .xax-local
@@ -44,7 +88,7 @@ Each connected dongle gets its own system service. Plug it into any USB port, in
 | See active services | `systemctl list-units 'xax@*.service'` |
 | Follow the driver log | `journalctl -b -f -u 'xax@*.service'` |
 
-Both install modes prepare the release before replacing the running driver. An update briefly disconnects active controllers. Xax installs its executable, systemd units, udev rule and USB module aliases under `/usr/local`. The uninstaller uses `/var/lib/xax/installed-files` to remove those files and its verified Microsoft firmware in `/usr/lib/firmware/xax/`. It preserves firmware that was present before installation and administrator settings in `/etc`. After uninstalling, replug the dongle to let Linux probe it with the system's normal configuration.
+Both install modes prepare the release before replacing the running driver. An update briefly disconnects active controllers. Outside SteamOS, Xax installs its executable, systemd units, udev rule and USB module aliases under `/usr/local`. The uninstaller uses `/var/lib/xax/installed-files` to remove those files and its verified Microsoft firmware. It preserves firmware that was present before installation and unrelated administrator settings in `/etc`. After uninstalling, replug the dongle to let Linux probe it with the system's normal configuration.
 
 ## Sleep during play
 
@@ -125,7 +169,7 @@ For accessories with adjustable settings, the driver prints an address. Run `xax
 
 ## Desktop audio
 
-Install the PipeWire tools providing `pw-cat`. A foreground `sudo xax run` started from your desktop account sends headset audio to that account’s PipeWire session. The audio helpers run as the desktop user. The driver retries the connection when PipeWire restarts.
+The Fedora and Ubuntu installer includes `pw-cat`. On other distributions, install the PipeWire tools providing it. A foreground `sudo xax run` started from your desktop account sends headset audio to that account’s PipeWire session. The audio helpers run as the desktop user. The driver retries the connection when PipeWire restarts.
 
 For the installed system service, choose the desktop account that should receive headset audio. Run `id -u` as that user, then use `sudo systemctl edit xax@.service` and enter the following, replacing `1000` with the numeric UID. The override exposes the PipeWire runtime socket while keeping home directories hidden.
 
@@ -152,7 +196,9 @@ Run `cargo test --release --locked synthetic_v2` to exercise the v2 handshake an
 
 With the installed or local Microsoft trust bundle, run `cargo test --locked pinned_bundle_contains_expected_issuers -- --ignored` to verify the issuer signatures and public key.
 
-Run `bash tests/installation.sh` to exercise installation, updates, clean reinstalls and removal in a disposable filesystem. This test uses Bubblewrap and `bsdtar`.
+Run `bash tests/dependencies.sh` and `bash tests/toolchain.sh` to check system package and Rust selection without network access or root privileges.
+
+Run `bash tests/installation.sh` to exercise installation, updates, clean reinstalls and removal in a disposable filesystem. This test uses Bubblewrap, `bsdtar` and `rsync`. It simulates two successive SteamOS configuration migrations.
 
 Run `bash tests/headset-audio.sh` to check microphone capture, speaker playback and mixer messages without a headset, adapter or desktop session. It starts a private PipeWire graph with WirePlumber’s policy-only profile, links the virtual microphone to the virtual speakers, checks mono samples and stereo channel order, and repeats after an audio helper exits. It needs PipeWire, `pw-cat`, `pw-link`, WirePlumber 0.5 or later and `dbus-daemon`. The default Rust suite also checks the GIP packet bytes, asymmetric capture/playback rates, flow control, partial reads and routing to the adapter’s audio queue.
 
@@ -176,4 +222,4 @@ XAX_TEST_PORT=PORT cargo test --release --locked --test warm_restart -- --ignore
 
 ## License and sources
 
-Xax is licensed under [GPL-3.0-only](LICENSE) and comes without warranty. The installer places the project license under `/usr/local/share/licenses/xax/`.
+Xax is licensed under [GPL-3.0-only](LICENSE) and comes without warranty. The installer places the project license under `/usr/local/share/licenses/xax/` or `/var/lib/xax/` on SteamOS.

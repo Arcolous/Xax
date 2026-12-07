@@ -5,7 +5,7 @@ readonly digest=dfced95254ec9ee0b3224f2eb84fb2800a440160668b48eacf93bf337afc3e81
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 verify() { sha256sum --check --status <<< "$1  $2"; }
-for file in /usr/local/share/xax/xax-trust.pem .xax-local/xax-trust.pem; do
+for file in /var/lib/xax/xax-trust.pem /usr/local/share/xax/xax-trust.pem .xax-local/xax-trust.pem; do
     if [[ -f $file ]] && cp -- "$file" "$work/bundle" && verify "$digest" "$work/bundle"; then
         cat "$work/bundle"
         exit 0

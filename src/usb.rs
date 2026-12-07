@@ -51,6 +51,10 @@ impl Adapter {
     }
 
     pub fn firmware(&self) -> PathBuf {
+        let local = PathBuf::from(format!("/var/lib/xax/{}.bin", self.pid));
+        if local.is_file() {
+            return local;
+        }
         PathBuf::from(format!("/usr/lib/firmware/xax/{}.bin", self.pid))
     }
 }
