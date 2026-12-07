@@ -191,10 +191,6 @@ cargo fmt --check
 
 See the [test guide](PLAN.md#test-guide) for installer, audio, hardware and Windows capture tests.
 
-## Continuous integration and releases
-
-[CI](.github/workflows/ci.yml) checks builds and tests on x86-64 and ARM64, packaging, installation and audio. To create a [draft release](.github/workflows/release.yml), push a tag matching the version in `Cargo.toml` with a `v` prefix. Review the archives and `SHA256SUMS` before publishing.
-
 ## License
 
 `Xax` is licensed under [GPL-3.0-only](LICENSE)
