@@ -14,5 +14,6 @@ ProtectSystem=strict
 StateDirectory=xax-bonds
 StateDirectoryMode=0700
 LimitCORE=0
-ProtectHome=yes
+ProtectHome=read-only
+InaccessiblePaths=-/home -/root
 PrivateTmp=yes

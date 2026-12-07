@@ -119,7 +119,7 @@ sudo apt install build-essential pkg-config libssl-dev ca-certificates curl \
 ./install.sh --skip-deps
 ```
 
-On other distributions, install a C toolchain, `pkg-config`, OpenSSL development headers, CA certificates, `curl`, `bsdtar`, `flock`, systemd and udev. Install `pw-cat` for headset audio. Then run `./install.sh`.
+On other distributions, install a C toolchain, `pkg-config`, OpenSSL development headers, CA certificates, `curl`, `bsdtar`, `flock`, systemd (including `libsystemd.so.0`) and udev. Install `pw-cat` for headset audio. Then run `./install.sh`.
 
 ### Pairing and service management
 
@@ -222,18 +222,16 @@ Use the Control ID shown by `xax status` as the accessory address. Run `xax cont
 
 ## Desktop audio
 
-Select the headset output and microphone in your desktop sound settings. A foreground `sudo xax run` uses your desktop PipeWire session.
+The system service automatically connects headset audio to the active local user on the primary seat (`seat0`). It waits for login and PipeWire startup, closes the streams on logout, and follows user switches within about a second. Select the headset output and microphone in your desktop sound settings.
 
-For the system service, run `id -u` as the desktop user. Open `sudo systemctl edit xax@.service` and add the following, replacing `1000` with that user’s ID.
+A foreground `sudo xax run` uses the invoking user’s PipeWire session. To pin the service to one account even when another user is active, run `sudo systemctl edit xax@.service` and add the following, replacing `1000` with that account’s `id -u` output.
 
 ```ini
 [Service]
 Environment=XAX_AUDIO_UID=1000
-ProtectHome=read-only
-InaccessiblePaths=-/home -/root
 ```
 
-Run `sudo systemctl restart 'xax@*.service'` to apply the change. This briefly disconnects controllers.
+Remove any previous `XAX_AUDIO_UID` setting to resume automatic discovery. After editing, run `sudo systemctl restart 'xax@*.service'`. This briefly disconnects controllers.
 
 ## Running the tests
 

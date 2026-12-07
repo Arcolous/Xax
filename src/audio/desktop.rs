@@ -2,57 +2,67 @@ use super::{Format, RETRY};
 use nix::unistd::{Uid, User};
 use std::{
     env,
-    fs::File,
+    ffi::OsString,
+    fs::{self, File},
     io::{self, Error, ErrorKind, Read, Write},
-    os::{fd::OwnedFd, unix::process::CommandExt},
+    os::{
+        fd::OwnedFd,
+        unix::{
+            fs::{FileTypeExt, MetadataExt},
+            process::CommandExt,
+        },
+    },
     process::{Child, Command, Stdio},
     time::Instant,
 };
 
-enum Session {
+#[derive(Debug, PartialEq, Eq)]
+enum Routing {
     Current,
-    Account(User),
+    Fixed(User),
+    ActiveSeat(Option<User>),
 }
 
-impl Session {
-    fn resolve() -> io::Result<Self> {
-        if !Uid::effective().is_root() {
+fn desktop_user(uid: Uid) -> io::Result<User> {
+    User::from_uid(uid)?.ok_or_else(|| Error::other(format!("unknown desktop user ID {uid}")))
+}
+
+impl Routing {
+    fn resolve(root: bool, env: impl Fn(&str) -> Option<OsString>) -> io::Result<Self> {
+        if !root {
             return Ok(Self::Current);
         }
-        if let Some(uid) = env::var_os("XAX_AUDIO_UID").or_else(|| env::var_os("SUDO_UID")) {
+        if let Some(uid) = env("XAX_AUDIO_UID").or_else(|| env("SUDO_UID")) {
             let uid = uid
                 .to_str()
                 .and_then(|id| id.parse::<u32>().ok())
+                .filter(|&id| id != u32::MAX)
                 .ok_or_else(|| Error::other("expected a numeric desktop user ID"))?;
-            let user = User::from_uid(Uid::from_raw(uid))?
-                .ok_or_else(|| Error::other("unknown desktop user ID"))?;
-            return Ok(Self::Account(user));
+            return Ok(Self::Fixed(desktop_user(Uid::from_raw(uid))?));
         }
         if ["XDG_RUNTIME_DIR", "PIPEWIRE_RUNTIME_DIR", "PIPEWIRE_REMOTE"]
             .iter()
-            .any(|key| env::var_os(key).is_some())
+            .any(|key| env(key).is_some())
         {
             return Ok(Self::Current);
         }
-        Err(Error::other(
-            "set XAX_AUDIO_UID to enable headset audio for a desktop user",
-        ))
+        Ok(Self::ActiveSeat(None))
     }
+}
 
-    fn command(&self) -> Command {
-        let mut command = Command::new("pw-cat");
-        if let Self::Account(user) = self {
-            // CommandExt drops supplementary groups when setting the child UID.
-            command
-                .uid(user.uid.as_raw())
-                .gid(user.gid.as_raw())
-                .env_clear()
-                .env("PATH", "/usr/bin:/bin")
-                .env("HOME", &user.dir)
-                .env("XDG_RUNTIME_DIR", format!("/run/user/{}", user.uid));
-        }
+fn command(account: Option<&User>) -> Command {
+    let mut command = Command::new("pw-cat");
+    if let Some(user) = account {
+        // CommandExt drops supplementary groups when setting the child UID.
         command
+            .uid(user.uid.as_raw())
+            .gid(user.gid.as_raw())
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", &user.dir)
+            .env("XDG_RUNTIME_DIR", format!("/run/user/{}", user.uid));
     }
+    command
 }
 
 struct Process(Child);
@@ -73,7 +83,12 @@ struct Streams {
 }
 
 impl Streams {
-    fn open(session: &Session, formats: [u8; 2], address: &str, model: &str) -> io::Result<Self> {
+    fn open(
+        account: Option<&User>,
+        formats: [u8; 2],
+        address: &str,
+        model: &str,
+    ) -> io::Result<Self> {
         let mut streams = Self::default();
         for (index, code) in formats.into_iter().enumerate() {
             let Some(format) = Format::decode(code) else {
@@ -90,8 +105,7 @@ impl Streams {
                 "{{ media.class = Audio/{class} node.name = xax.{address}.{class} node.description = \"{model} {address} {class}\" node.virtual = true priority.session = 0 }}"
             );
             let mut child = Process(
-                session
-                    .command()
+                command(account)
                     .args([
                         direction,
                         "--target=0",
@@ -174,7 +188,7 @@ impl Streams {
 }
 
 pub(super) struct Desktop {
-    session: Option<Session>,
+    routing: Option<Routing>,
     address: String,
     model: String,
     streams: Option<Streams>,
@@ -183,11 +197,11 @@ pub(super) struct Desktop {
 
 impl Desktop {
     pub(super) fn new(address: String, model: &str, now: Instant) -> Self {
-        let session = Session::resolve()
+        let routing = Routing::resolve(Uid::effective().is_root(), |key| env::var_os(key))
             .inspect_err(|e| eprintln!("{address}: {e}"))
             .ok();
         Self {
-            session,
+            routing,
             address,
             model: model.to_owned(),
             streams: None,
@@ -201,28 +215,51 @@ impl Desktop {
         })
     }
 
+    fn update_seat(&mut self, active_user: impl FnOnce() -> Option<Uid>) {
+        let Some(Routing::ActiveSeat(user)) = &mut self.routing else {
+            return;
+        };
+        let uid = active_user();
+        if user.as_ref().map(|u| u.uid) == uid {
+            return;
+        }
+        // Drop both pipes before resolving the new account. The old user's
+        // PipeWire server may still be running, even after logout.
+        self.streams = None;
+        *user = uid.and_then(|uid| {
+            desktop_user(uid)
+                .inspect_err(|e| eprintln!("{}: {e}", self.address))
+                .ok()
+        });
+    }
+
     pub(super) fn service(&mut self, formats: [u8; 2], now: Instant) {
-        let Some(session) = &self.session else { return };
         if now < self.next_check {
             return;
         }
         self.next_check = now + RETRY;
-        if let Some(streams) = &mut self.streams {
-            if streams
+        self.update_seat(super::logind::active_user);
+        let account = match &self.routing {
+            Some(Routing::Current) => None,
+            Some(Routing::Fixed(user) | Routing::ActiveSeat(Some(user))) => Some(user),
+            None | Some(Routing::ActiveSeat(None)) => return,
+        };
+        if let Some(streams) = &mut self.streams
+            && streams
                 .processes
                 .iter_mut()
                 .all(|p| matches!(p.0.try_wait(), Ok(None)))
-            {
-                return;
-            }
-            self.streams = None;
-        }
-        if let Session::Account(user) = session
-            && !std::path::Path::new(&format!("/run/user/{}/pipewire-0", user.uid)).exists()
         {
-            return; // The user can log in after the adapter service starts.
+            return;
         }
-        match Streams::open(session, formats, &self.address, &self.model) {
+        self.streams = None;
+        if let Some(user) = account
+            && !fs::symlink_metadata(format!("/run/user/{}/pipewire-0", user.uid))
+                .is_ok_and(|m| m.file_type().is_socket() && m.uid() == user.uid.as_raw())
+        {
+            return;
+        }
+        match Streams::open(account, formats, &self.address, &self.model) {
             Ok(streams) => self.streams = Some(streams),
             Err(e) => eprintln!("{}: could not open headset audio: {e}", self.address),
         }
@@ -254,6 +291,7 @@ impl Desktop {
     #[cfg(test)]
     pub(super) fn from_pipes(capture: Option<File>, playback: Option<File>, now: Instant) -> Self {
         let mut desktop = Self::new("test".into(), "Test headset", now);
+        desktop.routing = Some(Routing::Current);
         desktop.streams = Some(Streams {
             capture,
             playback,
@@ -268,6 +306,91 @@ mod tests {
     use super::*;
     use crate::audio::{Action, Audio, INTERVAL};
     use std::time::Duration;
+
+    #[test]
+    fn only_an_unconfigured_root_service_follows_the_seat() -> io::Result<()> {
+        let configured = |key: &str| match key {
+            "XAX_AUDIO_UID" => Some("0".into()),
+            "SUDO_UID" => Some("invalid".into()),
+            _ => None,
+        };
+        assert_eq!(Routing::resolve(false, configured)?, Routing::Current);
+        let fixed = Routing::Fixed(desktop_user(Uid::from_raw(0))?);
+        assert_eq!(Routing::resolve(true, configured)?, fixed);
+        assert_eq!(
+            Routing::resolve(true, |key| (key == "SUDO_UID").then(|| "0".into()))?,
+            fixed
+        );
+        for name in ["XDG_RUNTIME_DIR", "PIPEWIRE_RUNTIME_DIR", "PIPEWIRE_REMOTE"] {
+            assert_eq!(
+                Routing::resolve(true, |key| (key == name).then(|| "custom".into()))?,
+                Routing::Current
+            );
+        }
+        assert_eq!(Routing::resolve(true, |_| None)?, Routing::ActiveSeat(None));
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_override_never_selects_another_user() {
+        for value in ["", "invalid", "-1", "4294967295", "4294967296"] {
+            assert!(
+                Routing::resolve(true, |key| match key {
+                    "XAX_AUDIO_UID" => Some(value.into()),
+                    "SUDO_UID" => Some("0".into()),
+                    _ => None,
+                })
+                .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn late_login_switch_and_logout_release_only_the_previous_streams() -> io::Result<()> {
+        let mut desktop = Desktop::new("test".into(), "Test headset", Instant::now());
+        desktop.routing = Some(Routing::ActiveSeat(None));
+        desktop.update_seat(|| None);
+        assert_eq!(desktop.routing, Some(Routing::ActiveSeat(None)));
+
+        // Use a known local account for the lookup without opening real audio.
+        let user = desktop_user(Uid::from_raw(0))?;
+        desktop.update_seat(|| Some(user.uid));
+        assert_eq!(
+            desktop.routing,
+            Some(Routing::ActiveSeat(Some(user.clone())))
+        );
+        desktop.streams = Some(Streams::default());
+        desktop.update_seat(|| Some(user.uid));
+        assert!(desktop.streams.is_some());
+
+        let mut previous = user.clone();
+        previous.uid = Uid::from_raw(1001);
+        desktop.routing = Some(Routing::ActiveSeat(Some(previous)));
+        desktop.update_seat(|| Some(user.uid));
+        assert!(desktop.streams.is_none());
+        assert_eq!(desktop.routing, Some(Routing::ActiveSeat(Some(user))));
+
+        desktop.streams = Some(Streams::default());
+        desktop.update_seat(|| None);
+        assert!(desktop.streams.is_none());
+        assert_eq!(desktop.routing, Some(Routing::ActiveSeat(None)));
+        Ok(())
+    }
+
+    #[test]
+    fn fixed_routing_never_queries_logind() -> io::Result<()> {
+        let mut desktop = Desktop::from_pipes(None, None, Instant::now());
+        for route in [
+            Routing::Current,
+            Routing::Fixed(desktop_user(Uid::from_raw(0))?),
+        ] {
+            desktop.routing = Some(route);
+            desktop.update_seat(|| panic!("unexpected seat lookup"));
+            assert!(desktop.streams.is_some());
+        }
+        Ok(())
+    }
+
     #[test]
     #[ignore = "requires pw-cat, pw-link and a PipeWire server"]
     fn linux_headset_pcm_round_trip() -> io::Result<()> {

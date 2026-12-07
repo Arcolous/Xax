@@ -1,5 +1,6 @@
 //! GIP stereo/mono PCM over the wireless adapter's 8-ms audio queue.
 mod desktop;
+mod logind;
 use desktop::Desktop;
 use std::{
     io::{self, Error},
