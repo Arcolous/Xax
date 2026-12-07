@@ -82,9 +82,9 @@ impl<'a> Radio<'a> {
         self.bus.words(Destination::Indicator, [mode.into()])
     }
 
-    pub fn next_channel(&mut self) -> io::Result<()> {
+    pub fn next_channel(&mut self, pairing: bool) -> io::Result<()> {
         self.tuning.advance(self.bus)?;
-        self.pairing(true)
+        self.pairing(pairing)
     }
 
     pub fn pairing(&self, enabled: bool) -> io::Result<()> {

@@ -3,7 +3,7 @@ name = "xax"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.100.0"
-license = "GPL-2.0-or-later"
+license = "GPL-3.0-only"
 description = "Linux userspace driver for the Xbox Wireless Adapter"
 
 exclude = ["/.xax-local", "/target", "/tests/fixtures", "/packaging/*.pem"]

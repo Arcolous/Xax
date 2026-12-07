@@ -23,23 +23,40 @@ use std::{
 };
 
 struct Pairing {
-    deadline: Option<Instant>,
+    open: bool,
+    until: Instant,
     next_scan: Instant,
 }
 impl Pairing {
+    // Scan for bonded controllers on startup and resume without advertising pairing.
+    fn new(now: Instant) -> Self {
+        Self {
+            open: false,
+            until: now + Duration::from_secs(60),
+            next_scan: now + Duration::from_secs(2),
+        }
+    }
     fn start(&mut self, now: Instant) -> bool {
         self.activity(now);
-        if self.deadline.is_some() {
+        if self.accepts(now) {
             return false;
         }
-        self.deadline = Some(now + Duration::from_secs(60));
+        self.open = true;
+        self.until = now + Duration::from_secs(60);
         true
+    }
+    fn accepts(&self, now: Instant) -> bool {
+        self.open && now < self.until
+    }
+    fn close(&mut self, now: Instant) {
+        self.open = false;
+        self.until = now;
     }
     fn activity(&mut self, now: Instant) {
         self.next_scan = now + Duration::from_secs(2)
     }
     fn led(&self, clients: usize) -> u8 {
-        if self.deadline.is_some() {
+        if self.open {
             0
         } else if clients > 0 {
             1
@@ -48,11 +65,15 @@ impl Pairing {
         }
     }
     fn tick(&mut self, now: Instant, has_clients: bool) -> Tick {
-        if self.deadline.is_some_and(|end| now >= end) {
-            self.deadline = None;
-            return Tick::Close;
+        if now >= self.until {
+            return if self.open {
+                self.close(now);
+                Tick::Close
+            } else {
+                Tick::Idle
+            };
         }
-        if self.deadline.is_some() && !has_clients && now >= self.next_scan {
+        if !has_clients && now >= self.next_scan {
             self.activity(now);
             return Tick::Scan;
         }
@@ -67,10 +88,11 @@ enum Tick {
 }
 /// The WCID identifies a radio peer. The expansion index inside each GIP
 /// packet identifies the primary device or one of its hot-pluggable functions.
-#[derive(Default, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Link {
-    #[default]
-    Open,
+    Open {
+        deadline: Instant,
+    },
     KeyInstalled {
         sequence: u8,
         next_retry: Instant,
@@ -86,6 +108,14 @@ enum Confirmation {
 }
 
 impl Link {
+    fn open(now: Instant) -> Self {
+        // Bound even silent associations and repeated announcements. Each
+        // individual exchange still has its own shorter retry deadline.
+        Self::Open {
+            deadline: now + Duration::from_secs(60),
+        }
+    }
+
     fn key_installed(sequence: u8, now: Instant) -> Self {
         Self::KeyInstalled {
             sequence,
@@ -98,7 +128,7 @@ impl Link {
         match self {
             Self::KeyInstalled { deadline, .. } => now < deadline,
             Self::Encrypted => true, // the controller may have missed our reply
-            Self::Open => false,
+            Self::Open { .. } => false,
         }
     }
 
@@ -222,7 +252,8 @@ impl Client {
                         );
                     })?;
                 if index == 0 && previous.is_some() && previous != endpoint.identity {
-                    self.retire = self.link != Link::Open;
+                    self.retire =
+                        endpoint.identity.is_none() || !matches!(self.link, Link::Open { .. });
                     self.endpoints.retain(|&index, _| index == 0);
                     if self.retire {
                         break;
@@ -246,6 +277,9 @@ impl Client {
                     .battery
                     .service(self.mac, id, index, &endpoint.name, now);
             }
+            let discovering = index == 0
+                && matches!(self.link, Link::Open { .. })
+                && (endpoint.identity.is_some() || endpoint.auth_deadline.is_some());
             endpoint.tick(
                 &Route {
                     transmit,
@@ -255,6 +289,9 @@ impl Client {
                 test,
                 now,
             )?;
+            if discovering && endpoint.identity.is_none() {
+                self.retire = true;
+            }
         }
         Ok(())
     }
@@ -989,10 +1026,7 @@ impl<'a, 'b> Session<'a, 'b> {
             clients: Clients::default(),
             reconnects: Reconnects::default(),
             trigger_test: TriggerTest::new(test_triggers),
-            pair: Pairing {
-                deadline: None,
-                next_scan: now,
-            },
+            pair: Pairing::new(now),
         }
     }
     fn poll_timeout(&self, now: Instant) -> Duration {
@@ -1019,10 +1053,10 @@ impl<'a, 'b> Session<'a, 'b> {
                     self.set_pairing(true)?
                 }
             }
-            Some(Event::Pair(mac)) if self.pair.deadline.is_some() => {
+            Some(Event::Pair(mac)) if self.pair.accepts(now) => {
                 self.r.pair(mac)?;
                 println!("Wireless device pairing request answered");
-                self.pair.deadline = None;
+                self.pair.close(now);
                 self.set_pairing(false)?;
             }
             Some(Event::Associate(mac)) => {
@@ -1031,13 +1065,13 @@ impl<'a, 'b> Session<'a, 'b> {
                     if self
                         .clients
                         .matched(id, mac)
-                        .is_some_and(|c| c.link != Link::Open)
+                        .is_some_and(|c| !matches!(c.link, Link::Open { .. }))
                     {
                         self.link_lost(id, "controller reassociated")?;
                     }
                     self.r.associate(id, mac)?;
                     self.clients.0.entry(id).or_insert_with(|| Client {
-                        link: Link::Open,
+                        link: Link::open(now),
                         retire: false,
                         mac,
                         endpoints: BTreeMap::new(),
@@ -1066,7 +1100,9 @@ impl<'a, 'b> Session<'a, 'b> {
                     }
                 }
                 if self.clients.matched(id, mac).is_some_and(|c| c.retire) {
-                    self.reconnects.forget(mac);
+                    if !matches!(self.clients.0[&id].link, Link::Open { .. }) {
+                        self.reconnects.forget(mac);
+                    }
                     self.remove(id, "controller session reset")?;
                 }
             }
@@ -1172,7 +1208,7 @@ impl<'a, 'b> Session<'a, 'b> {
     fn tick(&mut self) -> io::Result<()> {
         match self.pair.tick(Instant::now(), !self.clients.0.is_empty()) {
             Tick::Close => self.set_pairing(false)?,
-            Tick::Scan => self.r.next_channel()?,
+            Tick::Scan => self.r.next_channel(self.pair.open)?,
             Tick::Idle => {}
         }
         let mut expired = Vec::new();
@@ -1201,7 +1237,12 @@ impl<'a, 'b> Session<'a, 'b> {
             }
             self.remove(id, "encryption confirmation timed out")?;
         }
+        let mut abandoned = Vec::new();
         for (&id, client) in &mut self.clients.0 {
+            if matches!(client.link, Link::Open { deadline } if now >= deadline) {
+                abandoned.push(id);
+                continue;
+            }
             let mac = client.mac;
             let secure = client.link == Link::Encrypted;
             client.tick(
@@ -1209,6 +1250,12 @@ impl<'a, 'b> Session<'a, 'b> {
                 &|data| self.r.gip(id, mac, secure, data),
                 &mut self.trigger_test,
             )?;
+            if client.retire {
+                abandoned.push(id);
+            }
+        }
+        for id in abandoned {
+            self.remove(id, "controller authentication timed out")?;
         }
         Ok(())
     }
@@ -1272,8 +1319,7 @@ pub fn run(
             "Trigger test armed. When input is ready, rest a finger on each trigger and tap A to begin."
         );
     }
-    session.pair.start(now);
-    session.set_pairing(true)?;
+    session.set_pairing(false)?;
     let done = AtomicBool::new(false);
     let result = thread::scope(|scope| {
         let (tx, rx) = mpsc::sync_channel(128);
@@ -1372,6 +1418,106 @@ mod tests {
     use super::*;
 
     #[test]
+    fn pairing_requires_button_even_during_startup_scan() -> io::Result<()> {
+        crate::radio::synthetic_slim::with_original_radio(|radio, writes| {
+            let mut request = wire::tests::incoming(255, [2; 6], 0x70, &[0x70, 1], false);
+            request[40..46].copy_from_slice(&radio.mac);
+            let mut s = Session::new(radio, false, Instant::now());
+            writes.try_iter().for_each(drop);
+            s.pair.next_scan = Instant::now();
+            s.tick()?;
+            let beacon = writes
+                .try_iter()
+                .find(|p| p[4..8] == 0x41c000u32.to_le_bytes())
+                .unwrap();
+            assert_eq!(beacon[8 + 20 + 24 + 22], 0);
+            s.event(&request)?;
+            assert!(writes.try_recv().is_err());
+
+            let button = [0, 0, 0x40, 8, 0, 0, 0, 0];
+            s.event(&button)?;
+            assert!(s.pair.open);
+            s.event(&request)?;
+            assert!(!s.pair.open);
+            assert_eq!(writes.try_iter().filter(|p| p[2..4] == [8, 5]).count(), 1);
+            s.event(&request)?;
+            assert!(writes.try_recv().is_err());
+
+            s.event(&button)?;
+            writes.try_iter().for_each(drop);
+            // An event may arrive after expiry but before the next timer tick.
+            s.pair.until = Instant::now();
+            s.event(&request)?;
+            assert!(writes.try_recv().is_err());
+            s.tick()?;
+            assert!(!s.pair.open);
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn failed_and_silent_associations_release_slots_without_disturbing_players() -> io::Result<()> {
+        crate::radio::synthetic_slim::with_original_radio(|radio, writes| {
+            let ap = radio.mac;
+            let packet = |id, kind, body: &[u8]| {
+                let mut bytes = wire::tests::incoming(id, [2, 0, 0, 0, 0, id], kind, body, false);
+                bytes[40..46].copy_from_slice(&ap);
+                bytes
+            };
+            let mut s = Session::new(radio, false, Instant::now());
+            let announce = hello(0, 0x045e, 0x02d1, [1, 0, 0, 0]);
+            for id in 1..=16 {
+                s.event(&packet(id, 0, &[]))?;
+                s.event(&packet(id, 0x88, &announce))?;
+                let ep = s
+                    .clients
+                    .0
+                    .get_mut(&id)
+                    .unwrap()
+                    .endpoints
+                    .get_mut(&0)
+                    .unwrap();
+                ep.auth_deadline = Some(Instant::now());
+            }
+            assert_eq!(s.clients.slot([4; 6]), None);
+            writes.try_iter().for_each(drop);
+            s.tick()?;
+            assert!(s.clients.0.is_empty());
+            assert_eq!(
+                writes
+                    .try_iter()
+                    .filter(|p| p[2..8] == [0x30, 0x50, 2, 0, 0, 0])
+                    .count(),
+                16
+            );
+
+            s.event(&packet(1, 0, &[]))?;
+            s.clients.0.get_mut(&1).unwrap().link = Link::Encrypted;
+            s.event(&packet(2, 0, &[]))?;
+            s.clients.0.get_mut(&2).unwrap().link = Link::Open {
+                deadline: Instant::now(),
+            };
+            s.event(&packet(2, 0, &[]))?; // duplicates cannot extend the deadline
+            s.tick()?;
+            assert_eq!(s.clients.slot([4; 6]), Some(2));
+
+            s.event(&packet(2, 0, &[]))?;
+            s.event(&packet(2, 0x88, &announce))?;
+            s.event(&packet(
+                2,
+                0x88,
+                &gip::packet(4, SYSTEM, 2, &metadata::SAMPLE),
+            ))?;
+            s.event(&packet(2, 0x88, &gip::packet(3, SYSTEM, 3, &[0x80])))?;
+            assert!(s.clients.0[&2].endpoints[&0].security.is_some());
+            s.event(&packet(2, 0x88, &gip::packet(6, SYSTEM, 4, &[0xff])))?;
+            assert_eq!(s.clients.0.len(), 1);
+            assert!(s.clients.0[&1].link == Link::Encrypted);
+            Ok(())
+        })
+    }
+
+    #[test]
     fn encryption_timeout_after_loss_requests_reassociation_and_cancels_reset_on_success()
     -> io::Result<()> {
         crate::radio::synthetic_slim::with_original_radio(|radio, writes| {
@@ -1408,7 +1554,7 @@ mod tests {
 
             s.event(&assoc)?;
             s.event(&confirm)?; // a stale confirmation cannot finish the new association
-            assert!(s.clients.0[&1].link == Link::Open);
+            assert!(matches!(s.clients.0[&1].link, Link::Open { .. }));
             s.clients.0.get_mut(&1).unwrap().link = Link::key_installed(5, Instant::now());
             s.event(&confirm)?;
             assert!(s.clients.0[&1].link == Link::Encrypted);
@@ -1488,7 +1634,7 @@ mod tests {
     fn lost_security_completion_reuses_its_sequence_until_confirmation_or_expiry() {
         let start = Instant::now();
         let at = |ms| start + Duration::from_millis(ms);
-        let mut open = Link::Open;
+        let mut open = Link::open(start);
         assert!(!open.accepts_confirmation(start));
         assert!(matches!(
             open.poll_confirmation(at(1000)),
@@ -2247,10 +2393,7 @@ mod tests {
     #[test]
     fn windows_and_leds() {
         let start = Instant::now();
-        let mut p = Pairing {
-            deadline: None,
-            next_scan: start,
-        };
+        let mut p = Pairing::new(start);
         assert_eq!(p.led(0), 2);
         assert!(p.start(start));
         assert_eq!(p.led(2), 0);
@@ -2271,7 +2414,7 @@ mod tests {
             table.0.insert(
                 n,
                 Client {
-                    link: Link::Open,
+                    link: Link::open(Instant::now()),
                     retire: false,
                     mac,
                     endpoints: BTreeMap::new(),

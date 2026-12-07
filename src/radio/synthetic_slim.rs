@@ -581,6 +581,10 @@ fn pair_associate_reconnect_and_exchange_gip_on_both_endpoints() -> io::Result<(
     let mut radio = Radio::init(&usb, "02fe", &firmware(), &stop)?;
     thread::scope(|scope| {
         scope.spawn(move || {
+            host.led(2);
+            host.events
+                .send(vec![4, 0, 0x40, 0x4a, 0x30, 0, 0, 0, 4, 0, 0x40, 0x4a])
+                .unwrap();
             host.led(0);
             host.events
                 .send(incoming(255, 0x70, &[0x70, 1, 1]))

@@ -77,7 +77,7 @@ mkdir -p .xax-local
 bash packaging/fetch-trust.sh > .xax-local/trust.tmp && mv .xax-local/trust.tmp .xax-local/xax-trust.pem
 ```
 
-Each connected dongle gets its own system service. Plug it into any USB port, including before boot or login. Unplugging stops that instance. To pair a controller, press the dongle's button, then hold the controller's pairing button. The light blinks during pairing and turns solid when connected. Wake a paired controller with the Xbox button.
+Each connected dongle gets its own system service. Plug it into any USB port, including before boot or login. Unplugging stops that instance. Startup and resume scan for previously paired controllers with pairing closed. Press the dongle's button to open pairing for up to 60 seconds, then hold the controller's pairing button. The window closes after the first pairing request. The light blinks during pairing and turns solid when connected. Wake a paired controller with the Xbox button.
 
 | To | Run |
 | --- | --- |

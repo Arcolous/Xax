@@ -16,9 +16,22 @@ meets_minimum() {
         sort -VC <<< "$required"$'\n'"$version"
 }
 
-build=(build --release --locked --target-dir target)
+build_release() {
+    local host
+    local build=(build --release --locked --target-dir target)
+    if (( $# == 0 )); then
+        exec cargo "${build[@]}"
+    fi
+    # An explicit host target overrides both build.target and CARGO_BUILD_TARGET.
+    # Stage only the executable produced by this build, even in an old checkout.
+    host=$("${RUSTC:-rustc}" -vV | sed -n 's/^host: //p')
+    [[ -n $host ]] || { echo 'Cannot determine the Rust host target.' >&2; exit 1; }
+    cargo "${build[@]}" --target "$host"
+    install -m 0755 "target/$host/release/xax" "$1"
+}
 if meets_minimum "${RUSTC:-rustc}" && meets_minimum cargo; then
-    exec cargo "${build[@]}"
+    build_release "$@"
+    exit 0
 fi
 
 echo "Using Rust $required to build Xax." >&2
@@ -46,4 +59,4 @@ fi
 # Use the matching Cargo and compiler even when distro binaries come first on PATH.
 export RUSTC="$compiler"
 export PATH="${compiler%/*}:$PATH"
-exec "${compiler%/*}/cargo" "${build[@]}"
+build_release "$@"

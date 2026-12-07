@@ -32,8 +32,7 @@ if [[ $ID == steamos ]]; then
     fi
     bash packaging/build-steamos.sh "$stage/xax"
 else
-    bash packaging/build-release.sh
-    install -m 0755 target/release/xax "$stage/xax"
+    bash packaging/build-release.sh "$stage/xax"
 fi
 install -m 0644 packaging/{80-xax-adapter.conf,80-xax.rules,xax@.service,xax-sleep.service,80-xax-sleep.conf} "$stage/"
 

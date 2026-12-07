@@ -28,13 +28,18 @@ printf '#!/bin/sh\necho installed\n' > bin/dpkg-query
 printf '#!/bin/sh\nexit 0\n' > bin/rpm
 cat > bin/rustc <<'EOF'
 #!/bin/sh
+if [ "$1" = -vV ]; then echo 'host: test-linux'; exit 0; fi
 echo 'rustc 999.0.0'
 EOF
 cat > bin/cargo <<'EOF'
 #!/bin/sh
 if [ "$1" = --version ]; then echo 'cargo 999.0.0'; exit 0; fi
-mkdir -p target/release
-cp build-input target/release/xax
+case "$*" in
+    *" --target test-linux") target=test-linux ;;
+    *) target=$CARGO_BUILD_TARGET ;;
+esac
+mkdir -p "target/$target/release"
+cp build-input "target/$target/release/xax"
 EOF
 cat > bin/systemctl <<'EOF'
 #!/bin/sh
@@ -70,6 +75,10 @@ printf 'pre-existing firmware\n' > "$shared"
 mkdir -p /usr/lib/firmware/xax
 cp member.bin /usr/lib/firmware/xax/02e6.bin
 printf '#!/bin/sh\necho one\n' > build-input
+# A configured default target must never cause an old host binary to be installed.
+export CARGO_BUILD_TARGET=other-linux
+mkdir -p target/release
+printf '#!/bin/sh\necho stale\n' > target/release/xax
 ./install.sh
 [[ $(/usr/local/bin/xax) == one ]]
 cmp .xax-local/xax-trust.pem "$trust"

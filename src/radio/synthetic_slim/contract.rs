@@ -59,7 +59,7 @@ fn exercise_adapter(pid: &str) -> io::Result<()> {
             radio.led(mode)?;
         }
         for _ in 0..12 {
-            radio.next_channel()?;
+            radio.next_channel(true)?;
         }
         for id in 1..=16 {
             let peer = [2, 3, 4, 5, 6, id];
