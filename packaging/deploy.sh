@@ -103,7 +103,9 @@ refresh_devices() {
             conflicts[$path]=${adapters[$path]}
         fi
     done
-    recover_takeovers conflicts
+    if (( ${#conflicts[@]} )); then
+        recover_takeovers conflicts
+    fi
 }
 
 remove_installation() {
