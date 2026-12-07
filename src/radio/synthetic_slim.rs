@@ -640,6 +640,30 @@ fn linux_status_follows_a_running_adapter_session() -> io::Result<()> {
             host.led(2);
             let initial = status::read(name)?;
             assert!(!initial.pairing && initial.devices.is_empty());
+            thread::scope(|scope| -> io::Result<()> {
+                let waiter = scope.spawn(|| {
+                    crate::control_socket::command(
+                        crate::control_socket::adapter(name)?,
+                        "pair --wait",
+                    )
+                });
+                host.led(0);
+                assert!(status::read(name)?.pairing);
+                crate::control_socket::command(
+                    crate::control_socket::adapter(name)?,
+                    "pair --stop",
+                )?;
+                host.led(2);
+                assert_eq!(
+                    waiter.join().unwrap().unwrap_err().to_string(),
+                    "Pairing cancelled."
+                );
+                assert_eq!(
+                    status::read(name)?.pairing_feedback,
+                    Some(status::PairingFeedback::Cancelled)
+                );
+                Ok(())
+            })?;
             crate::control_socket::command(crate::control_socket::adapter(name)?, "pair")?;
             host.led(0);
             let pairing = status::read(name)?;

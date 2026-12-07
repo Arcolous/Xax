@@ -1,5 +1,18 @@
-use super::{Adapter, Battery, Endpoint};
+use super::{Adapter, Battery, Endpoint, PairingFeedback};
+use std::fmt;
 use std::io::{self, Write};
+
+impl fmt::Display for PairingFeedback {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Verifying => write!(f, "Verifying device…"),
+            Self::Paired { slot, name } => write!(f, "Paired {name} in slot {slot}."),
+            Self::TimedOut => write!(f, "Pairing timed out."),
+            Self::Cancelled => write!(f, "Pairing cancelled."),
+            Self::Failed => write!(f, "Pairing failed before the device connected."),
+        }
+    }
+}
 
 fn duration(seconds: u64) -> String {
     let (h, m, s) = (seconds / 3600, seconds / 60 % 60, seconds % 60);
@@ -21,13 +34,16 @@ impl Adapter {
             }
             return Ok(());
         };
-        write!(out, "Online  ·  Pairing ")?;
+        write!(out, "Online  ·  Pairing window ")?;
         if snapshot.pairing {
             write!(out, "open ({}s left)", snapshot.pairing_seconds)?;
         } else {
             write!(out, "closed")?;
         }
         writeln!(out, "  ·  {} connected", snapshot.connected)?;
+        if let Some(feedback) = &snapshot.pairing_feedback {
+            writeln!(out, "  {feedback}")?;
+        }
         if snapshot.devices.is_empty() {
             if let Some(slot) = selected {
                 writeln!(out, "\n  Slot {slot} is empty.")?;

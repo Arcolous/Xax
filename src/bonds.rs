@@ -104,8 +104,10 @@ impl Bonds {
         })
     }
 
-    pub fn invite(&mut self, mac: Mac, now: Instant) {
-        self.pending = Some((mac, now + Duration::from_secs(60)));
+    pub fn invite(&mut self, mac: Mac, now: Instant) -> Instant {
+        let until = now + Duration::from_secs(60);
+        self.pending = Some((mac, until));
+        until
     }
 
     pub fn cancel_invitation(&mut self, now: Instant) -> Option<Mac> {
@@ -117,7 +119,7 @@ impl Bonds {
         self.records.contains_key(&mac) || self.invited(mac, now)
     }
 
-    fn invited(&self, mac: Mac, now: Instant) -> bool {
+    pub fn invited(&self, mac: Mac, now: Instant) -> bool {
         self.pending
             .is_some_and(|(peer, until)| peer == mac && now < until)
     }

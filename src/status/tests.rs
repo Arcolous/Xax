@@ -139,6 +139,34 @@ fn slot_details_and_watch_output_keep_adapter_boundaries() -> io::Result<()> {
 }
 
 #[test]
+fn pairing_result_is_visible_after_the_device_leaves() -> io::Result<()> {
+    let read = |_: &str| {
+        let mut view = snapshot();
+        view.pairing = false;
+        view.pairing_seconds = 0;
+        view.connected = 0;
+        view.devices.clear();
+        view.pairing_feedback = Some(PairingFeedback::Paired {
+            name: "Gamepad".into(),
+            slot: 2,
+        });
+        Ok(view)
+    };
+    let mut out = Vec::new();
+    Options::default().write(&mut out, false, vec![adapter("1-3")], read)?;
+    assert!(
+        String::from_utf8(out)
+            .unwrap()
+            .contains("Paired Gamepad in slot 2.")
+    );
+    assert_eq!(
+        serde_json::to_value(read("1-3")?)?["pairing_feedback"],
+        json!({"state": "paired", "name": "Gamepad", "slot": 2})
+    );
+    Ok(())
+}
+
+#[test]
 fn port_filter_skips_unrelated_sockets_and_keeps_empty_slots() {
     let o = parse("--port 1-2 3").unwrap();
     let mut out = Vec::new();

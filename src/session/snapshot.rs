@@ -94,6 +94,7 @@ impl Clients {
             connected: devices.iter().filter(|d| d.encrypted).count(),
             pairing: pairing_seconds > 0,
             pairing_seconds,
+            pairing_feedback: pair.feedback.clone(),
             devices,
         }
     }

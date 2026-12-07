@@ -35,9 +35,16 @@ pub fn command(address: SocketAddr, request: &str) -> io::Result<()> {
     if !same_user(&s)? {
         return Err(io::Error::other("driver runs under another user"));
     }
-    s.set_read_timeout(Some(Duration::from_secs(2)))?;
+    // The invitation can arrive at the end of the 60-second scan and
+    // has its own 60-second deadline. Other commands reply immediately.
+    let waiting = request == "pair --wait";
+    let timeout = if waiting { 125 } else { 2 };
+    s.set_read_timeout(Some(Duration::from_secs(timeout)))?;
     s.write_all(request.as_bytes())?;
     s.shutdown(Shutdown::Write)?;
+    if waiting {
+        eprintln!("Hold the device's pairing button. Run xax pair --stop to cancel.");
+    }
     let mut reply = String::new();
     s.take(128 * 1024).read_to_string(&mut reply)?;
     if reply.len() == 128 * 1024 {

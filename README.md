@@ -129,6 +129,10 @@ Plug in the adapter. Xax starts a service for each adapter and stops it when you
 2. Hold the controller’s pairing button until the light stays on. Repeat both steps for each new controller.
 3. To reconnect a paired controller, press the Xbox button.
 
+Use `sudo xax pair --wait` to keep the command open until the controller connects. It prints the device name and slot after encrypted identification succeeds. It exits with an error if pairing times out, fails or is cancelled. Only one command can wait per adapter. A second waiter replaces the first.
+
+Plain `sudo xax pair` returns immediately. Use `xax status --watch` to follow pairing started from the command line or the adapter button. The window closes when a device responds. Verification can take up to another 60 seconds.
+
 To stop early, run `sudo xax pair --stop`. This closes the pairing window and cancels any unfinished invitation. Already paired devices stay paired. With multiple adapters, use the same port for both commands, for example `sudo xax pair --stop --port 1-3`.
 
 Run `sudo xax paired` to see saved devices and their current slots. To disconnect and forget the controller in slot 2, run `sudo xax unpair 2`. Slots 1–16 select the device connected at the time the command runs. Slots can change after reconnecting.

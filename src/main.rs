@@ -47,7 +47,7 @@ const USAGE: &str = "Xax — Linux Xbox Wireless Adapter driver
 
   xax probe
   xax paired [--port PORT]
-  xax pair [--stop] [--port PORT]
+  xax pair [--wait|--stop] [--port PORT]
   xax unpair SLOT|DEVICE_ID [--port PORT]
   xax rename SLOT|DEVICE_ID NAME|--clear [--port PORT]
   xax status [SLOT] [--port PORT] [--watch] [--json]
@@ -58,6 +58,7 @@ const USAGE: &str = "Xax — Linux Xbox Wireless Adapter driver
 
 probe lists supported USB IDs and firmware without claiming a device.
 
+pair --wait reports the device and slot once connected. Use --stop to cancel.
 rename sets or clears a nickname shown in paired, status and desktop batteries.
 status shows live devices. Use a slot for details or --watch for updates.
 
@@ -275,7 +276,9 @@ Example: xax rename 1 "Living Room""#
         }
         "unpair" => "Usage: xax unpair SLOT|DEVICE_ID [--port PORT]",
         "paired" => "Usage: xax paired [--port PORT]",
-        _ => "Usage: xax pair [--stop] [--port PORT]",
+        _ => {
+            "Usage: xax pair [--wait|--stop] [--port PORT]\n\n--wait reports the connected device and slot. --stop cancels pairing."
+        }
     };
     if args
         .iter()
@@ -296,7 +299,7 @@ Example: xax rename 1 "Living Room""#
     };
     match request {
         [cmd] if matches!(cmd.as_str(), "pair" | "paired") => {}
-        [cmd, option] if cmd == "pair" && option == "--stop" => {}
+        [cmd, option] if cmd == "pair" && matches!(option.as_str(), "--wait" | "--stop") => {}
         [cmd, id, name]
             if cmd == "rename"
                 && (name == "--clear" || !name.starts_with('-'))

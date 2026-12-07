@@ -10,6 +10,7 @@ use crate::{
     metadata,
     radio::Radio,
     security::{Exchange, LinkKey, Reply},
+    status::PairingFeedback,
     trigger_test::TriggerTest,
     usb::{InputEndpoint, Transfers},
     wire::{self, Event, Mac},
@@ -17,6 +18,7 @@ use crate::{
 use std::{
     collections::{BTreeMap, VecDeque},
     io::{self, Write},
+    os::unix::net::UnixStream,
     sync::{
         atomic::{AtomicBool, Ordering},
         mpsc,
@@ -29,12 +31,18 @@ struct Pairing {
     open: bool,
     until: Instant,
     next_scan: Option<Instant>,
+    candidate: Option<Mac>,
+    feedback: Option<PairingFeedback>,
+    waiter: Option<UnixStream>,
 }
 impl Pairing {
     // Scan for bonded controllers on startup and resume without advertising pairing.
     fn new(now: Instant) -> Self {
         Self {
             open: false,
+            candidate: None,
+            feedback: None,
+            waiter: None,
             until: now + Duration::from_secs(60),
             next_scan: Some(now + Duration::from_secs(2)),
         }
@@ -44,16 +52,38 @@ impl Pairing {
         if self.accepts(now) {
             return false;
         }
+        if self.open {
+            self.finish(PairingFeedback::TimedOut);
+        }
+        self.feedback = None;
         self.open = true;
         self.until = now + Duration::from_secs(60);
         true
     }
+    fn verify(&mut self, mac: Mac, until: Instant) {
+        self.close();
+        self.until = until;
+        self.candidate = Some(mac);
+        self.feedback = Some(PairingFeedback::Verifying);
+    }
+
+    fn finish(&mut self, result: PairingFeedback) {
+        println!("{result}");
+        if let Some(peer) = self.waiter.take() {
+            let reply = match result {
+                PairingFeedback::Paired { .. } => Ok(result.to_string()),
+                _ => Err(io::Error::other(result.to_string())),
+            };
+            control_socket::reply(peer, reply);
+        }
+        self.candidate = None;
+        self.feedback = Some(result);
+    }
     fn accepts(&self, now: Instant) -> bool {
         self.open && now < self.until
     }
-    fn close(&mut self, now: Instant) {
+    fn close(&mut self) {
         self.open = false;
-        self.until = now;
         self.next_scan = None;
     }
     fn activity(&mut self, now: Instant) {
@@ -71,12 +101,15 @@ impl Pairing {
         }
     }
     fn tick(&mut self, now: Instant, has_clients: bool) -> Tick {
+        if now >= self.until && (self.open || self.candidate.is_some()) {
+            self.finish(PairingFeedback::TimedOut);
+        }
         let Some(next_scan) = self.next_scan else {
             return Tick::Idle;
         };
         if now >= self.until {
             let was_open = self.open;
-            self.close(now);
+            self.close();
             return if was_open || !has_clients {
                 Tick::Close
             } else {
@@ -1373,8 +1406,21 @@ impl<'a, 'b> Session<'a, 'b> {
         Ok(())
     }
     fn start_pairing(&mut self, now: Instant) -> io::Result<()> {
+        // Reopening the window supersedes the previous invitation.
+        if self.pair.candidate.is_some() {
+            self.cancel_pairing(now)?;
+        }
         if self.pair.start(now) {
             self.set_pairing(true)?;
+        }
+        Ok(())
+    }
+
+    fn cancel_pairing(&mut self, now: Instant) -> io::Result<()> {
+        let invited = self.bonds.cancel_invitation(now);
+        self.pair.finish(PairingFeedback::Cancelled);
+        if let Some(mac) = invited {
+            self.disconnect_unpaired(mac, "pairing cancelled")?;
         }
         Ok(())
     }
@@ -1403,21 +1449,35 @@ impl<'a, 'b> Session<'a, 'b> {
         self.bonds.paired().contains_key(&mac).then_some(mac)
     }
 
+    fn wait_for_pairing(&mut self, now: Instant, peer: UnixStream) -> io::Result<()> {
+        if !self.pair.accepts(now) && self.pair.candidate.is_none() {
+            self.start_pairing(now)?;
+        }
+        // Keep at most one nonblocking reply socket, even if callers exit.
+        if let Some(previous) = self.pair.waiter.replace(peer) {
+            control_socket::reply(
+                previous,
+                Err(io::Error::other(
+                    "Another command is now waiting for pairing.",
+                )),
+            );
+        }
+        Ok(())
+    }
+
     fn adapter_command(&mut self, request: &str, now: Instant, peer: impl Write) -> io::Result<()> {
         let result = match request {
             "pair" => {
                 self.start_pairing(now)?;
-                Ok("Pairing open. Hold the device's pairing button or run xax pair --stop to cancel.".into())
+                Ok("Pairing open. Hold the device's pairing button. Use xax status --watch for progress or xax pair --stop to cancel.".into())
             }
             "pair --stop" => {
-                // The window closes on the first request, before authentication finishes.
-                let invited = self.bonds.cancel_invitation(now);
-                if self.pair.open || invited.is_some() {
-                    if let Some(mac) = invited {
-                        self.disconnect_unpaired(mac, "pairing cancelled")?;
-                    }
+                // Saving the bond consumes the invitation before protected
+                // discovery completes. Stop waiting without evicting that device.
+                if self.pair.open || self.pair.candidate.is_some() {
+                    self.cancel_pairing(now)?;
                     if self.pair.open || self.clients.0.is_empty() {
-                        self.pair.close(now);
+                        self.pair.close();
                         self.finish_scan()?;
                     }
                     Ok("Pairing stopped.".into())
@@ -1481,6 +1541,9 @@ impl<'a, 'b> Session<'a, 'b> {
                 // A directory sync error can follow a successful rename.
                 if !self.bonds.admits(mac, now) {
                     self.reconnects.take(mac);
+                    if self.pair.candidate == Some(mac) {
+                        self.pair.finish(PairingFeedback::Cancelled);
+                    }
                     self.disconnect_unpaired(mac, "unpaired")?;
                 }
                 result.map(|()| format!("Unpaired {}", crate::hex(&mac)))
@@ -1502,9 +1565,8 @@ impl<'a, 'b> Session<'a, 'b> {
             Some(Event::Button) => self.start_pairing(now)?,
             Some(Event::Pair(mac)) if self.pair.accepts(now) => {
                 self.r.pair(mac)?;
-                self.bonds.invite(mac, now);
+                self.pair.verify(mac, self.bonds.invite(mac, now));
                 println!("Wireless device pairing request answered");
-                self.pair.close(now);
                 self.set_pairing(false)?;
             }
             Some(Event::Associate(mac)) if self.bonds.admits(mac, now) => {
@@ -1538,6 +1600,10 @@ impl<'a, 'b> Session<'a, 'b> {
                 self.pair.activity(now);
                 // Some aggregate subframes carry no fresh measurement.
                 client.signal_dbm = signal.or(client.signal_dbm);
+                // Only the invited peer completing protected discovery counts.
+                let verifying = self.pair.candidate == Some(mac)
+                    && now < self.pair.until
+                    && client.validating();
                 client.receive(
                     id,
                     bytes,
@@ -1546,6 +1612,12 @@ impl<'a, 'b> Session<'a, 'b> {
                 )?;
                 if client.retire {
                     return self.link_lost(id, "controller session reset");
+                }
+                if verifying && client.connected() {
+                    self.pair.finish(PairingFeedback::Paired {
+                        slot: id,
+                        name: client.endpoints[&0].name.clone(),
+                    });
                 }
                 if let Some((key, sequence, bond)) =
                     client.endpoints.get_mut(&0).and_then(|ep| ep.key.take())
@@ -1556,6 +1628,9 @@ impl<'a, 'b> Session<'a, 'b> {
                     // even if the directory sync failed after the file was replaced.
                     if previous != self.bonds.credential(mac) {
                         self.reconnects.take(mac);
+                    }
+                    if self.pair.candidate == Some(mac) && !matches!(authorized, Ok(true)) {
+                        self.bonds.cancel_invitation(now);
                     }
                     match authorized {
                         Ok(true) => (),
@@ -1647,6 +1722,15 @@ impl<'a, 'b> Session<'a, 'b> {
     }
     fn remove(&mut self, id: u8, reason: &str) -> io::Result<()> {
         if let Some(client) = self.clients.0.remove(&id) {
+            // A lost association can retry while its invitation is valid.
+            let now = Instant::now();
+            if self.pair.candidate == Some(client.mac) && !self.bonds.invited(client.mac, now) {
+                self.pair.finish(if now >= self.pair.until {
+                    PairingFeedback::TimedOut
+                } else {
+                    PairingFeedback::Failed
+                });
+            }
             println!("{}: disconnected ({reason})", client.label(id));
             self.trigger_test.disconnected(
                 id,
@@ -1893,7 +1977,11 @@ pub fn run(
                 if let Some(server) = &mut control
                     && let Ok(Some((peer, request))) = server.poll(now)
                 {
-                    session.adapter_command(&request, now, peer)?;
+                    if request == "pair --wait" {
+                        session.wait_for_pairing(now, peer)?;
+                    } else {
+                        session.adapter_command(&request, now, peer)?;
+                    }
                 }
                 if let Some(server) = &mut status {
                     server.poll(now, || {
@@ -1906,6 +1994,12 @@ pub fn run(
             }
             Ok(SessionEnd::Stopped)
         })();
+        if let Some(peer) = session.pair.waiter.take() {
+            control_socket::reply(
+                peer,
+                Err(io::Error::other("Adapter session ended during pairing.")),
+            );
+        }
         done.store(true, Ordering::Relaxed);
         drop(rx);
         result
@@ -1986,7 +2080,7 @@ mod tests {
         assert_eq!(p.tick(end, true), Tick::Idle);
         assert_eq!(p.tick(end, false), Tick::Idle);
         assert!(p.start(end));
-        p.close(end); // Pair request accepted, association still in flight.
+        p.verify([2; 6], end + Duration::from_secs(60));
         p.activity(end);
         assert_eq!(p.tick(end + Duration::from_secs(3), false), Tick::Idle);
     }
@@ -2710,6 +2804,10 @@ mod tests {
                     s.event(&pkt(0x70, &wire::ENCRYPT_CONFIRM))?;
                     s.event(&pkt(0x88, &identify))?;
                     assert!(command(&mut s, "paired")?.contains("pending"));
+                    assert_eq!(
+                        s.pair.feedback,
+                        (!reconnect).then_some(PairingFeedback::Verifying)
+                    );
                     assert!(command(&mut s, "unpair 1")?.starts_with("ERR "));
                     assert_eq!(
                         s.clients
@@ -2721,6 +2819,11 @@ mod tests {
                     let view = s.clients.snapshot(&s.pair, &s.bonds, Instant::now());
                     assert_eq!(view.connected, 1);
                     assert_eq!(view.devices[0].authentication, Some(2));
+                    let expected = (!reconnect).then(|| PairingFeedback::Paired {
+                        slot: 1,
+                        name: view.devices[0].endpoint.name.clone(),
+                    });
+                    assert_eq!(view.pairing_feedback, expected);
                     let mut report = vec![0; usize::from(len)];
                     report[0] = 0x10;
                     let input = gip::packet(0x20, 0, 4, &report);
@@ -2867,6 +2970,80 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires Linux Unix socket writes"]
+    fn linux_status_pair_wait_joins_verification_and_reports_success() -> io::Result<()> {
+        use std::io::Read;
+        crate::radio::synthetic_slim::with_original_radio(|radio, _| {
+            let pkt = controller_packets(radio.mac);
+            let mut s = Session::new(radio, false, Instant::now(), Bonds::fixture([[2; 6]]));
+            command(&mut s, "pair")?;
+            s.event(&pkt(0x70, &[0x70, 1]))?;
+            let deadline = s.pair.until;
+            let (peer, mut reader) = UnixStream::pair()?;
+            reader.set_nonblocking(true)?;
+            s.wait_for_pairing(Instant::now(), peer)?;
+            assert_eq!(s.pair.until, deadline);
+            assert!(!s.pair.open);
+            s.event(&pkt(0, &[]))?;
+            s.event(&pkt(0x88, &hello(0, 0x045e, 0x02d1, [1, 0, 0, 0])))?;
+            let bond = s.bonds.credential([2; 6]).unwrap();
+            assert!(s.bonds.authorize([2; 6], bond, Instant::now())?);
+            let client = s.clients.0.get_mut(&1).unwrap();
+            client.link = Link::key_installed(3, Instant::now());
+            client.endpoints.get_mut(&0).unwrap().record_input = true;
+            s.event(&pkt(0x70, &wire::ENCRYPT_CONFIRM))?;
+            assert_eq!(
+                reader.read(&mut [0]).unwrap_err().kind(),
+                io::ErrorKind::WouldBlock
+            );
+            s.event(&pkt(0x4188, &gip::packet(4, SYSTEM, 2, &metadata::SAMPLE)))?;
+            let mut reply = String::new();
+            reader.read_to_string(&mut reply)?;
+            assert_eq!(reply, "OK Paired Xbox One Wireless Controller in slot 1.");
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn pairing_feedback_tracks_only_the_invited_device() -> io::Result<()> {
+        crate::radio::synthetic_slim::with_original_radio(|radio, _| {
+            let pkt = controller_packets(radio.mac);
+            let mut s = Session::new(radio, false, Instant::now(), Bonds::fixture([[4; 6]]));
+            s.pair.until = Instant::now();
+            s.tick()?;
+            assert_eq!(s.pair.feedback, None);
+            command(&mut s, "pair")?;
+            s.pair.until = Instant::now();
+            s.tick()?;
+            assert_eq!(s.pair.feedback, Some(PairingFeedback::TimedOut));
+
+            command(&mut s, "pair")?;
+            assert_eq!(s.pair.feedback, None);
+            s.event(&pkt(0x70, &[0x70, 1]))?;
+            s.clients.0.insert(2, Client::new([4; 6], Link::Encrypted));
+            s.remove(2, "other player left")?;
+            assert_eq!(s.pair.feedback, Some(PairingFeedback::Verifying));
+            s.pair.until = Instant::now();
+            s.tick()?;
+            assert_eq!(s.pair.feedback, Some(PairingFeedback::TimedOut));
+
+            command(&mut s, "pair")?;
+            s.event(&pkt(0x70, &[0x70, 1]))?;
+            s.event(&pkt(0, &[]))?;
+            s.link_lost(1, "link lost")?;
+            assert_eq!(s.pair.feedback, Some(PairingFeedback::Verifying));
+            s.event(&pkt(0, &[]))?;
+            assert!(s.clients.0.contains_key(&1));
+            command(&mut s, "pair")?;
+            assert!(!s.bonds.admits([2; 6], Instant::now()));
+            assert!(s.clients.0.is_empty());
+            s.event(&pkt(0, &[]))?;
+            assert!(s.clients.0.is_empty());
+            Ok(())
+        })
+    }
+
+    #[test]
     fn stopping_pairing_cancels_only_unfinished_enrollment() -> io::Result<()> {
         crate::radio::synthetic_slim::with_original_radio(|radio, writes| {
             let pkt = controller_packets(radio.mac);
@@ -2910,16 +3087,31 @@ mod tests {
                     assert!(s.clients.0.contains_key(&1));
                 }
                 assert_eq!(command(&mut s, "pair --stop")?, "OK Pairing stopped.");
+                assert_eq!(s.pair.feedback, Some(PairingFeedback::Cancelled));
                 s.event(&associate)?;
                 assert_eq!(s.clients.0.len(), 1);
                 assert!(s.clients.0[&2].connected());
                 assert!(s.bonds.admits([4; 6], Instant::now()));
             }
+            // The invitation is consumed before the last verification step.
+            let mac = [4; 6];
+            let bond = s.bonds.credential(mac).unwrap();
+            s.pair.verify(mac, s.bonds.invite(mac, Instant::now()));
+            assert!(s.bonds.authorize(mac, bond, Instant::now())?);
+            assert_eq!(command(&mut s, "pair --stop")?, "OK Pairing stopped.");
+            assert_eq!(s.pair.feedback, Some(PairingFeedback::Cancelled));
+            assert!(s.clients.0[&2].connected());
+
             // A renewed invitation for an existing bond must not evict that player.
-            s.bonds.invite([4; 6], Instant::now());
+            s.pair.verify(mac, s.bonds.invite(mac, Instant::now()));
             assert_eq!(command(&mut s, "pair --stop")?, "OK Pairing stopped.");
             assert!(s.clients.0[&2].connected());
             assert!(!writes.try_iter().any(|p| p[2..4] == [0xe0, 0x51]));
+
+            s.pair.verify(mac, s.bonds.invite(mac, Instant::now()));
+            assert!(s.bonds.authorize(mac, bond, Instant::now())?);
+            s.remove(2, "encryption confirmation timed out")?;
+            assert_eq!(s.pair.feedback, Some(PairingFeedback::Failed));
             Ok(())
         })
     }

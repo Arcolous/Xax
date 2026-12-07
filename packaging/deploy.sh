@@ -25,8 +25,27 @@ udevadm control --ping
 
 owns() { [[ -f $receipt ]] && grep -Fqx -- "$1" "$receipt"; }
 
+# Xax checks the USB descriptor, claims interface zero and replaces Wi-Fi
+# firmware on the adapter. Never unload mt76x2u, which other devices can use.
+check_takeovers() {
+    # Share the wait across all adapters after all services have started.
+    local path port attempts=0
+    for path in "$@"; do
+        port=${path##*/}
+        while [[ $path/$port:1.0/driver -ef /sys/bus/usb/drivers/mt76x2u ]]; do
+            if (( attempts >= 30 )); then
+                echo "mt76x2u still owns Xbox adapter $port. Check the Xax service log." >&2
+                break
+            fi
+            sleep 0.1
+            ((++attempts))
+        done
+    done
+}
+
 refresh_devices() {
     local action=$1 pid paths path wants instance
+    local -a adapters=()
     while read -r pid _; do
         [[ $pid == '#' ]] && continue
         paths=$(udevadm trigger --settle --verbose --action=change --subsystem-match=usb \
@@ -40,8 +59,10 @@ refresh_devices() {
             [[ " $wants " == *' xax@.service '* ]] || continue
             instance=$(systemd-escape --path --template=xax@.service "$path")
             systemctl --no-block start "$instance"
+            adapters+=("$path")
         done <<< "$paths"
     done < firmware.list
+    check_takeovers "${adapters[@]}"
 }
 
 remove_installation() {

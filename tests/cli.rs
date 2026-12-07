@@ -13,6 +13,8 @@ fn adapter_errors_show_only_the_requested_command_before_usb_lookup() {
         &["unpair"],
         &["paired", "1"],
         &["pair", "--stop", "--port"],
+        &["pair", "--wait", "--stop"],
+        &["pair", "--wait", "--port"],
     ] {
         let output = Command::new(env!("CARGO_BIN_EXE_xax"))
             .args(args)

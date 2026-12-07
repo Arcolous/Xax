@@ -74,11 +74,22 @@ pub struct Device {
     pub accessories: Vec<Endpoint>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum PairingFeedback {
+    Verifying,
+    Paired { slot: u8, name: String },
+    TimedOut,
+    Cancelled,
+    Failed,
+}
+
 #[derive(Serialize, Deserialize)]
 pub struct Snapshot {
     pub connected: usize,
     pub pairing: bool,
     pub pairing_seconds: u64,
+    pub pairing_feedback: Option<PairingFeedback>,
     pub devices: Vec<Device>,
 }
 

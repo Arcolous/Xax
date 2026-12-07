@@ -45,9 +45,16 @@ cat > bin/systemctl <<'EOF'
 #!/bin/sh
 echo "$*" >> /tmp/systemctl-log
 EOF
+cat > bin/rmmod <<'EOF'
+#!/bin/sh
+echo "$0 $*" >> /tmp/module-log
+exit 1
+EOF
+ln -s rmmod bin/modprobe
 cat > bin/udevadm <<'EOF'
 #!/bin/bash
 if [ "$1" = trigger ] && [ -f /tmp/plugged ]; then
+    [[ " $* " == *" --subsystem-match=usb --attr-match=idVendor=045e "* ]] || exit 1
     case "${!#}" in
         --attr-match=idProduct=02e6) echo /sys/devices/hub/2-1 ;;
         --attr-match=idProduct=02fe) echo /sys/devices/hub/2-2 ;;
@@ -81,6 +88,7 @@ mkdir -p target/release
 printf '#!/bin/sh\necho stale\n' > target/release/xax
 ./install.sh
 [[ $(/usr/local/bin/xax) == one ]]
+[[ ! -e /tmp/module-log ]]
 cmp .xax-local/xax-trust.pem "$trust"
 cmp LICENSE "$licenses/LICENSE"
 echo damaged > "$trust"
@@ -98,6 +106,10 @@ mv good-trust .xax-local/xax-trust.pem
 
 # An update repairs firmware and trust material and starts both present devices.
 touch /tmp/plugged
+driver=/sys/bus/usb/drivers/mt76x2u
+refcnt=/sys/module/mt76x2u/refcnt
+mkdir -p "$driver" "${refcnt%/*}"
+echo 0 > "$refcnt"
 printf '#!/bin/sh\necho two\n' > build-input
 for file in packaging/{xax@.service,80-xax.rules,80-xax-adapter.conf}; do
     echo '# second release' >> "$file"
@@ -108,6 +120,7 @@ touch "$obsolete"
 echo "$obsolete" >> /var/lib/xax/installed-files
 ./install.sh
 [[ $(/usr/local/bin/xax) == two ]]
+[[ ! -e /tmp/module-log ]]
 [[ ! -e $obsolete ]]
 cmp .xax-local/xax-trust.pem "$trust"
 cmp LICENSE "$licenses/LICENSE"
@@ -125,6 +138,42 @@ for device in /sys/devices/hub/*; do
     instance=$(systemd-escape --path --template=xax@.service "$device")
     grep -Fxq -- "--no-block start $instance" /tmp/systemctl-log
 done
+
+# A real Wi-Fi interface can share the module with both Xbox adapters.
+# Leave it alone even when the kernel module reference count reads zero.
+wifi=/sys/devices/hub/2-3/2-3:1.0
+original=/sys/devices/hub/2-1/2-1:1.0
+slim=/sys/devices/hub/2-2/2-2:1.0
+mkdir -p "$wifi" "$original" "$slim" /sys/bus/usb/drivers/usbfs
+ln -s "$driver" "$wifi/driver"
+ln -s "$wifi" "$driver/2-3:1.0"
+echo 'usb:v0E8Dp7612d0100' > "$wifi/modalias"
+touch "$driver/unbind"
+ln -s "$driver" "$original/driver"
+cat > bin/sleep <<'EOF'
+#!/bin/sh
+test "$1" = 0.1 || exit 1
+ln -sfn /sys/bus/usb/drivers/usbfs /sys/devices/hub/2-1/2-1:1.0/driver
+EOF
+chmod +x bin/sleep
+./install.sh 2>/tmp/takeover-log
+[[ $original/driver -ef /sys/bus/usb/drivers/usbfs && ! -s /tmp/takeover-log ]]
+
+# Report only the specific adapter that did not switch drivers.
+ln -s "$driver" "$slim/driver"
+printf '#!/bin/sh\necho wait >> /tmp/waits\n' > bin/sleep
+./install.sh 2>/tmp/takeover-log
+grep -q 'mt76x2u still owns Xbox adapter 2-2' /tmp/takeover-log
+[[ $(wc -l < /tmp/waits) == 30 ]]
+[[ $(wc -l < /tmp/takeover-log) == 1 ]]
+# A second stuck adapter must not double the wait or delay service startup.
+ln -sfn "$driver" "$original/driver"
+: > /tmp/waits
+./install.sh 2>/tmp/takeover-log
+[[ $(wc -l < /tmp/waits) == 30 && $(wc -l < /tmp/takeover-log) == 2 ]]
+rm bin/sleep "$slim/driver" "$original/driver"
+wifi_unit=$(systemd-escape --path --template=xax@.service "${wifi%/*}")
+if grep -Fq "$wifi_unit" /tmp/systemctl-log; then exit 1; fi
 
 # A bad replacement must fail before a clean reinstall takes down the driver.
 mkdir corrupt
@@ -216,5 +265,6 @@ cmp packaging/xax.conf "$keep"
 [[ ! -e $keep && $(cat /etc/atomic-update.conf.d/other.conf) == unrelated ]]
 [[ ! -e $deck && ! -e /etc/udev/rules.d/80-xax.rules && ! -e /etc/systemd/system/xax@.service ]]
 [[ ! -e /etc/modprobe.d/80-xax-adapter.conf && ! -e /etc/systemd/system/xax-sleep.service ]]
+[[ ! -e /tmp/module-log && ! -s $driver/unbind && $wifi/driver -ef $driver ]]
 echo 'Installation lifecycle passed.'
 TEST
