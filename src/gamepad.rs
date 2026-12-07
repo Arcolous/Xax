@@ -271,6 +271,7 @@ pub struct Pad {
     effect: Option<FFEffectData>,
     gain: u16,
     cycle: Option<MotorCycle>,
+    pub rumble_enabled: bool,
     pub wheel: Option<crate::wheel::Wheel>,
 }
 impl Pad {
@@ -418,6 +419,7 @@ impl Pad {
             effect: None,
             gain: u16::MAX,
             cycle: None,
+            rumble_enabled: true,
         }
     }
 
@@ -517,9 +519,17 @@ impl Pad {
         self.activity.observe(&events, None, Instant::now());
         Ok(())
     }
-    pub fn feedback(&mut self) -> io::Result<Option<[u8; 9]>> {
+    pub fn feedback(&mut self, enabled: bool) -> io::Result<Option<[u8; 9]>> {
+        // Keep processing uploads and erases while muted. Only a fresh play
+        // request may start the motors after unmuting.
+        let mut command = None;
+        if self.rumble_enabled && !enabled {
+            self.cycle = None;
+            command = Some(stop_rumble());
+        }
+        self.rumble_enabled = enabled;
         let Some(dev) = self.dev.uinput() else {
-            return Ok(None);
+            return Ok(command);
         };
         let events = match dev.fetch_events() {
             Ok(events) => events.collect::<Vec<_>>(),
@@ -529,7 +539,6 @@ impl Pad {
                 return Err(e);
             }
         };
-        let mut command = None;
         for e in events {
             match e.destructure() {
                 EventSummary::UInput(ev, UInputCode::UI_FF_UPLOAD, _) => {
@@ -560,7 +569,9 @@ impl Pad {
                     }
                     self.effect = None;
                     self.cycle = None;
-                    command = Some(stop_rumble());
+                    if enabled {
+                        command = Some(stop_rumble());
+                    }
                 }
                 EventSummary::ForceFeedback(_, FFEffectCode::FF_GAIN, v) => {
                     if let Some(w) = &mut self.wheel {
@@ -573,7 +584,7 @@ impl Pad {
                     .as_mut()
                     .unwrap()
                     .play(code.0, count, Instant::now()),
-                EventSummary::ForceFeedback(_, code, count) if code.0 == 0 => {
+                EventSummary::ForceFeedback(_, code, count) if enabled && code.0 == 0 => {
                     if count <= 0 {
                         self.cycle = None;
                         command = Some(stop_rumble())
@@ -998,7 +1009,7 @@ pub(crate) mod tests {
             let end = std::time::Instant::now() + std::time::Duration::from_secs(3);
             let mut played = false;
             while std::time::Instant::now() < end {
-                if let Some(packet) = a.feedback()? {
+                if let Some(packet) = a.feedback(true)? {
                     if packet[4] == 100 && packet[5] == 0 && packet[6] == 10 {
                         played = true;
                         let _ = observed.send(());
@@ -1026,7 +1037,7 @@ pub(crate) mod tests {
         observed_rx
             .recv_timeout(std::time::Duration::from_secs(2))
             .map_err(io::Error::other)?;
-        assert!(b.feedback()?.is_none());
+        assert!(b.feedback(true)?.is_none());
         effect.stop()?;
         feedback_worker.join().unwrap()?;
         drop(effect);
@@ -1079,8 +1090,8 @@ pub(crate) mod tests {
             let end = Instant::now() + Duration::from_secs(4);
             let mut played = false;
             while Instant::now() < end {
-                pad.feedback()?;
-                for (cmd, bytes) in pad.wheel.as_mut().unwrap().tick(Instant::now()) {
+                pad.feedback(true)?;
+                for (cmd, bytes) in pad.wheel.as_mut().unwrap().tick(Instant::now(), true) {
                     if cmd == 11 && bytes[2..6] == 1f32.to_le_bytes() && !played {
                         tx.send(()).unwrap();
                         played = true

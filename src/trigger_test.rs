@@ -36,11 +36,11 @@ impl TriggerTest {
     pub fn owns(&self, id: u8) -> bool {
         self.active.is_some_and(|(target, _, _)| target == id)
     }
-    pub fn disconnected(&mut self, id: u8, name: &str) {
+    pub fn cancel(&mut self, id: u8, name: &str, reason: &str) {
         if self.owns(id) {
             self.active = None;
             println!(
-                "{}: trigger test cancelled on disconnect",
+                "{}: trigger test cancelled ({reason})",
                 crate::device_name::label(id, 0, name)
             );
         }

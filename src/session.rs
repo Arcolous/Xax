@@ -1,4 +1,5 @@
 //! One event loop owns the radio and all wireless client IDs (WCIDs).
+mod check;
 mod snapshot;
 use crate::{
     bonds::{Bond, Bonds},
@@ -260,6 +261,7 @@ struct Endpoint {
     input_seen: bool,
     battery: crate::battery::Battery,
     next_rumble: Option<Instant>,
+    check: Option<check::ControllerCheck>,
 }
 
 const ENABLE_PADDLES: u8 = 0x4d;
@@ -417,6 +419,7 @@ impl Client {
         id: u8,
         transmit: &dyn Fn(&[u8]) -> io::Result<()>,
         test: &mut TriggerTest,
+        rumble_enabled: bool,
     ) -> io::Result<()> {
         if matches!(self.link, Link::KeyInstalled { .. }) {
             return Ok(());
@@ -439,6 +442,7 @@ impl Client {
                 },
                 test,
                 now,
+                rumble_enabled,
             )?;
             if discovering && endpoint.identity.is_none() {
                 self.retire = true;
@@ -470,7 +474,7 @@ impl Endpoint {
 
     fn reset(&mut self, route: &Route, test: &mut TriggerTest) {
         if route.index == 0 {
-            test.disconnected(route.id, &self.name);
+            test.cancel(route.id, &self.name, "disconnect");
         }
         // A failed protected discovery can be retried within the original
         // grace period. Only the neutral input device survives a reset.
@@ -735,6 +739,8 @@ impl Endpoint {
                     && cmd == 0x20
                 {
                     if index == 0
+                        && self.check.is_none()
+                        && pad.rumble_enabled
                         && pad.profile.rumble
                         && pad.profile.layout == metadata::Layout::Gamepad
                     {
@@ -791,7 +797,7 @@ impl Endpoint {
         } else {
             self.send(route, 5, SYSTEM, &[0])?;
             if profile.led && (!self.protected || index != 0) {
-                self.send(route, 10, SYSTEM, &[0, 1, 20])?;
+                self.light(route, check::STEADY)?;
             }
         }
         if index == 0 && !self.protected {
@@ -1066,7 +1072,13 @@ impl Endpoint {
         Ok(())
     }
 
-    fn tick(&mut self, route: &Route, test: &mut TriggerTest, now: Instant) -> io::Result<()> {
+    fn tick(
+        &mut self,
+        route: &Route,
+        test: &mut TriggerTest,
+        now: Instant,
+        rumble_enabled: bool,
+    ) -> io::Result<()> {
         PausedPad::service(&mut self.returning, now);
         if let Some(lights) = &mut self.lights
             && lights.expired(now)
@@ -1166,26 +1178,33 @@ impl Endpoint {
                 }
             }
         }
-        if self.next_rumble.is_some_and(|t| now < t) {
+        if rumble_enabled && self.next_rumble.is_some_and(|t| now < t) {
             return Ok(());
         }
+        let checking_motors = self.tick_check(route, now, rumble_enabled)?;
         let Some(pad) = &mut self.pad else {
             return Ok(());
         };
         if !pad.profile.rumble && pad.wheel.is_none() {
             return Ok(());
         }
-        let feedback = pad.feedback().inspect_err(|e| {
+        let feedback = pad.feedback(rumble_enabled).inspect_err(|e| {
             eprintln!(
                 "{} processing Linux force feedback: {e}",
                 route.label(&self.name)
             );
         })?;
         if let Some(w) = &mut pad.wheel {
-            for (cmd, payload) in w.tick(now) {
+            for (cmd, payload) in w.tick(now, rumble_enabled) {
                 self.send(route, cmd, 0, &payload)?
             }
             return Ok(());
+        }
+        if checking_motors {
+            return Ok(());
+        }
+        if route.index == 0 && !rumble_enabled {
+            test.cancel(route.id, &self.name, "rumble disabled");
         }
         if route.index == 0 && test.owns(route.id) {
             if let Some((label, payload)) = test.next(route.id, now) {
@@ -1309,7 +1328,7 @@ impl PausedPad {
     // Discard playback requests so old rumble cannot restart on reconnect.
     fn service(paused: &mut Option<Box<Self>>, now: Instant) {
         if let Some(p) = paused
-            && (now >= p.until || p.pad.feedback().is_err())
+            && (now >= p.until || p.pad.feedback(false).is_err())
         {
             *paused = None;
         }
@@ -1503,13 +1522,38 @@ impl<'a, 'b> Session<'a, 'b> {
                         None => "offline".into(),
                     };
                     let name = device_name::display(&model, device.nickname.as_deref(), usize::MAX);
-                    devices.push(format!("{}  {state:8}  {name}", crate::hex(mac)));
+                    let rumble = if device.rumble_disabled { "off" } else { "on" };
+                    devices.push(format!(
+                        "{}  {state:8}  {name}  ·  Rumble {rumble}",
+                        crate::hex(mac)
+                    ));
                 }
                 Ok(if devices.is_empty() {
                     "No paired devices.".into()
                 } else {
                     devices.join("\n")
                 })
+            }
+            "rumble on" | "rumble off" => {
+                let enabled = request == "rumble on";
+                self.bonds
+                    .set_global_rumble(enabled)
+                    .map(|()| format!("Global {request}."))
+            }
+            _ if let Some(target) = request.strip_prefix("identify ") => {
+                self.controller_check(target, true, now)
+            }
+            _ if let Some(target) = request.strip_prefix("test-rumble ") => {
+                self.controller_check(target, false, now)
+            }
+            _ if let Some((target, state @ ("on" | "off"))) = request
+                .strip_prefix("rumble ")
+                .and_then(|s| s.split_once(' '))
+                && let Some(mac) = self.saved_target(target) =>
+            {
+                self.bonds
+                    .set_rumble(mac, state == "on")
+                    .map(|()| format!("Rumble {state} for {}.", crate::hex(&mac)))
             }
             _ if let Some((target, name)) = request
                 .strip_prefix("rename ")
@@ -1548,7 +1592,10 @@ impl<'a, 'b> Session<'a, 'b> {
                 }
                 result.map(|()| format!("Unpaired {}", crate::hex(&mac)))
             }
-            _ if request.starts_with("unpair ") || request.starts_with("rename ") => {
+            _ if request.starts_with("unpair ")
+                || request.starts_with("rename ")
+                || request.starts_with("rumble ") =>
+            {
                 Err(io::Error::other(
                     "use a connected slot (1–16) or a saved device ID from xax paired",
                 ))
@@ -1732,9 +1779,10 @@ impl<'a, 'b> Session<'a, 'b> {
                 });
             }
             println!("{}: disconnected ({reason})", client.label(id));
-            self.trigger_test.disconnected(
+            self.trigger_test.cancel(
                 id,
                 client.endpoints.get(&0).map_or("", |ep| ep.name.as_str()),
+                reason,
             );
             self.r.remove(id)?;
             self.r.led(self.pair.led(self.clients.0.len()))?;
@@ -1831,6 +1879,7 @@ impl<'a, 'b> Session<'a, 'b> {
                 id,
                 &|data| self.r.gip(id, mac, secure, data),
                 &mut self.trigger_test,
+                self.bonds.rumble_enabled(mac),
             )?;
             if client.retire {
                 if secure {
@@ -1957,6 +2006,7 @@ pub fn run(
                         return Ok(SessionEnd::Suspend);
                     }
                     let now = Instant::now();
+                    session.bonds.refresh_global_rumble()?;
                     let active = session
                         .clients
                         .0
@@ -1977,6 +2027,8 @@ pub fn run(
                 if let Some(server) = &mut control
                     && let Ok(Some((peer, request))) = server.poll(now)
                 {
+                    // A global mute may have changed since the last periodic check.
+                    session.bonds.refresh_global_rumble()?;
                     if request == "pair --wait" {
                         session.wait_for_pairing(now, peer)?;
                     } else {
@@ -2009,17 +2061,14 @@ pub fn run(
             if client.link == Link::Encrypted && !matches!(result, Ok(SessionEnd::Suspend)) {
                 let tx = |data: &[u8]| session.r.gip(id, client.mac, true, data);
                 for (&index, ep) in &mut client.endpoints {
+                    let route = Route {
+                        transmit: &tx,
+                        id,
+                        index,
+                    };
+                    let _ = ep.finish_check(&route);
                     if ep.pad.as_ref().is_some_and(|p| p.wheel.is_some()) {
-                        let _ = ep.send(
-                            &Route {
-                                transmit: &tx,
-                                id,
-                                index,
-                            },
-                            5,
-                            SYSTEM,
-                            &[5],
-                        );
+                        let _ = ep.send(&route, 5, SYSTEM, &[5]);
                     }
                 }
             }
@@ -2417,7 +2466,7 @@ mod tests {
                     Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(()),
                     Err(mpsc::RecvTimeoutError::Timeout) => {}
                 }
-                peer.tick(1, &transmit, &mut test)?;
+                peer.tick(1, &transmit, &mut test, true)?;
             }
         });
         for (index, name, messages) in [
@@ -2658,6 +2707,7 @@ mod tests {
                 &route,
                 &mut s.trigger_test,
                 Instant::now() + Duration::from_millis(510),
+                true,
             )?;
             assert_eq!(
                 *out.borrow(),
@@ -3378,6 +3428,219 @@ mod tests {
     }
 
     #[test]
+    fn controller_checks_target_one_encrypted_gamepad_and_restore_outputs() -> io::Result<()> {
+        crate::radio::synthetic_slim::with_original_radio(|radio, writes| {
+            let now = Instant::now();
+            let mut s = Session::new(radio, false, now, Bonds::fixture([[2; 6], [4; 6], [6; 6]]));
+            let profile = metadata::profile(&metadata::SAMPLE, (0, 0), (1, 0)).unwrap();
+            for id in [1, 2] {
+                let mut client = Client::new([2 * id; 6], Link::Encrypted);
+                client.endpoints.entry(0).or_default().pad = Some(Pad::recording(profile));
+                s.clients.0.insert(id, client);
+            }
+            writes.try_iter().for_each(drop);
+            for invalid in ["identify 3", "identify 060606060606", "test-rumble 2 extra"] {
+                assert!(command(&mut s, invalid)?.starts_with("ERR "));
+            }
+            assert!(command(&mut s, "identify 040404040404")?.starts_with("OK Slot 2"));
+            assert!(command(&mut s, "test-rumble 2")?.starts_with("ERR "));
+            assert!(s.clients.0[&1].endpoints[&0].check.is_none());
+            let sent: Vec<_> = writes.try_iter().collect();
+            assert_eq!(sent.len(), 2);
+            for p in &sent {
+                assert_eq!(&p[32..34], &[0x88, 0x42]);
+                assert_eq!(&p[36..42], &[4; 6]);
+            }
+            assert_eq!(&sent[0][60..67], &gip::packet(10, SYSTEM, 1, &[0, 2, 20]));
+            assert_eq!(
+                &sent[1][60..73],
+                &gip::packet(9, 0, 1, &[0, 15, 0, 0, 60, 60, 20, 15, 1])
+            );
+
+            let out = std::cell::RefCell::new(Vec::new());
+            let route = Route {
+                id: 2,
+                index: 0,
+                transmit: &|data| {
+                    out.borrow_mut().push(data.to_vec());
+                    Ok(())
+                },
+            };
+            let ep = s
+                .clients
+                .0
+                .get_mut(&2)
+                .unwrap()
+                .endpoints
+                .get_mut(&0)
+                .unwrap();
+            let start = Instant::now();
+            ep.tick(
+                &route,
+                &mut s.trigger_test,
+                start + Duration::from_secs(1),
+                true,
+            )?;
+            assert!(out.borrow().is_empty());
+            ep.tick(
+                &route,
+                &mut s.trigger_test,
+                start + Duration::from_secs(2),
+                true,
+            )?;
+            assert_eq!(out.take(), [gip::packet(9, 0, 2, &stop_rumble())]);
+            ep.tick(
+                &route,
+                &mut s.trigger_test,
+                start + Duration::from_secs(3),
+                true,
+            )?;
+            assert!(out.borrow().is_empty());
+            ep.tick(
+                &route,
+                &mut s.trigger_test,
+                start + Duration::from_secs(4),
+                true,
+            )?;
+            assert_eq!(out.take(), [gip::packet(10, SYSTEM, 2, &[0, 1, 20])]);
+            assert!(ep.check.is_none());
+
+            assert!(command(&mut s, "test-rumble 2")?.starts_with("OK "));
+            let first = writes.try_recv().unwrap();
+            assert_eq!(
+                &first[60..73],
+                &gip::packet(9, 0, 3, &[0, 15, 0, 0, 70, 0, 40, 0, 0])
+            );
+            let ep = s
+                .clients
+                .0
+                .get_mut(&2)
+                .unwrap()
+                .endpoints
+                .get_mut(&0)
+                .unwrap();
+            let start = Instant::now();
+            for step in 1..=4 {
+                ep.tick(
+                    &route,
+                    &mut s.trigger_test,
+                    start + Duration::from_millis(550 * step),
+                    true,
+                )?;
+            }
+            assert_eq!(
+                out.take(),
+                [
+                    gip::packet(9, 0, 4, &[0, 15, 0, 0, 0, 70, 40, 0, 0]),
+                    gip::packet(9, 0, 5, &[0, 15, 65, 0, 0, 0, 40, 0, 0]),
+                    gip::packet(9, 0, 6, &[0, 15, 0, 65, 0, 0, 40, 0, 0]),
+                    gip::packet(9, 0, 7, &stop_rumble()),
+                ]
+            );
+            assert!(ep.check.is_none());
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn controller_checks_respect_mute_and_capabilities() -> io::Result<()> {
+        crate::radio::synthetic_slim::with_original_radio(|radio, writes| {
+            let mut s = Session::new(radio, false, Instant::now(), Bonds::fixture([[2; 6]]));
+            let mut client = Client::new([2; 6], Link::Encrypted);
+            let profile = metadata::profile(&metadata::SAMPLE, (0, 0), (1, 0)).unwrap();
+            client.endpoints.entry(0).or_default().pad = Some(Pad::recording(profile));
+            s.clients.0.insert(1, client);
+            writes.try_iter().for_each(drop);
+            assert!(command(&mut s, "test-rumble 1")?.starts_with("OK "));
+            s.bonds.global_rumble = false;
+            s.tick()?;
+            let sent: Vec<_> = writes.try_iter().collect();
+            assert_eq!(sent.len(), 2);
+            assert_eq!(&sent[1][60..73], &gip::packet(9, 0, 2, &stop_rumble()));
+            assert!(command(&mut s, "test-rumble 1")?.contains("disabled"));
+            assert!(command(&mut s, "identify 1")?.contains("light only"));
+            let flash = writes.try_recv().unwrap();
+            assert_eq!(&flash[60..67], &gip::packet(10, SYSTEM, 1, &[0, 2, 20]));
+            s.tick()?;
+            assert!(writes.try_recv().is_err());
+            let client = s.clients.0.get_mut(&1).unwrap();
+            client.endpoints.clear();
+            let mut pad = Pad::recording(profile);
+            pad.profile.rumble = false;
+            client.endpoints.entry(0).or_default().pad = Some(pad);
+            assert!(command(&mut s, "test-rumble 1")?.contains("does not support"));
+            assert!(command(&mut s, "identify 1")?.contains("light only"));
+            s.tick()?;
+            assert_eq!(writes.try_recv().unwrap()[60], 10);
+            assert!(writes.try_recv().is_err());
+            let client = s.clients.0.get_mut(&1).unwrap();
+            client.endpoints.clear();
+            let mut pad = Pad::recording(profile);
+            pad.profile.led = false;
+            client.endpoints.entry(0).or_default().pad = Some(pad);
+            assert!(command(&mut s, "identify 1")?.starts_with("ERR "));
+            s.bonds.global_rumble = true;
+            assert!(command(&mut s, "identify 1")?.contains("grips only"));
+            assert_eq!(writes.try_recv().unwrap()[60], 9);
+            assert!(writes.try_recv().is_err());
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn rumble_follows_saved_devices_and_stops_live_playback() -> io::Result<()> {
+        let mut salt = [0; 8];
+        openssl::rand::rand_bytes(&mut salt)?;
+        let dir = std::env::temp_dir().join(format!("xax-rumble-{}", crate::hex(&salt)));
+        crate::radio::synthetic_slim::with_original_radio(|radio, writes| {
+            let ap = radio.mac;
+            let now = Instant::now();
+            let mut s = Session::new(radio, true, now, Bonds::load(&dir, ap)?);
+            let bond = Bonds::fixture([[2; 6]]).credential([2; 6]).unwrap();
+            for mac in [[2; 6], [4; 6]] {
+                s.bonds.invite(mac, now);
+                assert!(s.bonds.authorize(mac, bond, now)?);
+            }
+            let profile = metadata::profile(&metadata::SAMPLE, (0, 0), (1, 0)).unwrap();
+            let mut client = Client::new([2; 6], Link::Encrypted);
+            client.endpoints.entry(0).or_default().pad = Some(Pad::recording(profile));
+            s.clients.0.insert(1, client);
+            let mut report = [0; 14];
+            report[0] = 0x10;
+            s.trigger_test.select(1, "Pad", &report, now);
+            assert!(s.trigger_test.owns(1));
+            writes.try_iter().for_each(drop);
+            for invalid in ["rumble 2 off", "rumble 1 yes", "rumble 060606060606 on"] {
+                assert!(command(&mut s, invalid)?.starts_with("ERR "));
+            }
+            assert!(command(&mut s, "rumble 1 off")?.starts_with("OK "));
+            s.tick()?;
+            let stop = gip::packet(9, 0, 1, &stop_rumble());
+            assert!(
+                writes
+                    .try_iter()
+                    .any(|p| p.get(60..60 + stop.len()) == Some(stop.as_slice()))
+            );
+            assert!(!s.trigger_test.owns(1));
+            assert!(s.bonds.rumble_enabled([4; 6]));
+            assert!(command(&mut s, "rumble 040404040404 off")?.starts_with("OK "));
+            let client = s.clients.0.remove(&1).unwrap();
+            s.clients.0.insert(3, client);
+            s.bonds = Bonds::load(&dir, ap)?;
+            assert!(!s.clients.snapshot(&s.pair, &s.bonds, now).devices[0].rumble_enabled);
+            assert_eq!(command(&mut s, "rumble off")?, "OK Global rumble off.");
+            assert!(command(&mut s, "rumble 3 on")?.starts_with("OK "));
+            assert!(!s.bonds.rumble_enabled([2; 6]));
+            assert!(!Bonds::load(&dir, ap)?.global_rumble);
+            assert_eq!(command(&mut s, "rumble on")?, "OK Global rumble on.");
+            assert!(s.bonds.rumble_enabled([2; 6]));
+            assert!(!s.bonds.rumble_enabled([4; 6]));
+            Ok(())
+        })?;
+        std::fs::remove_dir_all(dir)
+    }
+
+    #[test]
     fn nicknames_follow_saved_devices_across_slots_and_restart() -> io::Result<()> {
         let mut salt = [0; 8];
         openssl::rand::rand_bytes(&mut salt)?;
@@ -3760,9 +4023,19 @@ mod tests {
         // Measure from the sender's timestamp even if this thread was descheduled.
         let completed = ep.tx.as_ref().unwrap().last_sent();
         assert!(completed >= first_timeout.get().unwrap());
-        ep.tick(&route, &mut test, completed + Duration::from_millis(99))?;
+        ep.tick(
+            &route,
+            &mut test,
+            completed + Duration::from_millis(99),
+            true,
+        )?;
         assert_eq!(attempts.get(), 1);
-        ep.tick(&route, &mut test, completed + Duration::from_millis(100))?;
+        ep.tick(
+            &route,
+            &mut test,
+            completed + Duration::from_millis(100),
+            true,
+        )?;
         assert_eq!(attempts.get(), 2);
 
         // A zero-byte acknowledgement requests another send without progress.
@@ -3775,7 +4048,7 @@ mod tests {
             &mut test,
         )?;
         assert_eq!(attempts.get(), 3);
-        ep.tick(&route, &mut test, completed + Duration::from_secs(1))?;
+        ep.tick(&route, &mut test, completed + Duration::from_secs(1), true)?;
         assert!(ep.tx.is_none());
         assert_eq!(attempts.get(), 3);
         let main = gip::packet(0x20, 0, 1, &[0; 47]);
@@ -4049,7 +4322,7 @@ mod tests {
         client.receive(6, &gip::packet(4, flags, 2, &desc), &tx, &mut test)?;
         let now = Instant::now();
         let ep = client.endpoints.get_mut(&index).unwrap();
-        ep.tick(&route, &mut test, now)?;
+        ep.tick(&route, &mut test, now, true)?;
         assert!(
             writes
                 .borrow()
@@ -4097,12 +4370,12 @@ mod tests {
         assert_eq!(&received[..], mic);
         speakers.write_all(&speaker)?;
         let ep = client.endpoints.get_mut(&index).unwrap();
-        ep.tick(&route, &mut test, now)?;
+        ep.tick(&route, &mut test, now, true)?;
         let rendered = writes.borrow_mut().pop().unwrap();
         assert_eq!(&rendered[..6], &[0x60, flags, 1, 0x84, 0x8c, 0]);
         assert_eq!(&rendered[6..], speaker);
         let count = writes.borrow().len();
-        ep.tick(&route, &mut test, now + Duration::from_millis(7))?;
+        ep.tick(&route, &mut test, now + Duration::from_millis(7), true)?;
         assert_eq!(writes.borrow().len(), count);
 
         // A short capture packet cannot change the flow request. A split stereo
@@ -4114,12 +4387,12 @@ mod tests {
         );
         speakers.write_all(&[1, 2, 3])?;
         let ep = client.endpoints.get_mut(&index).unwrap();
-        ep.tick(&route, &mut test, now + Duration::from_millis(8))?;
+        ep.tick(&route, &mut test, now + Duration::from_millis(8), true)?;
         let idle = writes.borrow_mut().pop().unwrap();
         assert_eq!(&idle[..6], &[0x60, flags, 2, 0x84, 0x8c, 0]);
         assert_eq!(idle[6..], [0; 1540]);
         speakers.write_all(&[4, 5, 6, 7, 8])?;
-        ep.tick(&route, &mut test, now + Duration::from_millis(16))?;
+        ep.tick(&route, &mut test, now + Duration::from_millis(16), true)?;
         let resumed = writes.borrow_mut().pop().unwrap();
         assert_eq!(&resumed[6..14], &[1, 2, 3, 4, 5, 6, 7, 8]);
         assert!(resumed[14..].iter().all(|v| *v == 0));
@@ -4167,7 +4440,7 @@ mod tests {
         let client = std::thread::spawn(move || control_socket::command(addr, &request));
         let end = Instant::now() + Duration::from_secs(3);
         while !client.is_finished() && Instant::now() < end {
-            ep.tick(route, test, Instant::now())?;
+            ep.tick(route, test, Instant::now(), true)?;
             thread::sleep(Duration::from_millis(2));
         }
         client.join().unwrap()
@@ -4201,7 +4474,7 @@ mod tests {
             .endpoints
             .get_mut(&index)
             .unwrap()
-            .tick(&route, &mut test, Instant::now())?;
+            .tick(&route, &mut test, Instant::now(), true)?;
         client.receive(
             4,
             &gip::packet(8, SYSTEM | index, 3, &[2, 9, 10]),
@@ -4396,6 +4669,7 @@ mod tests {
                     &route,
                     &mut test,
                     now + Duration::from_millis(500 * attempt),
+                    true,
                 )?;
             }
             assert_eq!(writes.borrow().iter().filter(|p| p[0] == 4).count(), 4);

@@ -1,4 +1,4 @@
-//! A bounded, same-user command channel for adapters and accessories.
+//! Bounded local command channel for adapters and accessories.
 use nix::{
     sys::socket::{getsockopt, sockopt::PeerCredentials},
     unistd::Uid,
@@ -27,13 +27,37 @@ pub fn accessory(id: &str) -> io::Result<SocketAddr> {
     }
     SocketAddr::from_abstract_name(format!("xax.gip.{id}"))
 }
-fn same_user(stream: &UnixStream) -> io::Result<bool> {
-    Ok(getsockopt(stream, PeerCredentials)?.uid() == Uid::effective().as_raw())
+
+pub fn trusted_driver(driver: Uid) -> bool {
+    driver.is_root() || driver == Uid::effective()
 }
+
+fn may_control(driver: Uid, peer: Uid, active_user: impl FnOnce() -> Option<Uid>) -> bool {
+    peer == driver || (driver.is_root() && active_user() == Some(peer))
+}
+
+fn peer_uid(stream: &UnixStream) -> io::Result<Uid> {
+    Ok(Uid::from_raw(getsockopt(stream, PeerCredentials)?.uid()))
+}
+
+fn authorized(stream: &UnixStream) -> io::Result<bool> {
+    Ok(may_control(
+        Uid::effective(),
+        peer_uid(stream)?,
+        crate::logind::active_user,
+    ))
+}
+
+const DENIED: &str = "controls require the driver account or the active local user on seat0";
+const MAX_REQUEST: usize = 512;
+
 pub fn command(address: SocketAddr, request: &str) -> io::Result<()> {
     let mut s = UnixStream::connect_addr(&address)?;
-    if !same_user(&s)? {
-        return Err(io::Error::other("driver runs under another user"));
+    if !trusted_driver(peer_uid(&s)?) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "untrusted control socket owner",
+        ));
     }
     // The invitation can arrive at the end of the 60-second scan and
     // has its own 60-second deadline. Other commands reply immediately.
@@ -82,35 +106,111 @@ impl Server {
         })
     }
     pub fn poll(&mut self, now: Instant) -> io::Result<Option<(UnixStream, String)>> {
-        if self.peer.is_none() {
-            let (s, _) = match self.listener.accept() {
+        let accepted = self.peer.is_none();
+        let (mut peer, mut data, due) = if let Some(pending) = self.peer.take() {
+            pending
+        } else {
+            let (peer, _) = match self.listener.accept() {
                 Ok(pair) => pair,
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(None),
                 Err(e) => return Err(e),
             };
-            if !same_user(&s)? {
-                return Ok(None);
-            }
-            s.set_nonblocking(true)?;
-            self.peer = Some((s, Vec::new(), now + Duration::from_secs(1)));
+            peer.set_nonblocking(true)?;
+            (peer, Vec::new(), now + Duration::from_secs(1))
+        };
+        if now >= due {
+            return Ok(None);
         }
-        let (s, data, due) = self.peer.as_mut().unwrap();
-        let mut buf = [0; 256];
-        match s.read(&mut buf) {
-            Ok(0) => {
-                let (s, data, _) = self.peer.take().unwrap();
-                return Ok(String::from_utf8(data).ok().map(|line| (s, line)));
-            }
-            Ok(n) => data.extend_from_slice(&buf[..n]),
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
-            Err(_) => {
-                self.peer = None;
-                return Ok(None);
-            }
+        // Drain a complete short command in one poll. A partial command
+        // must pass authorization again at dispatch after a seat switch.
+        let complete = match (&mut peer)
+            .take((MAX_REQUEST + 1 - data.len()) as u64)
+            .read_to_end(&mut data)
+        {
+            Ok(_) => true,
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => false,
+            Err(_) => return Ok(None),
+        };
+        if data.len() > MAX_REQUEST {
+            return Ok(None);
         }
-        if data.len() > 512 || now >= *due {
-            self.peer = None
+        if (accepted || complete) && !authorized(&peer)? {
+            reply(peer, Err(io::Error::other(DENIED)));
+            return Ok(None);
         }
+        if complete {
+            return Ok(String::from_utf8(data).ok().map(|line| (peer, line)));
+        }
+        self.peer = Some((peer, data, due));
         Ok(None)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn root_driver_accepts_only_its_owner_and_active_local_account() {
+        let root = Uid::from_raw(0);
+        let user = Uid::from_raw(1000);
+        let other = Uid::from_raw(1001);
+        let no_lookup = || panic!("unexpected seat lookup");
+        assert!(may_control(root, root, no_lookup));
+        assert!(may_control(user, user, no_lookup));
+        assert!(!may_control(user, other, no_lookup));
+        assert!(!may_control(user, root, no_lookup));
+        assert!(may_control(root, user, || Some(user)));
+        assert!(!may_control(root, user, || Some(other)));
+        assert!(!may_control(root, user, || None));
+        assert!(trusted_driver(root));
+        assert!(trusted_driver(Uid::effective()));
+        assert!(!trusted_driver(if Uid::effective() == user {
+            other
+        } else {
+            user
+        }));
+    }
+
+    #[test]
+    #[ignore = "requires Linux abstract Unix sockets"]
+    fn linux_status_control_request_bounds() -> io::Result<()> {
+        let address = adapter(&format!("bounds-{}", std::process::id()))?;
+        let mut server = Server::new(address.clone())?;
+        let now = Instant::now();
+        let mut client = UnixStream::connect_addr(&address)?;
+        client.write_all(b"rumble ")?;
+        assert!(server.poll(now)?.is_none());
+        client.write_all(b"off")?;
+        client.shutdown(Shutdown::Write)?;
+        assert_eq!(server.poll(now)?.unwrap().1, "rumble off");
+
+        let mut client = UnixStream::connect_addr(&address)?;
+        client.write_all(&[b'x'; MAX_REQUEST + 1])?;
+        client.shutdown(Shutdown::Write)?;
+        assert!(server.poll(now)?.is_none());
+        assert!(server.peer.is_none());
+
+        let mut client = UnixStream::connect_addr(&address)?;
+        client.write_all(b"pair")?;
+        assert!(server.poll(now)?.is_none());
+        client.shutdown(Shutdown::Write)?;
+        assert!(server.poll(now + Duration::from_secs(1))?.is_none());
+        assert!(server.peer.is_none());
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires a non-root account active on the local seat"]
+    fn linux_active_seat_can_control_root_driver() -> io::Result<()> {
+        let (peer, _client) = UnixStream::pair()?;
+        let uid = peer_uid(&peer)?;
+        assert!(!uid.is_root());
+        assert!(may_control(
+            Uid::from_raw(0),
+            uid,
+            crate::logind::active_user
+        ));
+        Ok(())
     }
 }

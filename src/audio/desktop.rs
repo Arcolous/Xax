@@ -238,7 +238,7 @@ impl Desktop {
             return;
         }
         self.next_check = now + RETRY;
-        self.update_seat(super::logind::active_user);
+        self.update_seat(crate::logind::active_user);
         let account = match &self.routing {
             Some(Routing::Current) => None,
             Some(Routing::Fixed(user) | Routing::ActiveSeat(Some(user))) => Some(user),

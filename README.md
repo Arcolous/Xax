@@ -125,34 +125,33 @@ On other distributions, install a C toolchain, `pkg-config`, OpenSSL development
 
 Plug in the adapter. Xax starts a service for each adapter and stops it when you unplug it.
 
-1. Run `sudo xax pair` or press the adapter’s pairing button. The light blinks for up to 60 seconds.
+1. Run `xax pair` or press the adapter’s pairing button. The light blinks for up to 60 seconds.
 2. Hold the controller’s pairing button until the light stays on. Repeat both steps for each new controller.
 3. To reconnect a paired controller, press the Xbox button.
 
-Use `sudo xax pair --wait` to keep the command open until the controller connects. It prints the device name and slot after encrypted identification succeeds. It exits with an error if pairing times out, fails or is cancelled. Only one command can wait per adapter. A second waiter replaces the first.
+Use `xax pair --wait` to keep the command open until the controller connects. It prints the device name and slot after encrypted identification succeeds. It exits with an error if pairing times out, fails or is cancelled. Only one command can wait per adapter. A second waiter replaces the first.
 
-Plain `sudo xax pair` returns immediately. Use `xax status --watch` to follow pairing started from the command line or the adapter button. The window closes when a device responds. Verification can take up to another 60 seconds.
+Plain `xax pair` returns immediately. Use `xax status --watch` to follow pairing started from the command line or the adapter button. The window closes when a device responds. Verification can take up to another 60 seconds.
 
-To stop early, run `sudo xax pair --stop`. This closes the pairing window and cancels any unfinished invitation. Already paired devices stay paired. With multiple adapters, use the same port for both commands, for example `sudo xax pair --stop --port 1-3`.
+To stop early, run `xax pair --stop`. This closes the pairing window and cancels any unfinished invitation. Already paired devices stay paired. With multiple adapters, use the same port for both commands, for example `xax pair --stop --port 1-3`.
 
-Run `sudo xax paired` to see saved devices and their current slots. To disconnect and forget the controller in slot 2, run `sudo xax unpair 2`. Slots 1–16 select the device connected at the time the command runs. Slots can change after reconnecting.
+Run `xax paired` to see saved devices and their current slots. To disconnect and forget the controller in slot 2, run `xax unpair 2`. Slots 1–16 select the device connected at the time the command runs. Slots can change after reconnecting.
 
-For an offline or pending device, or to target a specific controller regardless of slot changes, run `sudo xax unpair DEVICE_ID` with the 12-digit hexadecimal ID from the first column. Pair the device again to reconnect.
+For an offline or pending device, or to target a specific controller regardless of slot changes, run `xax unpair DEVICE_ID` with the 12-digit hexadecimal ID from the first column. Pair the device again to reconnect.
 
-With multiple adapters, append `--port PORT` to these commands, for example `sudo xax pair --port 1-3`. Find the port with `xax probe`. Run commands as the user running the driver. On SteamOS, use `sudo /var/lib/xax/xax` in place of `sudo xax`.
+With multiple adapters, append `--port PORT` to these commands, for example `xax pair --port 1-3`. Find the port with `xax probe`. On SteamOS, use `/var/lib/xax/xax` in place of `xax`.
 
 | Task | Command |
 | --- | --- |
 | Check adapters and firmware | `xax probe` |
 | List connected devices, event numbers, batteries and accessory control IDs | `xax status` |
-| List saved names, device IDs and current slots | `sudo xax paired` |
+| List saved names, device IDs and current slots | `xax paired` |
 | Show naming commands and an example | `xax rename --help` |
 | List active services | `systemctl list-units 'xax@*.service'` |
 | Follow the driver log | `journalctl -b -f -u 'xax@*.service'` |
 | Reinstall from the current checkout | `./install.sh --reinstall` |
 | Remove Xax | `./uninstall.sh` |
 
-Updates and reinstalls briefly disconnect controllers. After removal, replug the adapter so Linux can load its usual driver.
 
 ### Live device status
 
@@ -176,7 +175,6 @@ Use `xax status 1 --watch` to follow one controller. Each connection starts with
 
 If an adapter has no reachable status socket, JSON reports `online: false` and an `error` instead of live fields. Check that the service or foreground process is running the updated binary. No matching adapter returns `{"adapters":[]}`.
 
-Status is read-only and available to local users. It omits radio addresses, device serial numbers and keys. Control commands still require the driver user's privileges.
 
 ### Firmware and offline installation
 
@@ -214,7 +212,7 @@ To test trigger rumble with the service stopped, run `sudo ./target/release/xax 
 
 Run `upower -d` for battery status or `upower --monitor-detail` for updates. The four levels are estimates (5%, 25%, 50% and 85%). Charging is reported separately. Battery reporting and Chatpad input require writable `/dev/uhid`.
 
-Use the Control ID shown by `xax status` as the accessory address. Run `xax control ADDRESS` followed by a command below as the driver user. For the installed service, use `sudo xax control ADDRESS`.
+Use the Control ID shown by `xax status` as the accessory address. Run `xax control ADDRESS` followed by a command below.
 
 | Command | What it does |
 | --- | --- |

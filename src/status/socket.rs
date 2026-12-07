@@ -62,7 +62,7 @@ pub fn read(port: &str) -> io::Result<Snapshot> {
     let (fd, address) = open(port)?;
     socket::connect(fd.as_raw_fd(), &address)?;
     let uid = Uid::from_raw(socket::getsockopt(&fd, PeerCredentials)?.uid());
-    if !uid.is_root() && uid != Uid::effective() {
+    if !crate::control_socket::trusted_driver(uid) {
         return Err(io::Error::other("Untrusted status socket owner"));
     }
     if poll(&mut [PollFd::new(fd.as_fd(), PollFlags::POLLIN)], 500u16)? == 0 {

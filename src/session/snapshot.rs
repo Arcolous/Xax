@@ -66,6 +66,7 @@ impl Clients {
                     Link::Encrypted => State::Encrypting,
                 };
                 Device {
+                    rumble_enabled: state == State::Connected && bonds.rumble_enabled(client.mac),
                     slot,
                     nickname: bonds
                         .nickname(client.mac)
@@ -91,6 +92,7 @@ impl Clients {
             })
             .collect();
         Snapshot {
+            global_rumble: bonds.global_rumble,
             connected: devices.iter().filter(|d| d.encrypted).count(),
             pairing: pairing_seconds > 0,
             pairing_seconds,

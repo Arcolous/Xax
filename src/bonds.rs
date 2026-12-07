@@ -20,12 +20,14 @@ pub struct Bond {
     pub product: u16,
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SavedDevice {
     #[serde(flatten)]
     pub bond: Bond,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub nickname: Option<String>,
+    #[serde(default)]
+    pub rumble_disabled: bool,
 }
 
 pub fn validate_name(name: &str) -> io::Result<()> {
@@ -45,12 +47,17 @@ pub fn validate_name(name: &str) -> io::Result<()> {
 
 pub struct Bonds {
     file: PathBuf,
+    pub global_rumble: bool,
     records: BTreeMap<Mac, SavedDevice>,
     pending: Option<(Mac, Instant)>,
 }
 
 impl Bonds {
     pub fn open(adapter: Mac) -> io::Result<Self> {
+        Self::load(&Self::state_dir()?, adapter)
+    }
+
+    fn state_dir() -> io::Result<PathBuf> {
         let dir = if Uid::effective().is_root() {
             PathBuf::from("/var/lib/xax-bonds")
         } else {
@@ -58,15 +65,61 @@ impl Bonds {
                 .ok_or_else(|| io::Error::other("missing home directory"))?
                 .join(".local/state/xax")
         };
-        Self::load(&dir, adapter)
+        Ok(dir)
     }
 
-    pub(crate) fn load(dir: &Path, adapter: Mac) -> io::Result<Self> {
+    fn prepare_dir(dir: &Path) -> io::Result<()> {
         DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
         let meta = dir.symlink_metadata()?;
         if !meta.is_dir() || meta.uid() != Uid::effective().as_raw() || meta.mode() & 0o077 != 0 {
             return Err(io::Error::other("unsafe Xax bond directory"));
         }
+        Ok(())
+    }
+
+    // All adapter services for this user share one switch. Creating or
+    // removing the marker is atomic even with concurrent CLI invocations.
+    const MUTE: &str = "rumble-off";
+
+    pub fn set_offline_rumble(enabled: bool) -> io::Result<()> {
+        let dir = Self::state_dir()?;
+        Self::write_global_rumble(&dir, enabled)
+    }
+
+    pub fn set_global_rumble(&mut self, enabled: bool) -> io::Result<()> {
+        Self::write_global_rumble(self.file.parent().unwrap(), enabled)?;
+        self.global_rumble = enabled;
+        Ok(())
+    }
+
+    fn write_global_rumble(dir: &Path, enabled: bool) -> io::Result<()> {
+        Self::prepare_dir(dir)?;
+        let marker = dir.join(Self::MUTE);
+        let result = if enabled {
+            fs::remove_file(marker)
+        } else {
+            OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(marker)
+                .map(drop)
+        };
+        match result {
+            Err(e) if enabled && e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(e) if !enabled && e.kind() == io::ErrorKind::AlreadyExists => return Ok(()),
+            other => other?,
+        }
+        File::open(dir)?.sync_all()
+    }
+
+    pub fn refresh_global_rumble(&mut self) -> io::Result<()> {
+        self.global_rumble = !self.file.with_file_name(Self::MUTE).try_exists()?;
+        Ok(())
+    }
+
+    pub(crate) fn load(dir: &Path, adapter: Mac) -> io::Result<Self> {
+        Self::prepare_dir(dir)?;
         let file = dir.join(crate::hex(&adapter));
         let mut records = BTreeMap::new();
         match OpenOptions::new()
@@ -99,6 +152,7 @@ impl Bonds {
         }
         Ok(Self {
             file,
+            global_rumble: !dir.join(Self::MUTE).try_exists()?,
             records,
             pending: None,
         })
@@ -145,6 +199,7 @@ impl Bonds {
             SavedDevice {
                 bond,
                 nickname: None,
+                rumble_disabled: false,
             },
         );
         self.commit(updated, Some(mac))?;
@@ -173,18 +228,29 @@ impl Bonds {
         if let Some(name) = name {
             validate_name(name)?;
         }
-        if self
+        self.update_device(mac, |device| device.nickname = name.map(str::to_owned))
+    }
+
+    pub fn set_rumble(&mut self, mac: Mac, enabled: bool) -> io::Result<()> {
+        self.update_device(mac, |device| device.rumble_disabled = !enabled)
+    }
+
+    pub fn rumble_enabled(&self, mac: Mac) -> bool {
+        self.global_rumble && !self.records.get(&mac).is_some_and(|d| d.rumble_disabled)
+    }
+
+    fn update_device(&mut self, mac: Mac, edit: impl FnOnce(&mut SavedDevice)) -> io::Result<()> {
+        let device = self
             .records
             .get(&mac)
-            .is_some_and(|d| d.nickname.as_deref() == name)
-        {
+            .ok_or_else(|| io::Error::other("device is not paired"))?;
+        let mut changed = device.clone();
+        edit(&mut changed);
+        if changed == *device {
             return Ok(());
         }
         let mut updated = self.records.clone();
-        let device = updated
-            .get_mut(&mac)
-            .ok_or_else(|| io::Error::other("device is not paired"))?;
-        device.nickname = name.map(str::to_owned);
+        updated.insert(mac, changed);
         self.commit(updated, None)
     }
 
@@ -224,9 +290,11 @@ impl Bonds {
         let device = SavedDevice {
             bond,
             nickname: None,
+            rumble_disabled: false,
         };
         Self {
             file: PathBuf::new(),
+            global_rumble: true,
             records: peers.into_iter().map(|mac| (mac, device.clone())).collect(),
             pending: None,
         }
@@ -236,6 +304,46 @@ impl Bonds {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn global_rumble_is_shared_and_preserves_device_settings() -> io::Result<()> {
+        let mut salt = [0; 8];
+        openssl::rand::rand_bytes(&mut salt)?;
+        let dir = std::env::temp_dir().join(format!("xax-rumble-{}", crate::hex(&salt)));
+        let mac = [2; 6];
+        let mut first = Bonds::load(&dir, [4; 6])?;
+        let mut second = Bonds::load(&dir, [6; 6])?;
+        let now = Instant::now();
+        let bond = Bonds::fixture([mac]).credential(mac).unwrap();
+        first.invite(mac, now);
+        assert!(first.authorize(mac, bond, now)?);
+        assert!(first.rumble_enabled(mac));
+        first.set_rumble(mac, false)?;
+        first.rename(mac, Some("Blue"))?;
+        for _ in 0..2 {
+            first.set_global_rumble(false)?;
+        }
+        second.refresh_global_rumble()?;
+        assert!(!second.global_rumble);
+        let mut first = Bonds::load(&dir, [4; 6])?;
+        assert!(!first.global_rumble);
+        assert_eq!(first.nickname(mac), Some("Blue"));
+        first.set_rumble(mac, true)?;
+        assert!(!first.rumble_enabled(mac));
+        first.set_rumble(mac, false)?;
+        for _ in 0..2 {
+            second.set_global_rumble(true)?;
+        }
+        second.refresh_global_rumble()?;
+        assert!(second.global_rumble);
+        let mut first = Bonds::load(&dir, [4; 6])?;
+        assert!(first.global_rumble && !first.rumble_enabled(mac));
+        fs::create_dir(first.file.with_extension("new"))?;
+        first.set_rumble(mac, false)?;
+        assert!(first.set_rumble(mac, true).is_err());
+        assert!(!first.rumble_enabled(mac));
+        fs::remove_dir_all(dir)
+    }
+
     #[test]
     fn enrollment_is_expiring_scoped_persistent_and_rejects_downgrades() -> io::Result<()> {
         let now = Instant::now();

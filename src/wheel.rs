@@ -272,8 +272,16 @@ impl Wheel {
         self.next = now;
         Ok(())
     }
-    pub fn tick(&mut self, now: Instant) -> Vec<Packet> {
-        if now < self.next {
+    pub fn tick(&mut self, now: Instant, rumble_enabled: bool) -> Vec<Packet> {
+        // Drop delayed and repeated playback even between force updates.
+        if !rumble_enabled {
+            for effect in self.slots.iter_mut().flatten() {
+                if matches!(effect.data.kind, FFEffectKind::Rumble { .. }) {
+                    effect.play = None;
+                }
+            }
+        }
+        if now < self.next && (rumble_enabled || self.last_rumble == [0; 2]) {
             return vec![];
         }
         self.next = now + PERIOD;
@@ -366,6 +374,32 @@ mod tests {
         }
     }
     #[test]
+    fn muting_cancels_only_vibration_and_requires_fresh_playback() {
+        let now = Instant::now();
+        let mut wheel = Wheel::new(1, 2, now);
+        let rumble = effect(FFEffectKind::Rumble {
+            strong_magnitude: u16::MAX,
+            weak_magnitude: 0,
+        });
+        let id = wheel.upload(-1, rumble, None).unwrap() as u16;
+        wheel.play(id, 1, now);
+        assert_eq!(wheel.tick(now, true), [(10, vec![3, 255, 0])]);
+        let t = now + PERIOD;
+        wheel.direct(0, 500, 100, t).unwrap();
+        let packets = wheel.tick(t, false);
+        assert!(packets.iter().any(|p| p.0 == 11));
+        assert_eq!(packets.last(), Some(&(10, vec![3, 0, 0])));
+        wheel.play(id, 1, t + Duration::from_millis(1));
+        assert!(wheel.tick(t, false).iter().all(|p| p.0 != 10));
+        assert!(wheel.tick(t + PERIOD, true).iter().all(|p| p.0 != 10));
+        wheel.play(id, 1, t + PERIOD);
+        assert_eq!(
+            wheel.tick(t + PERIOD, true).last(),
+            Some(&(10, vec![3, 255, 0]))
+        );
+    }
+
+    #[test]
     fn effect_slots_gain_replay_and_axis_packets() {
         let now = Instant::now();
         let mut wheel = Wheel::new(5, 0, now);
@@ -380,9 +414,9 @@ mod tests {
         let id = wheel.upload(-1, data, None).unwrap();
         wheel.gain(32768);
         wheel.play(id as u16, 2, now);
-        assert!(wheel.tick(now).is_empty());
+        assert!(wheel.tick(now, true).is_empty());
         let t = |ms| now + Duration::from_millis(ms);
-        let packets = wheel.tick(t(20));
+        let packets = wheel.tick(t(20), true);
         assert_eq!(
             packets.iter().map(|p| p.0).collect::<Vec<_>>(),
             [13, 11, 12]
@@ -398,16 +432,16 @@ mod tests {
                 .all(|x| *x == [255, 255, 0, 0, 0, 0])
         );
         assert_eq!(packets[2], states(&[(0, 1)]));
-        assert_eq!(wheel.tick(t(50)), [states(&[(0, 2)])]);
-        assert_eq!(wheel.tick(t(70)).last(), Some(&states(&[(0, 1)])));
+        assert_eq!(wheel.tick(t(50), true), [states(&[(0, 2)])]);
+        assert_eq!(wheel.tick(t(70), true).last(), Some(&states(&[(0, 1)])));
         assert!(wheel.direct(1, 1000, 10, t(80)).is_err());
         wheel.direct(2, -1000, 5, t(80)).unwrap();
-        let p = wheel.tick(t(80));
+        let p = wheel.tick(t(80), true);
         assert_eq!(p[0], equation(2));
         assert_eq!(p.last(), Some(&states(&[(0, 1), (2, 1)])));
-        assert_eq!(wheel.tick(t(100)), [states(&[(0, 2), (2, 2)])]);
+        assert_eq!(wheel.tick(t(100), true), [states(&[(0, 2), (2, 2)])]);
         wheel.erase(id as u32);
-        assert!(wheel.tick(t(120)).is_empty());
+        assert!(wheel.tick(t(120), true).is_empty());
     }
 
     // Interpret the subset of H001443 used on-device so offsets, operand

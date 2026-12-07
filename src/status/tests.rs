@@ -40,6 +40,7 @@ fn adapter(port: &str) -> usb::Adapter {
 fn snapshot() -> Snapshot {
     let devices = [1, 2].map(|slot| {
         json!({
+            "rumble_enabled": slot == 1,
             "slot": slot, "index": 0, "name": format!("Example \"Pad\" {slot}"),
             "event_path": format!("/dev/input/event{slot}"),
             "encrypted": true, "authentication": 2, "state": "connected",
@@ -64,7 +65,7 @@ fn snapshot() -> Snapshot {
         })
     });
     serde_json::from_value(json!({
-        "pairing": true, "pairing_seconds": 12, "connected": 2, "devices": devices
+        "global_rumble": true, "pairing": true, "pairing_seconds": 12, "connected": 2, "devices": devices
     }))
     .unwrap()
 }
@@ -86,6 +87,8 @@ fn slot_details_and_watch_output_keep_adapter_boundaries() -> io::Result<()> {
     let text = String::from_utf8(out).unwrap();
     for field in [
         "12s left",
+        "Global rumble on",
+        "Rumble off",
         "[2] Blue Pad - Example \"Pad\" 2",
         "5.23.0.0",
         "Device ID    045e:0b00",
@@ -126,6 +129,9 @@ fn slot_details_and_watch_output_keep_adapter_boundaries() -> io::Result<()> {
     assert_eq!(a[0]["connected"], 2);
     assert_eq!(a[0]["devices"].as_array().unwrap().len(), 1);
     let d = &a[0]["devices"][0];
+    assert_eq!(a[0]["global_rumble"], true);
+    assert_eq!(d["rumble_enabled"], false);
+    assert_eq!(d["capabilities"]["rumble"], true);
     assert_eq!(d["name"], "Example \"Pad\" 2");
     assert_eq!(d["nickname"], "Blue Pad");
     assert_eq!(d["event_path"], "/dev/input/event2");

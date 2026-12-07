@@ -62,6 +62,7 @@ pub enum State {
 
 #[derive(Serialize, Deserialize)]
 pub struct Device {
+    pub rumble_enabled: bool,
     pub slot: u8,
     pub nickname: Option<String>,
     pub state: State,
@@ -86,6 +87,7 @@ pub enum PairingFeedback {
 
 #[derive(Serialize, Deserialize)]
 pub struct Snapshot {
+    pub global_rumble: bool,
     pub connected: usize,
     pub pairing: bool,
     pub pairing_seconds: u64,

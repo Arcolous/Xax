@@ -10,6 +10,7 @@ mod firmware;
 mod gamepad;
 mod gip;
 mod hid;
+mod logind;
 mod metadata;
 mod power;
 mod radio;
@@ -50,6 +51,10 @@ const USAGE: &str = "Xax — Linux Xbox Wireless Adapter driver
   xax pair [--wait|--stop] [--port PORT]
   xax unpair SLOT|DEVICE_ID [--port PORT]
   xax rename SLOT|DEVICE_ID NAME|--clear [--port PORT]
+  xax identify SLOT|DEVICE_ID [--port PORT]
+  xax test-rumble SLOT|DEVICE_ID [--port PORT]
+  xax rumble on|off
+  xax rumble SLOT|DEVICE_ID on|off [--port PORT]
   xax status [SLOT] [--port PORT] [--watch] [--json]
   xax run [PORT] [--takeover]
   xax serve SYSFS_DEVICE
@@ -60,6 +65,9 @@ probe lists supported USB IDs and firmware without claiming a device.
 
 pair --wait reports the device and slot once connected. Use --stop to cancel.
 rename sets or clears a nickname shown in paired, status and desktop batteries.
+identify flashes the Xbox light and pulses the grips where available.
+test-rumble pulses each grip and trigger in turn.
+rumble saves the global switch or a paired device’s preference.
 status shows live devices. Use a slot for details or --watch for updates.
 
 run waits for an adapter and reconnects after unplug until Ctrl-C.
@@ -274,6 +282,14 @@ fn adapter_command(args: &[String]) -> io::Result<()> {
 
 Example: xax rename 1 "Living Room""#
         }
+        "rumble" => {
+            "Usage: xax rumble on|off
+       xax rumble SLOT|DEVICE_ID on|off [--port PORT]
+
+Global off mutes all adapters without changing device preferences."
+        }
+        "identify" => "Usage: xax identify SLOT|DEVICE_ID [--port PORT]",
+        "test-rumble" => "Usage: xax test-rumble SLOT|DEVICE_ID [--port PORT]",
         "unpair" => "Usage: xax unpair SLOT|DEVICE_ID [--port PORT]",
         "paired" => "Usage: xax paired [--port PORT]",
         _ => {
@@ -300,6 +316,31 @@ Example: xax rename 1 "Living Room""#
     match request {
         [cmd] if matches!(cmd.as_str(), "pair" | "paired") => {}
         [cmd, option] if cmd == "pair" && matches!(option.as_str(), "--wait" | "--stop") => {}
+        [cmd, state]
+            if cmd == "rumble" && port.is_none() && matches!(state.as_str(), "on" | "off") =>
+        {
+            if nix::unistd::Uid::effective().is_root() {
+                bonds::Bonds::set_offline_rumble(state == "on")?;
+                println!("Global rumble {state}.");
+                return Ok(());
+            }
+            // All adapters owned by the driver share the same switch. Only
+            // skip a port when no listener accepted the connection.
+            let request = request.join(" ");
+            for adapter in usb::adapters()? {
+                match control_socket::command(control_socket::adapter(&adapter.port)?, &request) {
+                    Err(e) if e.kind() == io::ErrorKind::ConnectionRefused => continue,
+                    result => return result,
+                }
+            }
+            return Err(io::Error::other(format!(
+                "no running Xax adapter. To change the system setting offline, use sudo xax rumble {state}"
+            )));
+        }
+        [cmd, id, state]
+            if cmd == "rumble"
+                && session::DeviceTarget::parse(id).is_some()
+                && matches!(state.as_str(), "on" | "off") => {}
         [cmd, id, name]
             if cmd == "rename"
                 && (name == "--clear" || !name.starts_with('-'))
@@ -307,7 +348,9 @@ Example: xax rename 1 "Living Room""#
         {
             bonds::validate_name(name)?;
         }
-        [cmd, id] if cmd == "unpair" && session::DeviceTarget::parse(id).is_some() => {}
+        [cmd, id]
+            if matches!(cmd.as_str(), "unpair" | "identify" | "test-rumble")
+                && session::DeviceTarget::parse(id).is_some() => {}
         _ => return Err(invalid()),
     }
     let adapter = if let Some(port) = port {
@@ -351,7 +394,12 @@ fn main() -> ExitCode {
         }
         [s, id, args @ ..] if s == "control" && !args.is_empty() => control_socket::accessory(id)
             .and_then(|addr| control_socket::command(addr, &args.join(" "))),
-        [s, ..] if matches!(s.as_str(), "pair" | "paired" | "rename" | "unpair") => {
+        [s, ..]
+            if matches!(
+                s.as_str(),
+                "pair" | "paired" | "rename" | "unpair" | "rumble" | "identify" | "test-rumble"
+            ) =>
+        {
             adapter_command(&args)
         }
         [s, args @ ..] if s == "status" => {

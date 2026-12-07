@@ -41,6 +41,8 @@ impl Adapter {
             write!(out, "closed")?;
         }
         writeln!(out, "  ·  {} connected", snapshot.connected)?;
+        let rumble = if snapshot.global_rumble { "on" } else { "off" };
+        writeln!(out, "  Global rumble {rumble}")?;
         if let Some(feedback) = &snapshot.pairing_feedback {
             writeln!(out, "  {feedback}")?;
         }
@@ -82,14 +84,14 @@ impl Adapter {
                     write!(out, " · ~{dbm} dBm")?;
                 }
             }
-            d.endpoint.display(out, detail)?;
+            d.endpoint.display(out, detail, d.rumble_enabled)?;
             for acc in &d.accessories {
                 write!(out, "    [{slot}.{}] ", acc.index)?;
                 acc.heading(out, detail)?;
                 if detail {
                     writeln!(out)?;
                 }
-                acc.display(out, detail)?;
+                acc.display(out, detail, d.rumble_enabled)?;
             }
         }
         Ok(())
@@ -130,7 +132,7 @@ impl Endpoint {
         write!(out, "{name}")
     }
 
-    fn display(&self, out: &mut impl Write, detail: bool) -> io::Result<()> {
+    fn display(&self, out: &mut impl Write, detail: bool, rumble_enabled: bool) -> io::Result<()> {
         if !detail {
             if let Some(b) = &self.battery {
                 write!(out, " · ~{}%", b.percent)?;
@@ -176,7 +178,13 @@ impl Endpoint {
             writeln!(
                 out,
                 "      Controls     Rumble {} · Paddles {} · Share {}",
-                yes(c.rumble),
+                if !c.rumble {
+                    "unsupported"
+                } else if rumble_enabled {
+                    "on"
+                } else {
+                    "off"
+                },
                 yes(c.paddles),
                 yes(c.share)
             )?;
