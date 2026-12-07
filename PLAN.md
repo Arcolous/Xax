@@ -39,7 +39,7 @@ Start with the [standard checks](README.md#running-the-tests). The default suite
 
 For Linux integration tests, run `cargo test --locked linux_ -- --ignored` with access to `/dev/uinput`, `/dev/uhid`, input event devices and a PipeWire session. Install `upower`, `pw-cat` and `pw-link`.
 
-For a physical warm restart, stop the driver, leave the adapter plugged in and wake a paired controller. Replace `PORT` with the port from `xax probe` and move a stick during each cycle.
+For a physical warm restart, first pair the controller with this version of Xax under the account that will run the test. Stop the driver, leave the adapter plugged in and wake the paired controller. Replace `PORT` with the port from `xax probe` and move a stick during each cycle.
 
 ```sh
 XAX_TEST_PORT=PORT cargo test --release --locked --test warm_restart -- --ignored --nocapture
@@ -63,3 +63,4 @@ Run `cargo test --release --locked FILTER -- --ignored` with the appropriate fil
 | `production_v2_attestation_capture` | Elite Series 2 recording and trust bundle |
 | `compare_firmware_transfers_with_windows` | Slim adapter recording and `/usr/lib/firmware/xax/02fe.bin` or the image specified by `XAX_TEST_SLIM_FIRMWARE` |
 | `recorded_v2_controllers` | Trust bundle and both 588-byte excerpts, `one-s-attestation.bin` and `elite-2-attestation.bin`, in `.xax-local/fixtures/gip-v2/` |
+| `recorded_v2_metadata` | One S and Elite Series 2 metadata excerpts, `one-s-3.1.bin` and `elite-2-4.8.bin`, in `.xax-local/fixtures/gip-v2/`. The test uses these descriptors with simulated credentials for enrollment and reconnect. |

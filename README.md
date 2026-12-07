@@ -102,7 +102,7 @@ Run `xax status` as your regular user. It reads the running driver's state witho
 | `xax status --json` | One JSON object with an `adapters` array. |
 | `xax status --watch --json` | One complete JSON object per line for scripts. |
 
-Slots (1–16) and control IDs can change on reconnect. A slot filter limits the device list while `connected` counts all encrypted links on the adapter. Battery percentages are estimates. Audio status indicates whether Xax has opened the desktop streams.
+Slots (1–16) and control IDs can change on reconnect. A slot filter limits the device list while `connected` counts links that have completed encrypted device discovery. Battery percentages are estimates. Audio status indicates whether Xax has opened the desktop streams.
 
 Use `xax status 1 --watch` to follow one controller. Each connection starts with fresh readings. Unavailable values appear as `null` in JSON.
 

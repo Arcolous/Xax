@@ -117,6 +117,7 @@ pub struct Exchange {
     random: [u8; 64],
     transcript: Sha256,
     secret: Zeroizing<[u8; 48]>,
+    pub(crate) fingerprint: Option<[u8; 32]>,
 }
 
 impl Exchange {
@@ -131,6 +132,7 @@ impl Exchange {
             random: [0; 64],
             transcript: Sha256::new(),
             secret: Zeroizing::new([0; 48]),
+            fingerprint: None,
         };
         let hello = session.restart()?;
         Ok((session, hello))
@@ -276,6 +278,7 @@ impl Exchange {
             }
             Phase::Certificate(Some(measurement)) => {
                 let cert = measurement.credential(body, ipcs_issuer)?;
+                self.fingerprint = Some(cert.fingerprint());
                 self.transcript.update(record);
                 Reply::VerifiedCertificate(self.request(0x24, 128, Phase::DeviceKey(cert)))
             }
@@ -284,7 +287,9 @@ impl Exchange {
                     return Err(Error::other("oversized accessory certificate"));
                 }
                 let verified = crate::trust::verify(body, roots, issuers)?;
-                let public = verified.public_key()?.rsa()?;
+                let key = verified.public_key()?;
+                self.fingerprint = Some(openssl::sha::sha256(&key.public_key_to_der()?));
+                let public = key.rsa()?;
                 if public.size() != 256 {
                     return Err(Error::other("expected RSA-2048 accessory certificate"));
                 }
@@ -316,7 +321,7 @@ impl Exchange {
 mod capture;
 
 #[cfg(test)]
-mod synthetic;
+pub(crate) mod synthetic;
 
 #[cfg(test)]
 mod tests {
@@ -445,6 +450,10 @@ mod tests {
             panic!()
         };
         transcript.extend(&host[6..host.len() - 8]);
+        assert_eq!(
+            auth.fingerprint,
+            Some(sha256(&device.key.public_key_to_der()?))
+        );
         let rsa = device.key.rsa()?;
         let mut clear = Zeroizing::new(vec![0; rsa.size() as usize]);
         let len = rsa.private_decrypt(&host[10..host.len() - 8], &mut clear, Padding::PKCS1)?;

@@ -84,6 +84,7 @@ impl Measurement {
         verify(issuer, &sha256(&body[..192]), &body[192..256])?;
         Ok(Credential {
             device_key: point(&body[12..76])?,
+            fingerprint: sha256(&body[12..76]),
             measurement: self.0,
         })
     }
@@ -91,9 +92,14 @@ impl Measurement {
 
 pub struct Credential {
     device_key: EcKey<Public>,
+    fingerprint: [u8; 32],
     measurement: [u8; 32],
 }
 impl Credential {
+    pub fn fingerprint(&self) -> [u8; 32] {
+        self.fingerprint
+    }
+
     pub fn authenticate_key(&self, host_nonce: &[u8; 32], body: &[u8]) -> io::Result<PKey<Public>> {
         let body: &[u8; 128] = body
             .try_into()

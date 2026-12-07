@@ -107,6 +107,7 @@ pub(super) fn filter(bus: Port, discovery: bool) -> io::Result<()> {
 pub(super) struct Tuning {
     channels: Vec<Channel>,
     selected: usize,
+    preferred: usize,
 }
 
 impl Tuning {
@@ -115,7 +116,17 @@ impl Tuning {
     }
 
     pub fn advance(&mut self, bus: Port) -> io::Result<()> {
-        let next = (self.selected + 1) % self.channels.len();
+        self.tune(bus, (self.selected + 1) % self.channels.len())
+    }
+
+    pub fn restore_preferred(&mut self, bus: Port) -> io::Result<()> {
+        if self.selected != self.preferred {
+            self.tune(bus, self.preferred)?;
+        }
+        Ok(())
+    }
+
+    fn tune(&mut self, bus: Port, next: usize) -> io::Result<()> {
         self.channels[next].select(bus, false)?;
         self.selected = next;
         Ok(())
@@ -166,7 +177,11 @@ impl Tuning {
         }
         bus.words(Destination::Adapter, list)?;
         println!("Radio calibrated, initial channel {}", best.number);
-        Ok(Self { channels, selected })
+        Ok(Self {
+            channels,
+            selected,
+            preferred: selected,
+        })
     }
 }
 

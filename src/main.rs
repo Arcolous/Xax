@@ -2,6 +2,7 @@ mod accessory;
 mod attestation;
 mod audio;
 mod battery;
+mod bonds;
 mod control_socket;
 mod controls;
 mod device_name;
@@ -133,9 +134,11 @@ fn run_claimed<'a>(
 ) -> io::Result<Option<radio::Radio<'a>>> {
     loop {
         let mut radio = radio::Radio::init(device, &adapter.pid, image, stop)?;
+        let bonds = bonds::Bonds::open(radio.mac)?;
         match session::run(
             device,
             &mut radio,
+            bonds,
             stop,
             test_triggers,
             status::Server::bind(&adapter.port)

@@ -61,12 +61,13 @@ impl Clients {
                     Link::Open { .. } if authenticating => State::Authenticating,
                     Link::Open { .. } => State::Identifying,
                     Link::KeyInstalled { .. } => State::Encrypting,
+                    Link::Encrypted if client.validating() => State::Encrypting,
                     Link::Encrypted => State::Connected,
                 };
                 Device {
                     slot,
+                    encrypted: state == State::Connected,
                     state,
-                    encrypted: client.link == Link::Encrypted,
                     authentication: primary.and_then(|ep| ep.auth_version),
                     signal_dbm: client.signal_dbm,
                     associated_seconds: now.saturating_duration_since(client.associated).as_secs(),

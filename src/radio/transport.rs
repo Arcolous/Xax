@@ -85,7 +85,7 @@ impl Port<'_> {
             .and_then(|n| n.checked_next_multiple_of(4))
             .ok_or_else(|| io::Error::other("oversized USB frame"))?;
         let total = usize::from(size) + 8;
-        let mut packet = Vec::with_capacity(total);
+        let mut packet = zeroize::Zeroizing::new(Vec::with_capacity(total));
         packet.extend(size.to_le_bytes());
         packet.extend((destination as u16).to_le_bytes());
         for bytes in body {

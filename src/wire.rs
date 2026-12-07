@@ -37,6 +37,12 @@ pub fn beacon(mac: Mac, channel: u8, pairing: bool) -> Vec<u8> {
     [txwi(0, packet.len(), true).as_slice(), &packet].concat()
 }
 
+#[derive(Debug, PartialEq, Clone, Copy)]
+pub struct PacketNumber {
+    pub tid: u8,
+    pub value: u64,
+}
+
 #[derive(Debug, PartialEq)]
 pub enum Event<'a> {
     Button,
@@ -45,7 +51,7 @@ pub enum Event<'a> {
     Associate(Mac),
     Disassociate(u8, Mac),
     Encrypt(u8, Mac),
-    Gip(u8, Mac, bool, &'a [u8], Option<i8>),
+    Gip(u8, Mac, bool, &'a [u8], Option<i8>, Option<PacketNumber>),
 }
 
 pub fn decode(data: &[u8], mac: Mac) -> Option<Event<'_>> {
@@ -102,7 +108,27 @@ fn receive_wlan(message: &[u8], local: Mac) -> Option<Event<'_>> {
             } else {
                 None
             };
-            Some(Event::Gip(client, sender, protected, body, signal))
+            // MT_RXINFO_PN_LEN counts 32-bit words between the padded
+            // QoS header and the plaintext. Only CCMP is configured.
+            let (pn, body) = match ((rx[2] >> 3) & 7, protected) {
+                (0, _) => (None, body),
+                (2, true) => {
+                    let ([lo, hi, 0, 0x20, c, d, e, f], payload) = body.split_first_chunk::<8>()?
+                    else {
+                        return None;
+                    };
+                    let value = u64::from_le_bytes([*lo, *hi, *c, *d, *e, *f, 0, 0]);
+                    (
+                        Some(PacketNumber {
+                            tid: packet[24] & 15,
+                            value,
+                        }),
+                        payload,
+                    )
+                }
+                _ => return None,
+            };
+            Some(Event::Gip(client, sender, protected, body, signal, pn))
         }
         _ => None,
     }
@@ -174,7 +200,7 @@ pub(crate) mod tests {
             let mut gip = vec![0x20, 0, 1, 14, buttons, 0];
             gip.resize(18, 0);
             let raw = incoming(id, mac, 0x0188, &gip, padded);
-            let Some(Event::Gip(slot, src, false, data, _)) = decode(&raw, AP) else {
+            let Some(Event::Gip(slot, src, false, data, _, _)) = decode(&raw, AP) else {
                 panic!("missing QoS frame")
             };
             assert_eq!((slot, src), (id, mac));
@@ -207,10 +233,42 @@ pub(crate) mod tests {
             ([0, 0x80, 0xbb, 2], None),
         ] {
             raw[16..20].copy_from_slice(&chains);
-            let Some(Event::Gip(_, _, _, _, signal)) = decode(&raw, AP) else {
+            let Some(Event::Gip(_, _, _, _, signal, _)) = decode(&raw, AP) else {
                 panic!("missing frame")
             };
             assert_eq!(signal, expected);
+        }
+    }
+
+    #[test]
+    fn ccmp_header_is_validated_and_removed_before_gip() {
+        for padded in [false, true] {
+            let mut body = vec![1, 2, 0, 0x20, 3, 4, 5, 6];
+            body.extend([7, 0x20, 5, 0]);
+            let mut raw = incoming(1, [2; 6], 0x4188, &body, padded);
+            raw[6] = 1 | (2 << 3);
+            raw[60] = 3;
+            assert_eq!(
+                decode(&raw, AP),
+                Some(Event::Gip(
+                    1,
+                    [2; 6],
+                    true,
+                    &body[8..],
+                    None,
+                    Some(PacketNumber {
+                        tid: 3,
+                        value: 0x0605_0403_0201
+                    })
+                ))
+            );
+            raw[62 + usize::from(padded) * 2 + 3] = 0;
+            assert!(decode(&raw, AP).is_none());
+            raw[6] = 1 | (1 << 3);
+            assert!(decode(&raw, AP).is_none());
+            let mut short = incoming(1, [2; 6], 0x4188, &body[..7], padded);
+            short[6] = 1 | (2 << 3);
+            assert!(decode(&short, AP).is_none());
         }
     }
 
@@ -222,7 +280,7 @@ pub(crate) mod tests {
         protected[6] |= 1; // MT_RXINFO_DECRYPT
         assert!(matches!(
             decode(&protected, AP),
-            Some(Event::Gip(1, _, true, _, _))
+            Some(Event::Gip(1, _, true, _, _, _))
         ));
         for flag in [1, 2, 4] {
             let mut failed = protected.clone();

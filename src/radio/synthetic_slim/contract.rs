@@ -66,7 +66,7 @@ fn exercise_adapter(pid: &str) -> io::Result<()> {
             radio.pair(peer)?;
             radio.associate(id, peer)?;
             radio.gip(id, peer, false, &[4, 32, 1, 0])?;
-            radio.install_key(id, &[id; 16])?;
+            radio.install_key(id, &[id; 16], 1)?;
             radio.enable_encryption(id, peer)?;
             radio.gip(id, peer, true, &[9, 0, id, 1, 0])?;
             radio.gip(id, peer, true, &[0x60, 0, id, 0])?;

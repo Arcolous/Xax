@@ -302,9 +302,15 @@ fn original_adapter_recovers_and_accepts_bonded_controller_after_usb_reset() -> 
             finished.store(true, Ordering::Relaxed);
         });
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
-        let end = crate::session::run(&usb, &mut radio, &stop, false, None, || {
-            std::time::Instant::now() >= deadline
-        })?;
+        let end = crate::session::run(
+            &usb,
+            &mut radio,
+            crate::bonds::Bonds::fixture([PEER]),
+            &stop,
+            false,
+            None,
+            || std::time::Instant::now() >= deadline,
+        )?;
         assert_eq!(end, crate::session::SessionEnd::Stopped);
         Ok(())
     })
@@ -616,7 +622,15 @@ fn linux_status_follows_a_running_adapter_session() -> io::Result<()> {
             assert!(status::read(name)?.devices.is_empty());
             Ok(())
         });
-        let end = crate::session::run(&usb, &mut radio, &stop, false, Some(server), || false);
+        let end = crate::session::run(
+            &usb,
+            &mut radio,
+            crate::bonds::Bonds::fixture([PEER]),
+            &stop,
+            false,
+            Some(server),
+            || false,
+        );
         reader.join().unwrap()?;
         assert!(crate::usb::disconnected(&end.unwrap_err()));
         assert!(status::read(&port).is_err());
@@ -667,8 +681,16 @@ fn pair_associate_reconnect_and_exchange_gip_on_both_endpoints() -> io::Result<(
             host.led(0);
             // Closing both endpoint queues simulates an unplug.
         });
-        let error =
-            crate::session::run(&usb, &mut radio, &stop, false, None, || false).unwrap_err();
+        let error = crate::session::run(
+            &usb,
+            &mut radio,
+            crate::bonds::Bonds::fixture([]),
+            &stop,
+            false,
+            None,
+            || false,
+        )
+        .unwrap_err();
         assert!(crate::usb::disconnected(&error));
     });
     Ok(())
@@ -681,12 +703,18 @@ fn routes_keys_and_protected_rumble_to_eight_slots() -> io::Result<()> {
     for id in 1..=8 {
         let peer = [0x7e, 1, 2, 3, 4, id];
         radio.associate(id, peer)?;
-        radio.install_key(id, &[id; 16])?;
+        assert!(radio.install_key(id, &[id; 16], 0).is_err());
+        assert!(radio.install_key(id, &[id; 16], 1 << 48).is_err());
+        radio.install_key(id, &[id; 16], 0x0605_0403_0201)?;
         let key_write = host.until("pairwise key write", |p| p.get(8..24) == Some(&[id; 16]));
         assert_eq!(
             &key_write[4..8],
             (0x418000 + 32 * u32::from(id)).to_le_bytes()
         );
+        let iv = host.until("CCMP IV write", |p| {
+            p.get(4..8) == Some(&(0x41a000 + 8 * u32::from(id)).to_le_bytes())
+        });
+        assert_eq!(&iv[8..16], &[1, 2, 0, 0x20, 3, 4, 5, 6]);
         radio.enable_encryption(id, peer)?;
         let confirmation = host.until("encryption confirmation", |p| {
             p.get(56..60) == Some(&[0x70, 0x10, 0, 0])
@@ -746,7 +774,15 @@ fn suspend_and_resume_with_and_without_wireless_wake() -> io::Result<()> {
         )?;
         let active = power::active_lock(&sysfs, &marker, &stop)?.unwrap();
         fs::create_dir(&marker)?;
-        let end = crate::session::run(&usb, &mut radio, &stop, false, None, || marker.is_dir())?;
+        let end = crate::session::run(
+            &usb,
+            &mut radio,
+            crate::bonds::Bonds::fixture([PEER]),
+            &stop,
+            false,
+            None,
+            || marker.is_dir(),
+        )?;
         assert_eq!(end, crate::session::SessionEnd::Suspend);
         host.writes.try_iter().for_each(drop);
         thread::scope(|scope| -> io::Result<()> {
@@ -794,9 +830,15 @@ fn suspend_and_resume_with_and_without_wireless_wake() -> io::Result<()> {
                 finished.store(true, Ordering::Relaxed);
             });
             let start = std::time::Instant::now();
-            let result = crate::session::run(&usb, &mut radio, &stop, false, None, || {
-                start.elapsed() > Duration::from_secs(4)
-            });
+            let result = crate::session::run(
+                &usb,
+                &mut radio,
+                crate::bonds::Bonds::fixture([PEER]),
+                &stop,
+                false,
+                None,
+                || start.elapsed() > Duration::from_secs(4),
+            );
             reconnect.join().unwrap();
             assert_eq!(result.unwrap(), crate::session::SessionEnd::Stopped);
         });

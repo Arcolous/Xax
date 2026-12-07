@@ -87,6 +87,10 @@ impl<'a> Radio<'a> {
         self.pairing(pairing)
     }
 
+    pub fn restore_preferred_channel(&mut self) -> io::Result<()> {
+        self.tuning.restore_preferred(self.bus)
+    }
+
     pub fn pairing(&self, enabled: bool) -> io::Result<()> {
         calibration::filter(self.bus, enabled)?;
         let beacon = wire::beacon(self.mac, self.tuning.current(), enabled);
@@ -196,10 +200,15 @@ impl Radio<'_> {
         station.write(self.bus, 0x8000, 32, &[0; 16])
     }
 
-    pub fn install_key(&self, id: u8, key: &[u8; 16]) -> io::Result<()> {
+    pub fn install_key(&self, id: u8, key: &[u8; 16], pn: u64) -> io::Result<()> {
+        if !(1..(1u64 << 48)).contains(&pn) {
+            return Err(io::Error::other("invalid initial CCMP packet number"));
+        }
+        // MT76 stores PN0/1 before the reserved and ExtIV bytes, then PN2..5.
+        let [a, b, c, d, e, f, _, _] = pn.to_le_bytes();
         let station = Station::new(id)?;
         station.write(self.bus, 0x8000, 32, key)?;
-        station.write(self.bus, 0xa000, 8, &0x20000001u64.to_le_bytes())?;
+        station.write(self.bus, 0xa000, 8, &[a, b, 0, 0x20, c, d, e, f])?;
         station.write(self.bus, 0xa800, 4, &9u32.to_le_bytes())
     }
 

@@ -11,7 +11,7 @@ use openssl::{
     derive::Deriver,
     ec::{EcGroup, EcKey, EcPoint},
     nid::Nid,
-    pkey::PKey,
+    pkey::{PKey, Private},
     rand::rand_bytes,
     sha::sha256,
 };
@@ -36,7 +36,24 @@ fn request(packet: &[u8], command: u8, body_len: u16) {
 }
 
 fn connect() -> io::Result<(LinkKey, LinkKey)> {
-    let (mut host, _) = Exchange::begin()?;
+    let (host, _) = Exchange::begin()?;
+    let group = EcGroup::from_curve_name(Nid::X9_62_PRIME256V1)?;
+    let identity = EcKey::generate(&group)?;
+    let (mut host, finish, device_key) = prepare_v2(host, &identity)?;
+    let Reply::Key(host_key) = host.receive(&finish)? else {
+        panic!("missing host traffic key")
+    };
+    assert!(matches!(host.receive(&finish)?, Reply::Ignore));
+    assert!(*host_key == *device_key, "peer traffic keys differ");
+    Ok((host_key, device_key))
+}
+
+// Leave Device Finished for the caller so a session can process the proof
+// through the normal GIP receive path and authorize the resulting credential.
+pub(crate) fn prepare_v2(
+    mut host: Exchange,
+    identity: &EcKey<Private>,
+) -> io::Result<(Exchange, Vec<u8>, LinkKey)> {
     request(&data(host.receive(ACK)?), 2, 80);
     let mut upgrade = client_data(2, 2, &[0; 80]);
     upgrade[3] = 0x22;
@@ -53,10 +70,9 @@ fn connect() -> io::Result<(LinkKey, LinkKey)> {
 
     let group = EcGroup::from_curve_name(Nid::X9_62_PRIME256V1)?;
     let issuer = EcKey::generate(&group)?;
-    let identity = EcKey::generate(&group)?;
     let mut cert = [0; 768];
     cert[..8].copy_from_slice(b"IPCS\x01\x01\x01\x01");
-    cert[12..76].copy_from_slice(&public(&identity)?);
+    cert[12..76].copy_from_slice(&public(identity)?);
     let signed = signature(&issuer, &sha256(&cert[..192]))?;
     cert[192..256].copy_from_slice(&signed);
     let issued = client_data(0x23, 2, &cert);
@@ -67,13 +83,14 @@ fn connect() -> io::Result<(LinkKey, LinkKey)> {
     else {
         panic!("credential did not verify");
     };
+    assert_eq!(host.fingerprint, Some(sha256(&public(identity)?)));
     request(&next, 0x24, 128);
 
     let ephemeral = EcKey::generate(&group)?;
     let mut device_key = public(&ephemeral)?;
     let challenge = sha256(&[device_key.as_slice(), host_nonce].concat());
     device_key.extend(signature(
-        &identity,
+        identity,
         &sha256(&[&boot[44..76], &challenge].concat()),
     )?);
     let signed_key = client_data(0x24, 2, &device_key);
@@ -112,17 +129,12 @@ fn connect() -> io::Result<(LinkKey, LinkKey)> {
         &sha256(&transcript),
     )?);
     let finish = client_data(0x27, 2, &finish);
-    let Reply::Key(host_key) = host.receive(&finish)? else {
-        panic!("missing host traffic key")
-    };
-    assert!(matches!(host.receive(&finish)?, Reply::Ignore));
     let device_key = prf(
         &*master,
         b"EXPORTER DAWN data channel session key for controller",
         &nonces,
     )?;
-    assert!(*host_key == *device_key, "peer traffic keys differ");
-    Ok((host_key, device_key))
+    Ok((host, finish, device_key))
 }
 
 // Exercise a protected report after key export. Software CCM models the
@@ -135,8 +147,25 @@ fn protected_input(
     report: &[u8],
 ) -> io::Result<Vec<u8>> {
     let ap = wire::tests::AP;
-    let station = [2; 6];
     let packet = gip::packet(command, 0, sequence, report);
+    let usb = protected_frame(host, device, ap, sequence, &packet)?;
+    let Some(wire::Event::Gip(1, _, true, body, _, _)) = wire::decode(&usb, ap) else {
+        panic!("expected protected GIP input")
+    };
+    let (frame, rest) = gip::Frame::decode(body).unwrap();
+    assert!(rest.is_empty());
+    assert_eq!((frame.command, frame.sequence), (command, sequence));
+    Ok(frame.payload.to_vec())
+}
+
+pub(crate) fn protected_frame(
+    host: &LinkKey,
+    device: &LinkKey,
+    ap: wire::Mac,
+    sequence: u8,
+    packet: &[u8],
+) -> io::Result<Vec<u8>> {
+    let station = [2; 6];
     let mut aad = vec![0x88, 0x41]; // Protected QoS Data, To DS, priority zero
     aad.extend(ap);
     aad.extend(station);
@@ -155,7 +184,7 @@ fn protected_input(
     encrypt.set_data_len(packet.len())?;
     encrypt.cipher_update(&aad, None)?;
     let mut ciphertext = Vec::new();
-    encrypt.cipher_update_vec(&packet, &mut ciphertext)?;
+    encrypt.cipher_update_vec(packet, &mut ciphertext)?;
     encrypt.cipher_final_vec(&mut ciphertext)?;
     encrypt.tag(&mut tag)?;
     let decrypt = |tag: &[u8]| -> io::Result<Vec<u8>> {
@@ -174,16 +203,11 @@ fn protected_input(
     tag[0] ^= 1;
     assert!(decrypt(&tag).is_err());
     let mut usb = wire::tests::incoming(1, station, 0x4188, &clear, true);
+    usb[40..46].copy_from_slice(&ap);
     usb[52..58].copy_from_slice(&ap); // Address 3 in the authenticated header
     assert!(wire::decode(&usb, ap).is_none());
     usb[6] |= 1; // MT76 reports successful hardware decryption
-    let Some(wire::Event::Gip(1, _, true, body, _)) = wire::decode(&usb, ap) else {
-        panic!("expected protected GIP input")
-    };
-    let (frame, rest) = gip::Frame::decode(body).unwrap();
-    assert!(rest.is_empty());
-    assert_eq!((frame.command, frame.sequence), (command, sequence));
-    Ok(frame.payload.to_vec())
+    Ok(usb)
 }
 
 struct GamepadCase {
