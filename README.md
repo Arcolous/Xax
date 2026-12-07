@@ -2,7 +2,7 @@
   <img src="assets/xax.svg" alt="Xax" width="312">
 </h1>
 
-`Xax` is a Linux userspace driver for Xbox Wireless Controllers and compatible accessories. It supports both Xbox Wireless USB adapters and built-in receivers.
+`Xax` is a Linux userspace driver for Xbox Wireless Controllers and compatible accessories. It supports both the original Xbox Wireless USB adapter and the smaller v2 adapter.
 
 ## Features
 
