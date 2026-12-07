@@ -71,7 +71,7 @@ case $mode in
     *) exit 2 ;;
 esac
 
-while read -r pid member digest url; do
+while read -r pid _ digest _; do
     [[ $pid == '#' ]] && continue
     dest="$firmware_dir/${pid}.bin"
     # An administrator may have provisioned the pinned image before installation.

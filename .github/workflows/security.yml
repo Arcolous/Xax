@@ -1,0 +1,55 @@
+name: Security
+
+on:
+  schedule:
+    - cron: '17 7 * * *'
+  pull_request:
+    paths: ['Cargo.toml', 'Cargo.lock', 'fuzz/Cargo.*', '.github/workflows/security.yml']
+  push:
+    branches: [master]
+    paths: ['Cargo.toml', 'Cargo.lock', 'fuzz/Cargo.*', '.github/workflows/security.yml']
+  workflow_call:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  advisories:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check both lockfiles against RustSec
+        run: |
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 3 -o audit.tgz https://github.com/rustsec/rustsec/releases/download/cargo-audit/v0.23.0/cargo-audit-x86_64-unknown-linux-musl-v0.23.0.tgz
+          echo '4f01c74ed84b2dffd0b1d37012a62cdf2a92c96e25bdf8eec7fcc0d4d3eb7811  audit.tgz' | sha256sum -c -
+          tar -xzf audit.tgz --strip-components=1 cargo-audit-x86_64-unknown-linux-musl-v0.23.0/cargo-audit
+          cd "$GITHUB_WORKSPACE"
+          export PATH="$RUNNER_TEMP:$PATH"
+          cargo audit
+          cargo audit --no-fetch --file fuzz/Cargo.lock
+
+  fuzz:
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Exercise wireless frames, GIP reassembly and metadata for five minutes
+        run: |
+          rustup toolchain install nightly --profile minimal
+          cargo install cargo-fuzz --locked --version 0.13.2
+          cargo +nightly fuzz run packets -- -max_total_time=300 -max_len=65536 -timeout=10
+      - name: Preserve failing inputs
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: fuzz-reproducers
+          path: fuzz/artifacts/packets/
+          if-no-files-found: ignore

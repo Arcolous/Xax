@@ -16,13 +16,17 @@ Xax supports wireless pairing, encrypted reconnects and local multiplayer. Avail
 
 ## Install
 
-For Steam Deck, follow the [SteamOS instructions](#steamos-setup). On Linux with systemd and udev, run this from the source directory as your regular user. Close any foreground `xax run` first so it releases the dongle.
+On Linux with systemd and udev, open a terminal and run these commands as your regular user. On Steam Deck, follow the [SteamOS setup](#steamos-setup) below.
 
 ```sh
+git clone https://github.com/Arcolous/Xax.git
+cd Xax
 ./install.sh
 ```
 
-On **Fedora** and **Ubuntu**, the installer uses `sudo` to install missing system packages with DNF or APT, including the PipeWire tools for headset audio. It skips this step when all packages are present. If you use a distribution other than Fedora, Ubuntu or SteamOS, install the [system dependencies](#manual-dependency-installation) first.
+The installer uses `sudo` for system changes. On **Fedora** and **Ubuntu**, it installs missing packages automatically, including the PipeWire tools for headset audio. On other distributions except SteamOS, install the [system dependencies](#manual-dependency-installation) before running `./install.sh`.
+
+If you already have a checkout, stop any foreground `xax run` and run `git pull` followed by `./install.sh` from the Xax directory.
 
 You don't need to install Rust separately. Outside SteamOS, the installer uses your existing Rust and Cargo if they meet the minimum in `Cargo.toml`. If either is missing or too old, it uses Rustup to obtain the required version. If Rustup is also missing, the installer downloads it with `curl` and caches it under `${XDG_CACHE_HOME:-$HOME/.cache}/xax/rust` for future builds.
 
@@ -30,9 +34,9 @@ You don't need to install Rust separately. Outside SteamOS, the installer uses y
 
 Steam Deck support is experimental. You’ll need an internet connection for installation.
 
-1. Switch to **Desktop Mode** and open Konsole in the Xax source directory.
+1. Switch to **Desktop Mode** and open Konsole.
 2. If you haven’t set a password for `sudo`, run `passwd`.
-3. Run `./install.sh` as your regular user.
+3. Run the three commands under [Install](#install) as your regular user.
 4. Connect the Xbox Wireless Adapter through a USB-C adapter or dock. Press the adapter’s pairing button, then hold the controller’s pairing button until the light stays on.
 5. Return to Gaming Mode and check **Settings → Controller**.
 
@@ -221,6 +225,14 @@ To test a warm restart on hardware, stop the driver, leave the dongle plugged in
 ```sh
 XAX_TEST_PORT=PORT cargo test --release --locked --test warm_restart -- --ignored --nocapture
 ```
+
+## Continuous integration and releases
+
+[CI](https://github.com/Arcolous/Xax/actions/workflows/ci.yml) runs on branch pushes and pull requests. It checks formatting, Clippy, shell scripts, workflow syntax, licensing, debug and release tests on native x86-64 and ARM64 runners, Fedora builds and private PipeWire audio, systemd and udev configuration, and simulated installation and SteamOS migrations. Pushes and manual runs keep commit-specific downloads for 14 days. The x86-64 artifact also contains the source archive.
+
+RustSec checks both lockfiles daily and on dependency changes. A nightly five-minute fuzz run exercises the wireless, GIP and metadata parsers and saves failing inputs. Dependabot checks weekly for Cargo and GitHub Actions updates. A separate weekly job downloads and verifies the Microsoft firmware and trust inputs. Those files stay out of release archives.
+
+To prepare a release, push a tag matching the package version in `Cargo.toml`, such as `v0.1.0`. The [release workflow](https://github.com/Arcolous/Xax/actions/workflows/release.yml) runs CI and the dependency audit, then creates a **draft** with all nine archives and `SHA256SUMS`. Tags such as `v0.2.0-rc.1` require the corresponding prerelease version in Cargo and mark the draft as a prerelease. Review the draft and publish it on GitHub when ready.
 
 ## License and sources
 

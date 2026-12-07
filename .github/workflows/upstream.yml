@@ -1,0 +1,33 @@
+name: Microsoft downloads
+
+on:
+  schedule:
+    - cron: '43 6 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  downloads:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check every firmware image against the catalog
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libarchive-tools libssl-dev pkg-config
+          while read -r pid member digest url; do
+            [[ $pid == '#' ]] && continue
+            echo "Checking $pid"
+            bash packaging/fetch-firmware.sh "$member" "$digest" "$url" >/dev/null
+          done < packaging/firmware.list
+      - name: Verify the public trust bundle and issuer signatures
+        run: |
+          mkdir -p .xax-local
+          bash packaging/fetch-trust.sh > .xax-local/bundle.tmp
+          mv .xax-local/bundle.tmp .xax-local/xax-trust.pem
+          cargo test --locked pinned_bundle_contains_expected_issuers -- --ignored

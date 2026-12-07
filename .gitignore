@@ -1,3 +1,6 @@
 /target/
 
 /.xax-local/
+/fuzz/target/
+/fuzz/artifacts/
+/fuzz/corpus/
