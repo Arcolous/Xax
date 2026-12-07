@@ -13,6 +13,7 @@ Available features depend on the device. See the [hardware checklist](#hardware-
 - **Battery** — Four estimated charge levels and charging status on devices that report them.
 - **Audio** — Microphone capture, playback and mixer controls for compatible headsets through PipeWire. Physical headset testing is pending.
 - **Power management** — Xax inhibits automatic sleep during controller use. It arms wireless wake before systemd suspend and restarts the radio after resume.
+- **Share Button** - Supports the physical share button on relevant models.
 
 ## Install
 
@@ -196,7 +197,7 @@ See the [test guide](PLAN.md#test-guide) for installer, audio, hardware and Wind
 `Xax` is licensed under [GPL-3.0-only](LICENSE)
 
 ```
-Copyright (C) <2026> <Arcolous>
+Copyright (C) 2026 Arcolous
 
 This program is free software: you can redistribute it and/or modify
 it under the terms of the GNU General Public License as published by
