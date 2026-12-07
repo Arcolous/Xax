@@ -1,5 +1,5 @@
-//! An in-memory v2 peer. The test issuer and both device keys are generated
-//! per connection. Only the certificate step uses a test trust anchor.
+//! Protected input tests with in-memory v1 and v2 peers. Only the certificate
+//! step uses a test trust anchor.
 use super::{Exchange, LinkKey, Reply, prf, tests::client_data};
 use crate::attestation::tests::{hello, public, signature};
 use crate::{controls::Controls, gamepad, gip, metadata, wire};
@@ -227,7 +227,7 @@ impl GamepadCase {
     }
 }
 
-fn gamepad_case(case: &GamepadCase) -> io::Result<()> {
+fn gamepad_case(case: &GamepadCase, (host, device): (LinkKey, LinkKey)) -> io::Result<()> {
     let p = case.profile();
     assert_eq!(p.layout, metadata::Layout::Gamepad);
     assert!(p.security && p.guide && p.rumble);
@@ -235,7 +235,6 @@ fn gamepad_case(case: &GamepadCase) -> io::Result<()> {
         (p.input_max, p.share, p.dli),
         (case.length, case.function_offset.is_some(), case.dli)
     );
-    let (host, device) = connect()?;
     for (sequence, pressed) in [(1, true), (2, false)] {
         let clear = protected_input(&host, &device, 0x20, sequence, &case.report(pressed))?;
         let events = gamepad::report(p, 0x20, &clear).unwrap();
@@ -292,12 +291,25 @@ const SERIES_5_23: GamepadCase = GamepadCase {
 };
 
 #[test]
+fn synthetic_v1_original_elite() -> io::Result<()> {
+    let case = GamepadCase {
+        pid: 0x02e3,
+        version: (2, 3),
+        length: 29,
+        function_offset: None,
+        dli: false,
+    };
+    assert_eq!(case.profile().paddles, Some(metadata::Paddles::Original));
+    gamepad_case(&case, super::tests::connect_v1()?)
+}
+
+#[test]
 fn synthetic_v2_one_s() -> io::Result<()> {
-    gamepad_case(&ONE_S)
+    gamepad_case(&ONE_S, connect()?)
 }
 #[test]
 fn synthetic_v2_elite_series_2() -> io::Result<()> {
-    gamepad_case(&ELITE_2)
+    gamepad_case(&ELITE_2, connect()?)
 }
 #[test]
 fn synthetic_v2_elite_paddles_and_profile_changes() -> io::Result<()> {
@@ -382,20 +394,23 @@ fn synthetic_v2_elite_paddles_and_profile_changes() -> io::Result<()> {
 
 #[test]
 fn synthetic_v2_series_5_13() -> io::Result<()> {
-    gamepad_case(&SERIES_5_13)
+    gamepad_case(&SERIES_5_13, connect()?)
 }
 #[test]
 fn synthetic_v2_documented_share_layout() -> io::Result<()> {
-    gamepad_case(&GamepadCase {
-        length: 32,
-        function_offset: Some(14),
-        dli: false,
-        ..SERIES_5_23
-    })
+    gamepad_case(
+        &GamepadCase {
+            length: 32,
+            function_offset: Some(14),
+            dli: false,
+            ..SERIES_5_23
+        },
+        connect()?,
+    )
 }
 #[test]
 fn synthetic_v2_series_5_23() -> io::Result<()> {
-    gamepad_case(&SERIES_5_23)
+    gamepad_case(&SERIES_5_23, connect()?)
 }
 
 #[test]

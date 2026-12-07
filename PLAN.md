@@ -31,6 +31,7 @@ Start with the [standard checks](README.md#running-the-tests). The default suite
 | Focus | Command |
 | --- | --- |
 | Firmware upload, pairing, reconnects and radio commands | `cargo test --locked synthetic_slim` |
+| Elite Series 1 authentication, controls, paddles, Guide, battery, lighting, rumble and reconnects | `cargo test --locked original_elite` |
 | Encrypted One S, Elite Series 2 and Series input, including key isolation | `cargo test --locked synthetic_v2` |
 | Package and Rust selection | `bash tests/dependencies.sh && bash tests/toolchain.sh` |
 | Installation, removal and SteamOS migrations (Bubblewrap, bsdtar, rsync) | `bash tests/installation.sh` |

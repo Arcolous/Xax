@@ -33,13 +33,16 @@ const GRIPS: [Key; 4] = [
 ];
 const ABS_PROFILE: Axis = Axis(0x21);
 
-fn paddle_events(bits: u8, slot: u8) -> impl Iterator<Item = InputEvent> {
-    // Custom slots already apply their mappings to the main input report.
-    // Send releases on a slot change even if a paddle is still held.
-    let keys = GRIPS
+fn grip_events(bits: u8, masks: [u8; 4]) -> impl Iterator<Item = InputEvent> {
+    GRIPS
         .into_iter()
-        .enumerate()
-        .map(move |(bit, key)| *KeyEvent::new(key, i32::from(slot == 0 && bits & (1 << bit) != 0)));
+        .zip(masks)
+        .map(move |(key, mask)| *KeyEvent::new(key, i32::from(bits & mask != 0)))
+}
+
+fn series_2_events(bits: u8, slot: u8) -> impl Iterator<Item = InputEvent> {
+    // Custom slots apply their mappings to the main report. Release held grips.
+    let keys = grip_events(if slot == 0 { bits } else { 0 }, [1, 2, 4, 8]);
     // An invalid slot must still release held grips. Keep the last valid axis value.
     keys.chain((slot <= 3).then(|| *AbsoluteAxisEvent::new(ABS_PROFILE, slot.into())))
 }
@@ -50,7 +53,7 @@ pub fn report(profile: Profile, command: u8, d: &[u8]) -> Option<Vec<InputEvent>
         if profile.paddles != Some(Paddles::Separate) || d.len() != 17 {
             return None;
         }
-        return Some(paddle_events(d[14], d[15]).collect());
+        return Some(series_2_events(d[14], d[15]).collect());
     }
     let share = |data: &[u8]| *KeyEvent::new(Key::KEY_RECORD, i32::from(data.contains(&1)));
     if command == 0x26 {
@@ -90,11 +93,23 @@ pub fn report(profile: Profile, command: u8, d: &[u8]) -> Option<Vec<InputEvent>
         let extension = d.get(profile.layout.minimum()..end)?.last_chunk::<18>()?;
         events.push(share(extension));
     }
-    if let Some(Paddles::Inline(offset)) = profile.paddles
-        && d.len() == profile.input_max
-        && let Some(&[bits, slot]) = d.get(offset..offset + 2)
-    {
-        events.extend(paddle_events(bits, slot));
+    match profile.paddles {
+        Some(Paddles::Original) => {
+            // Mapped and raw controls form one report. Never deliver a partial state.
+            let data: &[u8; 29] = d.try_into().ok()?;
+            // Compare only buttons so stick or trigger changes don't mute grips.
+            let bits = if data[..2] == data[14..16] {
+                data[28]
+            } else {
+                0
+            };
+            events.extend(grip_events(bits, [2, 8, 1, 4]));
+        }
+        Some(Paddles::Inline(offset)) if d.len() == profile.input_max => {
+            let &[bits, slot] = d.get(offset..)?.first_chunk()?;
+            events.extend(series_2_events(bits, slot));
+        }
+        _ => {}
     }
     if profile.layout == Layout::Gamepad {
         let axis = |pos| word([d[pos], d[pos + 1]]) as i16;
@@ -346,7 +361,10 @@ impl Pad {
                 b = b.with_absolute_axis(&UinputAbsSetup::new(a, info))?
             }
         }
-        if profile.paddles.is_some() {
+        if matches!(
+            profile.paddles,
+            Some(Paddles::Inline(_) | Paddles::Separate)
+        ) {
             b = b.with_absolute_axis(&UinputAbsSetup::new(
                 ABS_PROFILE,
                 AbsInfo::new(0, 0, 3, 0, 0, 0),
@@ -637,6 +655,100 @@ pub(crate) mod tests {
         }
     }
 
+    fn original_elite(length: u16) -> Profile {
+        let blob = crate::metadata::gamepad_example((2, 3), length, false);
+        crate::metadata::profile(&blob, (0x045e, 0x02e3), (2, 3)).unwrap()
+    }
+
+    #[test]
+    fn original_elite_standard_buttons_and_dpad() {
+        let profile = original_elite(29);
+        let mut data = [0; 29];
+        // The raw half deliberately disagrees with every mapped control.
+        data[14..28].fill(0xff);
+        data[28] = 15;
+        for (mask, key) in [
+            (0x0004u16, Key::BTN_START),
+            (0x0008, Key::BTN_SELECT),
+            (0x0010, Key::BTN_SOUTH),
+            (0x0020, Key::BTN_EAST),
+            (0x0040, Key::BTN_NORTH),
+            (0x0080, Key::BTN_WEST),
+            (0x1000, Key::BTN_TL),
+            (0x2000, Key::BTN_TR),
+            (0x4000, Key::BTN_THUMBL),
+            (0x8000, Key::BTN_THUMBR),
+        ] {
+            data[..2].copy_from_slice(&mask.to_le_bytes());
+            let events = report(profile, 0x20, &data).unwrap();
+            let down: Vec<_> = events
+                .iter()
+                .filter(|e| e.event_type() == evdev::EventType::KEY && e.value() != 0)
+                .map(|e| e.code())
+                .collect();
+            assert_eq!(down, [key.0]);
+        }
+        for (hat, x, y) in [
+            (1, 0, -1),
+            (2, 0, 1),
+            (4, -1, 0),
+            (8, 1, 0),
+            (9, 1, -1),
+            (0, 0, 0),
+        ] {
+            data[1] = hat;
+            let events = report(profile, 0x20, &data).unwrap();
+            assert!(events.contains(&*AbsoluteAxisEvent::new(Axis::ABS_HAT0X, x)));
+            assert!(events.contains(&*AbsoluteAxisEvent::new(Axis::ABS_HAT0Y, y)));
+        }
+    }
+
+    #[test]
+    fn original_elite_paddles_preserve_mapped_input() {
+        let profile = original_elite(29);
+        let standard = original_elite(14);
+        let mut data = [0; 29];
+        data[..4].copy_from_slice(&[0x10, 0x20, 0x34, 0x01]);
+        data[14..16].copy_from_slice(&[0x10, 0x20]);
+        data[20] = 42; // Raw analog state differs.
+        for (bits, expected) in [
+            (2, [1, 0, 0, 0]),
+            (8, [0, 1, 0, 0]),
+            (1, [0, 0, 1, 0]),
+            (4, [0, 0, 0, 1]),
+            (0xff, [1; 4]),
+            (0xf0, [0; 4]),
+        ] {
+            data[28] = bits;
+            let events = report(profile, 0x20, &data).unwrap();
+            for (key, value) in GRIPS.into_iter().zip(expected) {
+                assert!(events.contains(&*KeyEvent::new(key, value)));
+            }
+            let base = report(standard, 0x20, &data[..14]).unwrap();
+            assert_eq!(events.len(), base.len() + 4);
+            assert!(base.iter().all(|e| events.contains(e)));
+        }
+        data[28] = 15;
+        for raw in [14, 15] {
+            data[raw] ^= 0x10;
+            let events = report(profile, 0x20, &data).unwrap();
+            assert!(events.contains(&*KeyEvent::new(Key::BTN_SOUTH, 1)));
+            assert!(events.contains(&*KeyEvent::new(Key::BTN_TR, 1)));
+            for key in GRIPS {
+                assert!(events.contains(&*KeyEvent::new(key, 0)));
+            }
+            data[raw] ^= 0x10;
+        }
+        for len in 0..29 {
+            assert!(
+                report(profile, 0x20, &data[..len]).is_none(),
+                "length {len}"
+            );
+        }
+        assert!(report(profile, 0x20, &[0; 30]).is_none());
+        assert!(report(profile, 0x0c, &[0; 17]).is_none());
+    }
+
     #[test]
     fn elite_inline_paddles_do_not_alias_share_or_disrupt_standard_input() {
         let blob = crate::metadata::gamepad_example((4, 8), 50, true);
@@ -788,7 +900,7 @@ pub(crate) mod tests {
             0x045e,
             0x02e3,
             0x100,
-            crate::metadata::profile(&crate::metadata::SAMPLE, (0, 0), (1, 0)).unwrap(),
+            original_elite(29),
             None,
         )?;
         let (mut da, mut db) = (reader(&mut a)?, reader(&mut b)?);
@@ -797,8 +909,15 @@ pub(crate) mod tests {
         let mut data = [0; 14];
         data[0] = 0x10;
         a.input(0x20, &data)?;
-        data[0] = 0x20;
-        b.input(0x20, &data)?;
+        assert_eq!(db.input_id().product(), 0x02e3);
+        assert!(db.supported_ff().unwrap().contains(FFEffectCode::FF_RUMBLE));
+        assert!(!db.supported_keys().unwrap().contains(Key::KEY_RECORD));
+        assert!(!db.supported_absolute_axes().unwrap().contains(ABS_PROFILE));
+        let mut elite = [0; 29];
+        elite[0] = 0x20;
+        elite[14] = 0x20;
+        elite[28] = 15;
+        b.input(0x20, &elite)?;
         let first = da.fetch_events()?.collect::<Vec<_>>();
         let second = db.fetch_events()?.collect::<Vec<_>>();
         let pressed = |ev: &[InputEvent], key: Key| {
@@ -808,6 +927,9 @@ pub(crate) mod tests {
         };
         assert!(pressed(&first, Key::BTN_SOUTH) && !pressed(&first, Key::BTN_EAST));
         assert!(pressed(&second, Key::BTN_EAST) && !pressed(&second, Key::BTN_SOUTH));
+        for key in GRIPS {
+            assert!(pressed(&second, key) && !pressed(&first, key));
+        }
         // The consumer and driver must run concurrently for upload to complete.
         let (observed, observed_rx) = std::sync::mpsc::channel();
         let feedback_worker = std::thread::spawn(move || -> io::Result<()> {

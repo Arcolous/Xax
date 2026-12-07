@@ -96,6 +96,11 @@ pub struct Battery {
 }
 
 impl Battery {
+    #[cfg(test)]
+    pub(crate) fn current_report(&self) -> Option<[u8; 4]> {
+        self.reading.map(Reading::report)
+    }
+
     pub fn identify(&mut self, identity: Identity) {
         // Metadata can refine the name after an early status created the supply.
         self.device = Some(identity);

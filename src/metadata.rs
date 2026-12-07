@@ -33,6 +33,7 @@ impl Layout {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Paddles {
+    Original,
     Inline(usize),
     Separate,
 }
@@ -295,7 +296,15 @@ pub fn profile(
     if profile.input_max < layout.minimum() {
         return Err(Unsupported("missing compatible upstream input report"));
     }
-    if hardware == (0x045e, 0x0b00) && layout == Layout::Gamepad {
+    if layout == Layout::Gamepad
+        && hardware == (0x045e, 0x02e3)
+        && profile.input_max == 29
+        && !profile.share
+        && !profile.dli
+    {
+        profile.paddles = Some(Paddles::Original);
+    }
+    if layout == Layout::Gamepad && hardware == (0x045e, 0x0b00) {
         // Elite Series 2 offsets are relative to the GIP payload. Never
         // interpret the function map or DLI timestamp as paddle data.
         let extensions = 18 * usize::from(profile.share) + 8 * usize::from(profile.dli);
@@ -330,6 +339,46 @@ pub const SAMPLE: [u8; 182] = [
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn original_elite_requires_its_own_gamepad_report() {
+        let id = (0x045e, 0x02e3);
+        let version = (2, 3);
+        let parse = |hardware, length| {
+            let blob = gamepad_example(version, length, false);
+            profile(&blob, hardware, version).unwrap().paddles
+        };
+        assert_eq!(parse(id, 29), Some(Paddles::Original));
+        for length in [14, 28, 30] {
+            assert_eq!(parse(id, length), None);
+        }
+        // Stripping Series 2 extensions must not turn another report into an original Elite.
+        for (length, interfaces) in [
+            (29, &[DLI][..]),
+            (37, &[DLI]),
+            (47, &[SHARE]),
+            (55, &[SHARE, DLI]),
+        ] {
+            let blob = example(
+                "Windows.Xbox.Input.Gamepad",
+                &[],
+                &[],
+                &[(0x20, length, 0x10)],
+                version,
+                interfaces,
+            );
+            assert_eq!(profile(&blob, id, version).unwrap().paddles, None);
+        }
+        assert_eq!(parse((0x1234, 0x02e3), 29), None);
+        assert_eq!(parse((0x045e, 0x02d1), 29), None);
+        let nav = class_example(
+            "Windows.Xbox.Input.NavigationController",
+            &[],
+            &[],
+            &[(0x20, 29, 0x10)],
+        );
+        assert_eq!(profile(&nav, id, (1, 0)).unwrap().paddles, None);
+    }
 
     #[test]
     fn elite_paddles_require_matching_hardware_and_report_contracts() {

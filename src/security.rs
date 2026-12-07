@@ -415,6 +415,12 @@ mod tests {
 
     #[test]
     fn trusted_rsa_controller_proves_the_transcript_before_key_installation() -> io::Result<()> {
+        let (host, device) = connect_v1()?;
+        assert!(*host == *device, "peer traffic keys differ");
+        Ok(())
+    }
+
+    pub(super) fn connect_v1() -> io::Result<(LinkKey, LinkKey)> {
         use crate::trust::tests::{dates, issue};
         let ca = issue(10, None, true, false, dates())?;
         let device = issue(11, Some(&ca), false, true, dates())?;
@@ -459,14 +465,11 @@ mod tests {
         let Reply::Key(key) = auth.receive(&client_data(8, 1, &proof))? else {
             panic!()
         };
-        assert_eq!(
-            *key,
-            *prf::<16>(
-                &*secret,
-                b"EXPORTER DAWN data channel session key for controller",
-                &random
-            )?
-        );
-        Ok(())
+        let device_key = prf(
+            &*secret,
+            b"EXPORTER DAWN data channel session key for controller",
+            &random,
+        )?;
+        Ok((key, device_key))
     }
 }

@@ -1893,6 +1893,104 @@ mod tests {
         wait(&[(wheel, None), (expansion, None)]);
     }
 
+    fn controller_packets(ap: Mac) -> impl Fn(u16, &[u8]) -> Vec<u8> {
+        move |kind, body| {
+            let mut bytes = wire::tests::incoming(1, [2; 6], kind, body, false);
+            bytes[40..46].copy_from_slice(&ap);
+            if kind == 0x4188 {
+                bytes[6] |= 1; // Adapter successfully decrypted the frame.
+            }
+            bytes
+        }
+    }
+
+    #[test]
+    fn original_elite_wireless_session_and_reconnect() -> io::Result<()> {
+        use evdev::{KeyCode, KeyEvent};
+
+        crate::radio::synthetic_slim::with_original_radio(|radio, writes| {
+            let packet = controller_packets(radio.mac);
+            let mut session = Session::new(radio, false, Instant::now());
+            let announce = hello(0, 0x045e, 0x02e3, [1, 0, 0, 0]);
+            // Use the published gamepad descriptor with the Elite input length.
+            let mut blob = metadata::SAMPLE;
+            blob[16 + 0x77 + 1 + 3] = 29;
+            let identify = gip::packet(4, SYSTEM, 2, &blob);
+            let status = gip::packet(3, SYSTEM, 3, &[0x87]);
+            let confirm = packet(0x70, &wire::ENCRYPT_CONFIRM);
+            for _ in 0..2 {
+                session.event(&packet(0, &[]))?;
+                writes.try_iter().for_each(drop);
+                session.event(&packet(0x88, &announce))?;
+                session.event(&packet(0x88, &identify))?;
+                session.event(&packet(0x88, &status))?;
+                let client = session.clients.0.get_mut(&1).unwrap();
+                let ep = client.endpoints.get_mut(&0).unwrap();
+                assert_eq!(ep.name, "Xbox Elite Wireless Controller");
+                assert_eq!(ep.battery.current_report(), Some([1, 85, 0, 0]));
+                assert!(ep.pad.is_none() && ep.security.is_some());
+
+                // The RSA exchange is exercised separately by synthetic_v1_original_elite.
+                ep.security = None;
+                ep.tx = None;
+                ep.auth_deadline = None;
+                ep.record_input = true;
+                client.link = Link::key_installed(3, Instant::now());
+                session.event(&confirm)?;
+                let sent: Vec<_> = writes.try_iter().collect();
+                assert!(
+                    sent.iter()
+                        .any(|p| p.get(60..67) == Some(&[10, SYSTEM, 3, 3, 0, 1, 20]))
+                );
+                assert!(!sent.iter().any(|p| p.get(60) == Some(&ENABLE_PADDLES)));
+                let stop = gip::packet(9, 0, 1, &stop_rumble());
+                assert!(sent.iter().any(|p| p.get(32..34) == Some(&[0x88, 0x42])
+                    && p.get(60..60 + stop.len()) == Some(stop.as_slice())));
+
+                let mut data = [0; 29];
+                data[28] = 2;
+                let main = gip::packet(0x20, 0, 4, &data);
+                session.event(&packet(0x88, &main))?; // Unprotected input is ignored.
+                session.event(&packet(0x4188, &gip::packet(0x20, 0, 5, &data[..28])))?;
+                assert!(!session.clients.0[&1].endpoints[&0].input_seen);
+                session.event(&packet(0x4188, &main))?;
+                data[0] = 0x10; // A mapped press releases the held grip.
+                session.event(&packet(0x4188, &gip::packet(0x20, 0, 6, &data)))?;
+                for (seq, down) in [(7, 1), (8, 0)] {
+                    session.event(&packet(0x4188, &gip::packet(7, SYSTEM, seq, &[down, 0x5b])))?;
+                }
+                session.event(&packet(0x4188, &gip::packet(3, SYSTEM, 9, &[0x9a])))?;
+                let ep = session
+                    .clients
+                    .0
+                    .get_mut(&1)
+                    .unwrap()
+                    .endpoints
+                    .get_mut(&0)
+                    .unwrap();
+                assert!(ep.input_seen);
+                assert_eq!(ep.battery.current_report(), Some([1, 50, 1, 1]));
+                let pad = ep.pad.as_mut().unwrap();
+                assert!(pad.active(Instant::now()));
+                let events = pad.take_events();
+                for key in [KeyCode(0x225), KeyCode::BTN_MODE] {
+                    let values: Vec<_> = events
+                        .iter()
+                        .filter(|e| e.event_type() == evdev::EventType::KEY && e.code() == key.0)
+                        .map(|e| e.value())
+                        .collect();
+                    assert_eq!(values, [1, 0]);
+                }
+                assert!(events.contains(&*KeyEvent::new(KeyCode::BTN_SOUTH, 1)));
+                let motors = [0, 15, 10, 20, 30, 40, 50, 0, 0];
+                assert_eq!(pad.vibration(&motors), (9, motors.to_vec()));
+                session.event(&packet(0xa0, &[]))?;
+                assert!(session.clients.0.is_empty());
+            }
+            Ok(())
+        })
+    }
+
     fn elite_split_metadata() -> Vec<u8> {
         metadata::example(
             "Windows.Xbox.Input.Gamepad",
@@ -1909,15 +2007,7 @@ mod tests {
         use evdev::{AbsoluteAxisCode, AbsoluteAxisEvent, KeyCode, KeyEvent};
 
         crate::radio::synthetic_slim::with_original_radio(|radio, writes| {
-            let ap = radio.mac;
-            let packet = |kind, body: &[u8]| {
-                let mut bytes = wire::tests::incoming(1, [2; 6], kind, body, false);
-                bytes[40..46].copy_from_slice(&ap);
-                if kind == 0x4188 {
-                    bytes[6] |= 1; // Adapter successfully decrypted the frame.
-                }
-                bytes
-            };
+            let packet = controller_packets(radio.mac);
             let mut session = Session::new(radio, false, Instant::now());
             let announce = hello(0, 0x045e, 0x0b00, [5, 23, 0, 0]);
             let identify = gip::packet(4, SYSTEM, 2, &elite_split_metadata());

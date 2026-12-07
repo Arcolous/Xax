@@ -122,17 +122,19 @@ Checked models have been tested on physical hardware, including earlier driver v
 - [x] Original Xbox One Wireless Controller (`045e:02d1`)
 - [ ] Revised Xbox One Wireless Controller (model 1697)
 - [ ] Xbox One S Wireless Controller (model 1708) - Simulated Tests, needs an actual hardware test.
-- [ ] Xbox Elite Wireless Controller - Simulated Tests, needs an actual hardware test.
+- [ ] Xbox Elite Wireless Controller (Series 1, `045e:02e3`) — simulated tests passed for encrypted input, paddles, Guide, battery status, startup lighting, rumble commands and reconnects. Physical verification is still needed.
 - [ ] Xbox Elite Wireless Controller Series 2 (`045e:0b00`) — simulated input, paddle and profile tests passed. Physical verification is pending.
 - [ ] Xbox Wireless Controller for Series X|S - Simulated Tests, needs an actual hardware test.
 - [ ] Xbox Adaptive Controller
 - [ ] Third-party gamepads that connect through Xbox Wireless
 
-#### Elite Series 2 paddles
+#### Elite paddles
 
-Select the default profile (all three profile lights off) to bind P1–P4 independently. Xax reports them as Linux `BTN_GRIPR`, `BTN_GRIPR2`, `BTN_GRIPL` and `BTN_GRIPL2`, respectively. Applications need to recognize these buttons to bind them.
+Xax reports P1–P4 as Linux `BTN_GRIPR`, `BTN_GRIPR2`, `BTN_GRIPL` and `BTN_GRIPL2`, respectively. Applications need to recognize these buttons to bind them. Xax does not edit saved profiles.
 
-The active slot appears as `ABS_PROFILE` (0–3). Selecting a custom slot (1–3) releases the independent buttons and leaves the controller's saved mappings in effect. Xax does not edit saved profiles.
+**Original Elite** — Unmap the paddles in the active controller profile to bind them independently. When the controller reports different mapped and raw button states, Xax releases all four independent buttons and keeps the mapped input. This model does not report a profile slot.
+
+**Elite Series 2** — Select the default profile (all three profile lights off) to bind P1–P4 independently. The active slot appears as `ABS_PROFILE` (0–3). Selecting a custom slot (1–3) releases the independent buttons and leaves the controller's saved mappings in effect.
 
 ### Accessories
 
