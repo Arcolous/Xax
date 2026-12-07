@@ -87,7 +87,7 @@ fn production_v2_attestation_capture() -> io::Result<()> {
         &[6, crate::gip::SYSTEM, 10, 2, 1, 0]
     );
     for (index, encrypted, command) in [(3038, false, 6), (3298, true, 0x1e)] {
-        let Some(crate::wire::Event::Gip(slot, sender, secured, data)) =
+        let Some(crate::wire::Event::Gip(slot, sender, secured, data, _)) =
             crate::wire::decode(packets[index], ap)
         else {
             panic!("missing GIP frame in Windows USB record {index}")
@@ -116,7 +116,7 @@ fn one_s_v2_capture() -> io::Result<()> {
     // Use the recorded controller's own metadata to decode its protected
     // input after the recorded radio encryption request.
     let ap = packets[298][40..46].try_into().unwrap();
-    let Some(Event::Gip(slot, mac, false, announce)) = wire::decode(packets[298], ap) else {
+    let Some(Event::Gip(slot, mac, false, announce, _)) = wire::decode(packets[298], ap) else {
         panic!("missing One S announcement");
     };
     let identity = Identity::parse(Frame::decode(announce).unwrap().0.payload).unwrap();
@@ -138,7 +138,7 @@ fn one_s_v2_capture() -> io::Result<()> {
         Some(Event::Encrypt(slot, mac))
     );
     for (record, pressed, stick_x) in [(738, 0, 2526), (2290, 1, 1629), (2304, 0, 1629)] {
-        let Some(Event::Gip(id, peer, true, data)) = wire::decode(packets[record], ap) else {
+        let Some(Event::Gip(id, peer, true, data, _)) = wire::decode(packets[record], ap) else {
             panic!("missing protected input at One S record {record}");
         };
         assert_eq!((id, peer), (slot, mac));

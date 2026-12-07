@@ -177,7 +177,7 @@ fn protected_input(
     usb[52..58].copy_from_slice(&ap); // Address 3 in the authenticated header
     assert!(wire::decode(&usb, ap).is_none());
     usb[6] |= 1; // MT76 reports successful hardware decryption
-    let Some(wire::Event::Gip(1, _, true, body)) = wire::decode(&usb, ap) else {
+    let Some(wire::Event::Gip(1, _, true, body, _)) = wire::decode(&usb, ap) else {
         panic!("expected protected GIP input")
     };
     let (frame, rest) = gip::Frame::decode(body).unwrap();
@@ -339,6 +339,8 @@ fn synthetic_v2_elite_paddles_and_profile_changes() -> io::Result<()> {
             KeyCode(0x226),
         ];
         let axis = AbsoluteAxisCode(0x21);
+        let mut pad = gamepad::Pad::recording(profile);
+        assert_eq!(pad.profile_slot(), None);
         for (seq, (bits, slot, expected)) in [
             (1, 0, 1),
             (2, 0, 2),
@@ -361,7 +363,13 @@ fn synthetic_v2_elite_paddles_and_profile_changes() -> io::Result<()> {
             data[offset] = bits;
             data[offset + 1] = slot;
             let clear = protected_input(&host, &device, command, seq as u8 + 1, &data)?;
-            let events = gamepad::report(profile, command, &clear).unwrap();
+            let previous = pad.profile_slot();
+            assert!(pad.input(command, &clear)?);
+            assert_eq!(
+                pad.profile_slot(),
+                if slot <= 3 { Some(slot) } else { previous }
+            );
+            let events = pad.take_events();
             for (bit, key) in grips.into_iter().enumerate() {
                 assert!(events.contains(&*KeyEvent::new(key, (expected >> bit) & 1)));
             }

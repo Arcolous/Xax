@@ -37,6 +37,7 @@ jobs:
       - name: Test debug and optimized builds
         run: |
           cargo test --locked
+          cargo test --locked linux_status -- --ignored
           cargo test --release --locked
           cargo build --release --locked
           ./target/release/xax --help

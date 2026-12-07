@@ -302,7 +302,7 @@ fn original_adapter_recovers_and_accepts_bonded_controller_after_usb_reset() -> 
             finished.store(true, Ordering::Relaxed);
         });
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
-        let end = crate::session::run(&usb, &mut radio, &stop, false, || {
+        let end = crate::session::run(&usb, &mut radio, &stop, false, None, || {
             std::time::Instant::now() >= deadline
         })?;
         assert_eq!(end, crate::session::SessionEnd::Stopped);
@@ -574,6 +574,57 @@ pub(crate) fn with_original_radio(
 }
 
 #[test]
+#[ignore = "requires Linux abstract Unix sockets"]
+fn linux_status_follows_a_running_adapter_session() -> io::Result<()> {
+    use crate::status::{self, State};
+    let (usb, host) = adapter();
+    let stop = AtomicBool::new(false);
+    let mut radio = Radio::init(&usb, "02fe", &firmware(), &stop)?;
+    let port = format!("synthetic-{}", std::process::id());
+    let server = status::Server::bind(&port)?;
+    thread::scope(|scope| {
+        let name = &port;
+        let reader = scope.spawn(move || -> io::Result<()> {
+            host.led(2);
+            let initial = status::read(name)?;
+            assert!(!initial.pairing && initial.devices.is_empty());
+            host.events
+                .send(vec![4, 0, 0x40, 0x4a, 0x30, 0, 0, 0, 4, 0, 0x40, 0x4a])
+                .unwrap();
+            host.led(0);
+            let pairing = status::read(name)?;
+            assert!(pairing.pairing && (1..=60).contains(&pairing.pairing_seconds));
+            host.events.send(incoming(255, 0, &[])).unwrap();
+            let mut hello = announce();
+            hello[5] |= 0x20;
+            hello[16..18].copy_from_slice(&[0xc2, 0xcd]);
+            host.events.send(hello).unwrap();
+            host.until("GIP identify request", identifies_peer);
+            let view = status::read(name)?;
+            assert_eq!(view.connected, 0);
+            let d = &view.devices[0];
+            assert_eq!(d.slot, 1);
+            assert_eq!(d.state, State::Identifying);
+            assert_eq!(d.signal_dbm, Some(-51));
+            assert_eq!(d.endpoint.product_id.as_deref(), Some("0b00"));
+            assert_eq!(d.endpoint.firmware.as_deref(), Some("4.8.0.0"));
+            assert!(d.endpoint.battery.is_none());
+            host.events
+                .send(vec![4, 0, 0xe0, 0x4a, 1, 0, 0, 0, 4, 0, 0xe0, 0x4a])
+                .unwrap();
+            host.led(0);
+            assert!(status::read(name)?.devices.is_empty());
+            Ok(())
+        });
+        let end = crate::session::run(&usb, &mut radio, &stop, false, Some(server), || false);
+        reader.join().unwrap()?;
+        assert!(crate::usb::disconnected(&end.unwrap_err()));
+        assert!(status::read(&port).is_err());
+        Ok(())
+    })
+}
+
+#[test]
 fn pair_associate_reconnect_and_exchange_gip_on_both_endpoints() -> io::Result<()> {
     // Both a fresh association and a bonded reconnect must request metadata.
     let (usb, host) = adapter();
@@ -616,7 +667,8 @@ fn pair_associate_reconnect_and_exchange_gip_on_both_endpoints() -> io::Result<(
             host.led(0);
             // Closing both endpoint queues simulates an unplug.
         });
-        let error = crate::session::run(&usb, &mut radio, &stop, false, || false).unwrap_err();
+        let error =
+            crate::session::run(&usb, &mut radio, &stop, false, None, || false).unwrap_err();
         assert!(crate::usb::disconnected(&error));
     });
     Ok(())
@@ -694,7 +746,7 @@ fn suspend_and_resume_with_and_without_wireless_wake() -> io::Result<()> {
         )?;
         let active = power::active_lock(&sysfs, &marker, &stop)?.unwrap();
         fs::create_dir(&marker)?;
-        let end = crate::session::run(&usb, &mut radio, &stop, false, || marker.is_dir())?;
+        let end = crate::session::run(&usb, &mut radio, &stop, false, None, || marker.is_dir())?;
         assert_eq!(end, crate::session::SessionEnd::Suspend);
         host.writes.try_iter().for_each(drop);
         thread::scope(|scope| -> io::Result<()> {
@@ -742,7 +794,7 @@ fn suspend_and_resume_with_and_without_wireless_wake() -> io::Result<()> {
                 finished.store(true, Ordering::Relaxed);
             });
             let start = std::time::Instant::now();
-            let result = crate::session::run(&usb, &mut radio, &stop, false, || {
+            let result = crate::session::run(&usb, &mut radio, &stop, false, None, || {
                 start.elapsed() > Duration::from_secs(4)
             });
             reconnect.join().unwrap();

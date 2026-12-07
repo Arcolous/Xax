@@ -1,0 +1,94 @@
+use super::{Clients, Endpoint, Link, Pairing};
+use crate::{
+    control_socket,
+    metadata::Layout,
+    status::{self, Capabilities, Device, Snapshot, State},
+};
+use std::time::Instant;
+
+impl Endpoint {
+    fn snapshot(&self, slot: u8, index: u8, now: Instant) -> status::Endpoint {
+        let pad = self.pad.as_ref();
+        status::Endpoint {
+            index,
+            name: self.name.clone(),
+            vendor_id: self.identity.map(|i| format!("{:04x}", i.vendor())),
+            product_id: self.identity.map(|i| format!("{:04x}", i.product())),
+            firmware: self.identity.map(|i| {
+                let [a, b, c, d] = i.firmware();
+                format!("{a}.{b}.{c}.{d}")
+            }),
+            battery: self.battery.status(),
+            capabilities: pad
+                .map(|pad| &pad.profile)
+                .filter(|p| !matches!(p.layout, Layout::Chatpad | Layout::Headset))
+                .map(|p| Capabilities {
+                    rumble: p.rumble,
+                    paddles: p.paddles.is_some(),
+                    share: p.share || p.overflow_share,
+                    wheel_force: p.wheel_force,
+                    flight_leds: self.lights.is_some(),
+                }),
+            last_activity_seconds_ago: pad
+                .and_then(|pad| pad.last_activity())
+                .map(|last| now.saturating_duration_since(last).as_secs()),
+            profile: pad.and_then(|pad| pad.profile_slot()),
+            audio: self.audio.as_ref().map(|a| a.status()),
+            control_id: self
+                .control
+                .as_ref()
+                .map(|_| control_socket::id(slot, index)),
+        }
+    }
+}
+
+impl Clients {
+    pub(super) fn snapshot(&self, pair: &Pairing, now: Instant) -> Snapshot {
+        let pairing_seconds = if pair.accepts(now) {
+            let left = pair.until.duration_since(now);
+            left.as_secs() + u64::from(left.subsec_nanos() != 0)
+        } else {
+            0
+        };
+        let devices: Vec<_> = self
+            .0
+            .iter()
+            .map(|(&slot, client)| {
+                let primary = client.endpoints.get(&0);
+                let authenticating =
+                    primary.is_some_and(|ep| ep.security.is_some() || ep.wait_for_status.is_some());
+                let state = match client.link {
+                    Link::Open { .. } if authenticating => State::Authenticating,
+                    Link::Open { .. } => State::Identifying,
+                    Link::KeyInstalled { .. } => State::Encrypting,
+                    Link::Encrypted => State::Connected,
+                };
+                Device {
+                    slot,
+                    state,
+                    encrypted: client.link == Link::Encrypted,
+                    authentication: primary.and_then(|ep| ep.auth_version),
+                    signal_dbm: client.signal_dbm,
+                    associated_seconds: now.saturating_duration_since(client.associated).as_secs(),
+                    endpoint: primary
+                        .map(|ep| ep.snapshot(slot, 0, now))
+                        .unwrap_or_default(),
+                    // Hello sets the name until reset. A failed uinput bind can clear
+                    // identity for retry while headset audio continues to work.
+                    accessories: client
+                        .endpoints
+                        .range(1..)
+                        .filter(|(_, ep)| !ep.name.is_empty())
+                        .map(|(&index, ep)| ep.snapshot(slot, index, now))
+                        .collect(),
+                }
+            })
+            .collect();
+        Snapshot {
+            connected: devices.iter().filter(|d| d.encrypted).count(),
+            pairing: pairing_seconds > 0,
+            pairing_seconds,
+            devices,
+        }
+    }
+}

@@ -15,6 +15,7 @@ mod radio;
 mod registers;
 mod security;
 mod session;
+mod status;
 mod trigger_test;
 mod trust;
 mod usb;
@@ -41,7 +42,8 @@ use std::{
     time::Duration,
 };
 
-const USAGE: &str = "Xax — Linux Xbox Wireless Adapter driver\n\n  xax probe\n  xax run [PORT] [--takeover]\n  xax serve SYSFS_DEVICE\n  xax control PID.SLOT.INDEX leds|led|mixer|force|power [ARGS...]\n  xax test-triggers PORT\n\nprobe lists supported USB IDs and firmware without claiming a device.\nrun waits for a supported adapter and reconnects after unplug until Ctrl-C.
+const USAGE: &str = "Xax — Linux Xbox Wireless Adapter driver\n\n  xax probe\n  xax status [SLOT] [--port PORT] [--watch] [--json]\n  xax run [PORT] [--takeover]\n  xax serve SYSFS_DEVICE\n  xax control PID.SLOT.INDEX leds|led|mixer|force|power [ARGS...]\n  xax test-triggers PORT\n\nprobe lists supported USB IDs and firmware without claiming a device.\nstatus shows live wireless devices. Use a slot for details and --watch for updates every second.
+run waits for a supported adapter and reconnects after unplug until Ctrl-C.
 Omit PORT to follow the adapter across ports. --takeover permits detaching the current kernel driver from the adapter.
 serve runs one adapter session with takeover for the systemd device service.";
 
@@ -123,19 +125,22 @@ fn stop_signals() -> io::Result<Arc<AtomicBool>> {
 // endpoint readers and drops all client keys before it returns.
 fn run_claimed<'a>(
     device: &'a dyn usb::Transfers,
-    pid: &str,
+    adapter: &usb::Adapter,
     image: &[u8],
     stop: &AtomicBool,
     test_triggers: bool,
     mut sleep_requested: impl FnMut() -> bool,
 ) -> io::Result<Option<radio::Radio<'a>>> {
     loop {
-        let mut radio = radio::Radio::init(device, pid, image, stop)?;
+        let mut radio = radio::Radio::init(device, &adapter.pid, image, stop)?;
         match session::run(
             device,
             &mut radio,
             stop,
             test_triggers,
+            status::Server::bind(&adapter.port)
+                .inspect_err(|e| eprintln!("Status unavailable on {}: {e}", adapter.port))
+                .ok(),
             &mut sleep_requested,
         ) {
             Ok(session::SessionEnd::Stopped) => {
@@ -193,7 +198,7 @@ fn serve(
             adapter.port,
             adapter.pid
         );
-        match run_claimed(&device, &adapter.pid, &image, stop, test_triggers, || {
+        match run_claimed(&device, &adapter, &image, stop, test_triggers, || {
             marker.is_dir()
         }) {
             Ok(None) => return Ok(()),
@@ -248,6 +253,13 @@ fn main() -> ExitCode {
         }
         [s, id, args @ ..] if s == "control" && !args.is_empty() => {
             control_socket::command(id, args)
+        }
+        [s, args @ ..] if s == "status" => {
+            let Some(options) = status::Options::parse(args.iter().map(String::as_str)) else {
+                eprintln!("Usage: xax status [SLOT] [--port PORT] [--watch] [--json]");
+                return ExitCode::from(2);
+            };
+            options.run()
         }
         [s] if s == "probe" => probe(),
         [s] if s == "prepare-sleep" => power::wait_for_adapters(),

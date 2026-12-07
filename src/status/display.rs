@@ -1,0 +1,180 @@
+use super::{Adapter, Battery, Endpoint};
+use std::io::{self, Write};
+
+fn duration(seconds: u64) -> String {
+    let (h, m, s) = (seconds / 3600, seconds / 60 % 60, seconds % 60);
+    match (h, m) {
+        (0, 0) => format!("{s}s"),
+        (0, _) => format!("{m}m {s:02}s"),
+        _ => format!("{h}h {m:02}m {s:02}s"),
+    }
+}
+
+impl Adapter {
+    pub(super) fn display(&self, out: &mut impl Write, selected: Option<u8>) -> io::Result<()> {
+        writeln!(out, "{}  [045e:{}]", self.name, self.product_id)?;
+        write!(out, "  Port {}  ·  ", self.port)?;
+        let Some(snapshot) = &self.snapshot else {
+            writeln!(out, "Status unavailable")?;
+            if let Some(error) = &self.error {
+                writeln!(out, "  {error}")?;
+            }
+            return Ok(());
+        };
+        write!(out, "Online  ·  Pairing ")?;
+        if snapshot.pairing {
+            write!(out, "open ({}s left)", snapshot.pairing_seconds)?;
+        } else {
+            write!(out, "closed")?;
+        }
+        writeln!(out, "  ·  {} connected", snapshot.connected)?;
+        if snapshot.devices.is_empty() {
+            if let Some(slot) = selected {
+                writeln!(out, "\n  Slot {slot} is empty.")?;
+            }
+            return Ok(());
+        }
+        writeln!(out)?;
+        let detail = selected.is_some();
+        for d in &snapshot.devices {
+            let slot = d.slot;
+            write!(out, "  [{slot}] ")?;
+            d.endpoint.heading(out, detail)?;
+            if detail {
+                writeln!(out, "\n      Status       {:?}", d.state)?;
+                write!(out, "      Link         Xbox Wireless")?;
+                if let Some(v) = d.authentication {
+                    write!(out, " · GIP v{v}")?;
+                }
+                let encryption = if d.encrypted {
+                    "encrypted"
+                } else {
+                    "encryption pending"
+                };
+                writeln!(out, " · {encryption}")?;
+                writeln!(out, "      Linked for   {}", duration(d.associated_seconds))?;
+                match d.signal_dbm {
+                    Some(dbm) => writeln!(out, "      Signal       ~{dbm} dBm")?,
+                    None => writeln!(out, "      Signal       Unavailable")?,
+                }
+            } else {
+                write!(out, " · {:?}", d.state)?;
+                if let Some(dbm) = d.signal_dbm {
+                    write!(out, " · ~{dbm} dBm")?;
+                }
+            }
+            d.endpoint.display(out, detail)?;
+            for acc in &d.accessories {
+                write!(out, "    [{slot}.{}] ", acc.index)?;
+                acc.heading(out, detail)?;
+                if detail {
+                    writeln!(out)?;
+                }
+                acc.display(out, detail)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Battery {
+    pub(crate) fn kind(&self) -> &'static str {
+        if self.rechargeable {
+            "rechargeable"
+        } else {
+            "standard"
+        }
+    }
+
+    pub(crate) fn charge(&self) -> &'static str {
+        match self.charging {
+            Some(true) => "charging",
+            Some(false) => "not charging",
+            None if self.charge_error => "charge error",
+            None => "charge state unknown",
+        }
+    }
+}
+
+impl Endpoint {
+    fn heading(&self, out: &mut impl Write, detail: bool) -> io::Result<()> {
+        let name = if self.name.is_empty() {
+            "Wireless device"
+        } else {
+            &self.name
+        };
+        if !detail && let (Some(v), Some(p)) = (&self.vendor_id, &self.product_id) {
+            // Generic device names already end in the VID:PID.
+            let name = name.strip_suffix(&format!(" ({v}:{p})")).unwrap_or(name);
+            return write!(out, "{name}  [{v}:{p}]");
+        }
+        write!(out, "{name}")
+    }
+
+    fn display(&self, out: &mut impl Write, detail: bool) -> io::Result<()> {
+        if !detail {
+            if let Some(b) = &self.battery {
+                write!(out, " · ~{}%", b.percent)?;
+                if b.charging == Some(true) || b.charge_error {
+                    write!(out, " ({})", b.charge())?;
+                }
+            }
+            if let Some(id) = &self.control_id {
+                write!(out, " · Control ID {id}")?;
+            }
+            return writeln!(out);
+        }
+        if let (Some(v), Some(p), Some(f)) = (&self.vendor_id, &self.product_id, &self.firmware) {
+            writeln!(out, "      Device ID    {v}:{p}")?;
+            writeln!(out, "      Firmware     {f}")?;
+        }
+        if let Some(b) = &self.battery {
+            writeln!(
+                out,
+                "      Battery      ~{}% · {} · {}",
+                b.percent,
+                b.kind(),
+                b.charge()
+            )?;
+        }
+        if let Some(seconds) = self.last_activity_seconds_ago {
+            writeln!(out, "      Last input   {} ago", duration(seconds))?;
+        } else if self.capabilities.is_some() {
+            writeln!(out, "      Last input   None yet")?;
+        }
+        if let Some(c) = &self.capabilities {
+            let yes = |v| if v { "yes" } else { "no" };
+            writeln!(
+                out,
+                "      Controls     Rumble {} · Paddles {} · Share {}",
+                yes(c.rumble),
+                yes(c.paddles),
+                yes(c.share)
+            )?;
+            if c.wheel_force {
+                writeln!(out, "      Wheel        Force feedback")?;
+            }
+            if c.flight_leds {
+                writeln!(out, "      Flight stick Adjustable LEDs")?;
+            }
+        }
+        match self.profile {
+            Some(0) => writeln!(out, "      Profile      Default")?,
+            Some(n) => writeln!(out, "      Profile      {n}")?,
+            None => {}
+        }
+        if let Some(a) = &self.audio {
+            let state = |v| if v { "active" } else { "inactive" };
+            writeln!(
+                out,
+                "      Audio        Playback {} · Microphone {}",
+                state(a.playback),
+                state(a.microphone)
+            )?;
+        }
+        if let Some(id) = &self.control_id {
+            writeln!(out, "      Control ID   {id}")?;
+        }
+        Ok(())
+    }
+}

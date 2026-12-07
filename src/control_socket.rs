@@ -1,15 +1,21 @@
 //! A bounded, same-user command channel per attached accessory.
-use nix::libc;
+use nix::{
+    sys::socket::{getsockopt, sockopt::PeerCredentials},
+    unistd::Uid,
+};
 use std::{
     io::{self, Read, Write},
     net::Shutdown,
     os::{
-        fd::AsRawFd,
         linux::net::SocketAddrExt,
         unix::net::{SocketAddr, UnixListener, UnixStream},
     },
     time::{Duration, Instant},
 };
+
+pub fn id(slot: u8, index: u8) -> String {
+    format!("{}.{slot}.{index}", std::process::id())
+}
 
 fn address(id: &str) -> io::Result<SocketAddr> {
     if id.is_empty() || id.len() > 42 || !id.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
@@ -18,26 +24,7 @@ fn address(id: &str) -> io::Result<SocketAddr> {
     SocketAddr::from_abstract_name(format!("xax.gip.{id}"))
 }
 fn same_user(stream: &UnixStream) -> io::Result<bool> {
-    let mut cred = libc::ucred {
-        pid: 0,
-        uid: 0,
-        gid: 0,
-    };
-    let mut size = size_of::<libc::ucred>() as libc::socklen_t;
-    // Linux writes one ucred into the supplied, correctly sized buffer.
-    let rc = unsafe {
-        libc::getsockopt(
-            stream.as_raw_fd(),
-            libc::SOL_SOCKET,
-            libc::SO_PEERCRED,
-            (&raw mut cred).cast(),
-            &mut size,
-        )
-    };
-    if rc < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(size as usize == size_of::<libc::ucred>() && cred.uid == unsafe { libc::geteuid() })
+    Ok(getsockopt(stream, PeerCredentials)?.uid() == Uid::effective().as_raw())
 }
 pub fn command(id: &str, args: &[String]) -> io::Result<()> {
     let mut s = UnixStream::connect_addr(&address(id)?)?;

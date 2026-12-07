@@ -1,0 +1,210 @@
+//! Read-only snapshots. Only these public fields cross the session boundary.
+mod display;
+mod socket;
+#[cfg(test)]
+mod tests;
+use crate::usb;
+use serde::{Deserialize, Serialize};
+pub use socket::{Server, read};
+use std::{
+    io::{self, IsTerminal, Write},
+    sync::atomic::Ordering,
+    thread,
+    time::{Duration, Instant},
+};
+
+#[derive(Serialize, Deserialize)]
+pub struct Battery {
+    pub percent: u8,
+    pub estimated: bool,
+    pub rechargeable: bool,
+    pub charging: Option<bool>,
+    pub charge_error: bool,
+}
+#[derive(Serialize, Deserialize)]
+pub struct Audio {
+    pub microphone: bool,
+    pub playback: bool,
+}
+#[derive(Serialize, Deserialize)]
+pub struct Capabilities {
+    pub rumble: bool,
+    pub paddles: bool,
+    pub share: bool,
+    pub wheel_force: bool,
+    pub flight_leds: bool,
+}
+
+#[derive(Serialize, Deserialize, Default)]
+pub struct Endpoint {
+    pub index: u8,
+    pub name: String,
+    pub vendor_id: Option<String>,
+    pub product_id: Option<String>,
+    pub firmware: Option<String>,
+    pub battery: Option<Battery>,
+    pub capabilities: Option<Capabilities>,
+    pub profile: Option<u8>,
+    pub last_activity_seconds_ago: Option<u64>,
+    pub audio: Option<Audio>,
+    pub control_id: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, PartialEq, Eq, Debug)]
+#[serde(rename_all = "snake_case")]
+pub enum State {
+    Identifying,
+    Authenticating,
+    Encrypting,
+    Connected,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct Device {
+    pub slot: u8,
+    pub state: State,
+    pub encrypted: bool,
+    pub authentication: Option<u8>,
+    pub associated_seconds: u64,
+    pub signal_dbm: Option<i8>,
+    #[serde(flatten)]
+    pub endpoint: Endpoint,
+    pub accessories: Vec<Endpoint>,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct Snapshot {
+    pub connected: usize,
+    pub pairing: bool,
+    pub pairing_seconds: u64,
+    pub devices: Vec<Device>,
+}
+
+#[derive(Serialize)]
+struct Adapter {
+    port: String,
+    name: &'static str,
+    product_id: String,
+    online: bool,
+    error: Option<String>,
+    #[serde(flatten)]
+    snapshot: Option<Snapshot>,
+}
+
+#[derive(Serialize)]
+struct Report {
+    adapters: Vec<Adapter>,
+}
+
+#[derive(Default)]
+pub struct Options {
+    port: Option<String>,
+    slot: Option<u8>,
+    watch: bool,
+    json: bool,
+}
+
+impl Options {
+    pub fn parse<'a>(mut args: impl Iterator<Item = &'a str>) -> Option<Self> {
+        let mut options = Self::default();
+        while let Some(arg) = args.next() {
+            match arg {
+                "--watch" if !options.watch => options.watch = true,
+                "--json" if !options.json => options.json = true,
+                "--port" if options.port.is_none() => {
+                    let port = args.next()?;
+                    if port.is_empty() || port.starts_with('-') {
+                        return None;
+                    }
+                    options.port = Some(port.to_owned());
+                }
+                s if options.slot.is_none() && s.bytes().all(|b| b.is_ascii_digit()) => {
+                    let slot = s.parse().ok()?;
+                    if !(1..=crate::session::MAX_SLOTS).contains(&slot) {
+                        return None;
+                    }
+                    options.slot = Some(slot);
+                }
+                _ => return None,
+            }
+        }
+        Some(options)
+    }
+
+    fn write(
+        &self,
+        out: &mut impl Write,
+        terminal: bool,
+        adapters: Vec<usb::Adapter>,
+        read: impl Fn(&str) -> io::Result<Snapshot>,
+    ) -> io::Result<()> {
+        let mut report = Report {
+            adapters: Vec::with_capacity(adapters.len()),
+        };
+        for a in adapters {
+            if self.port.as_ref().is_some_and(|port| port != &a.port) {
+                continue;
+            }
+            let mut reply = read(&a.port);
+            if let Ok(snapshot) = &mut reply
+                && let Some(slot) = self.slot
+            {
+                snapshot.devices.retain(|d| d.slot == slot);
+            }
+            report.adapters.push(Adapter {
+                name: a.name(),
+                port: a.port,
+                product_id: a.pid,
+                online: reply.is_ok(),
+                error: reply.as_ref().err().map(|e| match e.kind() {
+                    io::ErrorKind::ConnectionRefused => {
+                        "No status socket. Check that the updated Xax driver is running.".into()
+                    }
+                    _ => e.to_string(),
+                }),
+                snapshot: reply.ok(),
+            });
+        }
+        if self.json {
+            serde_json::to_writer(&mut *out, &report)?;
+            writeln!(out)?;
+        } else {
+            if self.watch && terminal {
+                write!(out, "\x1b[H\x1b[2J")?;
+            }
+            if report.adapters.is_empty() {
+                match &self.port {
+                    Some(port) => writeln!(out, "No Xbox Wireless Adapter at {port}.")?,
+                    None => writeln!(out, "No supported Xbox Wireless Adapter detected.")?,
+                }
+            }
+            for (i, a) in report.adapters.iter().enumerate() {
+                if i > 0 {
+                    writeln!(out)?;
+                }
+                a.display(out, self.slot)?;
+            }
+        }
+        out.flush()
+    }
+
+    pub fn run(&self) -> io::Result<()> {
+        let stop = crate::stop_signals()?;
+        let mut out = io::stdout().lock();
+        let terminal = out.is_terminal();
+        while !stop.load(Ordering::Relaxed) {
+            let next = Instant::now() + Duration::from_secs(1);
+            if let Err(e) = self.write(&mut out, terminal, usb::adapters()?, read) {
+                if e.kind() == io::ErrorKind::BrokenPipe {
+                    break;
+                }
+                return Err(e);
+            }
+            if !self.watch {
+                break;
+            }
+            thread::sleep(next.saturating_duration_since(Instant::now()));
+        }
+        Ok(())
+    }
+}

@@ -120,6 +120,10 @@ pub struct Exchange {
 }
 
 impl Exchange {
+    pub fn version(&self) -> u8 {
+        self.version as u8
+    }
+
     pub fn begin() -> io::Result<(Self, Vec<u8>)> {
         let mut session = Self {
             version: Version::V1,

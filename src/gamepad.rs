@@ -165,6 +165,7 @@ impl MotorCycle {
 #[derive(Default)]
 struct Activity {
     last: Option<Instant>,
+    profile_slot: Option<u8>,
     // Wheel, pedal and flight axes can rest anywhere in their configured range.
     baselines: Vec<i32>,
 }
@@ -193,6 +194,10 @@ impl Activity {
                         self.baselines[i] = value;
                     }
                     moved
+                }
+                EventSummary::AbsoluteAxis(_, ABS_PROFILE, value) => {
+                    self.profile_slot = Some(value as u8);
+                    false
                 }
                 EventSummary::AbsoluteAxis(_, Axis::ABS_Z | Axis::ABS_RZ, value) => value > 30,
                 EventSummary::AbsoluteAxis(_, _, value) => value.abs() > 8000,
@@ -449,6 +454,12 @@ impl Pad {
             return Ok(true);
         }
         Ok(false)
+    }
+    pub fn last_activity(&self) -> Option<Instant> {
+        self.activity.last
+    }
+    pub fn profile_slot(&self) -> Option<u8> {
+        self.activity.profile_slot
     }
     pub fn active(&self, now: Instant) -> bool {
         self.activity.recent(now)

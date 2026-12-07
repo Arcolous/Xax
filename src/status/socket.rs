@@ -1,0 +1,74 @@
+//! Connecting requests one snapshot. SOCK_SEQPACKET preserves the complete
+//! reply without framing, partial-write state or commands entering the driver.
+use super::Snapshot;
+use nix::{
+    poll::{PollFd, PollFlags, poll},
+    sys::socket::{
+        self, AddressFamily, Backlog, MsgFlags, SockFlag, SockType, UnixAddr,
+        sockopt::PeerCredentials,
+    },
+    unistd::Uid,
+};
+use std::{
+    io,
+    os::fd::{AsFd, AsRawFd, OwnedFd},
+    time::{Duration, Instant},
+};
+
+const LIMIT: usize = 128 * 1024;
+const FLAGS: SockFlag = SockFlag::SOCK_NONBLOCK.union(SockFlag::SOCK_CLOEXEC);
+
+fn open(port: &str) -> io::Result<(OwnedFd, UnixAddr)> {
+    let address = UnixAddr::new_abstract(format!("xax.status.{port}").as_bytes())?;
+    Ok((
+        socket::socket(AddressFamily::Unix, SockType::SeqPacket, FLAGS, None)?,
+        address,
+    ))
+}
+
+pub struct Server {
+    listener: OwnedFd,
+    next: Instant,
+}
+
+impl Server {
+    pub fn bind(port: &str) -> io::Result<Self> {
+        let (listener, address) = open(port)?;
+        socket::bind(listener.as_raw_fd(), &address)?;
+        socket::listen(&listener, Backlog::new(16)?)?;
+        Ok(Self {
+            listener,
+            next: Instant::now(),
+        })
+    }
+
+    // Bound work even under load. A slow or disconnected reader cannot
+    // stall the radio loop or turn a status error into a session failure.
+    pub fn poll(&mut self, now: Instant, snapshot: impl FnOnce() -> Snapshot) {
+        if now < self.next {
+            return;
+        }
+        self.next = now + Duration::from_millis(25);
+        if let Ok(peer) = socket::accept4(&self.listener, FLAGS)
+            && let Ok(bytes) = serde_json::to_vec(&snapshot())
+            && bytes.len() <= LIMIT
+        {
+            let _ = socket::send(peer.as_raw_fd(), &bytes, MsgFlags::MSG_NOSIGNAL);
+        }
+    }
+}
+
+pub fn read(port: &str) -> io::Result<Snapshot> {
+    let (fd, address) = open(port)?;
+    socket::connect(fd.as_raw_fd(), &address)?;
+    let uid = Uid::from_raw(socket::getsockopt(&fd, PeerCredentials)?.uid());
+    if !uid.is_root() && uid != Uid::effective() {
+        return Err(io::Error::other("Untrusted status socket owner"));
+    }
+    if poll(&mut [PollFd::new(fd.as_fd(), PollFlags::POLLIN)], 500u16)? == 0 {
+        return Err(io::ErrorKind::TimedOut.into());
+    }
+    let mut bytes = vec![0; LIMIT];
+    let n = socket::recv(fd.as_raw_fd(), &mut bytes, MsgFlags::empty())?;
+    Ok(serde_json::from_slice(&bytes[..n])?)
+}

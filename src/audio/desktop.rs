@@ -195,6 +195,12 @@ impl Desktop {
         }
     }
 
+    pub(super) fn streams(&self) -> (bool, bool) {
+        self.streams.as_ref().map_or((false, false), |s| {
+            (s.capture.is_some(), s.playback.is_some())
+        })
+    }
+
     pub(super) fn service(&mut self, formats: [u8; 2], now: Instant) {
         let Some(session) = &self.session else { return };
         if now < self.next_check {

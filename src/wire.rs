@@ -45,7 +45,7 @@ pub enum Event<'a> {
     Associate(Mac),
     Disassociate(u8, Mac),
     Encrypt(u8, Mac),
-    Gip(u8, Mac, bool, &'a [u8]),
+    Gip(u8, Mac, bool, &'a [u8], Option<i8>),
 }
 
 pub fn decode(data: &[u8], mac: Mac) -> Option<Event<'_>> {
@@ -91,7 +91,18 @@ fn receive_wlan(message: &[u8], local: Mac) -> Option<Event<'_>> {
             if protected && rx[2] & 1 == 0 {
                 return None;
             }
-            Some(Event::Gip(client, sender, protected, body))
+            // MT_RXINFO_RSSI (bit 13) marks a valid RXWI sample. The first
+            // two signed bytes are receive chains. Ignore missing readings
+            // (0, 0xff), the signed minimum and nonnegative values.
+            let signal = if rx[1] & 0x20 != 0 {
+                [rx[12] as i8, rx[13] as i8]
+                    .into_iter()
+                    .filter(|v| (-127..=-2).contains(v))
+                    .max()
+            } else {
+                None
+            };
+            Some(Event::Gip(client, sender, protected, body, signal))
         }
         _ => None,
     }
@@ -163,7 +174,7 @@ pub(crate) mod tests {
             let mut gip = vec![0x20, 0, 1, 14, buttons, 0];
             gip.resize(18, 0);
             let raw = incoming(id, mac, 0x0188, &gip, padded);
-            let Some(Event::Gip(slot, src, false, data)) = decode(&raw, AP) else {
+            let Some(Event::Gip(slot, src, false, data, _)) = decode(&raw, AP) else {
                 panic!("missing QoS frame")
             };
             assert_eq!((slot, src), (id, mac));
@@ -186,6 +197,24 @@ pub(crate) mod tests {
         }
     }
     #[test]
+    fn rssi_uses_only_valid_receive_chains() {
+        let mut raw = incoming(1, [2; 6], 0x88, &[3, 0x20, 1, 1, 0x87], true);
+        // RXINFO and chain bytes from the slim adapter's Windows announcement.
+        raw[4..8].copy_from_slice(&[0x92, 0x60, 2, 0]);
+        for (chains, expected) in [
+            ([0xc2, 0xcd, 0xbb, 2], Some(-51)),
+            ([0xc7, 0xff, 0xfe, 0xfe], Some(-57)),
+            ([0, 0x80, 0xbb, 2], None),
+        ] {
+            raw[16..20].copy_from_slice(&chains);
+            let Some(Event::Gip(_, _, _, _, signal)) = decode(&raw, AP) else {
+                panic!("missing frame")
+            };
+            assert_eq!(signal, expected);
+        }
+    }
+
+    #[test]
     fn protected_input_requires_hardware_decryption_and_integrity() {
         let mac = [2; 6];
         let mut protected = incoming(1, mac, 0x4188, &[0x20, 0, 1, 0], true);
@@ -193,7 +222,7 @@ pub(crate) mod tests {
         protected[6] |= 1; // MT_RXINFO_DECRYPT
         assert!(matches!(
             decode(&protected, AP),
-            Some(Event::Gip(1, _, true, _))
+            Some(Event::Gip(1, _, true, _, _))
         ));
         for flag in [1, 2, 4] {
             let mut failed = protected.clone();

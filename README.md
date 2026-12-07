@@ -82,12 +82,37 @@ Plug in the adapter. Xax starts a service for each adapter and stops it when you
 | Task | Command |
 | --- | --- |
 | Check adapters and firmware | `xax probe` |
+| List wireless devices, batteries and accessory control IDs | `xax status` |
 | List active services | `systemctl list-units 'xax@*.service'` |
 | Follow the driver log | `journalctl -b -f -u 'xax@*.service'` |
 | Reinstall from the current checkout | `./install.sh --reinstall` |
 | Remove Xax | `./uninstall.sh` |
 
 Updates and reinstalls briefly disconnect controllers. After removal, replug the adapter so Linux can load its usual driver.
+
+### Live device status
+
+Run `xax status` as your regular user. It reads the running driver's state without claiming the USB adapter. Each adapter shows its USB port, pairing countdown, connected count and wireless slots. Devices still authenticating appear separately from the connected count. Accessories appear under their parent device. Each controller and accessory shows its own vendor and product ID (`VID:PID`) beside its name when available.
+
+| Command | Output |
+| --- | --- |
+| `xax status 2` | Details for slot 2 on each adapter, including firmware, encryption, capabilities and activity when available. |
+| `xax status --port 1-3 2` | Slot 2 on USB port `1-3` only. |
+| `xax status --watch` | Refresh about once a second until Ctrl-C, including adapter changes. |
+| `xax status --json` | One JSON object with an `adapters` array. |
+| `xax status --watch --json` | One complete JSON object per line for scripts. |
+
+Slots (1–16) and control IDs can change on reconnect. A slot filter limits the device list while `connected` counts all encrypted links on the adapter. Battery percentages are estimates. Audio status indicates whether Xax has opened the desktop streams.
+
+Use `xax status 1 --watch` to follow one controller. Each connection starts with fresh readings. Unavailable values appear as `null` in JSON.
+
+- **Last input** (`last_activity_seconds_ago`) counts seconds since the controller last registered activity. Held buttons and stick or trigger movement above the idle thresholds count. Resting reports and radio traffic leave the timer alone.
+- **Profile** (`profile`) shows the most recent valid Elite Series 2 slot. Zero means Default and 1–3 are custom profiles. The original Elite does not report a slot.
+- **Signal** (`signal_dbm`) shows the strongest receive chain from the last valid radio sample for this device. Values closer to zero indicate a stronger signal. This is an approximate RSSI reading without factory receive calibration.
+
+If an adapter has no reachable status socket, JSON reports `online: false` and an `error` instead of live fields. Check that the service or foreground process is running the updated binary. No matching adapter returns `{"adapters":[]}`.
+
+Status is read-only and available to local users. It omits radio addresses, device serial numbers and keys. Control commands still require the driver user's privileges.
 
 ### Firmware and offline installation
 
@@ -165,7 +190,7 @@ To test trigger rumble with the service stopped, run `sudo ./target/release/xax 
 
 Run `upower -d` for battery status or `upower --monitor-detail` for updates. The four levels are estimates (5%, 25%, 50% and 85%). Charging is reported separately. Battery reporting and Chatpad input require writable `/dev/uhid`.
 
-Find the accessory address in the driver log. Run `xax control ADDRESS` followed by a command below as the driver user. For the installed service, use `sudo xax control ADDRESS`.
+Use the Control ID shown by `xax status` as the accessory address. Run `xax control ADDRESS` followed by a command below as the driver user. For the installed service, use `sudo xax control ADDRESS`.
 
 | Command | What it does |
 | --- | --- |

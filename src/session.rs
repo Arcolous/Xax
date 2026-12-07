@@ -1,4 +1,5 @@
 //! One event loop owns the radio and all wireless client IDs (WCIDs).
+mod snapshot;
 use crate::{
     controls::Controls,
     device_name,
@@ -153,6 +154,8 @@ fn security_complete(index: u8, sequence: u8) -> Vec<u8> {
 }
 
 struct Client {
+    associated: Instant,
+    signal_dbm: Option<i8>,
     link: Link,
     retire: bool,
     mac: Mac,
@@ -165,6 +168,7 @@ struct Endpoint {
     identity: Option<Identity>,
     request: Option<RequestTimer>,
     security: Option<Exchange>,
+    auth_version: Option<u8>,
     wait_for_status: Option<RequestTimer>,
     security_sequence: u8,
     last_security_rx: Option<u8>,
@@ -217,12 +221,26 @@ impl Route<'_> {
         }
     }
 
+    fn address(&self) -> String {
+        crate::control_socket::id(self.id, self.index)
+    }
     fn label(&self, name: &str) -> String {
         device_name::label(self.id, self.index, name)
     }
 }
 
 impl Client {
+    fn new(mac: Mac, link: Link) -> Self {
+        Self {
+            associated: Instant::now(),
+            signal_dbm: None,
+            mac,
+            link,
+            retire: false,
+            endpoints: BTreeMap::new(),
+        }
+    }
+
     fn label(&self, slot: u8) -> String {
         let name = self.endpoints.get(&0).map_or("", |ep| ep.name.as_str());
         device_name::label(slot, 0, name)
@@ -389,6 +407,7 @@ impl Endpoint {
                         self.send_security(route, next)?;
                     }
                     Ok(Reply::Key(key)) => {
+                        self.auth_version = Some(auth.version());
                         self.security = None;
                         self.tx = None;
                         self.auth_deadline = None;
@@ -640,11 +659,7 @@ impl Endpoint {
             self.open_control(route);
         }
         if let Some(audio) = &mut self.audio {
-            audio.attach(
-                format!("{}.{id}.{index}", std::process::id()),
-                &self.name,
-                Instant::now(),
-            );
+            audio.attach(route.address(), &self.name, Instant::now());
         }
         if profile.layout == metadata::Layout::Chatpad {
             match crate::hid::Hid::create(
@@ -677,7 +692,7 @@ impl Endpoint {
     }
 
     fn open_control(&mut self, route: &Route) {
-        let id = format!("{}.{}.{}", std::process::id(), route.id, route.index);
+        let id = route.address();
         match crate::control_socket::Server::new(&id) {
             Ok(server) => {
                 self.control = Some(server);
@@ -840,6 +855,7 @@ impl Endpoint {
             Err(e) => {
                 eprintln!("{}: audio stopped: {e}", route.label(&self.name));
                 self.audio = None;
+                self.control = None;
                 self.send(route, 5, SYSTEM, &[1])
             }
         }
@@ -995,13 +1011,14 @@ impl Endpoint {
 }
 #[derive(Default)]
 struct Clients(BTreeMap<u8, Client>);
+pub const MAX_SLOTS: u8 = 16;
 impl Clients {
     fn slot(&self, mac: Mac) -> Option<u8> {
         self.0
             .iter()
             .find(|(_, c)| c.mac == mac)
             .map(|(&id, _)| id)
-            .or_else(|| (1..=16).find(|id| !self.0.contains_key(id)))
+            .or_else(|| (1..=MAX_SLOTS).find(|id| !self.0.contains_key(id)))
     }
     fn matched(&mut self, id: u8, mac: Mac) -> Option<&mut Client> {
         self.0.get_mut(&id).filter(|c| c.mac == mac)
@@ -1021,7 +1038,7 @@ impl Reconnects {
     }
     fn lost(&mut self, mac: Mac) {
         self.forget(mac);
-        if self.0.len() == 16 {
+        if self.0.len() == usize::from(MAX_SLOTS) {
             self.0.pop_front();
         }
         self.0.push_back(DroppedPeer {
@@ -1118,21 +1135,21 @@ impl<'a, 'b> Session<'a, 'b> {
                         self.link_lost(id, "controller reassociated")?;
                     }
                     self.r.associate(id, mac)?;
-                    self.clients.0.entry(id).or_insert_with(|| Client {
-                        link: Link::open(now),
-                        retire: false,
-                        mac,
-                        endpoints: BTreeMap::new(),
-                    });
+                    self.clients
+                        .0
+                        .entry(id)
+                        .or_insert_with(|| Client::new(mac, Link::open(now)));
                     self.r.led(self.pair.led(self.clients.0.len()))?;
                     println!("Slot {id}.0: wireless device associated");
                 }
             }
-            Some(Event::Gip(id, mac, protected, bytes)) => {
+            Some(Event::Gip(id, mac, protected, bytes, signal)) => {
                 if let Some(client) = self.clients.matched(id, mac) {
                     self.pair.activity(now);
                     let secure = client.link == Link::Encrypted;
                     if protected == secure {
+                        // Some aggregate subframes carry no fresh measurement.
+                        client.signal_dbm = signal.or(client.signal_dbm);
                         client.receive(
                             id,
                             bytes,
@@ -1358,6 +1375,7 @@ pub fn run(
     r: &mut Radio,
     stop: &AtomicBool,
     test_triggers: bool,
+    mut status: Option<crate::status::Server>,
     mut sleep_requested: impl FnMut() -> bool,
 ) -> io::Result<SessionEnd> {
     let now = Instant::now();
@@ -1423,10 +1441,11 @@ pub fn run(
                     Err(_) => return Err(io::Error::other("USB readers stopped")),
                 }
                 session.tick()?;
-                if session
-                    .reconnects
-                    .reset_due(&session.clients, Instant::now())
-                {
+                let now = Instant::now();
+                if let Some(server) = &mut status {
+                    server.poll(now, || session.clients.snapshot(&session.pair, now));
+                }
+                if session.reconnects.reset_due(&session.clients, now) {
                     return Ok(SessionEnd::Reset);
                 }
             }
@@ -1495,6 +1514,12 @@ mod tests {
             writes.try_iter().for_each(drop);
             // An event may arrive after expiry but before the next timer tick.
             s.pair.until = Instant::now();
+            let before = s
+                .clients
+                .snapshot(&s.pair, s.pair.until - Duration::from_nanos(1));
+            assert!(before.pairing && before.pairing_seconds == 1);
+            let expired = s.clients.snapshot(&s.pair, s.pair.until);
+            assert!(!expired.pairing && expired.pairing_seconds == 0);
             s.event(&request)?;
             assert!(writes.try_recv().is_err());
             s.tick()?;
@@ -1635,15 +1660,7 @@ mod tests {
 
         recovery.lost(peer);
         recovery.confirmation_expired(peer, now);
-        clients.0.insert(
-            1,
-            Client {
-                mac: [4; 6],
-                link: Link::Encrypted,
-                retire: false,
-                endpoints: BTreeMap::new(),
-            },
-        );
+        clients.0.insert(1, Client::new([4; 6], Link::Encrypted));
         assert!(!recovery.reset_due(&clients, now + Duration::from_secs(15)));
         clients.0.clear();
         assert!(!recovery.reset_due(&clients, now + Duration::from_secs(20)));
@@ -1747,12 +1764,7 @@ mod tests {
             Ok(())
         };
         let mut test = TriggerTest::new(false);
-        let mut peer = Client {
-            link: Link::Encrypted,
-            retire: false,
-            mac: [2; 6],
-            endpoints: BTreeMap::new(),
-        };
+        let mut peer = Client::new([2; 6], Link::Encrypted);
         let primary = hello(0, 0x1234, 0xbabe, [1, 0, 2, 3]);
         let accessory = hello(3, 0x2345, 0x42, [1, 0, 0, 0]);
         peer.receive(
@@ -1790,12 +1802,7 @@ mod tests {
         // Replay an encrypted radio peer. Keep serving UHID reads while
         // upowerd discovers both logical devices and observes their changes.
         let worker = thread::spawn(move || -> io::Result<()> {
-            let mut peer = Client {
-                link: Link::Encrypted,
-                retire: false,
-                mac: [2; 6],
-                endpoints: BTreeMap::new(),
-            };
+            let mut peer = Client::new([2; 6], Link::Encrypted);
             let mut test = TriggerTest::new(false);
             let transmit = |_: &[u8]| Ok(());
             loop {
@@ -1905,6 +1912,67 @@ mod tests {
     }
 
     #[test]
+    fn status_isolates_activity_and_signal_across_slots_and_reconnects() -> io::Result<()> {
+        crate::radio::synthetic_slim::with_original_radio(|radio, _| {
+            let ap = radio.mac;
+            let mut s = Session::new(radio, false, Instant::now());
+            let profile = metadata::profile(&metadata::SAMPLE, (0, 0), (1, 0)).unwrap();
+            let packet = |slot, button, dbm: i8| {
+                let mut input = [0; 14];
+                input[0] = button;
+                let mut raw = wire::tests::incoming(
+                    slot,
+                    [slot * 2; 6],
+                    0x4188,
+                    &gip::packet(0x20, 0, 1, &input),
+                    true,
+                );
+                raw[40..46].copy_from_slice(&ap);
+                raw[5] |= 0x20;
+                raw[6] |= 1;
+                raw[16] = dbm as u8;
+                raw
+            };
+            for slot in [1, 2] {
+                let mut client = Client::new([slot * 2; 6], Link::Encrypted);
+                client.endpoints.entry(0).or_default().pad = Some(Pad::recording(profile));
+                s.clients.0.insert(slot, client);
+            }
+            s.event(&packet(1, 0x10, -52))?;
+            s.event(&packet(2, 0, -80))?;
+            let last = s.clients.0[&1].endpoints[&0]
+                .pad
+                .as_ref()
+                .unwrap()
+                .last_activity()
+                .unwrap();
+            let mut wrong_peer = packet(1, 0x10, -25);
+            wrong_peer[8] = 2;
+            s.event(&wrong_peer)?;
+            let mut unprotected = packet(2, 0x10, -31);
+            unprotected[37] &= !0x40;
+            s.event(&unprotected)?;
+            let mut idle = packet(1, 0, -32);
+            idle[5] &= !0x20;
+            s.event(&idle)?;
+            let view = s.clients.snapshot(&s.pair, last + Duration::from_secs(65));
+            assert_eq!(view.devices[0].signal_dbm, Some(-52));
+            assert_eq!(view.devices[0].endpoint.last_activity_seconds_ago, Some(65));
+            assert_eq!(view.devices[1].signal_dbm, Some(-80));
+            assert_eq!(view.devices[1].endpoint.last_activity_seconds_ago, None);
+            s.event(&packet(2, 0x20, -47))?;
+            s.event(&controller_packets(ap)(0xa0, &[]))?;
+            s.event(&controller_packets(ap)(0, &[]))?;
+            let view = s.clients.snapshot(&s.pair, Instant::now());
+            assert_eq!(view.devices[0].signal_dbm, None);
+            assert_eq!(view.devices[0].endpoint.last_activity_seconds_ago, None);
+            assert_eq!(view.devices[1].signal_dbm, Some(-47));
+            assert!(view.devices[1].endpoint.last_activity_seconds_ago.is_some());
+            Ok(())
+        })
+    }
+
+    #[test]
     fn original_elite_wireless_session_and_reconnect() -> io::Result<()> {
         use evdev::{KeyCode, KeyEvent};
 
@@ -1924,10 +1992,18 @@ mod tests {
                 session.event(&packet(0x88, &announce))?;
                 session.event(&packet(0x88, &identify))?;
                 session.event(&packet(0x88, &status))?;
+                let before = session.clients.snapshot(&session.pair, Instant::now());
+                assert_eq!(before.connected, 0);
+                assert_eq!(
+                    before.devices[0].state,
+                    crate::status::State::Authenticating
+                );
                 let client = session.clients.0.get_mut(&1).unwrap();
                 let ep = client.endpoints.get_mut(&0).unwrap();
                 assert_eq!(ep.name, "Xbox Elite Wireless Controller");
-                assert_eq!(ep.battery.current_report(), Some([1, 85, 0, 0]));
+                let battery = before.devices[0].endpoint.battery.as_ref().unwrap();
+                assert_eq!((battery.percent, battery.charging), (85, Some(false)));
+                assert!(!battery.rechargeable);
                 assert!(ep.pad.is_none() && ep.security.is_some());
 
                 // The RSA exchange is exercised separately by synthetic_v1_original_elite.
@@ -1969,7 +2045,6 @@ mod tests {
                     .get_mut(&0)
                     .unwrap();
                 assert!(ep.input_seen);
-                assert_eq!(ep.battery.current_report(), Some([1, 50, 1, 1]));
                 let pad = ep.pad.as_mut().unwrap();
                 assert!(pad.active(Instant::now()));
                 let events = pad.take_events();
@@ -1984,6 +2059,15 @@ mod tests {
                 assert!(events.contains(&*KeyEvent::new(KeyCode::BTN_SOUTH, 1)));
                 let motors = [0, 15, 10, 20, 30, 40, 50, 0, 0];
                 assert_eq!(pad.vibration(&motors), (9, motors.to_vec()));
+                let after = session.clients.snapshot(&session.pair, Instant::now());
+                assert_eq!(after.connected, 1);
+                let d = &after.devices[0];
+                assert!(d.encrypted);
+                assert!(d.endpoint.capabilities.as_ref().unwrap().paddles);
+                assert!(d.endpoint.last_activity_seconds_ago.is_some());
+                let battery = d.endpoint.battery.as_ref().unwrap();
+                assert_eq!((battery.percent, battery.charging), (50, Some(true)));
+                assert!(battery.rechargeable);
                 session.event(&packet(0xa0, &[]))?;
                 assert!(session.clients.0.is_empty());
             }
@@ -2057,6 +2141,8 @@ mod tests {
                         slot.into()
                     )));
                     assert!(!ep.input_seen);
+                    let view = session.clients.snapshot(&session.pair, Instant::now());
+                    assert_eq!(view.devices[0].endpoint.profile, Some(slot));
                 }
                 session.event(&packet(0xa0, &[]))?;
                 assert!(session.clients.0.is_empty());
@@ -2175,12 +2261,7 @@ mod tests {
     #[test]
     #[ignore = "requires writable /dev/uinput"]
     fn linux_gip_metadata_session() -> io::Result<()> {
-        let mut peer = Client {
-            link: Link::Encrypted,
-            retire: false,
-            mac: [2; 6],
-            endpoints: BTreeMap::new(),
-        };
+        let mut peer = Client::new([2; 6], Link::Encrypted);
         let writes = std::cell::RefCell::new(Vec::new());
         let tx = |data: &[u8]| {
             writes.borrow_mut().push(data.to_vec());
@@ -2260,12 +2341,7 @@ mod tests {
             ),
         ] {
             let index = 2;
-            let mut peer = Client {
-                link: Link::Encrypted,
-                retire: false,
-                mac: [2; 6],
-                endpoints: BTreeMap::new(),
-            };
+            let mut peer = Client::new([2; 6], Link::Encrypted);
             let writes = std::cell::RefCell::new(Vec::new());
             let tx = |data: &[u8]| {
                 writes.borrow_mut().push(data.to_vec());
@@ -2349,12 +2425,7 @@ mod tests {
 
         let index = 2;
         let flags = SYSTEM | index;
-        let mut client = Client {
-            link: Link::Encrypted,
-            retire: false,
-            mac: [6; 6],
-            endpoints: BTreeMap::new(),
-        };
+        let mut client = Client::new([6; 6], Link::Encrypted);
         let writes = RefCell::new(Vec::new());
         let tx = |bytes: &[u8]| {
             writes.borrow_mut().push(bytes.to_vec());
@@ -2372,6 +2443,8 @@ mod tests {
             &tx,
             &mut test,
         )?;
+        // Exercise the optional Guide input without requiring a real uinput device.
+        client.endpoints.get_mut(&index).unwrap().record_input = true;
         let desc = metadata::class_example("Windows.Xbox.Input.Headset", &[], &[9, 16], &[]);
         client.receive(6, &gip::packet(4, flags, 2, &desc), &tx, &mut test)?;
         let now = Instant::now();
@@ -2413,7 +2486,7 @@ mod tests {
         packet.extend(&mic);
         let mut usb = wire::tests::incoming(6, client.mac, 0x4188, &packet, true);
         usb[6] |= 1; // RX descriptor marks the protected payload as decrypted.
-        let Some(Event::Gip(slot, mac, true, data)) = wire::decode(&usb, wire::tests::AP) else {
+        let Some(Event::Gip(slot, mac, true, data, _)) = wire::decode(&usb, wire::tests::AP) else {
             panic!("missing protected microphone packet")
         };
         assert_eq!((slot, mac), (6, client.mac));
@@ -2450,8 +2523,21 @@ mod tests {
         assert_eq!(&resumed[6..14], &[1, 2, 3, 4, 5, 6, 7, 8]);
         assert!(resumed[14..].iter().all(|v| *v == 0));
 
+        let mut clients = Clients(BTreeMap::from([(6, client)]));
+        let view = clients.snapshot(&Pairing::new(now), now);
+        let headset = &view.devices[0].accessories[0];
+        assert_eq!(headset.index, index);
+        assert!(headset.capabilities.is_none());
+        let streams = headset.audio.as_ref().unwrap();
+        assert!(streams.playback && streams.microphone);
+        let client = clients.0.get_mut(&6).unwrap();
         client.receive(6, &[3, flags, 5, 1, 0], &tx, &mut test)?;
         assert!(client.endpoints[&index].audio.is_none());
+        assert!(
+            clients.snapshot(&Pairing::new(now), now).devices[0]
+                .accessories
+                .is_empty()
+        );
         // A process forked by a parallel test can retain the write end until
         // exec closes its CLOEXEC descriptors. Still require EOF after teardown.
         use nix::poll::{PollFd, PollFlags, poll};
@@ -2472,7 +2558,7 @@ mod tests {
         test: &mut TriggerTest,
         request: &str,
     ) -> io::Result<()> {
-        let id = format!("{}.{}.{}", std::process::id(), route.id, route.index);
+        let id = route.address();
         let args = request
             .split_whitespace()
             .map(str::to_owned)
@@ -2489,12 +2575,7 @@ mod tests {
     #[ignore = "requires Linux accessory socket and a PipeWire server"]
     fn linux_headset_mixer_control() -> io::Result<()> {
         let index = 3;
-        let mut client = Client {
-            link: Link::Encrypted,
-            retire: false,
-            mac: [4; 6],
-            endpoints: BTreeMap::new(),
-        };
+        let mut client = Client::new([4; 6], Link::Encrypted);
         let writes = std::cell::RefCell::new(Vec::new());
         let tx = |data: &[u8]| {
             writes.borrow_mut().push(data.to_vec());
@@ -2507,6 +2588,7 @@ mod tests {
             &tx,
             &mut test,
         )?;
+        client.endpoints.get_mut(&index).unwrap().record_input = true;
         let desc = metadata::class_example("Windows.Xbox.Input.Headset", &[], &[9, 10], &[]);
         client.receive(4, &gip::packet(4, SYSTEM | index, 2, &desc), &tx, &mut test)?;
         let route = Route {
@@ -2556,6 +2638,10 @@ mod tests {
                 .unwrap()
                 .contains("speaker=25")
         );
+        let ep = client.endpoints.get_mut(&index).unwrap();
+        assert!(ep.control.is_some());
+        ep.audio_action(&route, Err(io::Error::other("test stream failure")))?;
+        assert!(ep.control.is_none());
         Ok(())
     }
 
@@ -2563,12 +2649,7 @@ mod tests {
     #[ignore = "requires writable /dev/uhid and access to the resulting event device"]
     fn linux_chatpad_hid_input() -> io::Result<()> {
         use evdev::{Device, EventType, KeyCode};
-        let mut peer = Client {
-            link: Link::Encrypted,
-            retire: false,
-            mac: [2; 6],
-            endpoints: BTreeMap::new(),
-        };
+        let mut peer = Client::new([2; 6], Link::Encrypted);
         let tx = |_: &[u8]| Ok(());
         let mut test = TriggerTest::new(false);
         let index = 2;
@@ -2738,15 +2819,9 @@ mod tests {
         for n in 1..=16 {
             let mac = [n; 6];
             assert_eq!(table.slot(mac), Some(n));
-            table.0.insert(
-                n,
-                Client {
-                    link: Link::open(Instant::now()),
-                    retire: false,
-                    mac,
-                    endpoints: BTreeMap::new(),
-                },
-            );
+            table
+                .0
+                .insert(n, Client::new(mac, Link::open(Instant::now())));
         }
         assert_eq!(table.slot([8; 6]), Some(8));
         assert_eq!(table.slot([42; 6]), None);

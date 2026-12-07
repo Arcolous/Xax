@@ -32,13 +32,26 @@ struct Reading {
 }
 
 impl Reading {
-    fn report(self) -> [u8; 4] {
+    fn percent(self) -> u8 {
         // GIP's top band includes near-full batteries. Use the midpoint of
         // XInput's 70–100% full band so UPower doesn't infer charge completion.
-        let percent = [5, 25, 50, 85][usize::from(self.level)];
+        [5, 25, 50, 85][usize::from(self.level)]
+    }
+
+    fn status(self) -> crate::status::Battery {
+        crate::status::Battery {
+            percent: self.percent(),
+            estimated: true,
+            rechargeable: self.rechargeable,
+            charging: (self.charge < 2).then_some(self.charge == 1),
+            charge_error: self.charge == 2,
+        }
+    }
+
+    fn report(self) -> [u8; 4] {
         [
             1,
-            percent,
+            self.percent(),
             u8::from(self.charge == 1),
             u8::from(self.rechargeable),
         ]
@@ -47,20 +60,10 @@ impl Reading {
 
 impl fmt::Display for Reading {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let kind = if self.rechargeable {
-            "rechargeable"
-        } else {
-            "standard"
-        };
+        let battery = self.status();
         let level =
             ["critically low", "low", "medium", "near full or full"][usize::from(self.level)];
-        let charge = [
-            "not charging",
-            "charging",
-            "charge error",
-            "charge state unknown",
-        ][usize::from(self.charge)];
-        write!(f, "{kind}, {level}, {charge}")
+        write!(f, "{}, {level}, {}", battery.kind(), battery.charge())
     }
 }
 
@@ -96,9 +99,8 @@ pub struct Battery {
 }
 
 impl Battery {
-    #[cfg(test)]
-    pub(crate) fn current_report(&self) -> Option<[u8; 4]> {
-        self.reading.map(Reading::report)
+    pub fn status(&self) -> Option<crate::status::Battery> {
+        self.reading.map(Reading::status)
     }
 
     pub fn identify(&mut self, identity: Identity) {
@@ -197,6 +199,8 @@ mod tests {
             battery.reading.unwrap().to_string(),
             "rechargeable, near full or full, charge error"
         );
+        let error = battery.status().unwrap();
+        assert!(error.charge_error && error.charging.is_none());
         battery.update(0x8f, 1, 0, "Test gamepad");
         assert_eq!(battery.reading.unwrap().report(), [1, 85, 0, 1]);
         battery.update(0x80, 1, 0, "Test gamepad");

@@ -169,6 +169,17 @@ impl Audio {
         }
     }
 
+    pub fn status(&self) -> crate::status::Audio {
+        let (microphone, playback) = self
+            .desktop
+            .as_ref()
+            .map_or((false, false), Desktop::streams);
+        crate::status::Audio {
+            microphone: self.started && microphone,
+            playback: self.started && playback,
+        }
+    }
+
     pub fn render_deadline(&self) -> Option<Instant> {
         (self.started && self.flow != 0 && self.desktop.is_some()).then_some(self.next_render)
     }
@@ -294,6 +305,7 @@ mod tests {
         let mut input = vec![0; 2];
         input.extend_from_slice(&[72; 256]);
         mic.capture(&input, now);
+        assert!(mic.status().microphone && !mic.status().playback);
         let mut received = [0; 256];
         File::from(r).read_exact(&mut received)?;
         assert_eq!(received, [72; 256]);
@@ -312,8 +324,10 @@ mod tests {
         speaker.capture(&254u16.to_le_bytes(), now);
         writer.write_all(&[12; 254])?;
         assert!(matches!(speaker.tick(now)?, Some(Action::Render(v)) if v == [12;254]));
+        assert!(speaker.status().playback && !speaker.status().microphone);
         drop(writer);
         assert!(matches!(speaker.tick(now+INTERVAL)?, Some(Action::Render(v)) if v == [0;254]));
+        assert!(!speaker.status().playback);
         assert!(matches!(speaker.tick(now+INTERVAL*2)?, Some(Action::Render(v)) if v == [0;254]));
         Ok(())
     }
