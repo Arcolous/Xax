@@ -397,6 +397,29 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn takeover_rejects_a_wifi_device_reusing_the_usb_node() -> io::Result<()> {
+        use nix::sys::memfd::{MFdFlags, memfd_create};
+        use std::io::Write;
+
+        let mut node = File::from(memfd_create(c"usb-node", MFdFlags::empty())?);
+        let mut descriptor = [0; 18];
+        descriptor[..2].copy_from_slice(&[18, 1]);
+        descriptor[8..12].copy_from_slice(&[0x8d, 0x0e, 0x12, 0x76]);
+        node.write_all(&descriptor)?;
+        let stale = Adapter {
+            port: "2-1".into(),
+            pid: "02e6".into(),
+            node: format!("/proc/self/fd/{}", node.as_raw_fd()).into(),
+            driver: Some("mt76x2u".into()),
+        };
+        let error = Usb::open(&stale, true)
+            .err()
+            .expect("must reject the replacement");
+        assert_eq!(error.to_string(), "USB descriptor changed during discovery");
+        Ok(())
+    }
+
+    #[test]
     fn takeover_matches_the_current_kernel_owner() {
         for takeover in [false, true] {
             assert_eq!(driver_to_detach(None, takeover).unwrap(), None);

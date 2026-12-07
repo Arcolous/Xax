@@ -99,8 +99,23 @@ impl Image<'_> {
         stop: &AtomicBool,
         configure: impl Fn() -> io::Result<T>,
     ) -> io::Result<T> {
-        // Only repeated warm timeouts warrant resetting the whole device.
-        // Keep cold startup errors separate, including configuration timeouts.
+        let takeover = previous_driver == Some("mt76x2u");
+        let cold = || -> io::Result<T> {
+            // A Wi-Fi image can have a valid ready flag. Always start a
+            // takeover from the vendor reset, even after USB recovery.
+            if takeover {
+                println!("Replacing mt76x2u Wi-Fi firmware with Xbox firmware");
+                bus.0.control(0x40, 1, 1, 0, &mut [])?;
+                sleep(Duration::from_millis(5));
+                cancelled(stop)?;
+            }
+            println!("MT76 firmware cold upload");
+            self.upload(bus)?;
+            restart(bus)?;
+            sleep(SETTLE);
+            ADDRESS.expect(bus, 1, 1)?;
+            configure()
+        };
         let warm = || -> io::Result<T> {
             restart(bus)?;
             ADDRESS.expect(bus, 1 << 31, 1 << 31)?;
@@ -110,34 +125,24 @@ impl Image<'_> {
         let mut recovery = Some(bus.0);
         loop {
             cancelled(stop)?;
-            // mt76x2u leaves Wi-Fi firmware running with a valid ready flag.
-            // Use the MT76 vendor reset before DMA, as in Linux mt76x2u_mcu_load_firmware.
-            let takeover = previous_driver == Some("mt76x2u");
-            if takeover || self.needs_transfer(ADDRESS.get(bus)?) {
-                if takeover {
-                    println!("Replacing mt76x2u Wi-Fi firmware with Xbox firmware");
-                    bus.0.control(0x40, 1, 1, 0, &mut [])?;
-                    sleep(Duration::from_millis(5));
-                    cancelled(stop)?;
-                }
-                println!("MT76 firmware cold upload");
-                self.upload(bus)?;
-                restart(bus)?;
-                sleep(SETTLE);
-                ADDRESS.expect(bus, 1, 1)?;
-                return configure();
-            }
-            println!("MT76 firmware warm reset");
-            let error = match retry_warm_start(stop, warm) {
-                Ok(value) => return Ok(value),
-                Err(error) => error,
+            let result = if takeover {
+                cold()
+            } else if self.needs_transfer(ADDRESS.get(bus)?) {
+                // Ordinary cold startup errors go straight to the supervisor.
+                return cold();
+            } else {
+                println!("MT76 firmware warm reset");
+                retry_warm_start(stop, warm)
+            };
+            let Err(error) = result else {
+                return result;
             };
             let Some(device) = recovery.take().filter(|_| {
                 error.kind() == io::ErrorKind::TimedOut && !stop.load(Ordering::Relaxed)
             }) else {
                 return Err(error);
             };
-            eprintln!("Warm initialization kept timing out ({error}). Resetting USB device.");
+            eprintln!("Radio initialization timed out ({error}). Resetting USB device.");
             device
                 .reset()
                 .inspect_err(|e| eprintln!("USB reset recovery failed: {e}"))?;

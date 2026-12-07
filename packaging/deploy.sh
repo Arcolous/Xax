@@ -25,27 +25,54 @@ udevadm control --ping
 
 owns() { [[ -f $receipt ]] && grep -Fqx -- "$1" "$receipt"; }
 
-# Xax checks the USB descriptor, claims interface zero and replaces Wi-Fi
-# firmware on the adapter. Never unload mt76x2u, which other devices can use.
-check_takeovers() {
-    # Share the wait across all adapters after all services have started.
-    local path port attempts=0
-    for path in "$@"; do
-        port=${path##*/}
-        while [[ $path/$port:1.0/driver -ef /sys/bus/usb/drivers/mt76x2u ]]; do
-            if (( attempts >= 30 )); then
-                echo "mt76x2u still owns Xbox adapter $port. Check the Xax service log." >&2
-                break
+same_adapter() {
+    [[ -r $1/idVendor && $(< "$1/idVendor") == 045e &&
+       -r $1/idProduct && $(< "$1/idProduct") == "$2" ]]
+}
+
+# Keep the kernel's driver-name check and firmware replacement together in
+# the service. Unbinding in sysfs would lose the previous driver's identity.
+recover_takeovers() {
+    local path port owner instance tick
+    local -n remaining=$1
+    local -A retried=()
+    for ((tick = 0; ${#remaining[@]} && tick <= 100; tick++)); do
+        for path in "${!remaining[@]}"; do
+            port=${path##*/}
+            owner=$path/$port:1.0/driver
+            # The adapter may have been unplugged or the port reused.
+            if ! same_adapter "$path" "${remaining[$path]}"; then
+                unset 'remaining[$path]'
+                continue
             fi
-            sleep 0.1
-            ((++attempts))
+            if [[ $owner -ef /sys/bus/usb/drivers/usbfs ]] &&
+                "$binary" status --port "$port" --json | grep -q '"online":true'; then
+                unset 'remaining[$path]'
+                continue
+            fi
+            # Retry only a stuck claim, never interrupt a radio initializing
+            # under usbfs. All adapters share the same bounded retry window.
+            if (( tick >= 30 && tick < 100 )) && [[ ! -v retried[$port] ]] &&
+                [[ $owner -ef /sys/bus/usb/drivers/mt76x2u ]]; then
+                instance=$(systemd-escape --path --template=xax@.service "$path")
+                echo "Retrying Xbox adapter takeover on $port."
+                systemctl --no-block restart "$instance"
+                retried[$port]=1
+            fi
         done
+        if (( ${#remaining[@]} && tick < 100 )); then sleep 0.1; fi
     done
+    if (( ${#remaining[@]} )); then
+        for path in "${!remaining[@]}"; do
+            echo "Xbox adapter ${path##*/} did not come online after takeover. Check the Xax service log." >&2
+        done
+        return 1
+    fi
 }
 
 refresh_devices() {
     local action=$1 pid paths path wants instance
-    local -a adapters=()
+    local -A adapters=() conflicts=()
     while read -r pid _; do
         [[ $pid == '#' ]] && continue
         paths=$(udevadm trigger --settle --verbose --action=change --subsystem-match=usb \
@@ -57,12 +84,26 @@ refresh_devices() {
             # Older Ubuntu releases lack udevadm info --property and --value.
             wants=$(udevadm info --query=property "$path" | sed -n 's/^SYSTEMD_WANTS=//p') || continue
             [[ " $wants " == *' xax@.service '* ]] || continue
-            instance=$(systemd-escape --path --template=xax@.service "$path")
-            systemctl --no-block start "$instance"
-            adapters+=("$path")
+            adapters[$path]=$pid
+            if [[ $path/${path##*/}:1.0/driver -ef /sys/bus/usb/drivers/mt76x2u ]]; then
+                conflicts[$path]=$pid
+            fi
         done <<< "$paths"
     done < firmware.list
-    check_takeovers "${adapters[@]}"
+    [[ $action == start ]] || return 0
+
+    # A restart can either claim the interface or release it back to mt76x2u.
+    # Check both sides of that handoff and verify each affected port once.
+    systemctl try-restart 'xax@*.service'
+    for path in "${!adapters[@]}"; do
+        same_adapter "$path" "${adapters[$path]}" || continue
+        instance=$(systemd-escape --path --template=xax@.service "$path")
+        systemctl --no-block start "$instance"
+        if [[ $path/${path##*/}:1.0/driver -ef /sys/bus/usb/drivers/mt76x2u ]]; then
+            conflicts[$path]=${adapters[$path]}
+        fi
+    done
+    recover_takeovers conflicts
 }
 
 remove_installation() {
@@ -148,6 +189,5 @@ pending=''
 
 systemctl daemon-reload
 udevadm control --reload
-systemctl try-restart 'xax@*.service'
 refresh_devices start
 echo 'Xax installed. Dongles will start automatically when connected.'

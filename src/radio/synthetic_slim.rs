@@ -58,6 +58,7 @@ struct State {
     starts: usize,
     short_at: Option<u32>,
     bulk_timeouts: usize,
+    timeout_after_uploads: usize,
     usb_resets: usize,
     firmware_resets: usize,
     retain_firmware_on_reset: bool,
@@ -138,7 +139,11 @@ impl Transfers for Adapter {
             (0x40, 1, 1) => {
                 assert_eq!(reg, 0);
                 assert!(data.is_empty());
-                assert!(state.uploads.is_empty());
+                if state.firmware_resets == 0 {
+                    assert!(state.uploads.is_empty());
+                } else {
+                    assert_eq!(state.usb_resets, 1);
+                }
                 state.firmware_resets += 1;
             }
             (0x40, 1, 0x12) => {
@@ -171,7 +176,7 @@ impl Transfers for Adapter {
         assert_eq!(ep, 4);
         {
             let mut state = self.state.lock().unwrap();
-            if state.bulk_timeouts > 0 {
+            if state.bulk_timeouts > 0 && state.uploads.len() >= state.timeout_after_uploads {
                 state.bulk_timeouts -= 1;
                 return Err(io::ErrorKind::TimedOut.into());
             }
@@ -299,9 +304,18 @@ fn original_adapter_recovers_and_accepts_bonded_controller_after_usb_reset() -> 
         assert_eq!(state.starts, 4);
         assert_eq!(state.uploads.first().unwrap().0, loader::CODE);
     }
+    check_bonded_reconnect(&usb, &mut host, &mut radio)
+}
+
+fn check_bonded_reconnect(
+    usb: &Adapter,
+    host: &mut HostTraffic,
+    radio: &mut Radio,
+) -> io::Result<()> {
+    let stop = AtomicBool::new(false);
     thread::scope(|scope| {
         let finished = &stop;
-        let peer = &mut host;
+        let peer = host;
         scope.spawn(move || {
             peer.events.send(incoming(255, 0, &[])).unwrap();
             peer.events.send(announce()).unwrap();
@@ -310,8 +324,8 @@ fn original_adapter_recovers_and_accepts_bonded_controller_after_usb_reset() -> 
         });
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
         let end = crate::session::run(
-            &usb,
-            &mut radio,
+            usb,
+            radio,
             crate::bonds::Bonds::fixture([PEER]),
             &stop,
             false,
@@ -354,6 +368,43 @@ fn wifi_takeover_replaces_ready_firmware_once_then_allows_warm_boot() -> io::Res
         assert_eq!(state.usb_resets, 0);
         assert_eq!(state.starts, 2);
         assert_eq!(state.uploads.len(), if pid == "02fe" { 7 } else { 6 });
+    }
+    Ok(())
+}
+
+#[test]
+fn wifi_takeover_recovers_once_from_a_stalled_transfer() -> io::Result<()> {
+    for (pid, completed, timeouts) in [("02e6", 0, 1), ("02fe", 2, 1), ("02e6", 0, 2)] {
+        let (usb, mut host) = adapter();
+        {
+            let mut state = usb.state.lock().unwrap();
+            state.timeout_after_uploads = completed;
+            state.bulk_timeouts = timeouts;
+            state.retain_firmware_on_reset = true;
+        }
+        let result = Radio::init(
+            &usb,
+            pid,
+            Some("mt76x2u"),
+            &firmware(),
+            &AtomicBool::new(false),
+        );
+        let state = usb.state.lock().unwrap();
+        assert_eq!(state.usb_resets, 1);
+        assert_eq!(state.firmware_resets, 2);
+        if timeouts == 1 {
+            let mut radio = result?;
+            // A partial transfer must restart at the first instruction.
+            let retry = &state.uploads[completed..];
+            assert_eq!(retry.len(), if pid == "02fe" { 7 } else { 6 });
+            assert_eq!(retry[0].0, if pid == "02fe" { 0x80040 } else { 0x80000 });
+            assert_eq!(state.starts, 1);
+            drop(state);
+            check_bonded_reconnect(&usb, &mut host, &mut radio)?;
+        } else {
+            assert!(matches!(result, Err(e) if e.kind() == io::ErrorKind::TimedOut));
+            assert_eq!(state.starts, 0);
+        }
     }
     Ok(())
 }

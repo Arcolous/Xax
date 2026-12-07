@@ -44,6 +44,13 @@ EOF
 cat > bin/systemctl <<'EOF'
 #!/bin/sh
 echo "$*" >> /tmp/systemctl-log
+if [ "$1" = try-restart ] && [ -e /tmp/fast-claim ]; then
+    ln -sfn /sys/bus/usb/drivers/usbfs /sys/devices/hub/2-1/2-1:1.0/driver
+fi
+if [ "$1 $2" = "--no-block restart" ] && [ -e /tmp/recover ]; then
+    test "$3" = "$(cat /tmp/recover)" || exit 1
+    ln -sfn /sys/bus/usb/drivers/usbfs /sys/devices/hub/2-2/2-2:1.0/driver
+fi
 EOF
 cat > bin/rmmod <<'EOF'
 #!/bin/sh
@@ -106,11 +113,30 @@ mv good-trust .xax-local/xax-trust.pem
 
 # An update repairs firmware and trust material and starts both present devices.
 touch /tmp/plugged
+slim=/sys/devices/hub/2-2/2-2:1.0
+original=/sys/devices/hub/2-1/2-1:1.0
+echo 045e > "${original%/*}/idVendor"
+echo 02e6 > "${original%/*}/idProduct"
+echo 045e > "${slim%/*}/idVendor"
+echo 02fe > "${slim%/*}/idProduct"
 driver=/sys/bus/usb/drivers/mt76x2u
 refcnt=/sys/module/mt76x2u/refcnt
 mkdir -p "$driver" "${refcnt%/*}"
 echo 0 > "$refcnt"
-printf '#!/bin/sh\necho two\n' > build-input
+cat > build-input <<'EOF'
+#!/bin/sh
+if [ "$1" = status ]; then
+    test "$2" = --port && test "$4" = --json || exit 1
+    echo "$3" >> /tmp/status-ports
+    if [ -f /tmp/offline ]; then
+        echo '{"adapters":[{"online":false}]}'
+    else
+        echo '{"adapters":[{"online":true}]}'
+    fi
+else
+    echo two
+fi
+EOF
 for file in packaging/{xax@.service,80-xax.rules,80-xax-adapter.conf}; do
     echo '# second release' >> "$file"
 done
@@ -142,8 +168,6 @@ done
 # A real Wi-Fi interface can share the module with both Xbox adapters.
 # Leave it alone even when the kernel module reference count reads zero.
 wifi=/sys/devices/hub/2-3/2-3:1.0
-original=/sys/devices/hub/2-1/2-1:1.0
-slim=/sys/devices/hub/2-2/2-2:1.0
 mkdir -p "$wifi" "$original" "$slim" /sys/bus/usb/drivers/usbfs
 ln -s "$driver" "$wifi/driver"
 ln -s "$wifi" "$driver/2-3:1.0"
@@ -159,19 +183,54 @@ chmod +x bin/sleep
 ./install.sh 2>/tmp/takeover-log
 [[ $original/driver -ef /sys/bus/usb/drivers/usbfs && ! -s /tmp/takeover-log ]]
 
-# Report only the specific adapter that did not switch drivers.
+[[ $(cat /tmp/status-ports) == 2-1 ]]
+if grep -q '^--no-block restart ' /tmp/systemctl-log; then exit 1; fi
+
+# A fast handoff during the initial restart must still verify readiness.
+ln -sfn "$driver" "$original/driver"
+touch /tmp/fast-claim
+: > /tmp/status-ports
+./install.sh
+[[ $(cat /tmp/status-ports) == 2-1 ]]
+rm /tmp/fast-claim
+
+# Only the stuck adapter should be restarted. Require a live status reply.
 ln -s "$driver" "$slim/driver"
 printf '#!/bin/sh\necho wait >> /tmp/waits\n' > bin/sleep
-./install.sh 2>/tmp/takeover-log
-grep -q 'mt76x2u still owns Xbox adapter 2-2' /tmp/takeover-log
-[[ $(wc -l < /tmp/waits) == 30 ]]
-[[ $(wc -l < /tmp/takeover-log) == 1 ]]
-# A second stuck adapter must not double the wait or delay service startup.
+systemd-escape --path --template=xax@.service "${slim%/*}" > /tmp/recover
+./install.sh
+[[ $slim/driver -ef /sys/bus/usb/drivers/usbfs ]]
+[[ $(tail -1 /tmp/status-ports) == 2-2 ]]
+[[ $(grep -c '^--no-block restart ' /tmp/systemctl-log) == 1 ]]
+
+# A usbfs claim alone is not a working radio. Do not report success.
+ln -sfn "$driver" "$slim/driver"
+touch /tmp/offline
+if ./install.sh >/tmp/install-log 2>/tmp/takeover-log; then exit 1; fi
+grep -q 'Xbox adapter 2-2 did not come online' /tmp/takeover-log
+if grep -q 'Xax installed' /tmp/install-log; then exit 1; fi
+rm /tmp/offline /tmp/recover
+
+# Both persistent failures must be reported, with one retry per adapter.
 ln -sfn "$driver" "$original/driver"
+ln -sfn "$driver" "$slim/driver"
 : > /tmp/waits
-./install.sh 2>/tmp/takeover-log
-[[ $(wc -l < /tmp/waits) == 30 && $(wc -l < /tmp/takeover-log) == 2 ]]
-rm bin/sleep "$slim/driver" "$original/driver"
+if ./install.sh 2>/tmp/takeover-log; then exit 1; fi
+[[ $(wc -l < /tmp/waits) == 100 && $(wc -l < /tmp/takeover-log) == 2 ]]
+[[ $(grep -c '^--no-block restart ' /tmp/systemctl-log) == 4 ]]
+
+# A port reused by a Wi-Fi adapter during the grace period must be skipped.
+printf '#!/bin/sh\necho 0e8d > /sys/devices/hub/2-2/idVendor\n' > bin/sleep
+rm "$original/driver"
+./install.sh
+[[ $(grep -c '^--no-block restart ' /tmp/systemctl-log) == 4 ]]
+# The same stale udev result must not start a service on the next install.
+slim_unit=$(systemd-escape --path --template=xax@.service "${slim%/*}")
+starts=$(grep -Fxc -- "--no-block start $slim_unit" /tmp/systemctl-log)
+./install.sh
+[[ $(grep -Fxc -- "--no-block start $slim_unit" /tmp/systemctl-log) == "$starts" ]]
+echo 045e > "${slim%/*}/idVendor"
+rm bin/sleep "$slim/driver"
 wifi_unit=$(systemd-escape --path --template=xax@.service "${wifi%/*}")
 if grep -Fq "$wifi_unit" /tmp/systemctl-log; then exit 1; fi
 
