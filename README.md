@@ -13,23 +13,33 @@ Available features depend on the device. See the [hardware checklist](#hardware-
 - **Battery** — Four estimated charge levels and charging status on devices that report them.
 - **Audio** — Microphone capture, playback and mixer controls for compatible headsets through PipeWire. Physical headset testing is pending.
 - **Power management** — Xax inhibits automatic sleep during controller use. It arms wireless wake before systemd suspend and restarts the radio after resume.
-- **Share Button** - Supports the physical share button on relevant models.
+- **Share button** — Use the physical Share button on supported controllers.
 
 ## Install
 
-On Linux with systemd and udev, open a terminal and run these commands as your regular user. On Steam Deck, follow the [SteamOS setup](#steamos-setup) below.
+To install the [latest stable release](https://github.com/Arcolous/Xax/releases/latest), open a terminal and run these commands as your regular user.
+
+On Steam Deck, follow the [SteamOS setup](#steamos-setup) below.
 
 ```sh
-git clone https://github.com/Arcolous/Xax.git
-cd Xax
+git clone -b stable https://github.com/Arcolous/Xax.git &&
+cd Xax &&
 ./install.sh
 ```
 
-The installer uses `sudo` for system changes. On **Fedora** and **Ubuntu**, it installs missing packages automatically, including the PipeWire tools for headset audio. On other distributions except SteamOS, install the [system dependencies](#manual-dependency-installation) before running `./install.sh`.
-
-If you already have a checkout, stop any foreground `xax run` and run `git pull` followed by `./install.sh` from the Xax directory.
+On **Fedora** and **Ubuntu**, it installs missing packages automatically, including the PipeWire tools for headset audio. On other distributions except SteamOS, install the [system dependencies](#manual-dependency-installation) before running `./install.sh`.
 
 You don't need to install Rust separately. Outside SteamOS, the installer uses your existing Rust and Cargo if they meet the minimum in `Cargo.toml`. If either is missing or too old, it uses Rustup to obtain the required version. If Rustup is also missing, the installer downloads it with `curl` and caches it under `${XDG_CACHE_HOME:-$HOME/.cache}/xax/rust` for future builds.
+
+### Update
+
+Stop any foreground `xax run` and open a terminal in the Xax directory. If you previously cloned `master` or checked out a release tag, run `git fetch origin && git switch stable` once.
+
+To update to the latest stable release, run
+
+```sh
+git pull && ./install.sh
+```
 
 ### SteamOS setup
 
@@ -37,7 +47,7 @@ Steam Deck support is experimental. You’ll need an internet connection for ins
 
 1. Switch to **Desktop Mode** and open Konsole.
 2. If you haven’t set a password for `sudo`, run `passwd`.
-3. Run the three commands under [Install](#install) as your regular user.
+3. Run the first command block under [Install](#install) as your regular user.
 4. Connect the Xbox Wireless Adapter through a USB-C adapter or dock. Press the adapter’s pairing button, then hold the controller’s pairing button until the light stays on.
 5. Return to Gaming Mode and check **Settings → Controller**.
 
@@ -130,7 +140,9 @@ With multiple adapters, append `--port PORT` to these commands, for example `sud
 | Task | Command |
 | --- | --- |
 | Check adapters and firmware | `xax probe` |
-| List wireless devices, batteries and accessory control IDs | `xax status` |
+| List connected devices, event numbers, batteries and accessory control IDs | `xax status` |
+| List saved names, device IDs and current slots | `sudo xax paired` |
+| Show naming commands and an example | `xax rename --help` |
 | List active services | `systemctl list-units 'xax@*.service'` |
 | Follow the driver log | `journalctl -b -f -u 'xax@*.service'` |
 | Reinstall from the current checkout | `./install.sh --reinstall` |
@@ -229,6 +241,12 @@ Run `sudo systemctl restart 'xax@*.service'` to apply the change. This briefly d
 cargo test --locked
 cargo clippy --locked --all-targets -- -D warnings
 cargo fmt --check
+```
+
+The default suite simulates multiplayer reconnects and battery updates. To check the Linux event names and input isolation with virtual gamepads, run the following with access to `/dev/uinput` and the resulting event devices.
+
+```sh
+cargo test --locked --bin xax -- --ignored linux_two_gamepads linux_elite_series_2_split_input
 ```
 
 See the [test guide](PLAN.md#test-guide) for installer, audio, hardware and Windows capture tests.

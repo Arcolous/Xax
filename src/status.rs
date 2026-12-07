@@ -39,6 +39,7 @@ pub struct Capabilities {
 pub struct Endpoint {
     pub index: u8,
     pub name: String,
+    pub event_path: Option<String>,
     pub vendor_id: Option<String>,
     pub product_id: Option<String>,
     pub firmware: Option<String>,
@@ -62,6 +63,7 @@ pub enum State {
 #[derive(Serialize, Deserialize)]
 pub struct Device {
     pub slot: u8,
+    pub nickname: Option<String>,
     pub state: State,
     pub encrypted: bool,
     pub authentication: Option<u8>,

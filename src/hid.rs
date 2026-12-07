@@ -88,6 +88,15 @@ fn chatpad_report(mut report: &[u8]) -> bool {
 
 pub struct Hid(File);
 impl Hid {
+    #[cfg(test)]
+    pub fn test_pair() -> io::Result<(Self, std::os::unix::net::UnixDatagram)> {
+        use std::os::{fd::OwnedFd, unix::net::UnixDatagram};
+        let (device, reader) = UnixDatagram::pair()?;
+        device.set_nonblocking(true)?;
+        reader.set_nonblocking(true)?;
+        Ok((Self(File::from(OwnedFd::from(device))), reader))
+    }
+
     pub fn create(
         name: &str,
         identity: Identity,

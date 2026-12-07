@@ -242,9 +242,30 @@ impl Output {
     }
 }
 
+fn keys(profile: Profile, controls: Option<&Controls>) -> impl Iterator<Item = Key> {
+    BUTTONS
+        .iter()
+        .filter(move |&&(bit, _)| {
+            !matches!(
+                profile.layout,
+                Layout::Chatpad | Layout::Headset | Layout::Unbound
+            ) && (bit < 14 || profile.layout == Layout::Gamepad)
+        })
+        .map(|p| p.1)
+        .chain(
+            controls
+                .into_iter()
+                .flat_map(|c| c.buttons.iter().map(|p| p.1)),
+        )
+        .chain(profile.guide.then_some(Key::BTN_MODE))
+        .chain((profile.share || profile.overflow_share).then_some(Key::KEY_RECORD))
+        .chain(profile.paddles.into_iter().flat_map(|_| GRIPS))
+}
+
 pub struct Pad {
     activity: Activity,
     pub profile: Profile,
+    pub event_path: Option<String>,
     dev: Output,
     controls: Option<Controls>,
     effect: Option<FFEffectData>,
@@ -255,26 +276,14 @@ pub struct Pad {
 impl Pad {
     pub fn create(
         model: &str,
+        nickname: Option<&str>,
         vendor: u16,
         product: u16,
         version: u16,
         profile: Profile,
         controls: Option<Controls>,
     ) -> io::Result<Self> {
-        let keys = BUTTONS
-            .iter()
-            .filter(|&&(bit, _)| {
-                !matches!(
-                    profile.layout,
-                    Layout::Chatpad | Layout::Headset | Layout::Unbound
-                ) && (bit < 14 || profile.layout == Layout::Gamepad)
-            })
-            .map(|p| p.1)
-            .chain(controls.iter().flat_map(|c| c.buttons.iter().map(|p| p.1)))
-            .chain(profile.guide.then_some(Key::BTN_MODE))
-            .chain((profile.share || profile.overflow_share).then_some(Key::KEY_RECORD))
-            .chain(profile.paddles.into_iter().flat_map(|_| GRIPS))
-            .collect::<AttributeSet<_>>();
+        let keys = keys(profile, controls.as_ref()).collect::<AttributeSet<_>>();
         if profile.layout == Layout::Unbound {
             return Err(io::Error::other("unbound GIP device has no input layout"));
         }
@@ -283,8 +292,8 @@ impl Pad {
             _ => "",
         };
         // evdev's builder reserves two bytes in the 80-byte uinput name.
-        let end = model.floor_char_boundary(78 - suffix.len());
-        let name = format!("{}{suffix}", &model[..end]);
+        let mut name = crate::device_name::display(model, nickname, 78 - suffix.len());
+        name.push_str(suffix);
         let mut b = VirtualDevice::builder()?
             .name(&name)
             .input_id(InputId::new(BusType::BUS_USB, vendor, product, version))
@@ -389,12 +398,18 @@ impl Pad {
     }
 
     fn new(
-        dev: Output,
+        mut dev: Output,
         profile: Profile,
         controls: Option<Controls>,
         wheel: Option<crate::wheel::Wheel>,
     ) -> Self {
+        // Resolve the kernel event node once, outside the input and status loops.
+        let event_path = dev.uinput().and_then(|device| {
+            let path = device.enumerate_dev_nodes_blocking().ok()?.next()?.ok()?;
+            path.into_os_string().into_string().ok()
+        });
         Self {
+            event_path,
             activity: Activity::default(),
             profile,
             controls,
@@ -455,6 +470,35 @@ impl Pad {
         }
         Ok(false)
     }
+    // Keep the uinput handle and uploaded effects, but release every control,
+    // including Guide, Share and paddles delivered in separate reports.
+    pub fn neutralize(&mut self) -> io::Result<()> {
+        debug_assert_eq!(self.profile.layout, Layout::Gamepad);
+        let mut events: Vec<_> = keys(self.profile, None)
+            .map(|key| *KeyEvent::new(key, 0))
+            .collect();
+        for axis in [
+            Axis::ABS_X,
+            Axis::ABS_Y,
+            Axis::ABS_RX,
+            Axis::ABS_RY,
+            Axis::ABS_Z,
+            Axis::ABS_RZ,
+            Axis::ABS_HAT0X,
+            Axis::ABS_HAT0Y,
+        ] {
+            events.push(*AbsoluteAxisEvent::new(axis, 0));
+        }
+        if matches!(
+            self.profile.paddles,
+            Some(Paddles::Inline(_) | Paddles::Separate)
+        ) {
+            events.push(*AbsoluteAxisEvent::new(ABS_PROFILE, 0));
+        }
+        self.activity = Activity::default();
+        self.dev.emit(&events)
+    }
+
     pub fn last_activity(&self) -> Option<Instant> {
         self.activity.last
     }
@@ -900,6 +944,7 @@ pub(crate) mod tests {
     fn linux_two_gamepads() -> io::Result<()> {
         let mut a = Pad::create(
             "Xbox One Wireless Controller",
+            None,
             0x045e,
             0x02dd,
             0x100,
@@ -908,6 +953,7 @@ pub(crate) mod tests {
         )?;
         let mut b = Pad::create(
             "Xbox Elite Wireless Controller",
+            None,
             0x045e,
             0x02e3,
             0x100,
@@ -919,6 +965,7 @@ pub(crate) mod tests {
         assert_eq!(db.name(), Some("Xbox Elite Wireless Controller"));
         let mut data = [0; 14];
         data[0] = 0x10;
+        data[6..8].copy_from_slice(&16000i16.to_le_bytes());
         a.input(0x20, &data)?;
         assert_eq!(db.input_id().product(), 0x02e3);
         assert!(db.supported_ff().unwrap().contains(FFEffectCode::FF_RUMBLE));
@@ -941,6 +988,10 @@ pub(crate) mod tests {
         for key in GRIPS {
             assert!(pressed(&second, key) && !pressed(&first, key));
         }
+        a.neutralize()?;
+        assert!(!da.get_key_state()?.contains(Key::BTN_SOUTH));
+        assert_eq!(da.get_abs_state()?[Axis::ABS_X.0 as usize].value, 0);
+        assert!(db.get_key_state()?.contains(Key::BTN_EAST));
         // The consumer and driver must run concurrently for upload to complete.
         let (observed, observed_rx) = std::sync::mpsc::channel();
         let feedback_worker = std::thread::spawn(move || -> io::Result<()> {
@@ -984,6 +1035,10 @@ pub(crate) mod tests {
             &db.fetch_events()?.collect::<Vec<_>>(),
             Key::BTN_MODE
         ));
+        b.neutralize()?;
+        let keys = db.get_key_state()?;
+        assert!(!keys.contains(Key::BTN_MODE));
+        assert!(GRIPS.iter().all(|key| !keys.contains(*key)));
         Ok(())
     }
 
@@ -1007,7 +1062,15 @@ pub(crate) mod tests {
         );
         let profile = profile(&raw, (0, 0), (1, 0)).unwrap();
         let controls = Controls::parse(Layout::Wheel, &[10, 8, 8, 0, 0, 0, 0, 0, 0, 1, 0]).unwrap();
-        let mut pad = Pad::create("Test wheel", 0xfade, 0x9981, 1, profile, Some(controls))?;
+        let mut pad = Pad::create(
+            "Test wheel",
+            None,
+            0xfade,
+            0x9981,
+            1,
+            profile,
+            Some(controls),
+        )?;
         let mut device = reader(&mut pad)?;
         let ff = device.supported_ff().unwrap();
         assert!(ff.contains(FFEffectCode::FF_CONSTANT) && ff.contains(FFEffectCode::FF_PERIODIC));

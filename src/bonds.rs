@@ -20,9 +20,32 @@ pub struct Bond {
     pub product: u16,
 }
 
+#[derive(Clone, Serialize, Deserialize)]
+pub struct SavedDevice {
+    #[serde(flatten)]
+    pub bond: Bond,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub nickname: Option<String>,
+}
+
+pub fn validate_name(name: &str) -> io::Result<()> {
+    if name.is_empty()
+        || name.len() > 64
+        || name.trim() != name
+        || name.chars().any(|c| {
+            c.is_control() || matches!(c, '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+        })
+    {
+        return Err(io::Error::other(
+            "expected a printable name of 1–64 bytes without surrounding whitespace",
+        ));
+    }
+    Ok(())
+}
+
 pub struct Bonds {
     file: PathBuf,
-    records: BTreeMap<Mac, Bond>,
+    records: BTreeMap<Mac, SavedDevice>,
     pending: Option<(Mac, Instant)>,
 }
 
@@ -59,9 +82,14 @@ impl Bonds {
                 {
                     return Err(io::Error::other("unsafe Xax bond file"));
                 }
-                let entries: Vec<(Mac, Bond)> = serde_json::from_reader(input)?;
-                for (mac, bond) in entries {
-                    if !matches!(bond.version, 1 | 2) || records.insert(mac, bond).is_some() {
+                let entries: Vec<(Mac, SavedDevice)> = serde_json::from_reader(input)?;
+                for (mac, device) in entries {
+                    if let Some(name) = &device.nickname {
+                        validate_name(name)?;
+                    }
+                    if !matches!(device.bond.version, 1 | 2)
+                        || records.insert(mac, device).is_some()
+                    {
                         return Err(io::Error::other("invalid controller bond"));
                     }
                 }
@@ -96,13 +124,13 @@ impl Bonds {
 
     pub fn authorize(&mut self, mac: Mac, bond: Bond, now: Instant) -> io::Result<bool> {
         if let Some(previous) = self.records.get(&mac) {
-            if previous == &bond {
+            if previous.bond == bond {
                 if self.invited(mac, now) {
                     self.pending = None;
                 }
                 return Ok(true);
             }
-            if bond.version < previous.version {
+            if bond.version < previous.bond.version {
                 return Ok(false);
             }
         }
@@ -110,22 +138,59 @@ impl Bonds {
             return Ok(false);
         }
         let mut updated = self.records.clone();
-        updated.insert(mac, bond);
-        self.commit(updated, mac)?;
+        updated.insert(
+            mac,
+            SavedDevice {
+                bond,
+                nickname: None,
+            },
+        );
+        self.commit(updated, Some(mac))?;
         Ok(true)
     }
 
-    pub fn paired(&self) -> &BTreeMap<Mac, Bond> {
+    pub fn nickname(&self, mac: Mac) -> Option<&str> {
+        self.records.get(&mac)?.nickname.as_deref()
+    }
+
+    pub fn credential(&self, mac: Mac) -> Option<Bond> {
+        self.records.get(&mac).map(|device| device.bond)
+    }
+
+    pub fn paired(&self) -> &BTreeMap<Mac, SavedDevice> {
         &self.records
     }
 
     pub fn forget(&mut self, mac: Mac) -> io::Result<()> {
         let mut updated = self.records.clone();
         updated.remove(&mac);
-        self.commit(updated, mac)
+        self.commit(updated, Some(mac))
     }
 
-    fn commit(&mut self, updated: BTreeMap<Mac, Bond>, mac: Mac) -> io::Result<()> {
+    pub fn rename(&mut self, mac: Mac, name: Option<&str>) -> io::Result<()> {
+        if let Some(name) = name {
+            validate_name(name)?;
+        }
+        if self
+            .records
+            .get(&mac)
+            .is_some_and(|d| d.nickname.as_deref() == name)
+        {
+            return Ok(());
+        }
+        let mut updated = self.records.clone();
+        let device = updated
+            .get_mut(&mac)
+            .ok_or_else(|| io::Error::other("device is not paired"))?;
+        device.nickname = name.map(str::to_owned);
+        self.commit(updated, None)
+    }
+
+    fn commit(
+        &mut self,
+        updated: BTreeMap<Mac, SavedDevice>,
+        cancel: Option<Mac>,
+    ) -> io::Result<()> {
         let tmp = self.file.with_extension("new");
         let mut out = OpenOptions::new()
             .write(true)
@@ -140,7 +205,7 @@ impl Bonds {
         fs::rename(tmp, &self.file)?;
         // The rename is visible even if syncing the directory fails.
         self.records = updated;
-        if self.pending.is_some_and(|(peer, _)| peer == mac) {
+        if self.pending.is_some_and(|(peer, _)| Some(peer) == cancel) {
             self.pending = None;
         }
         File::open(self.file.parent().unwrap())?.sync_all()
@@ -154,9 +219,13 @@ impl Bonds {
             vendor: 0x045e,
             product: 0x02d1,
         };
+        let device = SavedDevice {
+            bond,
+            nickname: None,
+        };
         Self {
             file: PathBuf::new(),
-            records: peers.into_iter().map(|mac| (mac, bond)).collect(),
+            records: peers.into_iter().map(|mac| (mac, device.clone())).collect(),
             pending: None,
         }
     }
@@ -212,12 +281,28 @@ mod tests {
         )?);
         b.invite(mac, now);
         assert!(!b.authorize(mac, Bond { version: 1, ..bond }, now)?);
+        b.rename(mac, Some("Player One"))?;
+        assert!(b.invited(mac, now));
         // A failed write must not revoke a working controller or its invitation.
         fs::create_dir(b.file.with_extension("new"))?;
+        b.rename(mac, Some("Player One"))?; // No write for an unchanged name.
+        assert!(b.rename(mac, Some("New name")).is_err());
+        assert_eq!(b.paired()[&mac].nickname.as_deref(), Some("Player One"));
         assert!(b.forget(mac).is_err());
         assert!(b.invited(mac, now));
         assert!(b.authorize(mac, bond, now)?);
         assert!(Bonds::load(&dir, [4; 6])?.admits(mac, now));
+        fs::remove_dir(b.file.with_extension("new"))?;
+        b.invite(mac, now);
+        assert!(b.authorize(
+            mac,
+            Bond {
+                fingerprint: [8; 32],
+                ..bond
+            },
+            now
+        )?);
+        assert_eq!(Bonds::load(&dir, [4; 6])?.nickname(mac), None);
         let alias = dir.join(crate::hex(&[8; 6]));
         std::os::unix::fs::symlink(&b.file, alias)?;
         assert!(Bonds::load(&dir, [8; 6]).is_err());

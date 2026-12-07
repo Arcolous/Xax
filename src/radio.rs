@@ -58,6 +58,7 @@ impl<'a> Radio<'a> {
     pub fn init(
         usb: &'a dyn Transfers,
         pid: &str,
+        previous_driver: Option<&str>,
         image: &[u8],
         stop: &AtomicBool,
     ) -> io::Result<Self> {
@@ -68,7 +69,7 @@ impl<'a> Radio<'a> {
             slim: pid == "02fe",
         };
         let bus = Port(usb);
-        firmware.boot(bus, stop, || {
+        firmware.boot(bus, previous_driver, stop, || {
             let mac = prepare_link(bus)?;
             let tuning = Tuning::scan(bus)?;
             let radio = Self { bus, mac, tuning };

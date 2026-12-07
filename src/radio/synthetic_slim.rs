@@ -59,6 +59,7 @@ struct State {
     short_at: Option<u32>,
     bulk_timeouts: usize,
     usb_resets: usize,
+    firmware_resets: usize,
     retain_firmware_on_reset: bool,
 }
 
@@ -133,6 +134,12 @@ impl Transfers for Adapter {
                         });
                 }
                 data.copy_from_slice(&word.to_le_bytes());
+            }
+            (0x40, 1, 1) => {
+                assert_eq!(reg, 0);
+                assert!(data.is_empty());
+                assert!(state.uploads.is_empty());
+                state.firmware_resets += 1;
             }
             (0x40, 1, 0x12) => {
                 assert_eq!(reg, 0);
@@ -285,7 +292,7 @@ fn original_adapter_recovers_and_accepts_bonded_controller_after_usb_reset() -> 
         state.registers.insert((0x46, 0x230), 1);
         state.bulk_timeouts = 3;
     }
-    let mut radio = Radio::init(&usb, "02e6", &firmware(), &stop)?;
+    let mut radio = Radio::init(&usb, "02e6", None, &firmware(), &stop)?;
     {
         let state = usb.state.lock().unwrap();
         assert_eq!(state.usb_resets, 1);
@@ -325,12 +332,51 @@ fn persistent_timeout_after_usb_reset_returns_to_supervisor() {
         state.retain_firmware_on_reset = true;
         state.bulk_timeouts = 7;
     }
-    let result = Radio::init(&usb, "02e6", &firmware(), &AtomicBool::new(false));
+    let result = Radio::init(&usb, "02e6", None, &firmware(), &AtomicBool::new(false));
     assert!(matches!(result, Err(e) if e.kind() == io::ErrorKind::TimedOut));
     let state = usb.state.lock().unwrap();
     assert_eq!(state.usb_resets, 1);
     assert_eq!(state.starts, 6);
     assert!(state.uploads.is_empty());
+}
+
+#[test]
+fn wifi_takeover_replaces_ready_firmware_once_then_allows_warm_boot() -> io::Result<()> {
+    let image = firmware();
+    let stop = AtomicBool::new(false);
+    for pid in ["02e6", "02fe"] {
+        let (usb, _host) = adapter();
+        usb.state.lock().unwrap().registers.insert((0x46, 0x230), 3);
+        Radio::init(&usb, pid, Some("mt76x2u"), &image, &stop)?;
+        Radio::init(&usb, pid, None, &image, &stop)?;
+        let state = usb.state.lock().unwrap();
+        assert_eq!(state.firmware_resets, 1);
+        assert_eq!(state.usb_resets, 0);
+        assert_eq!(state.starts, 2);
+        assert_eq!(state.uploads.len(), if pid == "02fe" { 7 } else { 6 });
+    }
+    Ok(())
+}
+
+#[test]
+fn interrupted_wifi_takeover_never_warm_starts_partial_original_firmware() -> io::Result<()> {
+    let (usb, _host) = adapter();
+    let image = firmware();
+    let stop = AtomicBool::new(false);
+    usb.state.lock().unwrap().short_at = Some(0x110800);
+    assert!(Radio::init(&usb, "02e6", Some("mt76x2u"), &image, &stop).is_err());
+    {
+        let mut state = usb.state.lock().unwrap();
+        assert_eq!(state.starts, 0);
+        assert_eq!(state.usb_resets, 0);
+        state.short_at = None;
+        state.uploads.clear();
+    }
+    Radio::init(&usb, "02e6", None, &image, &stop)?;
+    let state = usb.state.lock().unwrap();
+    assert_eq!(state.uploads.len(), 6);
+    assert_eq!(state.uploads[0].0, loader::CODE);
+    Ok(())
 }
 
 #[test]
@@ -340,7 +386,7 @@ fn interrupted_cold_upload_restarts_and_warm_boot_skips_dma() -> io::Result<()> 
     let stop = AtomicBool::new(false);
     for (destination, completed) in [(0x83840, 1), (0x110800, 5)] {
         usb.state.lock().unwrap().short_at = Some(destination);
-        assert!(Radio::init(&usb, "02fe", &image, &stop).is_err());
+        assert!(Radio::init(&usb, "02fe", None, &image, &stop).is_err());
         let mut state = usb.state.lock().unwrap();
         assert_eq!(state.starts, 0);
         assert_eq!(state.uploads.len(), completed);
@@ -348,7 +394,7 @@ fn interrupted_cold_upload_restarts_and_warm_boot_skips_dma() -> io::Result<()> 
     }
     usb.state.lock().unwrap().short_at = None;
 
-    let radio = Radio::init(&usb, "02fe", &image, &stop)?;
+    let radio = Radio::init(&usb, "02fe", None, &image, &stop)?;
     assert_eq!(radio.mac, [0x62, 0x45, 0xbd, 1, 0xe7, 0x81]);
     assert_eq!(radio.tuning.current(), 36);
     {
@@ -368,7 +414,7 @@ fn interrupted_cold_upload_restarts_and_warm_boot_skips_dma() -> io::Result<()> 
             assert_eq!(bytes, &image[32 + offset..32 + offset + len]);
         }
     }
-    Radio::init(&usb, "02fe", &image, &stop)?;
+    Radio::init(&usb, "02fe", None, &image, &stop)?;
     let state = usb.state.lock().unwrap();
     assert_eq!(state.usb_resets, 0);
     assert_eq!(state.starts, 2);
@@ -575,7 +621,7 @@ pub(crate) fn with_original_radio(
     test: impl FnOnce(&mut Radio, &mpsc::Receiver<Vec<u8>>) -> io::Result<()>,
 ) -> io::Result<()> {
     let (usb, host) = adapter();
-    let mut radio = Radio::init(&usb, "02e6", &firmware(), &AtomicBool::new(false))?;
+    let mut radio = Radio::init(&usb, "02e6", None, &firmware(), &AtomicBool::new(false))?;
     test(&mut radio, &host.writes)
 }
 
@@ -585,7 +631,7 @@ fn linux_status_follows_a_running_adapter_session() -> io::Result<()> {
     use crate::status::{self, State};
     let (usb, host) = adapter();
     let stop = AtomicBool::new(false);
-    let mut radio = Radio::init(&usb, "02fe", &firmware(), &stop)?;
+    let mut radio = Radio::init(&usb, "02fe", None, &firmware(), &stop)?;
     let port = format!("synthetic-{}", std::process::id());
 
     thread::scope(|scope| {
@@ -641,7 +687,7 @@ fn pair_associate_reconnect_and_exchange_gip_on_both_endpoints() -> io::Result<(
     // Both a fresh association and a bonded reconnect must request metadata.
     let (usb, host) = adapter();
     let stop = AtomicBool::new(false);
-    let mut radio = Radio::init(&usb, "02fe", &firmware(), &stop)?;
+    let mut radio = Radio::init(&usb, "02fe", None, &firmware(), &stop)?;
     thread::scope(|scope| {
         scope.spawn(move || {
             host.led(2);
@@ -697,7 +743,7 @@ fn pair_associate_reconnect_and_exchange_gip_on_both_endpoints() -> io::Result<(
 #[test]
 fn routes_keys_and_protected_rumble_to_eight_slots() -> io::Result<()> {
     let (usb, host) = adapter();
-    let radio = Radio::init(&usb, "02fe", &firmware(), &AtomicBool::new(false))?;
+    let radio = Radio::init(&usb, "02fe", None, &firmware(), &AtomicBool::new(false))?;
     for id in 1..=8 {
         let peer = [0x7e, 1, 2, 3, 4, id];
         radio.associate(id, peer)?;
@@ -764,7 +810,7 @@ fn suspend_and_resume_with_and_without_wireless_wake() -> io::Result<()> {
     let (usb, mut host) = adapter();
     let stop = AtomicBool::new(false);
     let image = firmware();
-    let mut radio = Radio::init(&usb, "02fe", &image, &stop)?;
+    let mut radio = Radio::init(&usb, "02fe", None, &image, &stop)?;
     for wake in [true, false] {
         fs::write(
             sysfs.join("power/wakeup"),
@@ -810,7 +856,7 @@ fn suspend_and_resume_with_and_without_wireless_wake() -> io::Result<()> {
             // Simulate the USB port losing firmware while the system sleeps.
             usb.state.lock().unwrap().registers.clear();
         }
-        radio = Radio::init(&usb, "02fe", &image, &stop)?;
+        radio = Radio::init(&usb, "02fe", None, &image, &stop)?;
         host.until("route traffic back to firmware", |p| {
             p.get(..9) == Some(&[8, 0, 0x80, 0x51, 3, 0, 0, 0, 0])
         });

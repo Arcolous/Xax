@@ -83,6 +83,20 @@ fn database_model(vendor: u16, product: u16) -> Option<String> {
     (!model.is_empty() && !model.chars().any(char::is_control)).then(|| model.to_owned())
 }
 
+// Keep the full model on byte-limited Linux devices whenever possible.
+// Even an unusually long hardware database name leaves room for one character.
+pub fn display(model: &str, nickname: Option<&str>, limit: usize) -> String {
+    let budget = limit.saturating_sub(" - ".len());
+    let Some(nickname) = nickname.filter(|n| {
+        !n.is_empty() && n.ceil_char_boundary(1) + model.ceil_char_boundary(1) <= budget
+    }) else {
+        return model[..model.floor_char_boundary(limit)].to_owned();
+    };
+    let model = &model[..model.floor_char_boundary(budget - nickname.ceil_char_boundary(1))];
+    let end = nickname.floor_char_boundary(budget - model.len());
+    format!("{} - {model}", nickname[..end].trim_end())
+}
+
 pub fn label(slot: u8, index: u8, name: &str) -> String {
     if name.is_empty() {
         return format!("Slot {slot}.{index}");
@@ -94,6 +108,28 @@ pub fn label(slot: u8, index: u8, name: &str) -> String {
 mod tests {
     use super::*;
     use Layout::*;
+
+    #[test]
+    fn names_preserve_the_model_and_truncate_on_utf8_boundaries() {
+        let model = "Xbox One Wireless Controller";
+        assert_eq!(display(model, None, 78), model);
+        assert_eq!(
+            display(model, Some("Main"), 78),
+            "Main - Xbox One Wireless Controller"
+        );
+        assert_eq!(display(model, Some("Main"), 0), "");
+        assert_eq!(display(model, Some("🎮"), 4), "Xbox");
+        let long = "🎮".repeat(16);
+        let input = display(model, Some(&long), 78);
+        assert!(input.len() <= 78 && input.ends_with(" - Xbox One Wireless Controller"));
+        assert_eq!(
+            display(model, Some(&long), 127),
+            format!("{long} - {model}")
+        );
+        let huge = display(&"é".repeat(80), Some(&long), 78);
+        assert!(huge.len() <= 78 && huge.starts_with("🎮 - é"));
+    }
+
     #[test]
     fn matches_model_and_layout_and_keeps_shared_expansion_ids_generic() {
         for (layout, vendor, product, parent, expected) in [

@@ -43,9 +43,29 @@ use std::{
     time::Duration,
 };
 
-const USAGE: &str = "Xax — Linux Xbox Wireless Adapter driver\n\n  xax probe\n  xax pair [--stop] [--port PORT]\n  xax paired [--port PORT]\n  xax unpair SLOT|DEVICE_ID [--port PORT]\n  xax status [SLOT] [--port PORT] [--watch] [--json]\n  xax run [PORT] [--takeover]\n  xax serve SYSFS_DEVICE\n  xax control PID.SLOT.INDEX leds|led|mixer|force|power [ARGS...]\n  xax test-triggers PORT\n\nprobe lists supported USB IDs and firmware without claiming a device.\npair opens pairing for one device. Hold the controller pairing button within 60 seconds or use pair --stop to cancel.\npaired lists saved devices. Use unpair 2 for connected slot 2 or supply a saved device ID.\nstatus shows live wireless devices. Use a slot for details and --watch for updates every second.
-run waits for a supported adapter and reconnects after unplug until Ctrl-C.
-Omit PORT to follow the adapter across ports. --takeover permits detaching the current kernel driver from the adapter.
+const USAGE: &str = "Xax — Linux Xbox Wireless Adapter driver
+
+  xax probe
+  xax paired [--port PORT]
+  xax pair [--stop] [--port PORT]
+  xax unpair SLOT|DEVICE_ID [--port PORT]
+  xax rename SLOT|DEVICE_ID NAME|--clear [--port PORT]
+  xax status [SLOT] [--port PORT] [--watch] [--json]
+  xax run [PORT] [--takeover]
+  xax serve SYSFS_DEVICE
+  xax control PID.SLOT.INDEX leds|led|mixer|force|power [ARGS...]
+  xax test-triggers PORT
+
+probe lists supported USB IDs and firmware without claiming a device.
+
+rename sets or clears a nickname shown in paired, status and desktop batteries.
+status shows live devices. Use a slot for details or --watch for updates.
+
+run waits for an adapter and reconnects after unplug until Ctrl-C.
+
+Omit PORT to follow the adapter across ports. Use --takeover to detach
+the current kernel driver from the adapter.
+
 serve runs one adapter session with takeover for the systemd device service.";
 
 fn set_nonblocking(file: &impl std::os::fd::AsFd) -> io::Result<()> {
@@ -132,8 +152,11 @@ fn run_claimed<'a>(
     test_triggers: bool,
     mut sleep_requested: impl FnMut() -> bool,
 ) -> io::Result<Option<radio::Radio<'a>>> {
+    // Recovery keeps this claim, so only the first boot displaced a driver.
+    let mut previous_driver = adapter.driver.as_deref();
     loop {
-        let mut radio = radio::Radio::init(device, &adapter.pid, image, stop)?;
+        let mut radio =
+            radio::Radio::init(device, &adapter.pid, previous_driver.take(), image, stop)?;
         let bonds = bonds::Bonds::open(radio.mac)?;
         match session::run(
             device,
@@ -243,19 +266,46 @@ fn serve(
 }
 
 fn adapter_command(args: &[String]) -> io::Result<()> {
+    let usage = match args[0].as_str() {
+        "rename" => {
+            r#"Usage: xax rename SLOT|DEVICE_ID NAME [--port PORT]
+       xax rename SLOT|DEVICE_ID --clear [--port PORT]
+
+Example: xax rename 1 "Living Room""#
+        }
+        "unpair" => "Usage: xax unpair SLOT|DEVICE_ID [--port PORT]",
+        "paired" => "Usage: xax paired [--port PORT]",
+        _ => "Usage: xax pair [--stop] [--port PORT]",
+    };
+    if args
+        .iter()
+        .any(|arg| matches!(arg.as_str(), "-h" | "--help"))
+    {
+        println!("{usage}");
+        return Ok(());
+    }
+    let invalid = || io::Error::new(io::ErrorKind::InvalidInput, usage);
     let (request, port) = match args {
-        [request @ .., flag, port] if flag == "--port" => (request, Some(port)),
+        [request @ .., flag, port] if flag == "--port" => {
+            if port.is_empty() || port.starts_with('-') {
+                return Err(invalid());
+            }
+            (request, Some(port))
+        }
         _ => (args, None),
     };
     match request {
         [cmd] if matches!(cmd.as_str(), "pair" | "paired") => {}
         [cmd, option] if cmd == "pair" && option == "--stop" => {}
-        [cmd, id] if cmd == "unpair" && session::UnpairTarget::parse(id).is_some() => {}
-        _ => {
-            return Err(io::Error::other(
-                "expected pair [--stop], paired or unpair SLOT|DEVICE_ID followed by optional --port PORT",
-            ));
+        [cmd, id, name]
+            if cmd == "rename"
+                && (name == "--clear" || !name.starts_with('-'))
+                && session::DeviceTarget::parse(id).is_some() =>
+        {
+            bonds::validate_name(name)?;
         }
+        [cmd, id] if cmd == "unpair" && session::DeviceTarget::parse(id).is_some() => {}
+        _ => return Err(invalid()),
     }
     let adapter = if let Some(port) = port {
         find(port)?
@@ -298,7 +348,9 @@ fn main() -> ExitCode {
         }
         [s, id, args @ ..] if s == "control" && !args.is_empty() => control_socket::accessory(id)
             .and_then(|addr| control_socket::command(addr, &args.join(" "))),
-        [s, ..] if matches!(s.as_str(), "pair" | "paired" | "unpair") => adapter_command(&args),
+        [s, ..] if matches!(s.as_str(), "pair" | "paired" | "rename" | "unpair") => {
+            adapter_command(&args)
+        }
         [s, args @ ..] if s == "status" => {
             let Some(options) = status::Options::parse(args.iter().map(String::as_str)) else {
                 eprintln!("Usage: xax status [SLOT] [--port PORT] [--watch] [--json]");
@@ -325,6 +377,10 @@ fn main() -> ExitCode {
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
+        Err(e) if e.kind() == io::ErrorKind::InvalidInput => {
+            eprintln!("{e}");
+            ExitCode::from(2)
+        }
         Err(e) => {
             eprintln!("xax: {e}");
             ExitCode::FAILURE

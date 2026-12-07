@@ -523,6 +523,7 @@ fn linux_synthetic_v2_gamepads() -> io::Result<()> {
         let profile = case.profile();
         let mut pad = gamepad::Pad::create(
             "Xax v2 test controller",
+            None,
             0x045e,
             case.pid,
             major << 8 | minor,

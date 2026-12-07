@@ -94,6 +94,7 @@ pub struct Battery {
     device: Option<Identity>,
     reading: Option<Reading>,
     hid: Option<Hid>,
+    nickname: Option<String>,
     pending: bool,
     retry_at: Option<Instant>,
 }
@@ -101,6 +102,16 @@ pub struct Battery {
 impl Battery {
     pub fn status(&self) -> Option<crate::status::Battery> {
         self.reading.map(Reading::status)
+    }
+
+    pub fn set_nickname(&mut self, nickname: Option<&str>) {
+        // UHID fixes the name at creation. Reopen only this supply and
+        // republish its current reading on the next service pass.
+        if self.nickname.as_deref() != nickname {
+            self.nickname = nickname.map(str::to_owned);
+            self.hid = None;
+            self.retry_at = None;
+        }
     }
 
     pub fn identify(&mut self, identity: Identity) {
@@ -143,7 +154,7 @@ impl Battery {
         if self.retry_at.is_some_and(|retry| now < retry) {
             return;
         }
-        match self.publish(reading.report(), || {
+        match self.publish(name, reading.report(), |name| {
             open_supply(identity, name, peer, slot, index)
         }) {
             Ok(()) => self.retry_at = None,
@@ -162,14 +173,16 @@ impl Battery {
 
     fn publish(
         &mut self,
+        model: &str,
         report: [u8; 4],
-        create: impl FnOnce() -> io::Result<Hid>,
+        create: impl FnOnce(&str) -> io::Result<Hid>,
     ) -> io::Result<()> {
         let hid = match &mut self.hid {
             Some(hid) => hid,
             None => {
                 self.pending = true;
-                self.hid.insert(create()?)
+                let name = crate::device_name::display(model, self.nickname.as_deref(), 127);
+                self.hid.insert(create(&name)?)
             }
         };
         hid.service(Some(&report))?;
@@ -184,6 +197,52 @@ impl Battery {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rename_republishes_reading_once_and_clear_restores_model() -> io::Result<()> {
+        let mut battery = Battery::default();
+        let model = "Xbox One Wireless Controller";
+        battery.update(0x9a, 1, 0, model);
+        let report = battery.reading.unwrap().report();
+        for (nickname, expected) in [
+            (None, model),
+            (Some("Main"), "Main - Xbox One Wireless Controller"),
+            (
+                Some("José’s Pad"),
+                "José’s Pad - Xbox One Wireless Controller",
+            ),
+            (None, model),
+        ] {
+            let (device, reader) = Hid::test_pair()?;
+            battery.set_nickname(nickname);
+            battery.publish(model, report, |name| {
+                assert_eq!(name, expected);
+                Ok(device)
+            })?;
+            let mut event = [0; 16];
+            let n = reader.recv(&mut event)?;
+            assert_eq!(&event[6..n], &[1, 50, 1, 1]);
+            battery.set_nickname(nickname);
+            battery.publish(model, report, |_| panic!("unchanged name reopened supply"))?;
+            assert_eq!(
+                reader.recv(&mut event).unwrap_err().kind(),
+                io::ErrorKind::WouldBlock
+            );
+        }
+        battery.set_nickname(Some("New"));
+        assert!(
+            battery
+                .publish(model, report, |_| Err(
+                    io::ErrorKind::PermissionDenied.into()
+                ))
+                .is_err()
+        );
+        assert!(battery.hid.is_none());
+        assert_eq!(battery.reading.unwrap().report(), report);
+        battery.update(0x80, 1, 0, model);
+        assert!(battery.status().is_none());
+        Ok(())
+    }
 
     #[test]
     fn standard_and_rechargeable_packs_report_four_bands_and_charge_changes() {

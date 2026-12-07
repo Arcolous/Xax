@@ -1,4 +1,4 @@
-use super::{Clients, Endpoint, Link, Pairing};
+use super::{Bonds, Clients, Endpoint, Link, Pairing};
 use crate::{
     control_socket,
     metadata::Layout,
@@ -12,6 +12,7 @@ impl Endpoint {
         status::Endpoint {
             index,
             name: self.name.clone(),
+            event_path: pad.and_then(|p| p.event_path.clone()),
             vendor_id: self.identity.map(|i| format!("{:04x}", i.vendor())),
             product_id: self.identity.map(|i| format!("{:04x}", i.product())),
             firmware: self.identity.map(|i| {
@@ -43,7 +44,7 @@ impl Endpoint {
 }
 
 impl Clients {
-    pub(super) fn snapshot(&self, pair: &Pairing, now: Instant) -> Snapshot {
+    pub(super) fn snapshot(&self, pair: &Pairing, bonds: &Bonds, now: Instant) -> Snapshot {
         let pairing_seconds = if pair.accepts(now) {
             let left = pair.until.duration_since(now);
             left.as_secs() + u64::from(left.subsec_nanos() != 0)
@@ -66,6 +67,10 @@ impl Clients {
                 };
                 Device {
                     slot,
+                    nickname: bonds
+                        .nickname(client.mac)
+                        .filter(|_| state == State::Connected)
+                        .map(str::to_owned),
                     encrypted: state == State::Connected,
                     state,
                     authentication: primary.and_then(|ep| ep.auth_version),

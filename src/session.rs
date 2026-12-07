@@ -196,6 +196,9 @@ struct Client {
 #[derive(Default)]
 struct Endpoint {
     name: String,
+    // uinput fixes the name when the device is created. Keep the name
+    // used by this connection until the next authenticated reconnect.
+    input_nickname: Option<String>,
     rx: gip::Receiver,
     identity: Option<Identity>,
     request: Option<RequestTimer>,
@@ -220,6 +223,7 @@ struct Endpoint {
     #[cfg(test)]
     record_input: bool,
     pad: Option<Pad>,
+    returning: Option<Box<PausedPad>>,
     input_seen: bool,
     battery: crate::battery::Battery,
     next_rumble: Option<Instant>,
@@ -412,6 +416,13 @@ impl Client {
 }
 
 impl Endpoint {
+    fn set_nickname(&mut self, name: Option<&str>) {
+        self.battery.set_nickname(name);
+        if self.pad.is_none() {
+            self.input_nickname = name.map(str::to_owned);
+        }
+    }
+
     fn send(&mut self, route: &Route, cmd: u8, flags: u8, payload: &[u8]) -> io::Result<()> {
         let counter = if cmd == 0x60 {
             &mut self.audio_sequence
@@ -428,7 +439,17 @@ impl Endpoint {
         if route.index == 0 {
             test.disconnected(route.id, &self.name);
         }
-        *self = Self::default();
+        // A failed protected discovery can be retried within the original
+        // grace period. Only the neutral input device survives a reset.
+        let returning = if route.index == 0 && self.protected {
+            PausedPad::take(self, Instant::now())
+        } else {
+            None
+        };
+        *self = Self {
+            returning,
+            ..Self::default()
+        };
     }
 
     fn receive(
@@ -708,6 +729,9 @@ impl Endpoint {
         if index == 0 && !self.protected && profile.audio_range.is_none() {
             self.wait_for_status = Some(RequestTimer::new(Instant::now()));
         }
+        if profile.layout != metadata::Layout::Gamepad {
+            self.returning = None;
+        }
         if profile.layout == metadata::Layout::Unbound {
             eprintln!(
                 "{}: has no handler for its preferred types",
@@ -911,6 +935,16 @@ impl Endpoint {
         controls: Option<Controls>,
         route: &Route,
     ) {
+        // Only protected metadata reaches this point for a primary device.
+        PausedPad::service(&mut self.returning, Instant::now());
+        if let Some(paused) = self.returning.take()
+            && paused.identity == identity
+            && paused.input_nickname == self.input_nickname
+            && paused.pad.profile == profile
+        {
+            self.pad = Some(paused.pad);
+            return;
+        }
         #[cfg(test)]
         if self.record_input {
             self.pad = Some(Pad::recording(profile));
@@ -919,7 +953,15 @@ impl Endpoint {
         let (vendor, product) = (identity.vendor(), identity.product());
         let [major, minor, build, revision] = identity.firmware();
         let version = (major << 8) | minor;
-        let result = Pad::create(&self.name, vendor, product, version, profile, controls);
+        let result = Pad::create(
+            &self.name,
+            self.input_nickname.as_deref(),
+            vendor,
+            product,
+            version,
+            profile,
+            controls,
+        );
         let pad = match result {
             Ok(pad) => pad,
             Err(error) => {
@@ -992,6 +1034,7 @@ impl Endpoint {
     }
 
     fn tick(&mut self, route: &Route, test: &mut TriggerTest, now: Instant) -> io::Result<()> {
+        PausedPad::service(&mut self.returning, now);
         if let Some(lights) = &mut self.lights
             && lights.expired(now)
         {
@@ -1126,12 +1169,12 @@ impl Endpoint {
 struct Clients(BTreeMap<u8, Client>);
 pub const MAX_SLOTS: u8 = 16;
 
-pub enum UnpairTarget {
+pub enum DeviceTarget {
     Slot(u8),
     Device(Mac),
 }
 
-impl UnpairTarget {
+impl DeviceTarget {
     pub fn parse(value: &str) -> Option<Self> {
         // Even an all-decimal 12-character ID always names a saved device.
         if value.len() == 12 && value.bytes().all(|b| b.is_ascii_hexdigit()) {
@@ -1161,9 +1204,26 @@ impl UnpairTarget {
 }
 
 impl Clients {
-    fn slot(&self, mac: Mac) -> Option<u8> {
-        self.existing_slot(mac)
-            .or_else(|| (1..=MAX_SLOTS).find(|id| !self.0.contains_key(id)))
+    fn slot(&self, mac: Mac, reconnects: &Reconnects) -> Option<u8> {
+        if let Some(id) = self.existing_slot(mac) {
+            return Some(id);
+        }
+        // Prefer the returning player's slot. Never block a new association
+        // when the only free slots belong to disconnected players.
+        (1..=MAX_SLOTS)
+            .filter(|id| !self.0.contains_key(id))
+            .min_by_key(|id| {
+                match reconnects
+                    .0
+                    .iter()
+                    .rev()
+                    .find(|p| p.slot == *id && p.pad.is_some())
+                {
+                    Some(p) if p.mac == mac => 0,
+                    None => 1,
+                    Some(_) => 2,
+                }
+            })
     }
     fn existing_slot(&self, mac: Mac) -> Option<u8> {
         self.0
@@ -1184,21 +1244,65 @@ impl Clients {
 // can get a different slot on reassociation, so recovery follows its MAC.
 #[derive(Default)]
 struct Reconnects(VecDeque<DroppedPeer>);
+struct PausedPad {
+    identity: Identity,
+    input_nickname: Option<String>,
+    pad: Pad,
+    until: Instant,
+}
+
+impl PausedPad {
+    fn take(ep: &mut Endpoint, now: Instant) -> Option<Box<Self>> {
+        if ep.returning.is_some() {
+            return ep.returning.take();
+        }
+        let identity = ep.identity?;
+        let mut pad = ep.pad.take()?;
+        if pad.profile.layout != metadata::Layout::Gamepad {
+            return None;
+        }
+        pad.neutralize()
+            .inspect_err(|e| eprintln!("Releasing gamepad input failed: {e}"))
+            .ok()?;
+        Some(Box::new(Self {
+            identity,
+            input_nickname: ep.input_nickname.take(),
+            pad,
+            until: now + Duration::from_secs(30),
+        }))
+    }
+
+    // Acknowledge Linux effect uploads and erases while disconnected.
+    // Discard playback requests so old rumble cannot restart on reconnect.
+    fn service(paused: &mut Option<Box<Self>>, now: Instant) {
+        if let Some(p) = paused
+            && (now >= p.until || p.pad.feedback().is_err())
+        {
+            *paused = None;
+        }
+    }
+}
+
 struct DroppedPeer {
+    slot: u8,
+    pad: Option<Box<PausedPad>>,
     mac: Mac,
     reset_at: Option<Instant>,
 }
 impl Reconnects {
-    fn forget(&mut self, mac: Mac) {
-        self.0.retain(|p| p.mac != mac);
+    fn take(&mut self, mac: Mac) -> Option<Box<PausedPad>> {
+        let index = self.0.iter().position(|p| p.mac == mac)?;
+        self.0.remove(index)?.pad
     }
-    fn lost(&mut self, mac: Mac) {
-        self.forget(mac);
+    fn lost(&mut self, mac: Mac, slot: u8, pad: Option<Box<PausedPad>>) {
+        self.take(mac);
         if self.0.len() == usize::from(MAX_SLOTS) {
             self.0.pop_front();
         }
         self.0.push_back(DroppedPeer {
             mac,
+            slot,
+            pad,
             reset_at: None,
         });
     }
@@ -1294,6 +1398,11 @@ impl<'a, 'b> Session<'a, 'b> {
         Ok(())
     }
 
+    fn saved_target(&self, value: &str) -> Option<Mac> {
+        let mac = DeviceTarget::parse(value)?.resolve(&self.clients)?;
+        self.bonds.paired().contains_key(&mac).then_some(mac)
+    }
+
     fn adapter_command(&mut self, request: &str, now: Instant, peer: impl Write) -> io::Result<()> {
         let result = match request {
             "pair" => {
@@ -1318,17 +1427,23 @@ impl<'a, 'b> Session<'a, 'b> {
             }
             "paired" => {
                 let mut devices = Vec::new();
-                for (mac, bond) in self.bonds.paired() {
+                for (mac, device) in self.bonds.paired() {
+                    let bond = device.bond;
+                    let mut model = device_name::hello(bond.vendor, bond.product, true);
                     let state = match self.clients.existing_slot(*mac) {
-                        Some(id) if self.clients.0[&id].connected() => format!("slot {id}"),
+                        Some(id) if self.clients.0[&id].connected() => {
+                            if let Some(ep) = self.clients.0[&id].endpoints.get(&0)
+                                && !ep.name.is_empty()
+                            {
+                                model.clone_from(&ep.name);
+                            }
+                            format!("slot {id}")
+                        }
                         Some(_) => "pending".into(),
                         None => "offline".into(),
                     };
-                    devices.push(format!(
-                        "{}  {state:8}  {}",
-                        crate::hex(mac),
-                        device_name::hello(bond.vendor, bond.product, true)
-                    ));
+                    let name = device_name::display(&model, device.nickname.as_deref(), usize::MAX);
+                    devices.push(format!("{}  {state:8}  {name}", crate::hex(mac)));
                 }
                 Ok(if devices.is_empty() {
                     "No paired devices.".into()
@@ -1336,22 +1451,45 @@ impl<'a, 'b> Session<'a, 'b> {
                     devices.join("\n")
                 })
             }
+            _ if let Some((target, name)) = request
+                .strip_prefix("rename ")
+                .and_then(|s| s.split_once(' '))
+                && let Some(mac) = self.saved_target(target) =>
+            {
+                let result = self.bonds.rename(mac, (name != "--clear").then_some(name));
+                // Use the committed value even if the directory sync failed.
+                if let Some(client) = self
+                    .clients
+                    .0
+                    .values_mut()
+                    .find(|c| c.mac == mac && c.link == Link::Encrypted)
+                    && let Some(ep) = client.endpoints.get_mut(&0)
+                {
+                    ep.set_nickname(self.bonds.nickname(mac));
+                }
+                result.map(|()| {
+                    format!(
+                        "Updated nickname for {}. Linux input name applies on reconnect.",
+                        crate::hex(&mac)
+                    )
+                })
+            }
             _ if let Some(value) = request.strip_prefix("unpair ")
-                && let Some(mac) =
-                    UnpairTarget::parse(value).and_then(|t| t.resolve(&self.clients))
-                && self.bonds.paired().contains_key(&mac) =>
+                && let Some(mac) = self.saved_target(value) =>
             {
                 let result = self.bonds.forget(mac);
                 // A directory sync error can follow a successful rename.
                 if !self.bonds.admits(mac, now) {
-                    self.reconnects.forget(mac);
+                    self.reconnects.take(mac);
                     self.disconnect_unpaired(mac, "unpaired")?;
                 }
                 result.map(|()| format!("Unpaired {}", crate::hex(&mac)))
             }
-            _ if request.starts_with("unpair ") => Err(io::Error::other(
-                "use a connected slot (1–16) or a saved device ID from xax paired",
-            )),
+            _ if request.starts_with("unpair ") || request.starts_with("rename ") => {
+                Err(io::Error::other(
+                    "use a connected slot (1–16) or a saved device ID from xax paired",
+                ))
+            }
             _ => Err(io::Error::other("invalid adapter command")),
         };
         control_socket::reply(peer, result);
@@ -1370,7 +1508,7 @@ impl<'a, 'b> Session<'a, 'b> {
                 self.set_pairing(false)?;
             }
             Some(Event::Associate(mac)) if self.bonds.admits(mac, now) => {
-                if let Some(id) = self.clients.slot(mac) {
+                if let Some(id) = self.clients.slot(mac, &self.reconnects) {
                     if self.clients.matched(id, mac).is_some_and(|c| {
                         !matches!(c.link, Link::Open { .. })
                             || now.saturating_duration_since(c.last_association)
@@ -1407,15 +1545,19 @@ impl<'a, 'b> Session<'a, 'b> {
                     &mut self.trigger_test,
                 )?;
                 if client.retire {
-                    if secure {
-                        self.reconnects.forget(mac);
-                    }
-                    return self.remove(id, "controller session reset");
+                    return self.link_lost(id, "controller session reset");
                 }
                 if let Some((key, sequence, bond)) =
                     client.endpoints.get_mut(&0).and_then(|ep| ep.key.take())
                 {
-                    match self.bonds.authorize(mac, bond, Instant::now()) {
+                    let previous = self.bonds.credential(mac);
+                    let authorized = self.bonds.authorize(mac, bond, Instant::now());
+                    // A replacement credential must never inherit an input device,
+                    // even if the directory sync failed after the file was replaced.
+                    if previous != self.bonds.credential(mac) {
+                        self.reconnects.take(mac);
+                    }
+                    match authorized {
                         Ok(true) => (),
                         Ok(false) => {
                             return self.remove(id, "untrusted controller credential");
@@ -1446,14 +1588,15 @@ impl<'a, 'b> Session<'a, 'b> {
                     self.r.enable_encryption(id, mac)?;
                     let first = matches!(client.link, Link::KeyInstalled { .. });
                     client.link = Link::Encrypted;
-                    self.reconnects.forget(mac);
                     if first {
+                        let returning = self.reconnects.take(mac);
                         println!("{}: enabled wireless encryption", client.label(id));
                         if let Some(ep) = client.endpoints.get_mut(&0) {
                             let pause = ep.audio.is_none();
                             // Drop every cleartext fragment, pending command and
                             // provisional capability before accepting protected data.
                             *ep = Endpoint {
+                                returning,
                                 identity: ep.identity,
                                 auth_version: ep.auth_version,
                                 system_sequence: ep.system_sequence,
@@ -1464,6 +1607,7 @@ impl<'a, 'b> Session<'a, 'b> {
                                 record_input: ep.record_input,
                                 ..Endpoint::default()
                             };
+                            ep.set_nickname(self.bonds.nickname(mac));
                             let route = Route {
                                 id,
                                 index: 0,
@@ -1488,10 +1632,16 @@ impl<'a, 'b> Session<'a, 'b> {
         Ok(())
     }
     fn link_lost(&mut self, id: u8, reason: &str) -> io::Result<()> {
-        if let Some(client) = self.clients.0.get(&id)
+        if let Some(client) = self.clients.0.get_mut(&id)
             && client.link == Link::Encrypted
         {
-            self.reconnects.lost(client.mac);
+            let pad = client
+                .endpoints
+                .get_mut(&0)
+                .and_then(|ep| PausedPad::take(ep, Instant::now()));
+            if !client.retire || pad.is_some() {
+                self.reconnects.lost(client.mac, id, pad);
+            }
         }
         self.remove(id, reason)
     }
@@ -1558,6 +1708,9 @@ impl<'a, 'b> Session<'a, 'b> {
         }
         let mut expired = Vec::new();
         let now = Instant::now();
+        for peer in &mut self.reconnects.0 {
+            PausedPad::service(&mut peer.pad, now);
+        }
         for (&id, client) in &mut self.clients.0 {
             match client.link.poll_confirmation(now) {
                 Confirmation::Repeat(sequence) => {
@@ -1603,7 +1756,7 @@ impl<'a, 'b> Session<'a, 'b> {
             }
         }
         for id in abandoned {
-            self.remove(id, "controller authentication timed out")?;
+            self.link_lost(id, "controller authentication timed out")?;
         }
         Ok(())
     }
@@ -1743,7 +1896,9 @@ pub fn run(
                     session.adapter_command(&request, now, peer)?;
                 }
                 if let Some(server) = &mut status {
-                    server.poll(now, || session.clients.snapshot(&session.pair, now));
+                    server.poll(now, || {
+                        session.clients.snapshot(&session.pair, &session.bonds, now)
+                    });
                 }
                 if session.reconnects.reset_due(&session.clients, now) {
                     return Ok(SessionEnd::Reset);
@@ -1866,11 +2021,11 @@ mod tests {
             writes.try_iter().for_each(drop);
             // An event may arrive after expiry but before the next timer tick.
             s.pair.until = Instant::now();
-            let before = s
-                .clients
-                .snapshot(&s.pair, s.pair.until - Duration::from_nanos(1));
+            let before =
+                s.clients
+                    .snapshot(&s.pair, &s.bonds, s.pair.until - Duration::from_nanos(1));
             assert!(before.pairing && before.pairing_seconds == 1);
-            let expired = s.clients.snapshot(&s.pair, s.pair.until);
+            let expired = s.clients.snapshot(&s.pair, &s.bonds, s.pair.until);
             assert!(!expired.pairing && expired.pairing_seconds == 0);
             s.event(&request)?;
             assert!(writes.try_recv().is_err());
@@ -1909,7 +2064,7 @@ mod tests {
                     .unwrap();
                 ep.auth_deadline = Some(Instant::now());
             }
-            assert_eq!(s.clients.slot([4; 6]), None);
+            assert_eq!(s.clients.slot([4; 6], &s.reconnects), None);
             writes.try_iter().for_each(drop);
             s.tick()?;
             assert!(s.clients.0.is_empty());
@@ -1929,7 +2084,7 @@ mod tests {
             };
             s.event(&packet(2, 0, &[]))?; // duplicates cannot extend the deadline
             s.tick()?;
-            assert_eq!(s.clients.slot([4; 6]), Some(2));
+            assert_eq!(s.clients.slot([4; 6], &s.reconnects), Some(2));
 
             s.event(&packet(2, 0, &[]))?;
             s.event(&packet(2, 0x88, &announce))?;
@@ -2003,19 +2158,19 @@ mod tests {
         let mut recovery = Reconnects::default();
         let mut clients = Clients::default();
         assert!(!recovery.confirmation_expired(peer, now));
-        recovery.lost(peer);
+        recovery.lost(peer, 1, None);
         assert!(!recovery.reset_due(&clients, now + Duration::from_secs(60)));
         assert!(recovery.confirmation_expired(peer, now));
         assert!(!recovery.reset_due(&clients, now + Duration::from_secs(14)));
         assert!(recovery.reset_due(&clients, now + Duration::from_secs(15)));
         assert!(!recovery.reset_due(&clients, now + Duration::from_secs(16)));
 
-        recovery.lost(peer);
+        recovery.lost(peer, 1, None);
         recovery.confirmation_expired(peer, now);
         recovery.confirmation_expired(peer, now + Duration::from_secs(6));
         assert!(recovery.reset_due(&clients, now + Duration::from_secs(6)));
 
-        recovery.lost(peer);
+        recovery.lost(peer, 1, None);
         recovery.confirmation_expired(peer, now);
         clients.0.insert(1, Client::new([4; 6], Link::Encrypted));
         assert!(!recovery.reset_due(&clients, now + Duration::from_secs(15)));
@@ -2272,12 +2427,22 @@ mod tests {
             // Model the post-Finished state only.
             client.link = Link::key_installed(3, Instant::now());
             s.event(&pkt(0x70, &wire::ENCRYPT_CONFIRM))?;
-            assert_eq!(s.clients.snapshot(&s.pair, Instant::now()).connected, 0);
+            assert_eq!(
+                s.clients
+                    .snapshot(&s.pair, &s.bonds, Instant::now())
+                    .connected,
+                0
+            );
             let identify = gip::packet(4, SYSTEM, 2, &metadata::SAMPLE);
             s.event(&pkt(0x88, &identify))?;
             assert!(s.clients.0[&1].validating());
             s.event(&pkt(0x4188, &identify))?;
-            assert_eq!(s.clients.snapshot(&s.pair, Instant::now()).connected, 1);
+            assert_eq!(
+                s.clients
+                    .snapshot(&s.pair, &s.bonds, Instant::now())
+                    .connected,
+                1
+            );
             let press = pkt(0x4188, &gip::packet(7, SYSTEM, 4, &[1, 0x5b]));
             let release = pkt(0x4188, &gip::packet(7, SYSTEM, 5, &[0, 0x5b]));
             for p in [&press, &release, &press] {
@@ -2546,9 +2711,14 @@ mod tests {
                     s.event(&pkt(0x88, &identify))?;
                     assert!(command(&mut s, "paired")?.contains("pending"));
                     assert!(command(&mut s, "unpair 1")?.starts_with("ERR "));
-                    assert_eq!(s.clients.snapshot(&s.pair, Instant::now()).connected, 0);
+                    assert_eq!(
+                        s.clients
+                            .snapshot(&s.pair, &s.bonds, Instant::now())
+                            .connected,
+                        0
+                    );
                     s.event(&protected_frame(&host, &device, ap, 1, &identify)?)?;
-                    let view = s.clients.snapshot(&s.pair, Instant::now());
+                    let view = s.clients.snapshot(&s.pair, &s.bonds, Instant::now());
                     assert_eq!(view.connected, 1);
                     assert_eq!(view.devices[0].authentication, Some(2));
                     let mut report = vec![0; usize::from(len)];
@@ -2670,13 +2840,13 @@ mod tests {
     }
 
     #[test]
-    fn unpair_targets_distinguish_slots_from_numeric_ids() {
-        use UnpairTarget::*;
+    fn device_targets_distinguish_slots_from_numeric_ids() {
+        use DeviceTarget::*;
         for slot in 1..=MAX_SLOTS {
-            assert!(matches!(UnpairTarget::parse(&slot.to_string()), Some(Slot(id)) if id == slot));
+            assert!(matches!(DeviceTarget::parse(&slot.to_string()), Some(Slot(id)) if id == slot));
         }
         assert!(matches!(
-            UnpairTarget::parse("000000000001"),
+            DeviceTarget::parse("000000000001"),
             Some(Device([0, 0, 0, 0, 0, 1]))
         ));
         for value in [
@@ -2692,7 +2862,7 @@ mod tests {
             "abcdef12345",
             "é1234567890",
         ] {
-            assert!(UnpairTarget::parse(value).is_none(), "{value:?}");
+            assert!(DeviceTarget::parse(value).is_none(), "{value:?}");
         }
     }
 
@@ -2714,7 +2884,7 @@ mod tests {
             s.tick()?;
             writes.try_iter().for_each(drop);
             assert_eq!(command(&mut s, "pair --stop")?, "OK Pairing stopped.");
-            let view = s.clients.snapshot(&s.pair, Instant::now());
+            let view = s.clients.snapshot(&s.pair, &s.bonds, Instant::now());
             assert!(!view.pairing && view.pairing_seconds == 0);
             let beacon = writes
                 .try_iter()
@@ -2810,7 +2980,7 @@ mod tests {
             assert!(s.clients.0[&1].connected());
             std::fs::remove_dir(tmp)?;
             s.bonds.invite([2; 6], now);
-            s.reconnects.lost([2; 6]);
+            s.reconnects.lost([2; 6], 1, None);
             assert!(command(&mut s, "unpair ABABABABABAB")?.starts_with("OK "));
             assert!(writes.try_recv().is_err());
             assert_eq!(command(&mut s, "unpair 1")?, "OK Unpaired 020202020202");
@@ -2884,6 +3054,231 @@ mod tests {
     }
 
     #[test]
+    fn multiplayer_reconnect_keeps_each_input_device_and_releases_held_controls() -> io::Result<()>
+    {
+        use evdev::KeyCode;
+        crate::radio::synthetic_slim::with_original_radio(|radio, _| {
+            let ap = radio.mac;
+            let mut s = Session::new(
+                radio,
+                false,
+                Instant::now(),
+                Bonds::fixture([[2; 6], [4; 6], [6; 6]]),
+            );
+            let packet = |slot: u8, kind, body: &[u8]| {
+                let mut bytes = wire::tests::incoming(slot, [slot * 2; 6], kind, body, false);
+                bytes[40..46].copy_from_slice(&ap);
+                if kind == 0x4188 {
+                    bytes[6] |= 1;
+                }
+                bytes
+            };
+            let encrypt = |s: &mut Session, slot| -> io::Result<()> {
+                s.event(&packet(slot, 0, &[]))?;
+                assert_eq!(s.clients.0[&slot].mac, [slot * 2; 6]);
+                s.event(&packet(slot, 0x88, &hello(0, 0x045e, 0x02d1, [1, 0, 0, 0])))?;
+                let client = s.clients.0.get_mut(&slot).unwrap();
+                client.link = Link::key_installed(3, Instant::now());
+                client.endpoints.get_mut(&0).unwrap().record_input = true;
+                s.event(&packet(slot, 0x70, &wire::ENCRYPT_CONFIRM))?;
+                assert!(s.clients.0[&slot].endpoints[&0].pad.is_none());
+                Ok(())
+            };
+            let connect = |s: &mut Session, slot| -> io::Result<()> {
+                encrypt(s, slot)?;
+                s.event(&packet(
+                    slot,
+                    0x4188,
+                    &gip::packet(4, SYSTEM, 2, &metadata::SAMPLE),
+                ))
+            };
+            for slot in [1, 2] {
+                connect(&mut s, slot)?;
+                let mut held = [0; 14];
+                held[0] = 0x10 << (slot - 1);
+                s.event(&packet(slot, 0x4188, &gip::packet(0x20, 0, 3, &held)))?;
+            }
+            s.event(&[0, 0, 0xe0, 8, 1, 0, 0, 0, 0])?;
+            assert!(s.clients.0[&2].connected());
+            // Exhaust a protected metadata request before retrying. The
+            // original input handle and deadline must survive the failure.
+            let deadline = s.reconnects.0[0].pad.as_ref().unwrap().until;
+            encrypt(&mut s, 1)?;
+            let start = Instant::now() - Duration::from_secs(3);
+            let mut timer = RequestTimer::new(start);
+            for step in 1..=3 {
+                assert!(matches!(
+                    timer.tick(start + Duration::from_millis(500 * step)),
+                    Retry::Send
+                ));
+            }
+            s.clients
+                .0
+                .get_mut(&1)
+                .unwrap()
+                .endpoints
+                .get_mut(&0)
+                .unwrap()
+                .request = Some(timer);
+            s.tick()?;
+            assert_eq!(s.reconnects.0[0].pad.as_ref().unwrap().until, deadline);
+            assert!(s.clients.0[&2].connected());
+            s.event(&packet(2, 0x4188, &gip::packet(3, SYSTEM, 4, &[0])))?;
+            assert!(s.clients.0.is_empty());
+            // A new player joins while both pads are paused. The original
+            // players reconnect in reverse order, with identical metadata.
+            connect(&mut s, 3)?;
+            for (slot, key) in [(2, KeyCode::BTN_EAST), (1, KeyCode::BTN_SOUTH)] {
+                connect(&mut s, slot)?;
+                let ep = s
+                    .clients
+                    .0
+                    .get_mut(&slot)
+                    .unwrap()
+                    .endpoints
+                    .get_mut(&0)
+                    .unwrap();
+                let pad = ep.pad.as_mut().unwrap();
+                assert!(pad.last_activity().is_none());
+                // The same recording handle contains the old press followed
+                // by its release. A new device would have no event history.
+                let events = pad.take_events();
+                let button: Vec<_> = events
+                    .iter()
+                    .filter(|e| e.event_type() == evdev::EventType::KEY && e.code() == key.0)
+                    .map(|e| e.value())
+                    .collect();
+                assert_eq!(button, [1, 0]);
+                assert!(s.clients.0[&3].connected());
+            }
+            assert!(s.reconnects.0.is_empty());
+            assert_eq!(s.clients.0.len(), 3);
+            // A changed input profile must create a fresh device.
+            s.link_lost(2, "test")?;
+            s.reconnects.0[0].pad.as_mut().unwrap().pad.profile.share = true;
+            connect(&mut s, 2)?;
+            let ep = s
+                .clients
+                .0
+                .get_mut(&2)
+                .unwrap()
+                .endpoints
+                .get_mut(&0)
+                .unwrap();
+            assert!(ep.pad.as_mut().unwrap().take_events().is_empty());
+            s.link_lost(1, "test")?;
+            // Reservations never reduce capacity when every other slot is in use.
+            for id in 4..=MAX_SLOTS {
+                s.clients
+                    .0
+                    .insert(id, Client::new([id + 10; 6], Link::Encrypted));
+            }
+            assert_eq!(s.clients.slot([8; 6], &s.reconnects), Some(1));
+            s.clients.0.retain(|id, _| *id < 4);
+            assert_eq!(s.clients.slot([8; 6], &s.reconnects), Some(4));
+            let paused = &mut s.reconnects.0[0].pad;
+            let until = paused.as_ref().unwrap().until;
+            PausedPad::service(paused, until);
+            assert!(paused.is_none());
+            assert_eq!(s.clients.slot([8; 6], &s.reconnects), Some(1));
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn nicknames_follow_saved_devices_across_slots_and_restart() -> io::Result<()> {
+        let mut salt = [0; 8];
+        openssl::rand::rand_bytes(&mut salt)?;
+        let dir = std::env::temp_dir().join(format!("xax-names-{}", crate::hex(&salt)));
+        crate::radio::synthetic_slim::with_original_radio(|radio, writes| {
+            let ap = radio.mac;
+            let now = Instant::now();
+            let mut s = Session::new(radio, false, now, Bonds::load(&dir, ap)?);
+            let bond = Bond {
+                version: 2,
+                vendor: 0x045e,
+                product: 0x02ea,
+                fingerprint: [7; 32],
+            };
+            for mac in [[2; 6], [4; 6]] {
+                s.bonds.invite(mac, now);
+                assert!(s.bonds.authorize(mac, bond, now)?);
+            }
+            s.clients.0.insert(1, Client::new([2; 6], Link::Encrypted));
+            writes.try_iter().for_each(drop);
+            assert!(command(&mut s, "rename 1 Living Room")?.starts_with("OK "));
+            assert!(command(&mut s, "rename 040404040404 José")?.starts_with("OK "));
+            for invalid in [
+                "rename 2 Name",
+                "rename 1 ",
+                "rename 1 bad\nname",
+                "rename 1 \x1b[31m",
+                "rename 060606060606 Name",
+            ] {
+                assert!(command(&mut s, invalid)?.starts_with("ERR "));
+            }
+            assert!(command(&mut s, &format!("rename 1 {}", "a".repeat(65)))?.starts_with("ERR "));
+            assert!(writes.try_recv().is_err());
+            let list = command(&mut s, "paired")?;
+            assert!(list.contains("offline   José - Xbox One S Wireless Controller"));
+            assert!(list.contains("Living Room - Xbox One S Wireless Controller"));
+            s.bonds = Bonds::load(&dir, ap)?;
+            assert!(s.bonds.authorize([2; 6], bond, now)?);
+            // Reconnect the first gamepad under its saved name. A live
+            // rename must not replace its input handle until it reconnects.
+            let packet = controller_packets(ap);
+            let connect = |s: &mut Session, rename: bool| -> io::Result<()> {
+                s.event(&packet(0, &[]))?;
+                s.event(&packet(0x88, &hello(0, 0x045e, 0x02ea, [1, 0, 0, 0])))?;
+                let client = s.clients.0.get_mut(&1).unwrap();
+                client.link = Link::key_installed(3, Instant::now());
+                client.endpoints.get_mut(&0).unwrap().record_input = true;
+                s.event(&packet(0x70, &wire::ENCRYPT_CONFIRM))?;
+                if rename {
+                    assert!(command(s, "rename 020202020202 Blue")?.starts_with("OK "));
+                }
+                s.event(&packet(
+                    0x4188,
+                    &gip::packet(4, SYSTEM, 2, &metadata::SAMPLE),
+                ))
+            };
+            s.link_lost(1, "test")?;
+            connect(&mut s, false)?;
+            assert!(command(&mut s, "rename 1 Green")?.starts_with("OK "));
+            let ep = &s.clients.0[&1].endpoints[&0];
+            assert_eq!(ep.input_nickname.as_deref(), Some("Living Room"));
+            assert!(ep.pad.is_some());
+            s.link_lost(1, "test")?;
+            connect(&mut s, true)?;
+            let ep = s
+                .clients
+                .0
+                .get_mut(&1)
+                .unwrap()
+                .endpoints
+                .get_mut(&0)
+                .unwrap();
+            assert_eq!(ep.input_nickname.as_deref(), Some("Blue"));
+            assert!(ep.pad.as_mut().unwrap().take_events().is_empty());
+            s.clients.0.insert(1, Client::new([4; 6], Link::Encrypted));
+            s.clients.0.insert(2, Client::new([2; 6], Link::open(now)));
+            let view = s.clients.snapshot(&s.pair, &s.bonds, now);
+            assert_eq!(view.devices[0].nickname.as_deref(), Some("José"));
+            assert!(view.devices[1].nickname.is_none());
+            s.clients.0.get_mut(&2).unwrap().link = Link::Encrypted;
+            let view = s.clients.snapshot(&s.pair, &s.bonds, now);
+            assert_eq!(view.devices[1].nickname.as_deref(), Some("Blue"));
+            assert!(command(&mut s, "rename 2 --clear")?.starts_with("OK "));
+            assert!(command(&mut s, "unpair 1")?.starts_with("OK "));
+            let saved = Bonds::load(&dir, ap)?;
+            assert!(saved.paired()[&[2; 6]].nickname.is_none());
+            assert!(!saved.paired().contains_key(&[4; 6]));
+            Ok(())
+        })?;
+        std::fs::remove_dir_all(dir)
+    }
+
+    #[test]
     fn status_isolates_activity_and_signal_across_slots_and_reconnects() -> io::Result<()> {
         crate::radio::synthetic_slim::with_original_radio(|radio, _| {
             let ap = radio.mac;
@@ -2927,7 +3322,9 @@ mod tests {
             let mut idle = packet(1, 0, -32);
             idle[5] &= !0x20;
             s.event(&idle)?;
-            let view = s.clients.snapshot(&s.pair, last + Duration::from_secs(65));
+            let view = s
+                .clients
+                .snapshot(&s.pair, &s.bonds, last + Duration::from_secs(65));
             assert_eq!(view.devices[0].signal_dbm, Some(-52));
             assert_eq!(view.devices[0].endpoint.last_activity_seconds_ago, Some(65));
             assert_eq!(view.devices[1].signal_dbm, Some(-80));
@@ -2935,7 +3332,7 @@ mod tests {
             s.event(&packet(2, 0x20, -47))?;
             s.event(&[0, 0, 0xe0, 8, 1, 0, 0, 0, 0])?;
             s.event(&controller_packets(ap)(0, &[]))?;
-            let view = s.clients.snapshot(&s.pair, Instant::now());
+            let view = s.clients.snapshot(&s.pair, &s.bonds, Instant::now());
             assert_eq!(view.devices[0].signal_dbm, None);
             assert_eq!(view.devices[0].endpoint.last_activity_seconds_ago, None);
             assert_eq!(view.devices[1].signal_dbm, Some(-47));
@@ -2964,7 +3361,10 @@ mod tests {
                 session.event(&packet(0x88, &announce))?;
                 session.event(&packet(0x88, &identify))?;
                 session.event(&packet(0x88, &status))?;
-                let before = session.clients.snapshot(&session.pair, Instant::now());
+                let before =
+                    session
+                        .clients
+                        .snapshot(&session.pair, &session.bonds, Instant::now());
                 assert_eq!(before.connected, 0);
                 assert_eq!(
                     before.devices[0].state,
@@ -3033,7 +3433,9 @@ mod tests {
                 assert!(events.contains(&*KeyEvent::new(KeyCode::BTN_SOUTH, 1)));
                 let motors = [0, 15, 10, 20, 30, 40, 50, 0, 0];
                 assert_eq!(pad.vibration(&motors), (9, motors.to_vec()));
-                let after = session.clients.snapshot(&session.pair, Instant::now());
+                let after = session
+                    .clients
+                    .snapshot(&session.pair, &session.bonds, Instant::now());
                 assert_eq!(after.connected, 1);
                 let d = &after.devices[0];
                 assert!(d.encrypted);
@@ -3044,6 +3446,10 @@ mod tests {
                 assert!(battery.rechargeable);
                 session.event(&[0, 0, 0xe0, 8, 1, 0, 0, 0, 0])?;
                 assert!(session.clients.0.is_empty());
+                let paused = session.reconnects.0[0].pad.as_mut().unwrap();
+                let releases = paused.pad.take_events();
+                assert!(releases.iter().all(|e| e.value() == 0));
+                assert!(releases.contains(&*KeyEvent::new(KeyCode(0x225), 0)));
             }
             Ok(())
         })
@@ -3117,11 +3523,18 @@ mod tests {
                         slot.into()
                     )));
                     assert!(!ep.input_seen);
-                    let view = session.clients.snapshot(&session.pair, Instant::now());
+                    let view =
+                        session
+                            .clients
+                            .snapshot(&session.pair, &session.bonds, Instant::now());
                     assert_eq!(view.devices[0].endpoint.profile, Some(slot));
                 }
                 session.event(&[0, 0, 0xe0, 8, 1, 0, 0, 0, 0])?;
                 assert!(session.clients.0.is_empty());
+                let paused = session.reconnects.0[0].pad.as_mut().unwrap();
+                let releases = paused.pad.take_events();
+                assert!(releases.iter().all(|e| e.value() == 0));
+                assert!(releases.contains(&*KeyEvent::new(KeyCode(0x225), 0)));
             }
             Ok(())
         })
@@ -3213,6 +3626,7 @@ mod tests {
         let announce = hello(0, 0x045e, 0x0b00, [5, 23, 0, 0]);
         peer.receive(1, &announce, &tx, &mut test)?;
         let identify = gip::packet(4, SYSTEM, 2, &elite_split_metadata());
+        peer.endpoints.get_mut(&0).unwrap().input_nickname = Some("Blue Pad".into());
         peer.receive(1, &identify, &tx, &mut test)?;
         let ep = peer.endpoints.get_mut(&0).unwrap();
         assert!(!ep.name.is_empty());
@@ -3221,6 +3635,14 @@ mod tests {
             .as_mut()
             .ok_or_else(|| io::Error::other("could not create Elite Series 2 uinput device"))?;
         let mut dev = crate::gamepad::tests::reader(pad)?;
+        let path = pad
+            .event_path
+            .as_deref()
+            .expect("missing gamepad event path");
+        let expected = "Blue Pad - Xbox Elite Wireless Controller Series 2";
+        assert_eq!(evdev::Device::open(path)?.name(), Some(expected));
+        assert_eq!(dev.name(), Some(expected));
+        assert_eq!(dev.input_id().product(), 0x0b00);
         let axis = dev.get_abs_state()?[0x21];
         assert_eq!((axis.minimum, axis.maximum), (0, 3));
         for slot in [0, 2] {
@@ -3511,7 +3933,7 @@ mod tests {
         assert!(resumed[14..].iter().all(|v| *v == 0));
 
         let mut clients = Clients(BTreeMap::from([(6, client)]));
-        let view = clients.snapshot(&Pairing::new(now), now);
+        let view = clients.snapshot(&Pairing::new(now), &Bonds::fixture([]), now);
         let headset = &view.devices[0].accessories[0];
         assert_eq!(headset.index, index);
         assert!(headset.capabilities.is_none());
@@ -3521,7 +3943,9 @@ mod tests {
         client.receive(6, &[3, flags, 5, 1, 0], &tx, &mut test)?;
         assert!(client.endpoints[&index].audio.is_none());
         assert!(
-            clients.snapshot(&Pairing::new(now), now).devices[0]
+            clients
+                .snapshot(&Pairing::new(now), &Bonds::fixture([]), now)
+                .devices[0]
                 .accessories
                 .is_empty()
         );
@@ -3807,18 +4231,19 @@ mod tests {
     #[test]
     fn client_slots_are_independent() {
         let mut table = Clients::default();
+        let reconnects = Reconnects::default();
         for n in 1..=16 {
             let mac = [n; 6];
-            assert_eq!(table.slot(mac), Some(n));
+            assert_eq!(table.slot(mac, &reconnects), Some(n));
             table
                 .0
                 .insert(n, Client::new(mac, Link::open(Instant::now())));
         }
-        assert_eq!(table.slot([8; 6]), Some(8));
-        assert_eq!(table.slot([42; 6]), None);
+        assert_eq!(table.slot([8; 6], &reconnects), Some(8));
+        assert_eq!(table.slot([42; 6], &reconnects), None);
         assert!(table.matched(3, [4; 6]).is_none());
         table.0.remove(&3);
-        assert_eq!(table.slot([42; 6]), Some(3));
+        assert_eq!(table.slot([42; 6], &reconnects), Some(3));
         assert_eq!(table.matched(4, [4; 6]).unwrap().mac, [4; 6]);
     }
 }

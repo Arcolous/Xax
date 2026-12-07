@@ -39,6 +39,9 @@ impl Adapter {
         for d in &snapshot.devices {
             let slot = d.slot;
             write!(out, "  [{slot}] ")?;
+            if let Some(name) = &d.nickname {
+                write!(out, "{name} - ")?;
+            }
             d.endpoint.heading(out, detail)?;
             if detail {
                 writeln!(out, "\n      Status       {:?}", d.state)?;
@@ -119,10 +122,20 @@ impl Endpoint {
                     write!(out, " ({})", b.charge())?;
                 }
             }
+            if let Some(path) = &self.event_path {
+                write!(
+                    out,
+                    " · {}",
+                    path.strip_prefix("/dev/input/").unwrap_or(path)
+                )?;
+            }
             if let Some(id) = &self.control_id {
                 write!(out, " · Control ID {id}")?;
             }
             return writeln!(out);
+        }
+        if let Some(path) = &self.event_path {
+            writeln!(out, "      Input        {path}")?;
         }
         if let (Some(v), Some(p), Some(f)) = (&self.vendor_id, &self.product_id, &self.firmware) {
             writeln!(out, "      Device ID    {v}:{p}")?;

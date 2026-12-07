@@ -1,3 +1,7 @@
+# Replace 80-drivers.rules' automatic Wi-Fi module load on these interfaces only.
+# Once mt76x2u has patched the radio, uploading Xbox firmware can leave it deaf.
+ACTION=="add", SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_interface", ENV{MODALIAS}=="usb:v045Ep02E6*|usb:v045Ep02FE*", \
+  RUN{builtin}="kmod load uinput uhid"
 # An empty template instance makes systemd use the adapter's escaped sysfs path.
 ACTION!="remove", SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ATTR{idVendor}=="045e", ATTR{idProduct}=="02e6|02fe|02f9|091e", \
   TAG+="systemd", ENV{SYSTEMD_WANTS}+="xax@.service", RUN{builtin}+="kmod load uinput uhid"

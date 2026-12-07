@@ -39,17 +39,16 @@ pub(super) struct Image<'a> {
 
 impl Image<'_> {
     fn needs_transfer(&self, status: u32) -> bool {
-        // A failed slim transfer leaves a destination address in place of
+        // A failed transfer leaves a destination address in place of
         // the ready flag. Discard the partial image, even on the last block.
         status == 0
-            || self.slim
-                && [(CODE, self.code), (DATA, self.data)]
-                    .into_iter()
-                    .any(|(start, bytes)| {
-                        status
-                            .checked_sub(start)
-                            .is_some_and(|offset| (offset as usize) < bytes.len())
-                    })
+            || [(CODE, self.code), (DATA, self.data)]
+                .into_iter()
+                .any(|(start, bytes)| {
+                    status
+                        .checked_sub(start)
+                        .is_some_and(|offset| (offset as usize) < bytes.len())
+                })
     }
 
     pub fn upload(&self, bus: Port) -> io::Result<()> {
@@ -96,6 +95,7 @@ impl Image<'_> {
     pub fn boot<T>(
         &self,
         bus: Port,
+        previous_driver: Option<&str>,
         stop: &AtomicBool,
         configure: impl Fn() -> io::Result<T>,
     ) -> io::Result<T> {
@@ -110,7 +110,16 @@ impl Image<'_> {
         let mut recovery = Some(bus.0);
         loop {
             cancelled(stop)?;
-            if self.needs_transfer(ADDRESS.get(bus)?) {
+            // mt76x2u leaves Wi-Fi firmware running with a valid ready flag.
+            // Use the MT76 vendor reset before DMA, as in Linux mt76x2u_mcu_load_firmware.
+            let takeover = previous_driver == Some("mt76x2u");
+            if takeover || self.needs_transfer(ADDRESS.get(bus)?) {
+                if takeover {
+                    println!("Replacing mt76x2u Wi-Fi firmware with Xbox firmware");
+                    bus.0.control(0x40, 1, 1, 0, &mut [])?;
+                    sleep(Duration::from_millis(5));
+                    cancelled(stop)?;
+                }
                 println!("MT76 firmware cold upload");
                 self.upload(bus)?;
                 restart(bus)?;

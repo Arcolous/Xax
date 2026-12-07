@@ -1,0 +1,33 @@
+name: Update stable branch
+
+on:
+  # Initialize stable when this workflow lands on master.
+  push:
+    branches: [master]
+    paths: [.github/workflows/stable.yml]
+  release:
+    types: [published, released, edited]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency: update-stable
+
+jobs:
+  sync:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - name: Fast-forward stable to GitHub's latest full release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq '.tag_name')
+          commit=$(git rev-parse --verify "refs/tags/$tag^{commit}")
+          # Never rewrite history. Existing clones must be able to pull.
+          git push origin "$commit:refs/heads/stable"

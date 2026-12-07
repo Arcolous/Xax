@@ -54,7 +54,7 @@ fn exercise_adapter(pid: &str) -> io::Result<()> {
                 (0x7c, 0xc2c12d00),
             ]);
         }
-        let mut radio = Radio::init(&usb, pid, &image, &AtomicBool::new(false))?;
+        let mut radio = Radio::init(&usb, pid, None, &image, &AtomicBool::new(false))?;
         for mode in 0..=2 {
             radio.led(mode)?;
         }

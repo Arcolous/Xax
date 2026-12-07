@@ -41,6 +41,7 @@ fn snapshot() -> Snapshot {
     let devices = [1, 2].map(|slot| {
         json!({
             "slot": slot, "index": 0, "name": format!("Example \"Pad\" {slot}"),
+            "event_path": format!("/dev/input/event{slot}"),
             "encrypted": true, "authentication": 2, "state": "connected",
             "associated_seconds": if slot == 1 { 32 } else { 4980 },
             "profile": if slot == 1 { 3 } else { 0 },
@@ -76,15 +77,19 @@ fn slot_details_and_watch_output_keep_adapter_boundaries() -> io::Result<()> {
         if port == "1-2" {
             return Err(io::ErrorKind::ConnectionRefused.into());
         }
-        Ok(snapshot())
+        let mut view = snapshot();
+        view.devices[1].nickname = Some("Blue Pad".into());
+        Ok(view)
     };
     let mut out = Vec::new();
     o.write(&mut out, false, adapters(), read)?;
     let text = String::from_utf8(out).unwrap();
     for field in [
         "12s left",
+        "[2] Blue Pad - Example \"Pad\" 2",
         "5.23.0.0",
         "Device ID    045e:0b00",
+        "Input        /dev/input/event2",
         "Device ID    045e:0111",
         "Profile      Default",
         "Signal       ~-51 dBm",
@@ -122,6 +127,8 @@ fn slot_details_and_watch_output_keep_adapter_boundaries() -> io::Result<()> {
     assert_eq!(a[0]["devices"].as_array().unwrap().len(), 1);
     let d = &a[0]["devices"][0];
     assert_eq!(d["name"], "Example \"Pad\" 2");
+    assert_eq!(d["nickname"], "Blue Pad");
+    assert_eq!(d["event_path"], "/dev/input/event2");
     assert_eq!(d["battery"]["estimated"], true);
     assert_eq!(d["signal_dbm"], -51);
     assert_eq!(d["profile"], 0);
@@ -163,7 +170,9 @@ fn summary_keeps_one_row_per_device_and_detail_fits_a_terminal() -> io::Result<(
     };
     Options::default().write(&mut out, false, vec![adapter("1-3")], read)?;
     let text = String::from_utf8(out).unwrap();
-    assert!(text.contains("[1] Example \"Pad\" 1  [045e:0b00] · Connected · ~50% (charging)"));
+    assert!(
+        text.contains("[1] Example \"Pad\" 1  [045e:0b00] · Connected · ~50% (charging) · event1")
+    );
     assert!(text.contains("[1.2] Headset  [045e:0111] · Control ID 42.1.2"));
     assert!(text.contains("[2] Gamepad  [045e:0b00] · Connected · ~-51 dBm"));
     assert!(text.contains("[2.3] Accessory\n"));
