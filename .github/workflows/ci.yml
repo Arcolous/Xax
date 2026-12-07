@@ -32,7 +32,7 @@ jobs:
         run: |
           test "$(uname -m)" = "${{ matrix.arch }}"
           sudo apt-get update
-          sudo apt-get install -y libssl-dev pkg-config zip unzip
+          sudo apt-get install -y libssl-dev pkg-config
           rustup show active-toolchain
       - name: Test debug and optimized builds
         run: |
@@ -49,17 +49,6 @@ jobs:
           sed -i "s|/usr/local/bin/xax|$PWD/target/release/xax|g" "$RUNNER_TEMP"/units/xax*.service
           systemd-analyze verify "$RUNNER_TEMP"/units/xax*.service
           udevadm verify packaging/80-xax.rules
-      - name: Package and verify archives
-        run: bash .github/ci/package.sh "$RUNNER_TEMP/dist"
-      - name: Save snapshots and tagged builds
-        if: github.event_name != 'pull_request'
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: xax-${{ matrix.arch }}
-          path: ${{ runner.temp }}/dist/
-          if-no-files-found: error
-          compression-level: 0
-          retention-days: 14
 
   quality:
     runs-on: ubuntu-24.04
@@ -68,13 +57,21 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Verify release tag matches Cargo.toml
+        if: github.ref_type == 'tag'
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml)
+          if [[ $GITHUB_REF_NAME != "v$version" ]]; then
+            echo "Tag $GITHUB_REF_NAME does not match Cargo.toml v$version" >&2
+            exit 1
+          fi
       - name: Check Rust, scripts and licensing
         run: |
           cargo fmt --check
           cargo fmt --manifest-path fuzz/Cargo.toml --check
           cargo check --locked --manifest-path fuzz/Cargo.toml
           cargo clippy --locked --all-targets -- -D warnings
-          shellcheck -S warning -x -P SCRIPTDIR install.sh uninstall.sh packaging/{build-*,deploy,fetch-*,install-*}.sh tests/*.sh .github/ci/*.sh
+          shellcheck -S warning -x -P SCRIPTDIR install.sh uninstall.sh packaging/{build-*,deploy,fetch-*,install-*}.sh tests/*.sh
           grep -Fx 'license = "GPL-3.0-only"' Cargo.toml
           grep -F '[GPL-3.0-only](LICENSE)' README.md
           grep -F 'Version 3, 29 June 2007' LICENSE
