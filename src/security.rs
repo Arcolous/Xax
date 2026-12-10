@@ -1,5 +1,5 @@
 //! Accessory authentication messages follow Microsoft DevAuthE's HostGetRequest
-//! and HostSetResponse and the Windows USB exchanges documented in PLAN.md.
+//! and HostSetResponse and the Windows USB exchanges documented in TEST.md.
 use crate::attestation::{self, Credential, Measurement};
 use openssl::{
     hash::MessageDigest, memcmp, pkey::PKey, rand::rand_bytes, rsa::Padding, sha::Sha256,

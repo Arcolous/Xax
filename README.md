@@ -57,7 +57,7 @@ Xax should survive normal SteamOS updates. If you installed an earlier version, 
 
 ## Hardware checklist
 
-Checked models have been tested on physical hardware, including earlier driver versions. See the [development plan](PLAN.md) for results, simulated tests and remaining checks.
+Checked models have been tested on physical hardware, including earlier driver versions. See the [hardware test specification](TEST.md#hardware-test-specification) for procedures and pass criteria.
 
 ### Wireless adapters
 
@@ -237,19 +237,7 @@ Remove any previous `XAX_AUDIO_UID` setting to resume automatic discovery. After
 
 ## Running the tests
 
-```sh
-cargo test --locked
-cargo clippy --locked --all-targets -- -D warnings
-cargo fmt --check
-```
-
-The default suite simulates multiplayer reconnects and battery updates. To check the Linux event names and input isolation with virtual gamepads, run the following with access to `/dev/uinput` and the resulting event devices.
-
-```sh
-cargo test --locked --bin xax -- --ignored linux_two_gamepads linux_elite_series_2_split_input
-```
-
-See the [test guide](PLAN.md#test-guide) for installer, audio, hardware and Windows capture tests.
+See [TEST.md](TEST.md#running-the-tests) for the automated suite and Linux integration tests. For a local build with a physical adapter, follow the [foreground testing instructions](#foreground-testing).
 
 ## License
 
