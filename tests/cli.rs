@@ -1,6 +1,18 @@
 use std::process::Command;
 
 #[test]
+fn invalid_argument_bytes_report_a_usage_error() {
+    use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+    let output = Command::new(env!("CARGO_BIN_EXE_xax"))
+        .args(["rename", "1"])
+        .arg(OsStr::from_bytes(b"Pad\xff"))
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("UTF-8"));
+}
+
+#[test]
 fn adapter_errors_show_only_the_requested_command_before_usb_lookup() {
     for args in [
         &["rename", "1"][..],

@@ -164,9 +164,8 @@ impl Bonds {
         until
     }
 
-    pub fn cancel_invitation(&mut self, now: Instant) -> Option<Mac> {
-        let (mac, until) = self.pending.take()?;
-        (now < until).then_some(mac)
+    pub fn cancel_invitation(&mut self) {
+        self.pending = None;
     }
 
     pub fn admits(&self, mac: Mac, now: Instant) -> bool {

@@ -63,7 +63,7 @@ impl Clients {
                     Link::Open { .. } => State::Identifying,
                     Link::KeyInstalled { .. } => State::Encrypting,
                     Link::Encrypted if client.connected() => State::Connected,
-                    Link::Encrypted => State::Encrypting,
+                    Link::Encrypted => State::Identifying,
                 };
                 Device {
                     rumble_enabled: state == State::Connected && bonds.rumble_enabled(client.mac),
@@ -72,7 +72,7 @@ impl Clients {
                         .nickname(client.mac)
                         .filter(|_| state == State::Connected)
                         .map(str::to_owned),
-                    encrypted: state == State::Connected,
+                    encrypted: client.link == Link::Encrypted,
                     state,
                     authentication: primary.and_then(|ep| ep.auth_version),
                     signal_dbm: client.signal_dbm,
@@ -93,7 +93,10 @@ impl Clients {
             .collect();
         Snapshot {
             global_rumble: bonds.global_rumble,
-            connected: devices.iter().filter(|d| d.encrypted).count(),
+            connected: devices
+                .iter()
+                .filter(|d| d.state == State::Connected)
+                .count(),
             pairing: pairing_seconds > 0,
             pairing_seconds,
             pairing_feedback: pair.feedback.clone(),

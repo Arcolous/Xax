@@ -49,10 +49,10 @@ impl Pairing {
         }
     }
     fn start(&mut self, now: Instant) -> bool {
-        self.next_scan = Some(now + Duration::from_secs(2));
         if self.accepts(now) {
             return false;
         }
+        self.next_scan = Some(now + Duration::from_secs(2));
         if self.open {
             self.finish(PairingFeedback::TimedOut);
         }
@@ -102,8 +102,13 @@ impl Pairing {
         }
     }
     fn tick(&mut self, now: Instant, has_clients: bool) -> Tick {
-        if now >= self.until && (self.open || self.candidate.is_some()) {
-            self.finish(PairingFeedback::TimedOut);
+        if now >= self.until {
+            if self.candidate.is_some() {
+                return Tick::VerificationExpired;
+            }
+            if self.open {
+                self.finish(PairingFeedback::TimedOut);
+            }
         }
         let Some(next_scan) = self.next_scan else {
             return Tick::Idle;
@@ -127,6 +132,7 @@ impl Pairing {
 #[derive(PartialEq, Debug)]
 enum Tick {
     Close,
+    VerificationExpired,
     Scan,
     Idle,
 }
@@ -273,6 +279,21 @@ struct Route<'a> {
 }
 
 impl Route<'_> {
+    fn start_reliable(
+        &self,
+        command: u8,
+        flags: u8,
+        sequence: u8,
+        data: Vec<u8>,
+    ) -> io::Result<gip::Reliable> {
+        let mut tx =
+            gip::Reliable::start(command, flags | self.index, sequence, data, Instant::now())?;
+        self.send_reliable(&tx)?;
+        // A synchronous USB write can consume the entire GIP retry window.
+        tx.initial_write_completed(Instant::now());
+        Ok(tx)
+    }
+
     fn send_reliable(&self, tx: &gip::Reliable) -> io::Result<()> {
         // Only the optional paddle request can wait for the next GIP retry
         // after a transient write failure. Disconnects and auth errors propagate.
@@ -744,7 +765,7 @@ impl Endpoint {
                         && pad.profile.rumble
                         && pad.profile.layout == metadata::Layout::Gamepad
                     {
-                        test.select(id, &self.name, &data, now);
+                        test.select(id, &self.name, &data, pad.profile.big_endian, now);
                     }
                     if !self.input_seen {
                         self.input_seen = true;
@@ -765,19 +786,8 @@ impl Endpoint {
         metadata: &[u8],
     ) -> io::Result<()> {
         let index = route.index;
-        if index == 0 && !self.protected && profile.audio_range.is_none() {
-            self.wait_for_status = Some(RequestTimer::new(Instant::now()));
-        }
         if profile.layout != metadata::Layout::Gamepad {
             self.returning = None;
-        }
-        if profile.layout == metadata::Layout::Unbound {
-            eprintln!(
-                "{}: has no handler for its preferred types",
-                route.label(&self.name)
-            );
-            // START enables standard status reports even without a class handler.
-            return self.send(route, 5, SYSTEM, &[0]);
         }
         let descriptor = profile
             .hid_range
@@ -794,8 +804,20 @@ impl Endpoint {
                     route.label(&self.name)
                 );
             }
-        } else {
+        }
+        if self.audio.is_none() {
+            if index == 0 && !self.protected {
+                self.wait_for_status = Some(RequestTimer::new(Instant::now()));
+            }
+            // START enables standard status even without a usable class or PCM format.
             self.send(route, 5, SYSTEM, &[0])?;
+            if profile.layout == metadata::Layout::Unbound {
+                eprintln!(
+                    "{}: has no handler for its preferred types",
+                    route.label(&self.name)
+                );
+                return Ok(());
+            }
             if profile.led && (!self.protected || index != 0) {
                 self.light(route, check::STEADY)?;
             }
@@ -808,13 +830,7 @@ impl Endpoint {
 
     fn enable_paddles(&mut self, route: &Route, profile: metadata::Profile) -> io::Result<()> {
         if profile.paddles == Some(metadata::Paddles::Separate) {
-            let mut tx =
-                gip::Reliable::start(ENABLE_PADDLES, route.index, 1, vec![7, 0], Instant::now())?;
-            route.send_reliable(&tx)?;
-            // The first USB write can consume the entire GIP timeout. Start
-            // the ACK window after it returns, without extending it on retries.
-            tx.initial_write_completed(Instant::now());
-            self.tx = Some(tx);
+            self.tx = Some(route.start_reliable(ENABLE_PADDLES, 0, 1, vec![7, 0])?);
         }
         Ok(())
     }
@@ -1054,12 +1070,9 @@ impl Endpoint {
     }
 
     fn send_security(&mut self, route: &Route, data: Vec<u8>) -> io::Result<()> {
-        let now = Instant::now();
         self.security_sequence = self.security_sequence.wrapping_add(1).max(1);
-        let tx = gip::Reliable::start(6, SYSTEM | route.index, self.security_sequence, data, now)?;
-        route.send_reliable(&tx)?;
-        self.tx = Some(tx);
-        self.auth_deadline = Some(now + Duration::from_secs(4));
+        self.tx = Some(route.start_reliable(6, SYSTEM, self.security_sequence, data)?);
+        self.auth_deadline = Some(Instant::now() + Duration::from_secs(4));
         Ok(())
     }
     fn rumble(&mut self, route: &Route, payload: &[u8; 9]) -> io::Result<()> {
@@ -1188,12 +1201,15 @@ impl Endpoint {
         if !pad.profile.rumble && pad.wheel.is_none() {
             return Ok(());
         }
-        let feedback = pad.feedback(rumble_enabled).inspect_err(|e| {
-            eprintln!(
-                "{} processing Linux force feedback: {e}",
-                route.label(&self.name)
-            );
-        })?;
+        let testing_triggers = route.index == 0 && test.owns(route.id);
+        let feedback = pad
+            .feedback(rumble_enabled && !checking_motors && !testing_triggers)
+            .inspect_err(|e| {
+                eprintln!(
+                    "{} processing Linux force feedback: {e}",
+                    route.label(&self.name)
+                );
+            })?;
         if let Some(w) = &mut pad.wheel {
             for (cmd, payload) in w.tick(now, rumble_enabled) {
                 self.send(route, cmd, 0, &payload)?
@@ -1203,11 +1219,11 @@ impl Endpoint {
         if checking_motors {
             return Ok(());
         }
-        if route.index == 0 && !rumble_enabled {
-            test.cancel(route.id, &self.name, "rumble disabled");
-        }
-        if route.index == 0 && test.owns(route.id) {
-            if let Some((label, payload)) = test.next(route.id, now) {
+        if testing_triggers {
+            if !rumble_enabled {
+                test.cancel(route.id, &self.name, "rumble disabled");
+                self.rumble(route, &stop_rumble())?;
+            } else if let Some((label, payload)) = test.next(route.id, now) {
                 self.rumble(route, &payload)?;
                 println!("{}: trigger test {label}", route.label(&self.name));
             }
@@ -1427,7 +1443,7 @@ impl<'a, 'b> Session<'a, 'b> {
     fn start_pairing(&mut self, now: Instant) -> io::Result<()> {
         // Reopening the window supersedes the previous invitation.
         if self.pair.candidate.is_some() {
-            self.cancel_pairing(now)?;
+            self.end_pairing(PairingFeedback::Cancelled)?;
         }
         if self.pair.start(now) {
             self.set_pairing(true)?;
@@ -1435,11 +1451,17 @@ impl<'a, 'b> Session<'a, 'b> {
         Ok(())
     }
 
-    fn cancel_pairing(&mut self, now: Instant) -> io::Result<()> {
-        let invited = self.bonds.cancel_invitation(now);
-        self.pair.finish(PairingFeedback::Cancelled);
-        if let Some(mac) = invited {
-            self.disconnect_unpaired(mac, "pairing cancelled")?;
+    fn end_pairing(&mut self, feedback: PairingFeedback) -> io::Result<()> {
+        let was_open = self.pair.open;
+        let candidate = self.pair.candidate;
+        self.pair.close();
+        self.pair.finish(feedback);
+        self.bonds.cancel_invitation();
+        if let Some(mac) = candidate {
+            self.disconnect_unpaired(mac, "pairing ended")?;
+        }
+        if was_open || self.clients.0.is_empty() {
+            self.finish_scan()?;
         }
         Ok(())
     }
@@ -1494,11 +1516,7 @@ impl<'a, 'b> Session<'a, 'b> {
                 // Saving the bond consumes the invitation before protected
                 // discovery completes. Stop waiting without evicting that device.
                 if self.pair.open || self.pair.candidate.is_some() {
-                    self.cancel_pairing(now)?;
-                    if self.pair.open || self.clients.0.is_empty() {
-                        self.pair.close();
-                        self.finish_scan()?;
-                    }
+                    self.end_pairing(PairingFeedback::Cancelled)?;
                     Ok("Pairing stopped.".into())
                 } else {
                     Ok("Pairing already stopped.".into())
@@ -1586,9 +1604,10 @@ impl<'a, 'b> Session<'a, 'b> {
                 if !self.bonds.admits(mac, now) {
                     self.reconnects.take(mac);
                     if self.pair.candidate == Some(mac) {
-                        self.pair.finish(PairingFeedback::Cancelled);
+                        self.end_pairing(PairingFeedback::Cancelled)?;
+                    } else {
+                        self.disconnect_unpaired(mac, "unpaired")?;
                     }
-                    self.disconnect_unpaired(mac, "unpaired")?;
                 }
                 result.map(|()| format!("Unpaired {}", crate::hex(&mac)))
             }
@@ -1677,7 +1696,7 @@ impl<'a, 'b> Session<'a, 'b> {
                         self.reconnects.take(mac);
                     }
                     if self.pair.candidate == Some(mac) && !matches!(authorized, Ok(true)) {
-                        self.bonds.cancel_invitation(now);
+                        self.bonds.cancel_invitation();
                     }
                     match authorized {
                         Ok(true) => (),
@@ -1771,13 +1790,6 @@ impl<'a, 'b> Session<'a, 'b> {
         if let Some(client) = self.clients.0.remove(&id) {
             // A lost association can retry while its invitation is valid.
             let now = Instant::now();
-            if self.pair.candidate == Some(client.mac) && !self.bonds.invited(client.mac, now) {
-                self.pair.finish(if now >= self.pair.until {
-                    PairingFeedback::TimedOut
-                } else {
-                    PairingFeedback::Failed
-                });
-            }
             println!("{}: disconnected ({reason})", client.label(id));
             self.trigger_test.cancel(
                 id,
@@ -1785,6 +1797,16 @@ impl<'a, 'b> Session<'a, 'b> {
                 reason,
             );
             self.r.remove(id)?;
+            if self.pair.candidate == Some(client.mac) && !self.bonds.invited(client.mac, now) {
+                self.pair.finish(if now >= self.pair.until {
+                    PairingFeedback::TimedOut
+                } else {
+                    PairingFeedback::Failed
+                });
+                if self.clients.0.is_empty() {
+                    return self.finish_scan();
+                }
+            }
             self.r.led(self.pair.led(self.clients.0.len()))?;
         }
         Ok(())
@@ -1835,6 +1857,7 @@ impl<'a, 'b> Session<'a, 'b> {
     fn tick(&mut self) -> io::Result<()> {
         match self.pair.tick(Instant::now(), !self.clients.0.is_empty()) {
             Tick::Close => self.finish_scan()?,
+            Tick::VerificationExpired => self.end_pairing(PairingFeedback::TimedOut)?,
             Tick::Scan => self.r.next_channel(self.pair.open)?,
             Tick::Idle => {}
         }
@@ -2132,6 +2155,50 @@ mod tests {
         p.verify([2; 6], end + Duration::from_secs(60));
         p.activity(end);
         assert_eq!(p.tick(end + Duration::from_secs(3), false), Tick::Idle);
+    }
+
+    #[test]
+    fn invitation_timeout_releases_only_the_candidate_and_restores_an_idle_radio() -> io::Result<()>
+    {
+        crate::radio::synthetic_slim::with_original_radio(|radio, writes| {
+            let pkt = controller_packets(radio.mac);
+            let mut s = Session::new(radio, false, Instant::now(), Bonds::fixture([[4; 6]]));
+            for (associated, other_player) in [(false, false), (true, false), (true, true)] {
+                command(&mut s, "pair")?;
+                s.pair.next_scan = Some(Instant::now());
+                s.tick()?;
+                s.event(&pkt(0x70, &[0x70, 1]))?;
+                if associated {
+                    s.event(&pkt(0, &[]))?;
+                    assert!(s.clients.existing_slot([2; 6]).is_some());
+                }
+                if other_player {
+                    s.clients.0.insert(2, Client::new([4; 6], Link::Encrypted));
+                }
+                // Advance the invitation deadline without sleeping in the test.
+                s.pair.until = s
+                    .bonds
+                    .invite([2; 6], Instant::now() - Duration::from_secs(60));
+                writes.try_iter().for_each(drop);
+                s.tick()?;
+                assert_eq!(s.pair.feedback, Some(PairingFeedback::TimedOut));
+                assert!(s.clients.existing_slot([2; 6]).is_none());
+                assert_eq!(s.clients.0.len(), usize::from(other_player));
+                let tunes: Vec<_> = writes
+                    .try_iter()
+                    .filter(|p| p[2..4] == [0xe0, 0x51])
+                    .map(|p| p[4])
+                    .collect();
+                if other_player {
+                    assert!(tunes.is_empty());
+                } else {
+                    assert_eq!(tunes, [36]);
+                }
+                s.tick()?;
+                assert!(writes.try_recv().is_err());
+            }
+            Ok(())
+        })
     }
 
     #[test]
@@ -2570,12 +2637,10 @@ mod tests {
             // Model the post-Finished state only.
             client.link = Link::key_installed(3, Instant::now());
             s.event(&pkt(0x70, &wire::ENCRYPT_CONFIRM))?;
-            assert_eq!(
-                s.clients
-                    .snapshot(&s.pair, &s.bonds, Instant::now())
-                    .connected,
-                0
-            );
+            let view = s.clients.snapshot(&s.pair, &s.bonds, Instant::now());
+            assert!(view.devices[0].encrypted);
+            assert_eq!(view.devices[0].state, crate::status::State::Identifying);
+            assert_eq!(view.connected, 0);
             let identify = gip::packet(4, SYSTEM, 2, &metadata::SAMPLE);
             s.event(&pkt(0x88, &identify))?;
             assert!(s.clients.0[&1].validating());
@@ -3607,7 +3672,7 @@ mod tests {
             s.clients.0.insert(1, client);
             let mut report = [0; 14];
             report[0] = 0x10;
-            s.trigger_test.select(1, "Pad", &report, now);
+            s.trigger_test.select(1, "Pad", &report, false, now);
             assert!(s.trigger_test.owns(1));
             writes.try_iter().for_each(drop);
             for invalid in ["rumble 2 off", "rumble 1 yes", "rumble 060606060606 on"] {
@@ -4292,6 +4357,29 @@ mod tests {
     }
 
     #[test]
+    fn primary_headset_with_no_usable_pcm_still_starts_and_authenticates() -> io::Result<()> {
+        let mut client = Client::new([2; 6], Link::open(Instant::now()));
+        let mut test = TriggerTest::new(false);
+        let writes = std::cell::RefCell::new(Vec::new());
+        let written = std::cell::Cell::new(Instant::now());
+        let tx = |bytes: &[u8]| {
+            writes.borrow_mut().push(bytes.to_vec());
+            written.set(Instant::now());
+            Ok(())
+        };
+        client.receive(1, &hello(0, 0x045e, 0x0111, [1, 0, 0, 0]), &tx, &mut test)?;
+        let desc = metadata::class_example("Windows.Xbox.Input.Headset", &[], &[16, 16], &[]);
+        client.receive(1, &gip::packet(4, SYSTEM, 2, &desc), &tx, &mut test)?;
+        assert!(client.endpoints[&0].audio.is_none());
+        assert!(writes.borrow().iter().any(|p| p[0] == 5 && p[4..] == [0]));
+        client.receive(1, &gip::packet(3, SYSTEM, 3, &[0x80]), &tx, &mut test)?;
+        let ep = &client.endpoints[&0];
+        assert!(ep.security.is_some());
+        assert!(ep.tx.as_ref().unwrap().last_sent() >= written.get());
+        Ok(())
+    }
+
+    #[test]
     fn synthetic_headset_duplex_audio() -> io::Result<()> {
         use nix::{fcntl::OFlag, unistd::pipe2};
         use std::{cell::RefCell, fs::File, io::Read};
@@ -4687,8 +4775,8 @@ mod tests {
         assert!(p.start(start));
         assert_eq!(p.led(2), 0);
         assert!(!p.start(start + Duration::from_secs(1)));
-        assert_eq!(p.tick(start + Duration::from_secs(2), false), Tick::Idle);
-        assert_eq!(p.tick(start + Duration::from_secs(3), false), Tick::Scan);
+        assert_eq!(p.tick(start + Duration::from_secs(2), false), Tick::Scan);
+        assert_eq!(p.tick(start + Duration::from_secs(3), false), Tick::Idle);
         assert_eq!(p.tick(start + Duration::from_secs(6), true), Tick::Idle);
         assert_eq!(p.tick(start + Duration::from_secs(60), true), Tick::Close);
         assert_eq!(p.led(1), 1);

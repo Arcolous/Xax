@@ -71,6 +71,17 @@ fn snapshot() -> Snapshot {
 }
 
 #[test]
+fn reads_snapshots_from_drivers_before_rumble_settings() {
+    let mut old = serde_json::to_value(snapshot()).unwrap();
+    old.as_object_mut().unwrap().remove("global_rumble");
+    for device in old["devices"].as_array_mut().unwrap() {
+        device.as_object_mut().unwrap().remove("rumble_enabled");
+    }
+    let view: Snapshot = serde_json::from_value(old).unwrap();
+    assert!(view.global_rumble && view.devices.iter().all(|d| d.rumble_enabled));
+}
+
+#[test]
 fn slot_details_and_watch_output_keep_adapter_boundaries() -> io::Result<()> {
     let mut o = parse("2 --watch").unwrap();
     let adapters = || vec![adapter("1-1"), adapter("1-2"), adapter("1-3")];

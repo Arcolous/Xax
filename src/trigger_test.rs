@@ -23,8 +23,8 @@ impl TriggerTest {
             active: None,
         }
     }
-    pub fn select(&mut self, id: u8, name: &str, report: &[u8], now: Instant) {
-        if self.armed && report.len() >= 14 && report[0] & 0x10 != 0 {
+    pub fn select(&mut self, id: u8, name: &str, report: &[u8], big_endian: bool, now: Instant) {
+        if self.armed && report.len() >= 14 && report[usize::from(big_endian)] & 0x10 != 0 {
             self.armed = false;
             self.active = Some((id, Step::Silence, now));
             println!(
@@ -85,8 +85,12 @@ mod tests {
         let mut test = TriggerTest::new(true);
         let mut report = [0; 14];
         report[0] = 0x10;
-        test.select(1, "Gamepad", &report, t);
-        test.select(2, "Gamepad", &report, t);
+        test.select(2, "Big-endian gamepad", &report, true, t);
+        assert!(!test.owns(2)); // Left bumper uses the same bit in the other byte.
+        report.swap(0, 1);
+        test.select(1, "Big-endian gamepad", &report, true, t);
+        report.swap(0, 1);
+        test.select(2, "Gamepad", &report, false, t);
         let at = |ms| t + Duration::from_millis(ms);
         assert!(test.next(2, t).is_none());
         for (ms, expected) in [
@@ -101,7 +105,7 @@ mod tests {
             }
             assert_eq!(test.next(1, at(ms)).unwrap().1, expected);
         }
-        test.select(1, "Gamepad", &report, at(7000));
+        test.select(1, "Gamepad", &report, false, at(7000));
         assert!(!test.owns(1));
     }
 }

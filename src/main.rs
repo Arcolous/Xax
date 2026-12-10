@@ -140,7 +140,7 @@ fn run(port: Option<&str>, takeover: bool) -> io::Result<()> {
 }
 fn serve_device(path: &str) -> io::Result<()> {
     let stop = stop_signals()?;
-    let adapter = usb::adapter_at(path.as_ref())?
+    let adapter = usb::adapter_at(&std::fs::canonicalize(path)?)?
         .ok_or_else(|| io::Error::other(format!("{path} is not a supported Xbox adapter")))?;
     serve(adapter, true, false, &stop)
 }
@@ -346,7 +346,8 @@ Global off mutes all adapters without changing device preferences."
                 && (name == "--clear" || !name.starts_with('-'))
                 && session::DeviceTarget::parse(id).is_some() =>
         {
-            bonds::validate_name(name)?;
+            bonds::validate_name(name)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
         }
         [cmd, id]
             if matches!(cmd.as_str(), "unpair" | "identify" | "test-rumble")
@@ -382,7 +383,14 @@ Global off mutes all adapters without changing device preferences."
 }
 
 fn main() -> ExitCode {
-    let args: Vec<String> = env::args().skip(1).collect();
+    let Ok(args) = env::args_os()
+        .skip(1)
+        .map(|arg| arg.into_string())
+        .collect::<Result<Vec<_>, _>>()
+    else {
+        eprintln!("xax: arguments must be valid UTF-8");
+        return ExitCode::from(2);
+    };
     let result = match args.as_slice() {
         [] => {
             println!("{USAGE}");
@@ -414,8 +422,12 @@ fn main() -> ExitCode {
         [s, path] if s == "serve" => serve_device(path),
         [s] if s == "run" => run(None, false),
         [s, opt] if s == "run" && opt == "--takeover" => run(None, true),
-        [s, port] if s == "run" && !port.starts_with('-') => run(Some(port), false),
-        [s, port, opt] if s == "run" && !port.starts_with('-') && opt == "--takeover" => {
+        [s, port] if s == "run" && !port.is_empty() && !port.starts_with('-') => {
+            run(Some(port), false)
+        }
+        [s, port, opt]
+            if s == "run" && !port.is_empty() && !port.starts_with('-') && opt == "--takeover" =>
+        {
             run(Some(port), true)
         }
         [s, port] if s == "test-triggers" => {

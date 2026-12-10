@@ -3,8 +3,8 @@ use crate::controls::Controls;
 use crate::metadata::{Layout, Paddles, Profile};
 use evdev::{
     AbsInfo, AbsoluteAxisCode as Axis, AbsoluteAxisEvent, AttributeSet, BusType, EventSummary,
-    FFEffectCode, FFEffectData, FFEffectKind, InputEvent, InputId, KeyCode as Key, KeyEvent,
-    UInputCode, UinputAbsSetup, uinput::VirtualDevice,
+    FFEffectCode, FFEffectData, FFEffectKind, FFReplay, InputEvent, InputId, KeyCode as Key,
+    KeyEvent, UInputCode, UinputAbsSetup, uinput::VirtualDevice,
 };
 use std::{
     io,
@@ -136,27 +136,58 @@ pub fn report(profile: Profile, command: u8, d: &[u8]) -> Option<Vec<InputEvent>
 }
 struct MotorCycle {
     command: [u8; 9],
-    due: Instant,
-    delay: Duration,
-    duration: Duration,
-    remaining: i32,
-    playing: bool,
+    start: Instant,
+    replay: FFReplay,
+    count: u32,
+    gamepad: bool,
+    next_write: Option<Instant>,
 }
+
 impl MotorCycle {
     fn next(&mut self, now: Instant) -> Option<[u8; 9]> {
-        if now < self.due || self.remaining <= 0 || self.playing && self.duration.is_zero() {
+        if now < self.next_write? {
             return None;
         }
-        if self.playing {
-            self.remaining -= 1;
-            self.playing = false;
-            self.due = now + self.delay;
-            Some(stop_rumble())
-        } else {
-            self.playing = true;
-            self.due = now + self.duration;
-            Some(self.command)
+        let length = u64::from(self.replay.length);
+        let delay = u64::from(self.replay.delay);
+        let mut packet = self.command;
+        // The controller can time short effects and up to 255 additional plays itself.
+        if self.gamepad && (1..=2550).contains(&length) && delay <= 2550 && self.count <= 256 {
+            packet[6] = length.div_ceil(10) as u8;
+            packet[7] = delay.div_ceil(10) as u8;
+            packet[8] = (self.count - 1) as u8;
+            self.next_write = None;
+            return Some(packet);
         }
+
+        // Follow the original Linux timeline even if the radio loop missed a tick.
+        // A zero length plays until stopped. Class vibration messages latch the levels.
+        let elapsed = now.duration_since(self.start).as_millis();
+        let phase = if length == 0 {
+            elapsed
+        } else {
+            let period = u128::from(delay + length);
+            if elapsed / period >= u128::from(self.count) {
+                self.next_write = None;
+                return Some(stop_rumble());
+            }
+            elapsed % period
+        };
+        if phase < u128::from(delay) {
+            self.next_write = Some(now + Duration::from_millis(delay - phase as u64));
+            return Some(stop_rumble());
+        }
+        let remaining = (length != 0).then(|| delay + length - phase as u64);
+        let wait = if self.gamepad {
+            let ms = remaining.unwrap_or(u64::MAX);
+            packet[6] = ms.div_ceil(10).min(255) as u8;
+            // Renew a long pulse before its 2.55-second hardware timeout.
+            Some(if ms > 2550 { 2500 } else { ms })
+        } else {
+            remaining
+        };
+        self.next_write = wait.map(|ms| now + Duration::from_millis(ms));
+        Some(packet)
     }
 }
 
@@ -597,38 +628,25 @@ impl Pad {
                         let magnitude = |m| {
                             (u64::from(m) * u64::from(self.gain) * 100 / (65535u64 * 65535)) as u8
                         };
-                        let duration = if effect.replay.length == 0 {
-                            255
-                        } else {
-                            effect.replay.length.div_ceil(10).min(255) as u8
-                        };
-                        command = Some([
-                            0,
-                            15,
-                            0,
-                            0,
-                            magnitude(strong_magnitude),
-                            magnitude(weak_magnitude),
-                            duration,
-                            effect.replay.delay.div_ceil(10).min(255) as u8,
-                            (count - 1).min(255) as u8,
-                        ]);
-                        if self.profile.layout != Layout::Gamepad {
-                            let delay = Duration::from_millis(effect.replay.delay.into());
-                            // Class vibration messages set intensity until the
-                            // host changes it; Linux supplies timing and repeats.
-                            self.cycle = Some(MotorCycle {
-                                command: command.take().unwrap(),
-                                due: Instant::now() + delay,
-                                delay,
-                                duration: Duration::from_millis(effect.replay.length.into()),
-                                remaining: count,
-                                playing: false,
-                            });
-                            if !delay.is_zero() {
-                                command = Some(stop_rumble());
-                            }
-                        }
+                        let now = Instant::now();
+                        self.cycle = Some(MotorCycle {
+                            command: [
+                                0,
+                                15,
+                                0,
+                                0,
+                                magnitude(strong_magnitude),
+                                magnitude(weak_magnitude),
+                                0,
+                                0,
+                                0,
+                            ],
+                            start: now,
+                            replay: effect.replay,
+                            count: count as u32,
+                            gamepad: self.profile.layout == Layout::Gamepad,
+                            next_write: Some(now),
+                        });
                     }
                 }
                 _ => {}
@@ -638,7 +656,7 @@ impl Pad {
             if let Some(next) = cycle.next(Instant::now()) {
                 command = Some(next);
             }
-            if cycle.remaining == 0 {
+            if cycle.next_write.is_none() {
                 self.cycle = None;
             }
         }
@@ -876,13 +894,16 @@ pub(crate) mod tests {
         let on = [0, 15, 0, 0, 100, 50, 0, 0, 0];
         let mut cycle = MotorCycle {
             command: on,
-            due: start + delay,
-            delay,
-            duration,
-            remaining: 2,
-            playing: false,
+            start,
+            replay: FFReplay {
+                delay: 10,
+                length: 100,
+            },
+            count: 2,
+            gamepad: false,
+            next_write: Some(start),
         };
-        assert!(cycle.next(start).is_none());
+        assert_eq!(cycle.next(start), Some(stop_rumble()));
         assert_eq!(cycle.next(start + delay), Some(on));
         assert_eq!(cycle.next(start + delay + duration), Some(stop_rumble()));
         assert_eq!(cycle.next(start + delay * 2 + duration), Some(on));
@@ -892,6 +913,42 @@ pub(crate) mod tests {
         );
         assert!(cycle.next(start + Duration::from_secs(1)).is_none());
     }
+    #[test]
+    fn gamepad_rumble_preserves_native_timing_and_schedules_overflow() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let cycle = |length, delay, count| MotorCycle {
+            command: [0, 15, 0, 0, 100, 50, 0, 0, 0],
+            replay: FFReplay { length, delay },
+            count,
+            start,
+            gamepad: true,
+            next_write: Some(start),
+        };
+        let mut native = cycle(2550, 2550, 256);
+        assert_eq!(native.next(start).unwrap()[6..], [255, 255, 255]);
+        assert!(native.next(at(100)).is_none());
+
+        let mut long = cycle(4000, 3000, 2);
+        assert_eq!(long.next(start), Some(stop_rumble()));
+        assert!(long.next(at(2999)).is_none());
+        assert_eq!(long.next(at(3000)).unwrap()[6..], [255, 0, 0]);
+        assert_eq!(long.next(at(5500)).unwrap()[6..], [150, 0, 0]);
+        assert_eq!(long.next(at(7000)), Some(stop_rumble()));
+        // Resume in the middle of the second pulse, then expire on schedule.
+        assert_eq!(long.next(at(13000)).unwrap()[6..], [100, 0, 0]);
+        assert_eq!(long.next(at(14000)), Some(stop_rumble()));
+        assert!(long.next(at(15000)).is_none());
+
+        let mut repeats = cycle(100, 0, 257);
+        assert_eq!(repeats.next(at(25600)).unwrap()[6..], [10, 0, 0]);
+        assert_eq!(repeats.next(at(25700)), Some(stop_rumble()));
+        let mut indefinite = cycle(0, 0, 1);
+        for ms in [0, 2500, 9000] {
+            assert_eq!(indefinite.next(at(ms)).unwrap()[6..], [255, 0, 0]);
+        }
+    }
+
     #[test]
     fn stick_trigger_and_hat_ranges() {
         let mut d = [0; 14];

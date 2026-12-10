@@ -62,6 +62,7 @@ pub enum State {
 
 #[derive(Serialize, Deserialize)]
 pub struct Device {
+    #[serde(default = "rumble_on")]
     pub rumble_enabled: bool,
     pub slot: u8,
     pub nickname: Option<String>,
@@ -87,12 +88,18 @@ pub enum PairingFeedback {
 
 #[derive(Serialize, Deserialize)]
 pub struct Snapshot {
+    #[serde(default = "rumble_on")]
     pub global_rumble: bool,
     pub connected: usize,
     pub pairing: bool,
     pub pairing_seconds: u64,
     pub pairing_feedback: Option<PairingFeedback>,
     pub devices: Vec<Device>,
+}
+
+// Older drivers always allowed rumble and omitted both settings.
+fn rumble_on() -> bool {
+    true
 }
 
 #[derive(Serialize)]
