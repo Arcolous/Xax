@@ -72,3 +72,29 @@ fn help_is_never_saved_as_a_nickname() {
         assert!(output.stdout.starts_with(b"Usage: xax rename "));
     }
 }
+
+#[test]
+fn status_shows_help_and_validates_slot_filters() {
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_xax"))
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let help = run(&["status", "--help"]);
+    assert!(help.status.success());
+    assert!(help.stdout.starts_with(b"Usage: xax status [SLOT]"));
+    for args in [
+        &["status", "0"][..],
+        &["status", "17"],
+        &["status", "1", "2"],
+        &["status", "1", "--port"],
+    ] {
+        let output = run(args);
+        assert_eq!(output.status.code(), Some(2));
+        assert_eq!(output.stderr, help.stdout);
+    }
+    let out = run(&["status", "--port", "absent-usb-port", "16", "--json"]);
+    assert!(out.status.success());
+    assert_eq!(out.stdout, b"{\"adapters\":[]}\n");
+}

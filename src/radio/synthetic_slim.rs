@@ -96,6 +96,13 @@ fn adapter() -> (Adapter, HostTraffic) {
 }
 
 impl Transfers for Adapter {
+    fn stats(&self) -> crate::usb::Stats {
+        crate::usb::Stats {
+            resets: self.state.lock().unwrap().usb_resets as u64,
+            ..Default::default()
+        }
+    }
+
     fn reset(&self) -> io::Result<()> {
         let mut state = self.state.lock().unwrap();
         state.usb_resets += 1;

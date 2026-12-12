@@ -1,4 +1,4 @@
-use super::{Bonds, Clients, Endpoint, Link, Pairing};
+use super::{Bonds, Clients, Endpoint, Link, Session};
 use crate::{
     control_socket,
     metadata::Layout,
@@ -44,15 +44,8 @@ impl Endpoint {
 }
 
 impl Clients {
-    pub(super) fn snapshot(&self, pair: &Pairing, bonds: &Bonds, now: Instant) -> Snapshot {
-        let pairing_seconds = if pair.accepts(now) {
-            let left = pair.until.duration_since(now);
-            left.as_secs() + u64::from(left.subsec_nanos() != 0)
-        } else {
-            0
-        };
-        let devices: Vec<_> = self
-            .0
+    pub(super) fn devices(&self, bonds: &Bonds, now: Instant) -> Vec<Device> {
+        self.0
             .iter()
             .map(|(&slot, client)| {
                 let primary = client.endpoints.get(&0);
@@ -75,7 +68,8 @@ impl Clients {
                     encrypted: client.link == Link::Encrypted,
                     state,
                     authentication: primary.and_then(|ep| ep.auth_version),
-                    signal_dbm: client.signal_dbm,
+                    signal_dbm: client.rx_stats.dbm(),
+                    wireless: Some(client.wireless(now)),
                     associated_seconds: now.saturating_duration_since(client.associated).as_secs(),
                     endpoint: primary
                         .map(|ep| ep.snapshot(slot, 0, now))
@@ -90,9 +84,25 @@ impl Clients {
                         .collect(),
                 }
             })
-            .collect();
+            .collect()
+    }
+}
+
+impl Session<'_, '_> {
+    pub(super) fn snapshot(&self, now: Instant) -> Snapshot {
+        let pair = &self.pair;
+        let pairing_seconds = if pair.accepts(now) {
+            let left = pair.until.duration_since(now);
+            left.as_secs() + u64::from(left.subsec_nanos() != 0)
+        } else {
+            0
+        };
+        let devices = self.clients.devices(&self.bonds, now);
         Snapshot {
-            global_rumble: bonds.global_rumble,
+            global_rumble: self.bonds.global_rumble,
+            channel: Some(self.r.channel()),
+            usb: Some(self.r.usb_stats()),
+            offline: self.archive.offline(now),
             connected: devices
                 .iter()
                 .filter(|d| d.state == State::Connected)

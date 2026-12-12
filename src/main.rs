@@ -68,7 +68,8 @@ rename sets or clears a nickname shown in paired, status and desktop batteries.
 identify flashes the Xbox light and pulses the grips where available.
 test-rumble pulses each grip and trigger in turn.
 rumble saves the global switch or a paired device’s preference.
-status shows live devices. Use a slot for details or --watch for updates.
+status shows live devices. Select a slot for wireless and USB diagnostics.
+Use --watch for updates or --json for scripts.
 
 run waits for an adapter and reconnects after unplug until Ctrl-C.
 
@@ -411,8 +412,15 @@ fn main() -> ExitCode {
             adapter_command(&args)
         }
         [s, args @ ..] if s == "status" => {
+            const STATUS_USAGE: &str = "Usage: xax status [SLOT] [--port PORT] [--watch] [--json]\nSelect a slot (1–16) to see wireless history, input timing and USB errors.";
+            if let [arg] = args
+                && matches!(arg.as_str(), "-h" | "--help")
+            {
+                println!("{STATUS_USAGE}");
+                return ExitCode::SUCCESS;
+            }
             let Some(options) = status::Options::parse(args.iter().map(String::as_str)) else {
-                eprintln!("Usage: xax status [SLOT] [--port PORT] [--watch] [--json]");
+                eprintln!("{STATUS_USAGE}");
                 return ExitCode::from(2);
             };
             options.run()

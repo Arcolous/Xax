@@ -8,6 +8,10 @@ struct Trace<'a> {
 }
 
 impl Transfers for Trace<'_> {
+    fn stats(&self) -> crate::usb::Stats {
+        self.device.stats()
+    }
+
     fn reset(&self) -> io::Result<()> {
         self.bytes.lock().unwrap().push(0);
         self.device.reset()

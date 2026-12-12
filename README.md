@@ -159,7 +159,7 @@ Run `xax status` as your regular user. It reads the running driver's state witho
 
 | Command | Output |
 | --- | --- |
-| `xax status 2` | Details for slot 2 on each adapter, including firmware, encryption, capabilities and activity when available. |
+| `xax status 2` | Device details, wireless history and USB diagnostics for slot 2 on each adapter. |
 | `xax status --port 1-3 2` | Slot 2 on USB port `1-3` only. |
 | `xax status --watch` | Refresh about once a second until Ctrl-C, including adapter changes. |
 | `xax status --json` | One JSON object with an `adapters` array. |
@@ -167,7 +167,7 @@ Run `xax status` as your regular user. It reads the running driver's state witho
 
 Slots (1–16) and control IDs can change on reconnect. A slot filter limits the device list while `connected` counts links that have completed encrypted device discovery. Battery percentages are estimates. Audio status indicates whether Xax has opened the desktop streams.
 
-Use `xax status 1 --watch` to follow one controller. Each connection starts with fresh readings. Unavailable values appear as `null` in JSON.
+Each connection starts with fresh signal and input readings. Unavailable values appear as `null` in JSON.
 
 - **Last input** (`last_activity_seconds_ago`) counts seconds since the controller last registered activity. Held buttons and stick or trigger movement above the idle thresholds count. Resting reports and radio traffic leave the timer alone.
 - **Profile** (`profile`) shows the most recent valid Elite Series 2 slot. Zero means Default and 1–3 are custom profiles. The original Elite does not report a slot.

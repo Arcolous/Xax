@@ -233,3 +233,154 @@ fn summary_keeps_one_row_per_device_and_detail_fits_a_terminal() -> io::Result<(
     assert!(text.lines().all(|line| line.chars().count() <= 80));
     Ok(())
 }
+
+fn diagnostic_snapshot() -> Snapshot {
+    let mut view = snapshot();
+    view.channel = Some(36);
+    view.usb = Some(usb::Stats {
+        wlan_read_errors: 2,
+        ..Default::default()
+    });
+    let loss = |slot| Disconnect {
+        slot,
+        ms_ago: 12000,
+        reason: "adapter reported link loss".into(),
+        signal_dbm: Some(-84),
+        signal_age_ms: Some(40),
+        packet_age_ms: Some(30),
+        report_age_ms: Some(50),
+    };
+    view.devices[1].wireless = Some(Wireless {
+        packets: 100,
+        last_packet_ms_ago: Some(4),
+        input_reports: 80,
+        last_report_ms_ago: Some(10),
+        report_interval_us: Some(8125),
+        max_report_interval_us: Some(20450),
+        signal_history: vec![
+            SignalSample {
+                ms_ago: 1100,
+                dbm: -65,
+            },
+            SignalSample {
+                ms_ago: 15,
+                dbm: -51,
+            },
+        ],
+        history: History {
+            reconnects: 1,
+            last_reconnect: Some(Recovery {
+                association_ms: 3600,
+                ready_ms: 9900,
+                input_gap_ms: Some(10200),
+            }),
+            recent_disconnects: vec![loss(2), loss(4)],
+        },
+    });
+    view.offline.push(Offline {
+        slot: 3,
+        history: History {
+            reconnects: 0,
+            last_reconnect: None,
+            recent_disconnects: vec![loss(3)],
+        },
+    });
+    // Exercise the actual serialized driver-to-CLI boundary.
+    serde_json::from_slice(&serde_json::to_vec(&view).unwrap()).unwrap()
+}
+
+#[test]
+fn diagnostics_are_scoped_and_work_while_a_slot_is_empty() -> io::Result<()> {
+    let render = |args: &str| -> io::Result<String> {
+        let opts = parse(args).unwrap();
+        let mut out = Vec::new();
+        opts.write(
+            &mut out,
+            false,
+            vec![adapter("1-1"), adapter("1-2")],
+            |port| {
+                assert_eq!(port, "1-2");
+                Ok(diagnostic_snapshot())
+            },
+        )?;
+        Ok(String::from_utf8(out).unwrap())
+    };
+    let text = render("2 --port 1-2 --watch")?;
+    for field in [
+        "Channel 36",
+        "USB errors   WLAN 2",
+        "Signal       ~-51 dBm · 15 ms ago",
+        "-65 -51",
+        "Last packet  4 ms ago",
+        "Last report  10 ms ago",
+        "8.125 ms latest · 20.450 ms longest",
+        "Reconnects   1",
+        "Associated in 3.600 s · ready in 9.900 s",
+        "10.200 s across reconnect",
+        "slot 4 · adapter reported link loss",
+        "Packet age 30 ms · report age 50 ms",
+    ] {
+        assert!(text.contains(field), "{field} in {text}");
+    }
+    assert!(!text.contains("slot 3") && !text.contains("event1"));
+    assert!(text.lines().all(|s| s.chars().count() <= 80), "{text}");
+    assert_eq!(render("2 --port 1-2")?, text);
+    let overview = render("--port 1-2")?;
+    assert!(overview.contains("~-51 dBm"));
+    for detail in [
+        "USB errors",
+        "RSSI (dBm)",
+        "Last report",
+        "Last drop",
+        "Earlier",
+    ] {
+        assert!(!overview.contains(detail), "{detail} in {overview}");
+    }
+    let empty = render("3 --port 1-2")?;
+    assert!(
+        empty.contains("Slot 3 is empty.") && empty.contains("slot 3 · adapter reported link loss")
+    );
+    assert!(!empty.contains("Last report"));
+    let json: Value = serde_json::from_str(&render("--port 1-2 2 --json")?)?;
+    let a = &json["adapters"][0];
+    assert_eq!(a["connected"], 2);
+    assert_eq!(a["usb"]["wlan_read_errors"], 2);
+    assert!(a.get("offline").is_none());
+    assert_eq!(
+        a["devices"][0]["wireless"]["last_reconnect"]["input_gap_ms"],
+        10200
+    );
+    let offline: Value = serde_json::from_str(&render("--port 1-2 3 --json")?)?;
+    assert_eq!(offline["adapters"][0]["offline"][0]["slot"], 3);
+    assert_eq!(offline["adapters"][0]["devices"], json!([]));
+    Ok(())
+}
+
+#[test]
+fn older_snapshots_do_not_invent_measurements() -> io::Result<()> {
+    let mut out = Vec::new();
+    let opts = parse("2").unwrap();
+    opts.write(&mut out, false, vec![adapter("1-2")], |_| Ok(snapshot()))?;
+    let text = String::from_utf8(out).unwrap();
+    assert!(text.contains("Wireless diagnostics unavailable") && text.contains("~-51 dBm"));
+    assert!(!text.contains("USB errors") && !text.contains("Reconnects"));
+    Ok(())
+}
+
+#[test]
+fn full_radio_with_history_fits_one_status_reply() {
+    let mut view = serde_json::to_value(diagnostic_snapshot()).unwrap();
+    let mut device = view["devices"][1].take();
+    let mut acc = device["accessories"][0].take();
+    acc["battery"] = device["battery"].clone();
+    device["accessories"] = Value::Array(vec![acc; 7]);
+    let wireless = &mut device["wireless"];
+    let sample = wireless["signal_history"][0].take();
+    let loss = wireless["recent_disconnects"][0].take();
+    wireless["signal_history"] = Value::Array(vec![sample; 8]);
+    wireless["recent_disconnects"] = Value::Array(vec![loss; 6]);
+    view["devices"] = Value::Array(vec![device; crate::session::MAX_SLOTS as usize]);
+    let snapshot: Snapshot = serde_json::from_value(view).unwrap();
+    let bytes = serde_json::to_vec(&snapshot).unwrap();
+    assert!(bytes.len() <= socket::LIMIT, "{} bytes", bytes.len());
+}

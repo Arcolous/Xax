@@ -15,7 +15,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-const LIMIT: usize = 128 * 1024;
+pub(super) const LIMIT: usize = 128 * 1024;
 const FLAGS: SockFlag = SockFlag::SOCK_NONBLOCK.union(SockFlag::SOCK_CLOEXEC);
 
 fn open(port: &str) -> io::Result<(OwnedFd, UnixAddr)> {

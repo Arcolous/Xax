@@ -1,5 +1,7 @@
 //! Read-only snapshots. Only these public fields cross the session boundary.
+mod diagnostics;
 mod display;
+pub use diagnostics::*;
 mod socket;
 #[cfg(test)]
 mod tests;
@@ -71,6 +73,7 @@ pub struct Device {
     pub authentication: Option<u8>,
     pub associated_seconds: u64,
     pub signal_dbm: Option<i8>,
+    pub wireless: Option<Wireless>,
     #[serde(flatten)]
     pub endpoint: Endpoint,
     pub accessories: Vec<Endpoint>,
@@ -95,6 +98,10 @@ pub struct Snapshot {
     pub pairing_seconds: u64,
     pub pairing_feedback: Option<PairingFeedback>,
     pub devices: Vec<Device>,
+    pub channel: Option<u8>,
+    pub usb: Option<usb::Stats>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub offline: Vec<Offline>,
 }
 
 // Older drivers always allowed rumble and omitted both settings.
@@ -172,6 +179,7 @@ impl Options {
                 && let Some(slot) = self.slot
             {
                 snapshot.devices.retain(|d| d.slot == slot);
+                snapshot.offline.retain(|d| d.slot == slot);
             }
             report.adapters.push(Adapter {
                 name: a.name(),

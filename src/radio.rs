@@ -79,6 +79,14 @@ impl<'a> Radio<'a> {
         })
     }
 
+    pub fn channel(&self) -> u8 {
+        self.tuning.current()
+    }
+
+    pub fn usb_stats(&self) -> crate::usb::Stats {
+        self.bus.0.stats()
+    }
+
     pub fn led(&self, mode: u8) -> io::Result<()> {
         self.bus.words(Destination::Indicator, [mode.into()])
     }

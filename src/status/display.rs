@@ -1,4 +1,4 @@
-use super::{Adapter, Battery, Endpoint, PairingFeedback};
+use super::{Adapter, Battery, Endpoint, History, PairingFeedback, Wireless};
 use std::fmt;
 use std::io::{self, Write};
 
@@ -42,18 +42,43 @@ impl Adapter {
         }
         writeln!(out, "  ·  {} connected", snapshot.connected)?;
         let rumble = if snapshot.global_rumble { "on" } else { "off" };
-        writeln!(out, "  Global rumble {rumble}")?;
+        write!(out, "  Global rumble {rumble}")?;
+        if let Some(channel) = snapshot.channel {
+            write!(out, "  ·  Channel {channel}")?;
+        }
+        writeln!(out)?;
+        let detail = selected.is_some();
+        if detail {
+            if let Some(usb) = snapshot.usb {
+                writeln!(
+                    out,
+                    "  USB errors   WLAN {} · Command {} · Write {} · Control {}",
+                    usb.wlan_read_errors,
+                    usb.command_read_errors,
+                    usb.write_errors,
+                    usb.control_errors
+                )?;
+                writeln!(out, "  USB resets   {}", usb.resets)?;
+            } else {
+                writeln!(
+                    out,
+                    "  Wireless diagnostics unavailable. Update the running driver."
+                )?;
+            }
+        }
         if let Some(feedback) = &snapshot.pairing_feedback {
             writeln!(out, "  {feedback}")?;
         }
         if snapshot.devices.is_empty() {
             if let Some(slot) = selected {
                 writeln!(out, "\n  Slot {slot} is empty.")?;
+                if let Some(previous) = snapshot.offline.iter().find(|d| d.slot == slot) {
+                    previous.history.display(out)?;
+                }
             }
             return Ok(());
         }
         writeln!(out)?;
-        let detail = selected.is_some();
         for d in &snapshot.devices {
             let slot = d.slot;
             write!(out, "  [{slot}] ")?;
@@ -75,7 +100,15 @@ impl Adapter {
                 writeln!(out, " · {encryption}")?;
                 writeln!(out, "      Linked for   {}", duration(d.associated_seconds))?;
                 match d.signal_dbm {
-                    Some(dbm) => writeln!(out, "      Signal       ~{dbm} dBm")?,
+                    Some(dbm) => {
+                        write!(out, "      Signal       ~{dbm} dBm")?;
+                        if let Some(sample) =
+                            d.wireless.as_ref().and_then(|w| w.signal_history.last())
+                        {
+                            write!(out, " · {} ago", elapsed(sample.ms_ago))?;
+                        }
+                        writeln!(out)?;
+                    }
                     None => writeln!(out, "      Signal       Unavailable")?,
                 }
             } else {
@@ -85,6 +118,9 @@ impl Adapter {
                 }
             }
             d.endpoint.display(out, detail, d.rumble_enabled)?;
+            if detail && let Some(wireless) = &d.wireless {
+                wireless.display(out)?;
+            }
             for acc in &d.accessories {
                 write!(out, "    [{slot}.{}] ", acc.index)?;
                 acc.heading(out, detail)?;
@@ -211,6 +247,93 @@ impl Endpoint {
         }
         if let Some(id) = &self.control_id {
             writeln!(out, "      Control ID   {id}")?;
+        }
+        Ok(())
+    }
+}
+
+fn elapsed(ms: u64) -> String {
+    match ms {
+        0..1000 => format!("{ms} ms"),
+        1000..60000 => format!("{}.{:03} s", ms / 1000, ms % 1000),
+        _ => duration(ms / 1000),
+    }
+}
+
+fn age(ms: Option<u64>) -> String {
+    ms.map_or_else(|| "None yet".into(), |ms| format!("{} ago", elapsed(ms)))
+}
+
+impl Wireless {
+    fn display(&self, out: &mut impl Write) -> io::Result<()> {
+        if self.signal_history.len() > 1 {
+            write!(out, "      RSSI (dBm)  ")?;
+            for sample in &self.signal_history {
+                write!(out, " {}", sample.dbm)?;
+            }
+            writeln!(out, "  (oldest first)")?;
+        }
+        writeln!(
+            out,
+            "      Last packet  {} · {} received",
+            age(self.last_packet_ms_ago),
+            self.packets
+        )?;
+        writeln!(
+            out,
+            "      Last report  {} · {} delivered",
+            age(self.last_report_ms_ago),
+            self.input_reports
+        )?;
+        if let (Some(last), Some(max)) = (self.report_interval_us, self.max_report_interval_us) {
+            writeln!(
+                out,
+                "      Report gap   {:.3} ms latest · {:.3} ms longest",
+                last as f64 / 1000.,
+                max as f64 / 1000.
+            )?;
+        }
+        self.history.display(out)
+    }
+}
+
+impl History {
+    fn display(&self, out: &mut impl Write) -> io::Result<()> {
+        writeln!(out, "      Reconnects   {}", self.reconnects)?;
+        if let Some(r) = self.last_reconnect {
+            writeln!(
+                out,
+                "      Last return  Associated in {} · ready in {}",
+                elapsed(r.association_ms),
+                elapsed(r.ready_ms)
+            )?;
+            if let Some(gap) = r.input_gap_ms {
+                writeln!(out, "      Input gap    {} across reconnect", elapsed(gap))?;
+            }
+        }
+        for (i, loss) in self.recent_disconnects.iter().enumerate() {
+            let label = if i == 0 { "Last drop" } else { "Earlier" };
+            writeln!(
+                out,
+                "      {label:13}{} ago · slot {} · {}",
+                elapsed(loss.ms_ago),
+                loss.slot,
+                loss.reason
+            )?;
+            if let (Some(dbm), Some(age)) = (loss.signal_dbm, loss.signal_age_ms) {
+                writeln!(
+                    out,
+                    "                   ~{dbm} dBm sampled {} before disconnect",
+                    elapsed(age)
+                )?;
+            }
+            if let Some(packet) = loss.packet_age_ms {
+                write!(out, "                   Packet age {}", elapsed(packet))?;
+                if let Some(report) = loss.report_age_ms {
+                    write!(out, " · report age {}", elapsed(report))?;
+                }
+                writeln!(out)?;
+            }
         }
         Ok(())
     }

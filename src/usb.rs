@@ -177,7 +177,38 @@ nix::ioctl_readwrite!(interface_ioctl, b'U', 18, InterfaceIoctl);
 nix::ioctl_none!(reset_device, b'U', 20);
 nix::ioctl_read!(disconnect_claim, b'U', 27, DisconnectClaim);
 
+// One claim can span a recovery reset. Only failed transfers, resets and
+// status requests touch the lock. Successful packet traffic never takes it.
+#[derive(Clone, Copy, Default, serde::Serialize, serde::Deserialize)]
+pub struct Stats {
+    pub wlan_read_errors: u64,
+    pub command_read_errors: u64,
+    pub write_errors: u64,
+    pub control_errors: u64,
+    pub resets: u64,
+}
+
+#[derive(Default)]
+struct Counters(Mutex<Stats>);
+
+impl Counters {
+    fn read_error(&self, ep: InputEndpoint, error: &io::Error) {
+        if matches!(
+            error.kind(),
+            io::ErrorKind::TimedOut | io::ErrorKind::Interrupted
+        ) {
+            return;
+        }
+        let mut stats = self.0.lock().unwrap();
+        match ep {
+            InputEndpoint::Wlan => stats.wlan_read_errors += 1,
+            InputEndpoint::Command => stats.command_read_errors += 1,
+        }
+    }
+}
+
 pub struct Usb {
+    counters: Counters,
     file: File,
     wlan: Mutex<wlan::Receiver>,
     restore: bool,
@@ -224,6 +255,7 @@ impl Usb {
         }
         Ok(Self {
             file,
+            counters: Counters::default(),
             wlan: Mutex::new(wlan),
             restore: displaced.is_some(),
         })
@@ -231,6 +263,7 @@ impl Usb {
 }
 /// Synchronous USB transfers shared by the radio and the two receive endpoints.
 pub trait Transfers: Sync {
+    fn stats(&self) -> Stats;
     fn reset(&self) -> io::Result<()>;
     fn receive(&self, ep: InputEndpoint, timeout_ms: u16) -> io::Result<Vec<u8>>;
     fn control(
@@ -244,6 +277,10 @@ pub trait Transfers: Sync {
     fn bulk(&self, ep: u8, data: &mut [u8], timeout: u32) -> io::Result<usize>;
 }
 impl Transfers for Usb {
+    fn stats(&self) -> Stats {
+        *self.counters.0.lock().unwrap()
+    }
+
     fn receive(&self, ep: InputEndpoint, timeout_ms: u16) -> io::Result<Vec<u8>> {
         match ep {
             InputEndpoint::Wlan => self
@@ -253,10 +290,11 @@ impl Transfers for Usb {
                 .read(self.file.as_fd(), timeout_ms),
             InputEndpoint::Command => {
                 let mut bytes = [0; COMMAND_BYTES];
-                let n = self.bulk(ep as u8, &mut bytes, timeout_ms.into())?;
-                Ok(bytes[..n].to_vec())
+                self.bulk(ep as u8, &mut bytes, timeout_ms.into())
+                    .map(|n| bytes[..n].to_vec())
             }
         }
+        .inspect_err(|error| self.counters.read_error(ep, error))
     }
 
     fn reset(&self) -> io::Result<()> {
@@ -267,6 +305,7 @@ impl Transfers for Usb {
             reset_device(fd)?;
             claim(fd, &mut 0)?;
         }
+        self.counters.0.lock().unwrap().resets += 1;
         Ok(())
     }
 
@@ -291,6 +330,7 @@ impl Transfers for Usb {
         // The synchronous kernel copy stays within the borrowed buffer.
         let transferred = unsafe { control_transfer(self.file.as_raw_fd(), &mut req) };
         let n = transferred.map_err(|e| transfer_error(self.file.as_fd(), e)).inspect_err(|e| {
+            self.counters.0.lock().unwrap().control_errors += 1;
             if disconnected(e) {
                 return;
             }
@@ -299,6 +339,7 @@ impl Transfers for Usb {
             )
         })?;
         if n != i32::from(length) {
+            self.counters.0.lock().unwrap().control_errors += 1;
             return Err(io::Error::other("short USB control transfer"));
         }
         Ok(())
@@ -311,9 +352,13 @@ impl Transfers for Usb {
             data: data.as_mut_ptr().cast(),
         };
         // A separate borrowed buffer backs each synchronous endpoint request.
-        unsafe { bulk_transfer(self.file.as_raw_fd(), &mut req) }
+        let result = unsafe { bulk_transfer(self.file.as_raw_fd(), &mut req) }
             .map(|n| n as usize)
-            .map_err(|e| transfer_error(self.file.as_fd(), e))
+            .map_err(|e| transfer_error(self.file.as_fd(), e));
+        if ep & 0x80 == 0 && !matches!(result, Ok(n) if n == data.len()) {
+            self.counters.0.lock().unwrap().write_errors += 1;
+        }
+        result
     }
 }
 impl Drop for Usb {
@@ -379,6 +424,24 @@ pub(crate) mod tests {
             "expected the Elite Series 2 Windows capture (firmware 4.8.1908.0)"
         );
         Ok(raw)
+    }
+
+    #[test]
+    fn receive_counters_ignore_idle_polls_and_interrupts() {
+        let counters = Counters::default();
+        for ep in [InputEndpoint::Wlan, InputEndpoint::Command] {
+            for errno in [nix::libc::ETIMEDOUT, nix::libc::EINTR, nix::libc::ENOMEM] {
+                counters.read_error(ep, &io::Error::from_raw_os_error(errno));
+            }
+        }
+        counters.read_error(
+            InputEndpoint::Command,
+            &io::Error::from_raw_os_error(nix::libc::EPIPE),
+        );
+        let stats = counters.0.into_inner().unwrap();
+        assert_eq!(stats.wlan_read_errors, 1);
+        assert_eq!(stats.command_read_errors, 2);
+        assert_eq!(stats.write_errors, 0);
     }
 
     #[test]

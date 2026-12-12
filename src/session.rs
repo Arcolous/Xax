@@ -1,5 +1,6 @@
 //! One event loop owns the radio and all wireless client IDs (WCIDs).
 mod check;
+mod diagnostics;
 mod snapshot;
 use crate::{
     bonds::{Bond, Bonds},
@@ -226,7 +227,8 @@ fn security_complete(index: u8, sequence: u8) -> Vec<u8> {
 struct Client {
     associated: Instant,
     last_association: Instant,
-    signal_dbm: Option<i8>,
+    rx_stats: diagnostics::Reception,
+    history: diagnostics::History,
     link: Link,
     mac: Mac,
     endpoints: BTreeMap<u8, Endpoint>,
@@ -291,6 +293,7 @@ struct Endpoint {
     pad: Option<Pad>,
     returning: Option<Box<PausedPad>>,
     input_seen: bool,
+    reports: diagnostics::Reports,
     battery: crate::battery::Battery,
     next_rumble: Option<Instant>,
     check: Option<check::ControllerCheck>,
@@ -353,7 +356,8 @@ impl Client {
         Self {
             associated: now,
             last_association: now,
-            signal_dbm: None,
+            rx_stats: Default::default(),
+            history: Default::default(),
             mac,
             link,
             endpoints: BTreeMap::new(),
@@ -555,7 +559,12 @@ impl Endpoint {
         };
         *self = Self {
             returning,
-            // Keep the primary label for the final disconnect message.
+            // Preserve final diagnostics until the primary is removed.
+            reports: if route.index == 0 {
+                std::mem::take(&mut self.reports)
+            } else {
+                Default::default()
+            },
             name: if route.index == 0 {
                 std::mem::take(&mut self.name)
             } else {
@@ -835,6 +844,9 @@ impl Endpoint {
                         self.input_seen = true;
                         println!("{}: first input report delivered", route.label(&self.name));
                     }
+                    if index == 0 {
+                        self.reports.delivered(now);
+                    }
                 }
             }
             _ => {}
@@ -1092,6 +1104,7 @@ impl Endpoint {
         // are local to this endpoint, even when both report ENODEV.
         self.stop_outputs(route)?;
         let pad = self.pad.take().unwrap();
+        // The delivery log follows the uinput handle, but timing spans the radio link.
         self.input_seen = false;
         // Allow one rebuild per connection. Never retain a failed handle for reconnect.
         if !self.rebuilt_input
@@ -1519,6 +1532,7 @@ struct Session<'a, 'b> {
     r: &'a mut Radio<'b>,
     clients: Clients,
     reconnects: Reconnects,
+    archive: diagnostics::Archive,
     pair: Pairing,
     bonds: Bonds,
     trigger_test: TriggerTest,
@@ -1531,6 +1545,7 @@ impl<'a, 'b> Session<'a, 'b> {
             r,
             clients: Clients::default(),
             reconnects: Reconnects::default(),
+            archive: diagnostics::Archive::default(),
             trigger_test: TriggerTest::new(test_triggers),
             #[cfg(test)]
             last_disconnect: None,
@@ -1589,7 +1604,7 @@ impl<'a, 'b> Session<'a, 'b> {
         self.set_pairing(false)
     }
 
-    fn disconnect_unpaired(&mut self, mac: Mac, reason: &str) -> io::Result<()> {
+    fn disconnect_unpaired(&mut self, mac: Mac, reason: &'static str) -> io::Result<()> {
         if !self.bonds.paired().contains_key(&mac)
             && let Some((&slot, client)) = self.clients.0.iter_mut().find(|(_, c)| c.mac == mac)
         {
@@ -1717,6 +1732,7 @@ impl<'a, 'b> Session<'a, 'b> {
                 let result = self.bonds.forget(mac);
                 // A directory sync error can follow a successful rename.
                 if !self.bonds.admits(mac, now) {
+                    self.archive.take(mac);
                     self.reconnects.take(mac);
                     if self.pair.candidate == Some(mac) {
                         self.end_pairing(PairingFeedback::Cancelled)?;
@@ -1764,7 +1780,11 @@ impl<'a, 'b> Session<'a, 'b> {
                     self.clients
                         .0
                         .entry(id)
-                        .or_insert_with(|| Client::new(mac, Link::open(now)))
+                        .or_insert_with(|| {
+                            let mut client = Client::new(mac, Link::open(now));
+                            client.history = self.archive.associate(id, mac, now);
+                            client
+                        })
                         .last_association = now;
                     self.r.led(self.pair.led(self.clients.0.len()))?;
                     println!("Slot {id}.0: wireless device associated");
@@ -1779,8 +1799,7 @@ impl<'a, 'b> Session<'a, 'b> {
                     return Ok(());
                 }
                 self.pair.activity(now);
-                // Some aggregate subframes carry no fresh measurement.
-                client.signal_dbm = signal.or(client.signal_dbm);
+                client.rx_stats.received(client.associated, now, signal);
                 // Only the invited peer completing protected discovery counts.
                 let verifying = self.pair.candidate == Some(mac)
                     && now < self.pair.until
@@ -1794,6 +1813,9 @@ impl<'a, 'b> Session<'a, 'b> {
                 )?;
                 if let Some(reason) = client.retirement() {
                     return self.link_lost(id, reason.message());
+                }
+                if secure {
+                    client.observe_recovery();
                 }
                 if verifying && client.connected() {
                     self.pair.finish(PairingFeedback::Paired {
@@ -1809,6 +1831,7 @@ impl<'a, 'b> Session<'a, 'b> {
                     // A replacement credential must never inherit an input device,
                     // even if the directory sync failed after the file was replaced.
                     if previous != self.bonds.credential(mac) {
+                        client.history = Default::default();
                         self.reconnects.take(mac);
                     }
                     if self.pair.candidate == Some(mac) && !matches!(authorized, Ok(true)) {
@@ -1888,7 +1911,7 @@ impl<'a, 'b> Session<'a, 'b> {
         }
         Ok(())
     }
-    fn link_lost(&mut self, id: u8, reason: &str) -> io::Result<()> {
+    fn link_lost(&mut self, id: u8, reason: &'static str) -> io::Result<()> {
         if let Some(client) = self.clients.0.get_mut(&id)
             && client.link == Link::Encrypted
         {
@@ -1906,7 +1929,7 @@ impl<'a, 'b> Session<'a, 'b> {
         }
         self.remove(id, reason)
     }
-    fn remove(&mut self, id: u8, reason: &str) -> io::Result<()> {
+    fn remove(&mut self, id: u8, reason: &'static str) -> io::Result<()> {
         if let Some(client) = self.clients.0.remove(&id) {
             // A lost association can retry while its invitation is valid.
             let now = Instant::now();
@@ -1922,7 +1945,11 @@ impl<'a, 'b> Session<'a, 'b> {
                 reason,
             );
             self.r.remove(id)?;
-            if self.pair.candidate == Some(client.mac) && !self.bonds.invited(client.mac, now) {
+            let mac = client.mac;
+            if self.bonds.paired().contains_key(&mac) {
+                self.archive.store(id, client, reason, now);
+            }
+            if self.pair.candidate == Some(mac) && !self.bonds.invited(mac, now) {
                 self.pair.finish(if now >= self.pair.until {
                     PairingFeedback::TimedOut
                 } else {
@@ -2181,9 +2208,7 @@ pub fn run(
                     }
                 }
                 if let Some(server) = &mut status {
-                    server.poll(now, || {
-                        session.clients.snapshot(&session.pair, &session.bonds, now)
-                    });
+                    server.poll(now, || session.snapshot(now));
                 }
                 if session.reconnects.reset_due(&session.clients, now) {
                     return Ok(SessionEnd::Reset);
@@ -2342,11 +2367,9 @@ mod tests {
             writes.try_iter().for_each(drop);
             // An event may arrive after expiry but before the next timer tick.
             s.pair.until = Instant::now();
-            let before =
-                s.clients
-                    .snapshot(&s.pair, &s.bonds, s.pair.until - Duration::from_nanos(1));
+            let before = s.snapshot(s.pair.until - Duration::from_nanos(1));
             assert!(before.pairing && before.pairing_seconds == 1);
-            let expired = s.clients.snapshot(&s.pair, &s.bonds, s.pair.until);
+            let expired = s.snapshot(s.pair.until);
             assert!(!expired.pairing && expired.pairing_seconds == 0);
             s.event(&request)?;
             assert!(writes.try_recv().is_err());
@@ -2797,7 +2820,7 @@ mod tests {
             // Model the post-Finished state only.
             client.link = Link::key_installed(3, Instant::now());
             s.event(&pkt(0x70, &wire::ENCRYPT_CONFIRM))?;
-            let view = s.clients.snapshot(&s.pair, &s.bonds, Instant::now());
+            let view = s.snapshot(Instant::now());
             assert!(view.devices[0].encrypted);
             assert_eq!(view.devices[0].state, crate::status::State::Identifying);
             assert_eq!(view.connected, 0);
@@ -2805,12 +2828,7 @@ mod tests {
             s.event(&pkt(0x88, &identify))?;
             assert!(s.clients.0[&1].awaiting_metadata());
             s.event(&pkt(0x4188, &identify))?;
-            assert_eq!(
-                s.clients
-                    .snapshot(&s.pair, &s.bonds, Instant::now())
-                    .connected,
-                1
-            );
+            assert_eq!(s.snapshot(Instant::now()).connected, 1);
             let press = pkt(0x4188, &gip::packet(7, SYSTEM, 4, &[1, 0x5b]));
             let release = pkt(0x4188, &gip::packet(7, SYSTEM, 5, &[0, 0x5b]));
             for p in [&press, &release, &press] {
@@ -3084,14 +3102,9 @@ mod tests {
                         (!reconnect).then_some(PairingFeedback::Verifying)
                     );
                     assert!(command(&mut s, "unpair 1")?.starts_with("ERR "));
-                    assert_eq!(
-                        s.clients
-                            .snapshot(&s.pair, &s.bonds, Instant::now())
-                            .connected,
-                        0
-                    );
+                    assert_eq!(s.snapshot(Instant::now()).connected, 0);
                     s.event(&protected_frame(&host, &device, ap, 1, &identify)?)?;
-                    let view = s.clients.snapshot(&s.pair, &s.bonds, Instant::now());
+                    let view = s.snapshot(Instant::now());
                     assert_eq!(view.connected, 1);
                     assert_eq!(view.devices[0].authentication, Some(2));
                     let expected = (!reconnect).then(|| PairingFeedback::Paired {
@@ -3107,6 +3120,7 @@ mod tests {
                     if reconnect {
                         writes.try_iter().for_each(drop);
                         assert_eq!(command(&mut s, "unpair 1")?, "OK Unpaired 020202020202");
+                        assert!(s.snapshot(Instant::now()).offline.is_empty());
                         assert!(
                             writes.try_iter().any(
                                 |p| p[4..8] == 0x418020u32.to_le_bytes() && p[8..24] == [0; 16]
@@ -3336,7 +3350,7 @@ mod tests {
             s.tick()?;
             writes.try_iter().for_each(drop);
             assert_eq!(command(&mut s, "pair --stop")?, "OK Pairing stopped.");
-            let view = s.clients.snapshot(&s.pair, &s.bonds, Instant::now());
+            let view = s.snapshot(Instant::now());
             assert!(!view.pairing && view.pairing_seconds == 0);
             let beacon = writes
                 .try_iter()
@@ -3561,7 +3575,7 @@ mod tests {
             s.event(&pkt(0x70, &wire::ENCRYPT_CONFIRM))?;
             let metadata = metadata::gamepad_example((5, 23), 14, true);
             s.event(&pkt(0x4188, &gip::packet(4, SYSTEM, 2, &metadata)))?;
-            let view = s.clients.snapshot(&s.pair, &s.bonds, Instant::now());
+            let view = s.snapshot(Instant::now());
             assert_eq!(view.connected, 0);
             assert!(!matches!(
                 view.pairing_feedback,
@@ -3727,6 +3741,11 @@ mod tests {
             }
             s.event(&[0, 0, 0xe0, 8, 1, 0, 0, 0, 0])?;
             assert!(s.clients.0[&2].connected());
+            let snapshot = s.snapshot(Instant::now());
+            assert_eq!(snapshot.offline.len(), 1);
+            let dropped = &snapshot.offline[0].history.recent_disconnects[0];
+            assert_eq!(dropped.reason, "adapter reported link loss");
+            assert!(dropped.report_age_ms.is_some());
             // Exhaust a protected metadata request before retrying. The
             // original input handle and deadline must survive the failure.
             let deadline = s.reconnects.0[0].pad.as_ref().unwrap().until;
@@ -3778,6 +3797,36 @@ mod tests {
             }
             assert!(s.reconnects.0.is_empty());
             assert_eq!(s.clients.0.len(), 3);
+            let view = s.snapshot(Instant::now());
+            assert!(view.offline.is_empty());
+            let wireless = |index: usize| view.devices[index].wireless.as_ref().unwrap();
+            assert_eq!(wireless(0).history.reconnects, 1);
+            assert_eq!(wireless(1).history.reconnects, 1);
+            assert_eq!(wireless(2).history.reconnects, 0);
+            assert_eq!(
+                wireless(0).history.recent_disconnects[0].reason,
+                "timed out waiting for metadata"
+            );
+            assert_eq!(
+                wireless(0).history.recent_disconnects[1].reason,
+                "adapter reported link loss"
+            );
+            assert_eq!(
+                wireless(0).history.last_reconnect.unwrap().input_gap_ms,
+                None
+            );
+            s.event(&packet(1, 0x4188, &gip::packet(0x20, 0, 4, &[0; 14])))?;
+            let wireless = s.clients.0[&1].wireless(Instant::now());
+            assert!(
+                wireless
+                    .history
+                    .last_reconnect
+                    .unwrap()
+                    .input_gap_ms
+                    .is_some()
+            );
+            assert_eq!(wireless.input_reports, 1);
+            assert!(wireless.report_interval_us.is_none());
             // A changed input profile must create a fresh device.
             s.link_lost(2, "test")?;
             s.reconnects.0[0].pad.as_mut().unwrap().pad.profile.share = true;
@@ -4010,7 +4059,7 @@ mod tests {
             let client = s.clients.0.remove(&1).unwrap();
             s.clients.0.insert(3, client);
             s.bonds = Bonds::load(&dir, ap)?;
-            assert!(!s.clients.snapshot(&s.pair, &s.bonds, now).devices[0].rumble_enabled);
+            assert!(!s.snapshot(now).devices[0].rumble_enabled);
             assert_eq!(command(&mut s, "rumble off")?, "OK Global rumble off.");
             assert!(command(&mut s, "rumble 3 on")?.starts_with("OK "));
             assert!(!s.bonds.rumble_enabled([2; 6]));
@@ -4100,11 +4149,11 @@ mod tests {
             assert!(ep.pad.as_mut().unwrap().take_events().is_empty());
             s.clients.0.insert(1, Client::new([4; 6], Link::Encrypted));
             s.clients.0.insert(2, Client::new([2; 6], Link::open(now)));
-            let view = s.clients.snapshot(&s.pair, &s.bonds, now);
+            let view = s.snapshot(now);
             assert_eq!(view.devices[0].nickname.as_deref(), Some("José"));
             assert!(view.devices[1].nickname.is_none());
             s.clients.0.get_mut(&2).unwrap().link = Link::Encrypted;
-            let view = s.clients.snapshot(&s.pair, &s.bonds, now);
+            let view = s.snapshot(now);
             assert_eq!(view.devices[1].nickname.as_deref(), Some("Blue"));
             assert!(command(&mut s, "rename 2 --clear")?.starts_with("OK "));
             assert!(command(&mut s, "unpair 1")?.starts_with("OK "));
@@ -4160,9 +4209,17 @@ mod tests {
             let mut idle = packet(1, 0, -32);
             idle[5] &= !0x20;
             s.event(&idle)?;
-            let view = s
-                .clients
-                .snapshot(&s.pair, &s.bonds, last + Duration::from_secs(65));
+            // A repeated report is still radio traffic, but isn't delivered twice.
+            s.event(&idle)?;
+            let view = s.snapshot(last + Duration::from_secs(65));
+            let a = view.devices[0].wireless.as_ref().unwrap();
+            let b = view.devices[1].wireless.as_ref().unwrap();
+            assert_eq!((a.packets, a.input_reports), (3, 2));
+            assert_eq!((b.packets, b.input_reports), (1, 1));
+            assert_eq!(a.signal_history.len(), 1);
+            assert!(a.signal_history[0].ms_ago >= 65000);
+            assert!(b.report_interval_us.is_none());
+            assert_eq!(view.channel, Some(36));
             assert_eq!(view.devices[0].signal_dbm, Some(-52));
             assert_eq!(view.devices[0].endpoint.last_activity_seconds_ago, Some(65));
             assert_eq!(view.devices[1].signal_dbm, Some(-80));
@@ -4170,7 +4227,7 @@ mod tests {
             s.event(&packet(2, 0x20, -47))?;
             s.event(&[0, 0, 0xe0, 8, 1, 0, 0, 0, 0])?;
             s.event(&controller_packets(ap)(0, &[]))?;
-            let view = s.clients.snapshot(&s.pair, &s.bonds, Instant::now());
+            let view = s.snapshot(Instant::now());
             assert_eq!(view.devices[0].signal_dbm, None);
             assert_eq!(view.devices[0].endpoint.last_activity_seconds_ago, None);
             assert_eq!(view.devices[1].signal_dbm, Some(-47));
@@ -4199,10 +4256,7 @@ mod tests {
                 session.event(&packet(0x88, &announce))?;
                 session.event(&packet(0x88, &identify))?;
                 session.event(&packet(0x88, &status))?;
-                let before =
-                    session
-                        .clients
-                        .snapshot(&session.pair, &session.bonds, Instant::now());
+                let before = session.snapshot(Instant::now());
                 assert_eq!(before.connected, 0);
                 assert_eq!(
                     before.devices[0].state,
@@ -4271,9 +4325,7 @@ mod tests {
                 assert!(events.contains(&*KeyEvent::new(KeyCode::BTN_SOUTH, 1)));
                 let motors = [0, 15, 10, 20, 30, 40, 50, 0, 0];
                 assert_eq!(pad.vibration(&motors), (9, motors.to_vec()));
-                let after = session
-                    .clients
-                    .snapshot(&session.pair, &session.bonds, Instant::now());
+                let after = session.snapshot(Instant::now());
                 assert_eq!(after.connected, 1);
                 let d = &after.devices[0];
                 assert!(d.encrypted);
@@ -4361,10 +4413,7 @@ mod tests {
                         slot.into()
                     )));
                     assert!(!ep.input_seen);
-                    let view =
-                        session
-                            .clients
-                            .snapshot(&session.pair, &session.bonds, Instant::now());
+                    let view = session.snapshot(Instant::now());
                     assert_eq!(view.devices[0].endpoint.profile, Some(slot));
                 }
                 session.event(&[0, 0, 0xe0, 8, 1, 0, 0, 0, 0])?;
@@ -4888,8 +4937,8 @@ mod tests {
         assert!(resumed[14..].iter().all(|v| *v == 0));
 
         let mut clients = Clients(BTreeMap::from([(6, client)]));
-        let view = clients.snapshot(&Pairing::new(now), &Bonds::fixture([]), now);
-        let headset = &view.devices[0].accessories[0];
+        let view = clients.devices(&Bonds::fixture([]), now);
+        let headset = &view[0].accessories[0];
         assert_eq!(headset.index, index);
         assert!(headset.capabilities.is_none());
         let streams = headset.audio.as_ref().unwrap();
@@ -4898,9 +4947,7 @@ mod tests {
         client.receive(6, &[3, flags, 5, 1, 0], &tx, &mut test)?;
         assert!(client.endpoints[&index].audio.is_none());
         assert!(
-            clients
-                .snapshot(&Pairing::new(now), &Bonds::fixture([]), now)
-                .devices[0]
+            clients.devices(&Bonds::fixture([]), now)[0]
                 .accessories
                 .is_empty()
         );
