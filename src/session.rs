@@ -242,6 +242,7 @@ enum Retirement {
     ActiveStatus,
     Configuration,
     Metadata,
+    RejectedMetadata(&'static str),
     InputFailed,
 }
 
@@ -254,6 +255,7 @@ impl Retirement {
             Self::ActiveStatus => "timed out awaiting active status",
             Self::Configuration => "class configuration timed out",
             Self::Metadata => "timed out waiting for metadata",
+            Self::RejectedMetadata(reason) => reason,
             Self::InputFailed => "Linux input device failed",
         }
     }
@@ -270,6 +272,7 @@ struct Endpoint {
     rx: gip::Receiver,
     identity: Option<Identity>,
     request: Option<RequestTimer>,
+    metadata_error: Option<metadata::Error>,
     security: Option<Exchange>,
     auth_version: Option<u8>,
     wait_for_status: Option<RequestTimer>,
@@ -714,25 +717,37 @@ impl Endpoint {
                 let profile = match metadata::profile(&data, (vendor, product), (major, minor)) {
                     Ok(profile) => profile,
                     Err(reason) => {
-                        if reason != metadata::Error::Malformed && !self.protected {
-                            self.request = None;
+                        // Accept a correction within the original request's retry budget.
+                        if self.metadata_error.replace(reason) != Some(reason) {
+                            eprintln!(
+                                "{}: ({vendor:04x}:{product:04x}): {reason}",
+                                route.label(&self.name)
+                            );
                         }
-                        eprintln!(
-                            "{}: ({vendor:04x}:{product:04x}): {reason}",
-                            route.label(&self.name)
-                        );
                         return Ok(());
                     }
                 };
+                if index == 0 && profile.layout == metadata::Layout::Unbound {
+                    self.fail(
+                        route,
+                        test,
+                        Retirement::RejectedMetadata("unsupported primary device class"),
+                    );
+                    return Ok(());
+                }
                 if (index == 0 && !profile.security)
                     || (profile.layout == metadata::Layout::Chatpad
                         && (index == 0 || !self.protected))
                 {
-                    eprintln!("Slot {id}: invalid security or Chatpad role");
-                    self.reset(route, test);
+                    self.fail(
+                        route,
+                        test,
+                        Retirement::RejectedMetadata("invalid security or Chatpad role"),
+                    );
                     return Ok(());
                 }
                 self.request = None;
+                self.metadata_error = None;
                 self.name = device_name::resolve(
                     profile.layout,
                     vendor,
@@ -1314,7 +1329,11 @@ impl Endpoint {
                     self.send(route, 4, SYSTEM, &[])?;
                 }
                 Retry::Expired => {
-                    self.fail(route, test, Retirement::Metadata);
+                    let reason = match self.metadata_error {
+                        Some(error) => Retirement::RejectedMetadata(error.message()),
+                        None => Retirement::Metadata,
+                    };
+                    self.fail(route, test, reason);
                 }
             }
         }
@@ -1931,7 +1950,6 @@ impl<'a, 'b> Session<'a, 'b> {
     }
     fn remove(&mut self, id: u8, reason: &'static str) -> io::Result<()> {
         if let Some(client) = self.clients.0.remove(&id) {
-            // A lost association can retry while its invitation is valid.
             let now = Instant::now();
             let message = format!("{}: disconnected ({reason})", client.label(id));
             println!("{message}");
@@ -1946,10 +1964,13 @@ impl<'a, 'b> Session<'a, 'b> {
             );
             self.r.remove(id)?;
             let mac = client.mac;
+            let rejected = matches!(client.retirement(), Some(Retirement::RejectedMetadata(_)));
             if self.bonds.paired().contains_key(&mac) {
                 self.archive.store(id, client, reason, now);
             }
-            if self.pair.candidate == Some(mac) && !self.bonds.invited(mac, now) {
+            // A transient loss can retry under the same invitation.
+            if self.pair.candidate == Some(mac) && (rejected || !self.bonds.invited(mac, now)) {
+                self.bonds.cancel_invitation();
                 self.pair.finish(if now >= self.pair.until {
                     PairingFeedback::TimedOut
                 } else {
@@ -2178,7 +2199,7 @@ pub fn run(
                         return Ok(SessionEnd::Suspend);
                     }
                     let now = Instant::now();
-                    session.bonds.refresh_global_rumble()?;
+                    session.bonds.refresh_global_rumble();
                     let active = session
                         .clients
                         .0
@@ -2200,7 +2221,7 @@ pub fn run(
                     && let Ok(Some((peer, request))) = server.poll(now)
                 {
                     // A global mute may have changed since the last periodic check.
-                    session.bonds.refresh_global_rumble()?;
+                    session.bonds.refresh_global_rumble();
                     if request == "pair --wait" {
                         session.wait_for_pairing(now, peer)?;
                     } else {
@@ -3560,15 +3581,94 @@ mod tests {
         move |kind, body| controller_packet(ap, 1, kind, body)
     }
 
+    fn pair_until_metadata(s: &mut Session, hello: &[u8]) -> io::Result<()> {
+        let pkt = controller_packets(s.r.mac);
+        command(s, "pair")?;
+        s.event(&pkt(0x70, &[0x70, 1]))?;
+        s.event(&pkt(0, &[]))?;
+        s.event(&pkt(0x88, hello))
+    }
+
+    #[test]
+    fn corrected_initial_metadata_advances_to_authentication() -> io::Result<()> {
+        crate::radio::synthetic_slim::with_original_radio(|radio, _| {
+            let pkt = controller_packets(radio.mac);
+            let mut s = Session::new(radio, false, Instant::now(), Bonds::fixture([]));
+            let hello = hello(0, 0x045e, 0x0b12, [5, 23, 0, 0]);
+            pair_until_metadata(&mut s, &hello)?;
+            let invalid = metadata::gamepad_example((5, 23), 14, true);
+            s.event(&pkt(0x88, &gip::packet(4, SYSTEM, 2, &invalid)))?;
+            let ep = &s.clients.0[&1].endpoints[&0];
+            assert!(ep.request.is_some() && ep.wait_for_status.is_none());
+            s.event(&pkt(0x88, &hello))?;
+            let corrected = metadata::gamepad_example((5, 23), 32, true);
+            s.event(&pkt(0x88, &gip::packet(4, SYSTEM, 3, &corrected)))?;
+            s.event(&pkt(0x88, &gip::packet(3, SYSTEM, 4, &[0x80])))?;
+            let ep = &s.clients.0[&1].endpoints[&0];
+            assert!(ep.request.is_none() && ep.security.is_some());
+            assert_eq!(s.pair.feedback, Some(PairingFeedback::Verifying));
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn rejected_initial_metadata_exhausts_the_original_request() -> io::Result<()> {
+        crate::radio::synthetic_slim::with_original_radio(|radio, _| {
+            let pkt = controller_packets(radio.mac);
+            let mut s = Session::new(radio, false, Instant::now(), Bonds::fixture([]));
+            pair_until_metadata(&mut s, &hello(0, 0x045e, 0x0b12, [5, 23, 0, 0]))?;
+            let invalid = metadata::gamepad_example((5, 23), 14, true);
+            s.event(&pkt(0x88, &gip::packet(4, SYSTEM, 2, &invalid)))?;
+            let client = s.clients.0.get_mut(&1).unwrap();
+            client.endpoints.get_mut(&0).unwrap().request = Some(expired_request());
+            s.event(&pkt(0x88, &gip::packet(4, SYSTEM, 3, &invalid)))?;
+            s.tick()?;
+            assert!(s.clients.0.is_empty());
+            assert!(!s.bonds.admits([2; 6], Instant::now()));
+            assert_eq!(s.pair.feedback, Some(PairingFeedback::Failed));
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn unbound_primary_fails_only_its_own_pairing() -> io::Result<()> {
+        crate::radio::synthetic_slim::with_original_radio(|radio, _| {
+            let pkt = controller_packets(radio.mac);
+            let unknown = metadata::class_example("Vendor.Unknown", &[], &[], &[]);
+            for protected in [true, false] {
+                let bonds = Bonds::fixture([[2; 6], [4; 6]]);
+                let mut s = Session::new(radio, false, Instant::now(), bonds);
+                s.clients.0.insert(2, Client::new([4; 6], Link::Encrypted));
+                pair_until_metadata(&mut s, &hello(0, 0x045e, 0x02d1, [1, 0, 0, 0]))?;
+                if protected {
+                    let bond = s.bonds.credential([2; 6]).unwrap();
+                    assert!(s.bonds.authorize([2; 6], bond, Instant::now())?);
+                    s.clients.0.get_mut(&1).unwrap().link = Link::key_installed(3, Instant::now());
+                    s.event(&pkt(0x70, &wire::ENCRYPT_CONFIRM))?;
+                }
+                let kind = if protected { 0x4188 } else { 0x88 };
+                s.event(&pkt(kind, &gip::packet(4, SYSTEM, 2, &unknown)))?;
+                let view = s.snapshot(Instant::now());
+                assert_eq!(view.pairing_feedback, Some(PairingFeedback::Failed));
+                assert_eq!(view.connected, 1);
+                assert_eq!(
+                    view.offline[0].history.recent_disconnects[0].reason,
+                    "unsupported primary device class"
+                );
+                assert!(!s.clients.0.contains_key(&1) && s.clients.0[&2].connected());
+                assert!(!s.bonds.invited([2; 6], Instant::now()));
+                assert!(s.bonds.credential([2; 6]).is_some());
+            }
+            Ok(())
+        })
+    }
+
     #[test]
     fn impossible_share_layout_never_completes_pairing() -> io::Result<()> {
         crate::radio::synthetic_slim::with_original_radio(|radio, _| {
             let pkt = controller_packets(radio.mac);
             let mut s = Session::new(radio, false, Instant::now(), Bonds::fixture([[2; 6]]));
-            command(&mut s, "pair")?;
-            s.event(&pkt(0x70, &[0x70, 1]))?;
-            s.event(&pkt(0, &[]))?;
-            s.event(&pkt(0x88, &hello(0, 0x045e, 0x0b12, [5, 23, 0, 0])))?;
+            pair_until_metadata(&mut s, &hello(0, 0x045e, 0x0b12, [5, 23, 0, 0]))?;
             let client = s.clients.0.get_mut(&1).unwrap();
             client.link = Link::key_installed(3, Instant::now());
             client.endpoints.get_mut(&0).unwrap().record_input = true;

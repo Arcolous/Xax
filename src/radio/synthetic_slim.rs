@@ -684,6 +684,30 @@ pub(crate) fn with_original_radio(
 }
 
 #[test]
+fn rumble_read_failure_does_not_stop_the_adapter() -> io::Result<()> {
+    let (usb, _host) = adapter();
+    let stop = AtomicBool::new(false);
+    let mut radio = Radio::init(&usb, "02e6", None, &firmware(), &stop)?;
+    let mut salt = [0; 8];
+    openssl::rand::rand_bytes(&mut salt)?;
+    let dir = std::env::temp_dir().join(format!("xax-session-{}", crate::hex(&salt)));
+    let bonds = crate::bonds::Bonds::load(&dir, radio.mac)?;
+    std::fs::remove_dir(&dir)?;
+    std::fs::write(&dir, b"not a settings directory")?;
+    let mut polls = 0;
+    let result = crate::session::run(&usb, &mut radio, bonds, &stop, false, None, || {
+        polls += 1;
+        if polls == 2 {
+            stop.store(true, Ordering::Relaxed);
+        }
+        false
+    });
+    std::fs::remove_file(dir)?;
+    assert_eq!(result?, crate::session::SessionEnd::Stopped);
+    Ok(())
+}
+
+#[test]
 #[ignore = "requires Linux abstract Unix sockets"]
 fn linux_status_follows_a_running_adapter_session() -> io::Result<()> {
     use crate::status::{self, State};

@@ -81,12 +81,17 @@ pub enum Error {
     Malformed,
     Unsupported(&'static str),
 }
-impl std::fmt::Display for Error {
-    fn fmt(&self, fmt: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        fmt.write_str(match self {
+impl Error {
+    pub fn message(self) -> &'static str {
+        match self {
             Self::Malformed => "invalid GIP metadata",
             Self::Unsupported(reason) => reason,
-        })
+        }
+    }
+}
+impl std::fmt::Display for Error {
+    fn fmt(&self, fmt: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        fmt.write_str(self.message())
     }
 }
 type ParseResult<T> = Result<T, Error>;

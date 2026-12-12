@@ -48,6 +48,7 @@ pub fn validate_name(name: &str) -> io::Result<()> {
 pub struct Bonds {
     file: PathBuf,
     pub global_rumble: bool,
+    rumble_read_failed: bool,
     records: BTreeMap<Mac, SavedDevice>,
     pending: Option<(Mac, Instant)>,
 }
@@ -113,9 +114,20 @@ impl Bonds {
         File::open(dir)?.sync_all()
     }
 
-    pub fn refresh_global_rumble(&mut self) -> io::Result<()> {
-        self.global_rumble = !self.file.with_file_name(Self::MUTE).try_exists()?;
-        Ok(())
+    pub fn refresh_global_rumble(&mut self) {
+        // Keep the last known setting and warn once per outage, even when polled.
+        match self.file.with_file_name(Self::MUTE).try_exists() {
+            Ok(muted) => {
+                self.global_rumble = !muted;
+                self.rumble_read_failed = false;
+            }
+            Err(e) if !self.rumble_read_failed => {
+                self.rumble_read_failed = true;
+                let state = if self.global_rumble { "on" } else { "off" };
+                eprintln!("Could not read the global rumble setting: {e}. Keeping rumble {state}.");
+            }
+            Err(_) => {}
+        }
     }
 
     pub(crate) fn load(dir: &Path, adapter: Mac) -> io::Result<Self> {
@@ -150,12 +162,16 @@ impl Bonds {
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(e) => return Err(e),
         }
-        Ok(Self {
+        let mut bonds = Self {
             file,
-            global_rumble: !dir.join(Self::MUTE).try_exists()?,
+            // Stay muted until the first successful read.
+            global_rumble: false,
+            rumble_read_failed: false,
             records,
             pending: None,
-        })
+        };
+        bonds.refresh_global_rumble();
+        Ok(bonds)
     }
 
     pub fn invite(&mut self, mac: Mac, now: Instant) -> Instant {
@@ -294,6 +310,7 @@ impl Bonds {
         Self {
             file: PathBuf::new(),
             global_rumble: true,
+            rumble_read_failed: false,
             records: peers.into_iter().map(|mac| (mac, device.clone())).collect(),
             pending: None,
         }
@@ -303,6 +320,35 @@ impl Bonds {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unreadable_rumble_marker_preserves_last_setting_until_recovery() -> io::Result<()> {
+        let mut salt = [0; 8];
+        openssl::rand::rand_bytes(&mut salt)?;
+        let dir = std::env::temp_dir().join(format!("xax-rumble-{}", crate::hex(&salt)));
+        let marker = dir.join(Bonds::MUTE);
+        let mut running = Bonds::load(&dir, [4; 6])?;
+        assert!(running.global_rumble);
+        // A self-referencing symlink makes the metadata lookup fail even as root.
+        std::os::unix::fs::symlink(Bonds::MUTE, &marker)?;
+        let mut starting = Bonds::load(&dir, [6; 6])?;
+        assert!(!starting.global_rumble);
+        running.refresh_global_rumble();
+        assert!(running.global_rumble);
+        fs::remove_file(&marker)?;
+        starting.refresh_global_rumble();
+        assert!(starting.global_rumble);
+        running.set_global_rumble(false)?;
+        fs::remove_file(&marker)?;
+        std::os::unix::fs::symlink(Bonds::MUTE, &marker)?;
+        running.refresh_global_rumble();
+        assert!(!running.global_rumble);
+        fs::remove_file(marker)?;
+        running.refresh_global_rumble();
+        assert!(running.global_rumble);
+        fs::remove_dir(dir)
+    }
+
     #[test]
     fn global_rumble_is_shared_and_preserves_device_settings() -> io::Result<()> {
         let mut salt = [0; 8];
@@ -321,7 +367,7 @@ mod tests {
         for _ in 0..2 {
             first.set_global_rumble(false)?;
         }
-        second.refresh_global_rumble()?;
+        second.refresh_global_rumble();
         assert!(!second.global_rumble);
         let mut first = Bonds::load(&dir, [4; 6])?;
         assert!(!first.global_rumble);
@@ -332,7 +378,7 @@ mod tests {
         for _ in 0..2 {
             second.set_global_rumble(true)?;
         }
-        second.refresh_global_rumble()?;
+        second.refresh_global_rumble();
         assert!(second.global_rumble);
         let mut first = Bonds::load(&dir, [4; 6])?;
         assert!(first.global_rumble && !first.rumble_enabled(mac));
