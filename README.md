@@ -170,6 +170,8 @@ Slots (1–16) and control IDs can change on reconnect. A slot filter limits the
 Each connection starts with fresh signal and input readings. Unavailable values appear as `null` in JSON.
 
 - **Last input** (`last_activity_seconds_ago`) counts seconds since the controller last registered activity. Held buttons and stick or trigger movement above the idle thresholds count. Resting reports and radio traffic leave the timer alone.
+- **Report gap** measures time between successful primary input reports. A controller that sends fewer reports at rest can show long gaps while idle.
+- **Driver delay** (`wireless.driver_delay`) measures the time from the USB reader returning a packet to Xax delivering the primary report to Linux. It includes time waiting in Xax’s queue. The median (p50), 95th percentile (p95) and maximum cover the last 256 reports per controller, or all reports so far if fewer. The display and JSON use microseconds. Wireless travel time and game rendering are outside this measurement.
 - **Profile** (`profile`) shows the most recent valid Elite Series 2 slot. Zero means Default and 1–3 are custom profiles. The original Elite does not report a slot.
 - **Signal** (`signal_dbm`) shows the strongest receive chain from the last valid radio sample for this device. Values closer to zero indicate a stronger signal. This is an approximate RSSI reading without factory receive calibration.
 

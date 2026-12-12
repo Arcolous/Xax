@@ -296,7 +296,6 @@ struct Endpoint {
     pad: Option<Pad>,
     returning: Option<Box<PausedPad>>,
     input_seen: bool,
-    reports: diagnostics::Reports,
     battery: crate::battery::Battery,
     next_rumble: Option<Instant>,
     check: Option<check::ControllerCheck>,
@@ -470,7 +469,14 @@ impl Client {
                 let previous = endpoint.identity;
                 endpoint.protected = self.link == Link::Encrypted;
                 endpoint
-                    .receive(&route, frame, parent, self.counters.is_none(), test)
+                    .receive(
+                        &route,
+                        frame,
+                        parent,
+                        self.counters.is_none(),
+                        test,
+                        &mut self.rx_stats,
+                    )
                     .inspect_err(|e| {
                         eprintln!(
                             "Slot {id}.{index} handling GIP command {:#04x}: {e}",
@@ -563,11 +569,6 @@ impl Endpoint {
         *self = Self {
             returning,
             // Preserve final diagnostics until the primary is removed.
-            reports: if route.index == 0 {
-                std::mem::take(&mut self.reports)
-            } else {
-                Default::default()
-            },
             name: if route.index == 0 {
                 std::mem::take(&mut self.name)
             } else {
@@ -594,6 +595,7 @@ impl Endpoint {
         parent: Option<Identity>,
         check_duplicates: bool,
         test: &mut TriggerTest,
+        reception: &mut diagnostics::Reception,
     ) -> io::Result<()> {
         let now = Instant::now();
         let result = self.rx.receive(frame, now);
@@ -847,6 +849,9 @@ impl Endpoint {
                     && cmd == 0x20
                     && let Some(pad) = &self.pad
                 {
+                    if index == 0 {
+                        reception.delivered(Instant::now());
+                    }
                     if index == 0
                         && self.check.is_none()
                         && pad.rumble_enabled
@@ -858,9 +863,6 @@ impl Endpoint {
                     if !self.input_seen {
                         self.input_seen = true;
                         println!("{}: first input report delivered", route.label(&self.name));
-                    }
-                    if index == 0 {
-                        self.reports.delivered(now);
                     }
                 }
             }
@@ -1547,6 +1549,13 @@ impl Reconnects {
         false
     }
 }
+struct Packet {
+    received: Instant,
+    data: Vec<u8>,
+}
+
+type Inbox = mpsc::Receiver<io::Result<Packet>>;
+
 struct Session<'a, 'b> {
     r: &'a mut Radio<'b>,
     clients: Clients,
@@ -1775,9 +1784,32 @@ impl<'a, 'b> Session<'a, 'b> {
         Ok(())
     }
 
+    // Never wait to fill a batch. Give queued input a turn before polling
+    // feedback for every pad, but yield to timers and audio even under load.
+    fn dispatch(&mut self, first: Packet, rx: &Inbox, deadline: Instant) -> io::Result<()> {
+        for packet in std::iter::once(Ok(first))
+            .chain(rx.try_iter())
+            .take(MAX_SLOTS.into())
+        {
+            let packet = packet?;
+            let event = wire::decode(&packet.data, self.r.mac);
+            let input = matches!(event, Some(Event::Gip(_, _, true, [0x20, 0, ..], ..)));
+            self.handle(event, packet.received)?;
+            if !input || Instant::now() >= deadline {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
     fn event(&mut self, data: &[u8]) -> io::Result<()> {
+        self.handle(wire::decode(data, self.r.mac), Instant::now())
+    }
+
+    fn handle(&mut self, event: Option<Event<'_>>, received: Instant) -> io::Result<()> {
         let now = Instant::now();
-        match wire::decode(data, self.r.mac) {
+        match event {
             Some(Event::Button) => self.start_pairing(now)?,
             Some(Event::Pair(mac)) if self.pair.accepts(now) => {
                 self.r.pair(mac)?;
@@ -1818,7 +1850,9 @@ impl<'a, 'b> Session<'a, 'b> {
                     return Ok(());
                 }
                 self.pair.activity(now);
-                client.rx_stats.received(client.associated, now, signal);
+                client
+                    .rx_stats
+                    .received(client.associated, received, signal);
                 // Only the invited peer completing protected discovery counts.
                 let verifying = self.pair.candidate == Some(mac)
                     && now < self.pair.until
@@ -1984,7 +2018,7 @@ impl<'a, 'b> Session<'a, 'b> {
         }
         Ok(())
     }
-    fn power_off_clients(&mut self, rx: &mpsc::Receiver<io::Result<Vec<u8>>>) -> io::Result<()> {
+    fn power_off_clients(&mut self, rx: &Inbox) -> io::Result<()> {
         for (&id, client) in &mut self.clients.0 {
             if client.link == Link::Encrypted
                 && let Some(ep) = client.endpoints.get_mut(&0)
@@ -2014,7 +2048,7 @@ impl<'a, 'b> Session<'a, 'b> {
             else {
                 break;
             };
-            match wire::decode(&packet?, self.r.mac) {
+            match wire::decode(&packet?.data, self.r.mac) {
                 Some(Event::Lost(id)) => self.remove(id, "system suspend")?,
                 Some(Event::Disassociate(id, mac))
                     if self.clients.accepts_disassociation(id, mac) =>
@@ -2170,7 +2204,11 @@ pub fn run(
                 while !done.load(Ordering::Relaxed) {
                     match read_endpoint(ep as u8, ep.capacity(), || usb.receive(ep, 200)) {
                         Ok(packet) if packet.is_empty() => {}
-                        Ok(packet) => {
+                        Ok(data) => {
+                            let packet = Packet {
+                                received: Instant::now(),
+                                data,
+                            };
                             if tx.send(Ok(packet)).is_err() {
                                 break;
                             }
@@ -2210,8 +2248,10 @@ pub fn run(
                     inhibitor.update(active, now);
                     check_sleep = now + crate::power::POLL;
                 }
-                match rx.recv_timeout(session.poll_timeout(Instant::now())) {
-                    Ok(data) => session.event(&data?)?,
+                let now = Instant::now();
+                let timeout = session.poll_timeout(now);
+                match rx.recv_timeout(timeout) {
+                    Ok(packet) => session.dispatch(packet?, &rx, now + timeout)?,
                     Err(mpsc::RecvTimeoutError::Timeout) => {}
                     Err(_) => return Err(io::Error::other("USB readers stopped")),
                 }
@@ -3581,6 +3621,81 @@ mod tests {
         move |kind, body| controller_packet(ap, 1, kind, body)
     }
 
+    #[test]
+    fn queued_input_preserves_taps_and_yields_to_maintenance() -> io::Result<()> {
+        crate::radio::synthetic_slim::with_original_radio(|radio, _| {
+            let ap = radio.mac;
+            let profile = metadata::profile(&metadata::SAMPLE, (0x045e, 0x02d1), (1, 0)).unwrap();
+            let mut s = Session::new(
+                radio,
+                false,
+                Instant::now(),
+                Bonds::fixture([[2; 6], [4; 6]]),
+            );
+            for slot in [1, 2] {
+                let mut client = Client::new([slot * 2; 6], Link::Encrypted);
+                client.endpoints.entry(0).or_default().pad = Some(Pad::recording(profile));
+                s.clients.0.insert(slot, client);
+            }
+            let (tx, rx) = mpsc::channel();
+            let packet = |slot, sequence, button| {
+                let mut input = [0; 14];
+                input[0] = button;
+                Packet {
+                    received: Instant::now() - Duration::from_millis(3),
+                    data: controller_packet(
+                        ap,
+                        slot,
+                        0x4188,
+                        &gip::packet(0x20, 0, sequence, &input),
+                    ),
+                }
+            };
+            let later = Instant::now() + Duration::from_secs(60);
+            for p in [
+                packet(2, 1, 0x20),
+                packet(1, 1, 0x10),
+                packet(1, 2, 0),
+                packet(2, 2, 0),
+            ] {
+                tx.send(Ok(p)).unwrap();
+            }
+            s.dispatch(packet(1, 1, 0x10), &rx, later)?;
+            for (slot, key) in [
+                (1, evdev::KeyCode::BTN_SOUTH),
+                (2, evdev::KeyCode::BTN_EAST),
+            ] {
+                let client = s.clients.0.get_mut(&slot).unwrap();
+                let delay = client.wireless(Instant::now()).driver_delay.unwrap();
+                assert_eq!(delay.samples, 2); // The duplicate press did not count.
+                assert!(delay.p50_us >= 3000);
+                let pad = client.endpoints.get_mut(&0).unwrap().pad.as_mut().unwrap();
+                let values: Vec<_> = pad
+                    .take_events()
+                    .iter()
+                    .filter(|e| e.code() == key.0)
+                    .map(|e| e.value())
+                    .collect();
+                assert_eq!(values, [1, 0]);
+            }
+
+            // A due audio tick and the per-turn packet limit both leave the
+            // next packet in the queue, even if the producer never goes idle.
+            for seq in 3..=3 + MAX_SLOTS {
+                tx.send(Ok(packet(1, seq, 0))).unwrap();
+            }
+            s.dispatch(packet(2, 3, 0), &rx, Instant::now())?;
+            assert_eq!(s.clients.0[&1].wireless(Instant::now()).input_reports, 2);
+            s.dispatch(rx.try_recv().unwrap()?, &rx, later)?;
+            assert_eq!(rx.try_iter().count(), 1);
+            tx.send(Err(io::Error::from_raw_os_error(nix::libc::ENODEV)))
+                .unwrap();
+            let error = s.dispatch(packet(2, 4, 0), &rx, later).unwrap_err();
+            assert!(crate::usb::disconnected(&error));
+            Ok(())
+        })
+    }
+
     fn pair_until_metadata(s: &mut Session, hello: &[u8]) -> io::Result<()> {
         let pkt = controller_packets(s.r.mac);
         command(s, "pair")?;
@@ -4578,6 +4693,7 @@ mod tests {
             None,
             false,
             &mut test,
+            &mut diagnostics::Reception::default(),
         )?;
         assert_eq!(attempts.get(), 3);
         ep.tick(&route, &mut test, completed + Duration::from_secs(1), true)?;
@@ -4590,6 +4706,7 @@ mod tests {
             None,
             false,
             &mut test,
+            &mut diagnostics::Reception::default(),
         )?;
         assert!(ep.input_seen);
 
@@ -5299,6 +5416,7 @@ mod tests {
                 None,
                 false,
                 &mut test,
+                &mut diagnostics::Reception::default(),
             )?;
             let now = Instant::now();
             for attempt in 1..=4 {

@@ -4,10 +4,12 @@ use crate::metadata::{DLI_BYTES, Layout, Paddles, Profile, SHARE_BYTES};
 use evdev::{
     AbsInfo, AbsoluteAxisCode as Axis, AbsoluteAxisEvent, AttributeSet, BusType, EventSummary,
     FFEffectCode, FFEffectData, FFEffectKind, FFReplay, InputEvent, InputId, KeyCode as Key,
-    KeyEvent, UInputCode, UinputAbsSetup, uinput::VirtualDevice,
+    KeyEvent, SynchronizationCode, SynchronizationEvent, UInputCode, UinputAbsSetup,
+    uinput::VirtualDevice,
 };
 use std::{
     io,
+    os::fd::AsRawFd,
     time::{Duration, Instant},
 };
 
@@ -47,20 +49,28 @@ fn series_2_events(bits: u8, slot: u8) -> impl Iterator<Item = InputEvent> {
     keys.chain((slot <= 3).then(|| *AbsoluteAxisEvent::new(ABS_PROFILE, slot.into())))
 }
 
-pub fn report(profile: Profile, command: u8, d: &[u8]) -> Option<Vec<InputEvent>> {
+fn decode_report(
+    profile: Profile,
+    command: u8,
+    d: &[u8],
+    events: &mut Vec<InputEvent>,
+) -> Option<()> {
+    events.clear();
     if command == 0x0c {
         // The first 14 bytes are unmapped controls. Only 0x20 owns those axes and buttons.
         if profile.paddles != Some(Paddles::Separate) || d.len() != 17 {
             return None;
         }
-        return Some(series_2_events(d[14], d[15]).collect());
+        events.extend(series_2_events(d[14], d[15]));
+        return Some(());
     }
     let share = |data: &[u8]| *KeyEvent::new(Key::KEY_RECORD, i32::from(data.contains(&1)));
     if command == 0x26 {
         if !profile.overflow_share || d.len() != profile.overflow_max {
             return None;
         }
-        return Some(vec![share(d.last_chunk::<SHARE_BYTES>()?)]);
+        events.push(share(d.last_chunk::<SHARE_BYTES>()?));
+        return Some(());
     }
     if matches!(
         profile.layout,
@@ -78,11 +88,12 @@ pub fn report(profile: Profile, command: u8, d: &[u8]) -> Option<Vec<InputEvent>
     };
     let buttons = word([d[0], d[1]]);
     let pressed = |bit: u8| i32::from((buttons >> bit) & 1);
-    let mut events: Vec<_> = BUTTONS
-        .iter()
-        .filter(|&&(bit, _)| bit < 14 || profile.layout == Layout::Gamepad)
-        .map(|&(bit, key)| *KeyEvent::new(key, pressed(bit)))
-        .collect();
+    events.extend(
+        BUTTONS
+            .iter()
+            .filter(|&&(bit, _)| bit < 14 || profile.layout == Layout::Gamepad)
+            .map(|&(bit, key)| *KeyEvent::new(key, pressed(bit))),
+    );
     if profile.share {
         // MS-GIPUSB 3.1.5.6.1.3 fixes the size of reports with extensions.
         // A short report would shift vendor bytes into the function map.
@@ -136,8 +147,16 @@ pub fn report(profile: Profile, command: u8, d: &[u8]) -> Option<Vec<InputEvent>
         Axis::ABS_HAT0Y,
         pressed(9) - pressed(8),
     ));
+    Some(())
+}
+
+#[cfg(test)]
+pub fn report(profile: Profile, command: u8, d: &[u8]) -> Option<Vec<InputEvent>> {
+    let mut events = Vec::new();
+    decode_report(profile, command, d, &mut events)?;
     Some(events)
 }
+
 struct MotorCycle {
     magnitudes: [u16; 2],
     start: Instant,
@@ -273,6 +292,34 @@ enum Output {
     Failed,
 }
 
+// Submit the controls and SYN_REPORT together so preemption between writes
+// cannot delay publication of a complete report.
+fn write_report(dev: &impl AsRawFd, events: &mut Vec<InputEvent>) -> io::Result<()> {
+    use nix::{errno::Errno, libc};
+
+    events.push(*SynchronizationEvent::new(
+        SynchronizationCode::SYN_REPORT,
+        0,
+    ));
+    let len = size_of_val(events.as_slice());
+    loop {
+        // evdev::InputEvent is repr(transparent) over Linux input_event.
+        // The initialized records stay borrowed for this synchronous write.
+        let n = unsafe { libc::write(dev.as_raw_fd(), events.as_ptr().cast(), len) };
+        match Errno::result(n) {
+            Ok(n) if n as usize == len => return Ok(()),
+            Ok(_) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::WriteZero,
+                    "short uinput report",
+                ));
+            }
+            Err(Errno::EINTR) => continue,
+            Err(e) => return Err(e.into()),
+        }
+    }
+}
+
 impl Output {
     fn uinput(&mut self) -> Option<&mut VirtualDevice> {
         match self {
@@ -282,9 +329,9 @@ impl Output {
         }
     }
 
-    fn emit(&mut self, events: &[InputEvent]) -> io::Result<()> {
+    fn emit(&mut self, events: &mut Vec<InputEvent>) -> io::Result<()> {
         match self {
-            Self::Uinput(dev) => dev.emit(events),
+            Self::Uinput(dev) => write_report(dev, events),
             #[cfg(test)]
             Self::Failed => Err(io::Error::from_raw_os_error(nix::libc::ENODEV)),
             #[cfg(test)]
@@ -321,6 +368,7 @@ pub struct Pad {
     pub profile: Profile,
     pub event_path: Option<String>,
     dev: Output,
+    events: Vec<InputEvent>,
     controls: Option<Controls>,
     effect: Option<FFEffectData>,
     gain: u16,
@@ -463,12 +511,16 @@ impl Pad {
             let path = device.enumerate_dev_nodes_blocking().ok()?.next()?.ok()?;
             path.into_os_string().into_string().ok()
         });
+        // Reserve once for every key, the axes, profile and SYN_REPORT.
+        let axes = controls.as_ref().map_or(8, |c| c.axes.len() + 2);
+        let capacity = keys(profile, controls.as_ref()).count() + axes + 2;
         Self {
             event_path,
             activity: Activity::default(),
             profile,
             controls,
             dev,
+            events: Vec::with_capacity(capacity),
             wheel,
             effect: None,
             gain: u16::MAX,
@@ -499,11 +551,12 @@ impl Pad {
         }
     }
     pub fn input(&mut self, command: u8, data: &[u8]) -> io::Result<bool> {
-        if let Some(mut events) = report(self.profile, command, data) {
+        let events = &mut self.events;
+        if decode_report(self.profile, command, data, events).is_some() {
             if command == 0x20
                 && let Some(class) = &self.controls
                 && class
-                    .report(data, self.profile.big_endian, &mut events)
+                    .report(data, self.profile.big_endian, events)
                     .is_none()
             {
                 return Ok(false);
@@ -526,9 +579,9 @@ impl Pad {
                     Instant::now(),
                 );
             }
-            self.dev.emit(&events)?;
+            self.dev.emit(events)?;
             self.activity
-                .observe(&events, self.controls.as_ref(), Instant::now());
+                .observe(events, self.controls.as_ref(), Instant::now());
             return Ok(true);
         }
         Ok(false)
@@ -537,9 +590,9 @@ impl Pad {
     // including Guide, Share and paddles delivered in separate reports.
     pub fn neutralize(&mut self) -> io::Result<()> {
         debug_assert_eq!(self.profile.layout, Layout::Gamepad);
-        let mut events: Vec<_> = keys(self.profile, None)
-            .map(|key| *KeyEvent::new(key, 0))
-            .collect();
+        let events = &mut self.events;
+        events.clear();
+        events.extend(keys(self.profile, None).map(|key| *KeyEvent::new(key, 0)));
         for axis in [
             Axis::ABS_X,
             Axis::ABS_Y,
@@ -559,7 +612,7 @@ impl Pad {
             events.push(*AbsoluteAxisEvent::new(ABS_PROFILE, 0));
         }
         self.activity = Activity::default();
-        self.dev.emit(&events)
+        self.dev.emit(events)
     }
 
     pub fn last_activity(&self) -> Option<Instant> {
@@ -573,9 +626,10 @@ impl Pad {
     }
 
     pub fn guide(&mut self, down: bool) -> io::Result<()> {
-        let events = [*KeyEvent::new(Key::BTN_MODE, down.into())];
-        self.dev.emit(&events)?;
-        self.activity.observe(&events, None, Instant::now());
+        self.events.clear();
+        self.events.push(*KeyEvent::new(Key::BTN_MODE, down.into()));
+        self.dev.emit(&mut self.events)?;
+        self.activity.observe(&self.events, None, Instant::now());
         Ok(())
     }
     pub fn feedback(&mut self, enabled: bool) -> io::Result<Option<[u8; 9]>> {
@@ -718,6 +772,54 @@ pub fn stop_rumble() -> [u8; 9] {
 pub(crate) mod tests {
     use super::*;
     use evdev::Device;
+
+    #[test]
+    fn one_write_per_report_includes_the_sync_marker() -> io::Result<()> {
+        use std::os::unix::net::UnixDatagram;
+
+        // Each write becomes a distinct datagram, even without /dev/uinput.
+        let (writer, reader) = UnixDatagram::pair()?;
+        reader.set_nonblocking(true)?;
+        const SIZE: usize = size_of::<nix::libc::input_event>();
+        let mut bytes = [0xff; 3 * SIZE];
+        for value in [1, 0] {
+            let mut events = vec![*KeyEvent::new(Key::BTN_SOUTH, value)];
+            write_report(&writer, &mut events)?;
+            assert_eq!(reader.recv(&mut bytes)?, 2 * SIZE);
+            assert_eq!(
+                &bytes[SIZE - 8..SIZE - 6],
+                &evdev::EventType::KEY.0.to_ne_bytes()
+            );
+            assert_eq!(&bytes[SIZE - 6..SIZE - 4], &Key::BTN_SOUTH.0.to_ne_bytes());
+            assert_eq!(&bytes[SIZE - 4..SIZE], &value.to_ne_bytes());
+            assert_eq!(&bytes[SIZE..2 * SIZE], &[0; SIZE]); // EV_SYN / SYN_REPORT
+        }
+        assert_eq!(
+            reader.recv(&mut bytes).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn rejected_reports_never_leak_partial_controls_into_the_next_write() -> io::Result<()> {
+        let mut pad = Pad::recording(original_elite(29));
+        let capacity = pad.events.capacity();
+        // A truncated Elite report is rejected after the base keys were decoded.
+        assert!(!pad.input(0x20, &[0xff; 28])?);
+        pad.guide(true)?;
+        assert_eq!(pad.take_events(), [*KeyEvent::new(Key::BTN_MODE, 1)]);
+        assert!(pad.input(0x20, &[0; 29])?);
+        assert_eq!(
+            pad.take_events(),
+            report(pad.profile, 0x20, &[0; 29]).unwrap()
+        );
+        pad.neutralize()?;
+        assert!(pad.take_events().iter().all(|event| event.value() == 0));
+        assert_eq!(pad.events.capacity(), capacity);
+        Ok(())
+    }
+
     #[test]
     fn activity_filters_resting_reports_and_expires_after_last_use() {
         let now = Instant::now();
@@ -1180,6 +1282,18 @@ pub(crate) mod tests {
         b.input(0x20, &elite)?;
         let first = da.fetch_events()?.collect::<Vec<_>>();
         let second = db.fetch_events()?.collect::<Vec<_>>();
+        for events in [&first, &second] {
+            let (end, controls) = events.split_last().unwrap();
+            assert!(matches!(
+                end.destructure(),
+                EventSummary::Synchronization(_, SynchronizationCode::SYN_REPORT, _)
+            ));
+            assert!(
+                controls
+                    .iter()
+                    .all(|e| e.event_type() != evdev::EventType::SYNCHRONIZATION)
+            );
+        }
         let pressed = |ev: &[InputEvent], key: Key| {
             ev.iter().any(|e| {
                 e.event_type() == evdev::EventType::KEY && e.code() == key.0 && e.value() == 1

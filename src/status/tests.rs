@@ -257,6 +257,12 @@ fn diagnostic_snapshot() -> Snapshot {
         last_report_ms_ago: Some(10),
         report_interval_us: Some(8125),
         max_report_interval_us: Some(20450),
+        driver_delay: Some(DriverDelay {
+            samples: 80,
+            p50_us: 12,
+            p95_us: 47,
+            max_us: 135,
+        }),
         signal_history: vec![
             SignalSample {
                 ms_ago: 1100,
@@ -314,6 +320,7 @@ fn diagnostics_are_scoped_and_work_while_a_slot_is_empty() -> io::Result<()> {
         "Last packet  4 ms ago",
         "Last report  10 ms ago",
         "8.125 ms latest · 20.450 ms longest",
+        "Driver delay 12 µs p50 · 47 µs p95 · 135 µs max (n=80)",
         "Reconnects   1",
         "Associated in 3.600 s · ready in 9.900 s",
         "10.200 s across reconnect",
@@ -331,6 +338,7 @@ fn diagnostics_are_scoped_and_work_while_a_slot_is_empty() -> io::Result<()> {
         "USB errors",
         "RSSI (dBm)",
         "Last report",
+        "Driver delay",
         "Last drop",
         "Earlier",
     ] {
@@ -345,6 +353,7 @@ fn diagnostics_are_scoped_and_work_while_a_slot_is_empty() -> io::Result<()> {
     let a = &json["adapters"][0];
     assert_eq!(a["connected"], 2);
     assert_eq!(a["usb"]["wlan_read_errors"], 2);
+    assert_eq!(a["devices"][0]["wireless"]["driver_delay"]["p95_us"], 47);
     assert!(a.get("offline").is_none());
     assert_eq!(
         a["devices"][0]["wireless"]["last_reconnect"]["input_gap_ms"],

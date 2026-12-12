@@ -8,45 +8,57 @@ fn ms(now: Instant, then: Instant) -> u64 {
 }
 
 #[derive(Default)]
-pub(super) struct Reports {
+struct Reports {
     first: Option<Instant>,
-    pub last: Option<Instant>,
+    last: Option<Instant>,
     count: u64,
     interval: Option<u64>,
     longest: Option<u64>,
 }
 
-impl Reports {
-    pub fn delivered(&mut self, now: Instant) {
-        if let Some(last) = self.last.replace(now) {
-            self.interval = Some(now.saturating_duration_since(last).as_micros() as u64);
-            self.longest = self.longest.max(self.interval);
-        } else {
-            self.first = Some(now);
-        }
-        self.count += 1;
-    }
-}
+const DELAY_SAMPLES: usize = 256;
 
-#[derive(Default)]
 pub(super) struct Reception {
+    current: Option<Instant>,
     last: Option<Instant>,
     packets: u64,
+    reports: Reports,
+    delays: VecDeque<u64>,
     // Store only the latest valid sample in each second of the association.
     signal: VecDeque<(Instant, i8)>,
 }
 
+impl Default for Reception {
+    fn default() -> Self {
+        Self {
+            current: None,
+            last: None,
+            packets: 0,
+            reports: Reports::default(),
+            delays: VecDeque::with_capacity(DELAY_SAMPLES),
+            signal: VecDeque::with_capacity(8),
+        }
+    }
+}
+
 impl Reception {
     pub fn received(&mut self, associated: Instant, now: Instant, dbm: Option<i8>) {
-        self.last = Some(now);
+        // The two USB readers can enqueue packets in a different order from
+        // their timestamps. Time this report from its own read, but keep the
+        // newest packet and signal for the connection summary.
+        self.current = Some(now);
+        self.last = self.last.max(self.current);
         self.packets += 1;
         let Some(dbm) = dbm else { return };
         let second = |t: Instant| t.saturating_duration_since(associated).as_secs();
-        if let Some(last) = self.signal.back_mut()
-            && second(last.0) == second(now)
-        {
-            *last = (now, dbm);
-            return;
+        if let Some(last) = self.signal.back_mut() {
+            if now < last.0 {
+                return;
+            }
+            if second(last.0) == second(now) {
+                *last = (now, dbm);
+                return;
+            }
         }
         if self.signal.len() == 8 {
             self.signal.pop_front();
@@ -56,6 +68,42 @@ impl Reception {
 
     pub fn dbm(&self) -> Option<i8> {
         self.signal.back().map(|&(_, dbm)| dbm)
+    }
+
+    pub fn delivered(&mut self, now: Instant) {
+        let reports = &mut self.reports;
+        if let Some(last) = reports.last.replace(now) {
+            reports.interval = Some(now.saturating_duration_since(last).as_micros() as u64);
+            reports.longest = reports.longest.max(reports.interval);
+        } else {
+            reports.first = Some(now);
+        }
+        reports.count += 1;
+        // All frames in a USB packet share the reader's timestamp. Include
+        // queue time even if this packet was waiting behind a slow USB write.
+        if let Some(read) = self.current {
+            if self.delays.len() == DELAY_SAMPLES {
+                self.delays.pop_front();
+            }
+            self.delays
+                .push_back(now.saturating_duration_since(read).as_micros() as u64);
+        }
+    }
+
+    fn driver_delay(&self) -> Option<status::DriverDelay> {
+        let samples = self.delays.len();
+        if samples == 0 {
+            return None;
+        }
+        // Calculate nearest-rank percentiles only when a snapshot is requested.
+        let mut sorted: Vec<_> = self.delays.iter().copied().collect();
+        sorted.sort_unstable();
+        Some(status::DriverDelay {
+            samples,
+            p50_us: sorted[(samples - 1) / 2],
+            p95_us: sorted[(95 * samples).div_ceil(100) - 1],
+            max_us: sorted[samples - 1],
+        })
     }
 }
 
@@ -122,7 +170,7 @@ impl Client {
         // Protected discovery and the first report may share a packet.
         if let Some(previous) = self.history.previous_report
             && self.history.connected
-            && let Some(first) = self.endpoints.get(&0).and_then(|ep| ep.reports.first)
+            && let Some(first) = self.rx_stats.reports.first
             && let Some(recovery) = &mut self.history.last_reconnect
         {
             recovery.input_gap_ms = Some(ms(first, previous));
@@ -131,7 +179,7 @@ impl Client {
     }
 
     pub(super) fn wireless(&self, now: Instant) -> status::Wireless {
-        let reports = self.endpoints.get(&0).map(|ep| &ep.reports);
+        let reports = &self.rx_stats.reports;
         status::Wireless {
             packets: self.rx_stats.packets,
             last_packet_ms_ago: self.rx_stats.last.map(|at| ms(now, at)),
@@ -144,10 +192,11 @@ impl Client {
                     dbm,
                 })
                 .collect(),
-            input_reports: reports.map_or(0, |r| r.count),
-            last_report_ms_ago: reports.and_then(|r| r.last).map(|at| ms(now, at)),
-            report_interval_us: reports.and_then(|r| r.interval),
-            max_report_interval_us: reports.and_then(|r| r.longest),
+            input_reports: reports.count,
+            last_report_ms_ago: reports.last.map(|at| ms(now, at)),
+            report_interval_us: reports.interval,
+            max_report_interval_us: reports.longest,
+            driver_delay: self.rx_stats.driver_delay(),
             history: self.history.snapshot(now),
         }
     }
@@ -184,7 +233,7 @@ impl Archive {
     }
 
     pub fn store(&mut self, slot: u8, client: Client, reason: &'static str, now: Instant) {
-        let report = client.endpoints.get(&0).and_then(|ep| ep.reports.last);
+        let report = client.rx_stats.reports.last;
         let mut history = client.history;
         if std::mem::take(&mut history.connected) {
             history.lost = Some(now);
@@ -231,6 +280,48 @@ mod tests {
     use std::time::Duration;
 
     #[test]
+    fn driver_delay_tracks_only_the_recent_delivery_window() {
+        let mut rx = Reception::default();
+        let start = Instant::now();
+        rx.received(start, start, None);
+        assert!(rx.driver_delay().is_none());
+        rx.delivered(start + Duration::from_micros(5000));
+        let first = rx.driver_delay().unwrap();
+        assert_eq!(
+            (first.samples, first.p50_us, first.p95_us, first.max_us),
+            (1, 5000, 5000, 5000)
+        );
+
+        for n in 1..=256 {
+            let read = start + Duration::from_millis(10 + n);
+            rx.received(start, read, None);
+            rx.delivered(read + Duration::from_micros(257 - n));
+        }
+        let recent = rx.driver_delay().unwrap();
+        assert_eq!(recent.samples, 256);
+        assert_eq!(
+            (recent.p50_us, recent.p95_us, recent.max_us),
+            (128, 244, 256)
+        );
+        assert_eq!(rx.reports.count, 257);
+    }
+
+    #[test]
+    fn delayed_packet_uses_its_own_read_time_without_rewinding_signal() {
+        let mut client = Client::new([2; 6], Link::Encrypted);
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        client.rx_stats.received(start, at(1001), Some(-55));
+        client.rx_stats.received(start, at(999), Some(-80));
+        client.rx_stats.delivered(at(1003));
+        let view = client.wireless(at(1004));
+        assert_eq!(view.last_packet_ms_ago, Some(3));
+        assert_eq!(view.signal_history.len(), 1);
+        assert_eq!(view.signal_history[0].dbm, -55);
+        assert_eq!(view.driver_delay.unwrap().p50_us, 4000);
+    }
+
+    #[test]
     fn packet_signal_and_report_clocks_are_independent() {
         let start = Instant::now();
         let at = |us| start + Duration::from_micros(us);
@@ -247,9 +338,8 @@ mod tests {
                 .received(start, at(i * 1_000_000 + 400_000), Some(-60 + i as i8));
         }
         client.rx_stats.received(start, at(11_000_000), None);
-        let reports = &mut client.endpoints.entry(0).or_default().reports;
         for us in [9_000_000, 9_390_000, 9_398_250] {
-            reports.delivered(at(us));
+            client.rx_stats.delivered(at(us));
         }
         let view = client.wireless(at(11_002_000));
         assert_eq!(view.last_packet_ms_ago, Some(2));
@@ -272,12 +362,7 @@ mod tests {
         let mut archive = Archive::default();
         let mut client = Client::new(mac, Link::Encrypted);
         client.history.ready(start);
-        client
-            .endpoints
-            .entry(0)
-            .or_default()
-            .reports
-            .delivered(start);
+        client.rx_stats.delivered(start);
         client.rx_stats.received(start, at(40), Some(-72));
         archive.store(1, client, "adapter reported link loss", at(100));
         let offline = archive.offline(at(120));
@@ -296,6 +381,7 @@ mod tests {
         active.history = archive.associate(2, mac, at(7600));
         active.history.ready(at(10000));
         let view = active.wireless(at(10000));
+        assert!(view.driver_delay.is_none());
         assert_eq!(view.history.reconnects, 1);
         assert_eq!(view.history.recent_disconnects[0].slot, 3);
         assert_eq!(view.history.recent_disconnects[1].slot, 1);
@@ -303,9 +389,8 @@ mod tests {
         assert_eq!(recovery.association_ms, 3600);
         assert_eq!(recovery.ready_ms, 9900);
         assert_eq!(recovery.input_gap_ms, None);
-        let reports = &mut active.endpoints.entry(0).or_default().reports;
-        reports.delivered(at(10200));
-        reports.delivered(at(10210));
+        active.rx_stats.delivered(at(10200));
+        active.rx_stats.delivered(at(10210));
         active.observe_recovery();
         active.observe_recovery();
         let view = active.wireless(at(10220));

@@ -293,6 +293,13 @@ impl Wireless {
                 max as f64 / 1000.
             )?;
         }
+        if let Some(d) = &self.driver_delay {
+            writeln!(
+                out,
+                "      Driver delay {} µs p50 · {} µs p95 · {} µs max (n={})",
+                d.p50_us, d.p95_us, d.max_us, d.samples
+            )?;
+        }
         self.history.display(out)
     }
 }

@@ -16,8 +16,17 @@ pub struct Wireless {
     pub last_report_ms_ago: Option<u64>,
     pub report_interval_us: Option<u64>,
     pub max_report_interval_us: Option<u64>,
+    pub driver_delay: Option<DriverDelay>,
     #[serde(flatten)]
     pub history: History,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct DriverDelay {
+    pub samples: usize,
+    pub p50_us: u64,
+    pub p95_us: u64,
+    pub max_us: u64,
 }
 
 #[derive(Serialize, Deserialize)]
