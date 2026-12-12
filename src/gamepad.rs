@@ -1,6 +1,6 @@
 //! Xbox One input reports and per-controller uinput devices.
 use crate::controls::Controls;
-use crate::metadata::{Layout, Paddles, Profile};
+use crate::metadata::{DLI_BYTES, Layout, Paddles, Profile, SHARE_BYTES};
 use evdev::{
     AbsInfo, AbsoluteAxisCode as Axis, AbsoluteAxisEvent, AttributeSet, BusType, EventSummary,
     FFEffectCode, FFEffectData, FFEffectKind, FFReplay, InputEvent, InputId, KeyCode as Key,
@@ -60,7 +60,7 @@ pub fn report(profile: Profile, command: u8, d: &[u8]) -> Option<Vec<InputEvent>
         if !profile.overflow_share || d.len() != profile.overflow_max {
             return None;
         }
-        return Some(vec![share(d.last_chunk::<18>()?)]);
+        return Some(vec![share(d.last_chunk::<SHARE_BYTES>()?)]);
     }
     if matches!(
         profile.layout,
@@ -89,8 +89,12 @@ pub fn report(profile: Profile, command: u8, d: &[u8]) -> Option<Vec<InputEvent>
         if d.len() != profile.input_max {
             return None;
         }
-        let end = d.len().checked_sub(if profile.dli { 8 } else { 0 })?;
-        let extension = d.get(profile.layout.minimum()..end)?.last_chunk::<18>()?;
+        let end = d
+            .len()
+            .checked_sub(if profile.dli { DLI_BYTES } else { 0 })?;
+        let extension = d
+            .get(profile.layout.minimum()..end)?
+            .last_chunk::<SHARE_BYTES>()?;
         events.push(share(extension));
     }
     match profile.paddles {
@@ -135,7 +139,7 @@ pub fn report(profile: Profile, command: u8, d: &[u8]) -> Option<Vec<InputEvent>
     Some(events)
 }
 struct MotorCycle {
-    command: [u8; 9],
+    magnitudes: [u16; 2],
     start: Instant,
     replay: FFReplay,
     count: u32,
@@ -144,15 +148,35 @@ struct MotorCycle {
 }
 
 impl MotorCycle {
-    fn next(&mut self, now: Instant) -> Option<[u8; 9]> {
+    fn expired(&self, now: Instant) -> bool {
+        let period = u64::from(self.replay.delay) + u64::from(self.replay.length);
+        self.replay.length != 0
+            && now.duration_since(self.start)
+                >= Duration::from_millis(period * u64::from(self.count))
+    }
+
+    fn next(&mut self, now: Instant, gain: u16) -> Option<[u8; 9]> {
         if now < self.next_write? {
             return None;
         }
         let length = u64::from(self.replay.length);
         let delay = u64::from(self.replay.delay);
-        let mut packet = self.command;
-        // The controller can time short effects and up to 255 additional plays itself.
-        if self.gamepad && (1..=2550).contains(&length) && delay <= 2550 && self.count <= 256 {
+        if gain == 0 || self.expired(now) {
+            self.next_write = None;
+            return Some(stop_rumble());
+        }
+        let mut packet = stop_rumble();
+        for (level, raw) in packet[4..6].iter_mut().zip(self.magnitudes) {
+            *level = (u64::from(raw) * u64::from(gain) * 100 / (65535u64 * 65535)) as u8;
+        }
+        // Only the initial write can delegate the full timeline to the controller.
+        // A gain change replaces that packet with the remaining software-timed pulses.
+        if now == self.start
+            && self.gamepad
+            && (1..=2550).contains(&length)
+            && delay <= 2550
+            && self.count <= 256
+        {
             packet[6] = length.div_ceil(10) as u8;
             packet[7] = delay.div_ceil(10) as u8;
             packet[8] = (self.count - 1) as u8;
@@ -166,12 +190,7 @@ impl MotorCycle {
         let phase = if length == 0 {
             elapsed
         } else {
-            let period = u128::from(delay + length);
-            if elapsed / period >= u128::from(self.count) {
-                self.next_write = None;
-                return Some(stop_rumble());
-            }
-            elapsed % period
+            elapsed % u128::from(delay + length)
         };
         if phase < u128::from(delay) {
             self.next_write = Some(now + Duration::from_millis(delay - phase as u64));
@@ -250,6 +269,8 @@ enum Output {
     Uinput(VirtualDevice),
     #[cfg(test)]
     Recording(Vec<InputEvent>),
+    #[cfg(test)]
+    Failed,
 }
 
 impl Output {
@@ -257,13 +278,15 @@ impl Output {
         match self {
             Self::Uinput(dev) => Some(dev),
             #[cfg(test)]
-            Self::Recording(_) => None,
+            Self::Recording(_) | Self::Failed => None,
         }
     }
 
     fn emit(&mut self, events: &[InputEvent]) -> io::Result<()> {
         match self {
             Self::Uinput(dev) => dev.emit(events),
+            #[cfg(test)]
+            Self::Failed => Err(io::Error::from_raw_os_error(nix::libc::ENODEV)),
             #[cfg(test)]
             Self::Recording(recorded) => {
                 recorded.extend_from_slice(events);
@@ -459,11 +482,20 @@ impl Pad {
         Self::new(Output::Recording(Vec::new()), profile, None, None)
     }
 
+    pub fn into_controls(self) -> Option<Controls> {
+        self.controls
+    }
+
+    #[cfg(test)]
+    pub fn fail_device(&mut self) {
+        self.dev = Output::Failed;
+    }
+
     #[cfg(test)]
     pub fn take_events(&mut self) -> Vec<InputEvent> {
         match &mut self.dev {
             Output::Recording(events) => std::mem::take(events),
-            Output::Uinput(_) => panic!("expected a recording pad"),
+            _ => panic!("expected a recording pad"),
         }
     }
     pub fn input(&mut self, command: u8, data: &[u8]) -> io::Result<bool> {
@@ -494,9 +526,7 @@ impl Pad {
                     Instant::now(),
                 );
             }
-            self.dev
-                .emit(&events)
-                .inspect_err(|e| eprintln!("uinput write gamepad report: {e}"))?;
+            self.dev.emit(&events)?;
             self.activity
                 .observe(&events, self.controls.as_ref(), Instant::now());
             return Ok(true);
@@ -544,13 +574,40 @@ impl Pad {
 
     pub fn guide(&mut self, down: bool) -> io::Result<()> {
         let events = [*KeyEvent::new(Key::BTN_MODE, down.into())];
-        self.dev
-            .emit(&events)
-            .inspect_err(|e| eprintln!("uinput write Guide button: {e}"))?;
+        self.dev.emit(&events)?;
         self.activity.observe(&events, None, Instant::now());
         Ok(())
     }
     pub fn feedback(&mut self, enabled: bool) -> io::Result<Option<[u8; 9]>> {
+        #[cfg(test)]
+        if matches!(self.dev, Output::Failed) {
+            return Err(io::Error::from_raw_os_error(nix::libc::ENODEV));
+        }
+        let events = if let Some(dev) = self.dev.uinput() {
+            match dev.fetch_events() {
+                Ok(events) => events.collect::<Vec<_>>(),
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                    ) =>
+                {
+                    Vec::new()
+                }
+                Err(e) => return Err(e),
+            }
+        } else {
+            Vec::new()
+        };
+        self.process_feedback(enabled, events, Instant::now())
+    }
+
+    fn process_feedback(
+        &mut self,
+        enabled: bool,
+        events: impl IntoIterator<Item = InputEvent>,
+        now: Instant,
+    ) -> io::Result<Option<[u8; 9]>> {
         // Keep processing uploads and erases while muted. Only a fresh play
         // request may start the motors after unmuting.
         let mut command = None;
@@ -559,43 +616,28 @@ impl Pad {
             command = Some(stop_rumble());
         }
         self.rumble_enabled = enabled;
-        let Some(dev) = self.dev.uinput() else {
-            return Ok(command);
-        };
-        let events = match dev.fetch_events() {
-            Ok(events) => events.collect::<Vec<_>>(),
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock => Vec::new(),
-            Err(e) => {
-                eprintln!("uinput read force-feedback events: {e}");
-                return Err(e);
-            }
-        };
         for e in events {
             match e.destructure() {
                 EventSummary::UInput(ev, UInputCode::UI_FF_UPLOAD, _) => {
-                    if let Some(w) = &mut self.wheel {
-                        crate::wheel_upload::handle(dev, ev.value(), w)?;
+                    let Some(dev) = self.dev.uinput() else {
                         continue;
-                    }
-                    let mut req = dev
-                        .process_ff_upload(ev)
-                        .inspect_err(|e| eprintln!("uinput begin force-feedback upload: {e}"))?;
-                    let effect = req.effect();
-                    if matches!(effect.kind, FFEffectKind::Rumble { .. }) {
-                        req.set_effect_id(0);
-                        self.effect = Some(effect);
-                        req.set_retval(0);
-                    } else {
-                        req.set_retval(-nix::libc::EINVAL);
-                    }
+                    };
+                    crate::uinput_ff::upload(
+                        dev,
+                        ev.value(),
+                        self.wheel.as_mut(),
+                        &mut self.effect,
+                    )?;
                 }
                 EventSummary::UInput(ev, UInputCode::UI_FF_ERASE, _) => {
-                    let mut req = dev
-                        .process_ff_erase(ev)
-                        .inspect_err(|e| eprintln!("uinput begin force-feedback erase: {e}"))?;
-                    req.set_retval(0);
+                    let Some(dev) = self.dev.uinput() else {
+                        continue;
+                    };
+                    let Some(id) = crate::uinput_ff::erase(dev, ev.value())? else {
+                        continue;
+                    };
                     if let Some(w) = &mut self.wheel {
-                        w.erase(req.effect_id());
+                        w.erase(id);
                         continue;
                     }
                     self.effect = None;
@@ -608,13 +650,17 @@ impl Pad {
                     if let Some(w) = &mut self.wheel {
                         w.gain(v)
                     }
-                    self.gain = v.clamp(0, 65535) as u16
+                    let gain = v.clamp(0, 65535) as u16;
+                    if gain != self.gain
+                        && let Some(cycle) = &mut self.cycle
+                    {
+                        cycle.next_write = Some(now);
+                    }
+                    self.gain = gain;
                 }
-                EventSummary::ForceFeedback(_, code, count) if self.wheel.is_some() => self
-                    .wheel
-                    .as_mut()
-                    .unwrap()
-                    .play(code.0, count, Instant::now()),
+                EventSummary::ForceFeedback(_, code, count) if self.wheel.is_some() => {
+                    self.wheel.as_mut().unwrap().play(code.0, count, now)
+                }
                 EventSummary::ForceFeedback(_, code, count) if enabled && code.0 == 0 => {
                     if count <= 0 {
                         self.cycle = None;
@@ -625,22 +671,8 @@ impl Pad {
                             weak_magnitude,
                         } = effect.kind
                     {
-                        let magnitude = |m| {
-                            (u64::from(m) * u64::from(self.gain) * 100 / (65535u64 * 65535)) as u8
-                        };
-                        let now = Instant::now();
                         self.cycle = Some(MotorCycle {
-                            command: [
-                                0,
-                                15,
-                                0,
-                                0,
-                                magnitude(strong_magnitude),
-                                magnitude(weak_magnitude),
-                                0,
-                                0,
-                                0,
-                            ],
+                            magnitudes: [strong_magnitude, weak_magnitude],
                             start: now,
                             replay: effect.replay,
                             count: count as u32,
@@ -653,10 +685,11 @@ impl Pad {
             }
         }
         if let Some(cycle) = &mut self.cycle {
-            if let Some(next) = cycle.next(Instant::now()) {
+            if let Some(next) = cycle.next(now, self.gain) {
                 command = Some(next);
             }
-            if cycle.next_write.is_none() {
+            // A hardware-timed pulse can still be adjusted before it ends.
+            if cycle.next_write.is_none() && cycle.expired(now) {
                 self.cycle = None;
             }
         }
@@ -887,13 +920,107 @@ pub(crate) mod tests {
         assert!(report(profile, 0x26, &overflow[..23]).is_none());
     }
     #[test]
+    fn gain_updates_active_rumble_without_restarting_playback() -> io::Result<()> {
+        let profile = crate::metadata::profile(&crate::metadata::SAMPLE, (0, 0), (1, 0)).unwrap();
+        let mut pad = Pad::recording(profile);
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let ff = |code, value| InputEvent::new(evdev::EventType::FORCEFEEDBACK.0, code, value);
+        let gain = |v| ff(FFEffectCode::FF_GAIN.0, v);
+        let play = ff(0, 1);
+        let effect = |delay, length| FFEffectData {
+            direction: 0,
+            trigger: Default::default(),
+            replay: FFReplay { delay, length },
+            kind: FFEffectKind::Rumble {
+                strong_magnitude: u16::MAX,
+                weak_magnitude: 32768,
+            },
+        };
+        pad.effect = Some(effect(0, 0));
+        assert_eq!(
+            pad.process_feedback(true, [play], start)?.unwrap()[4..6],
+            [100, 50]
+        );
+        assert_eq!(
+            pad.process_feedback(true, [gain(32768)], at(100))?.unwrap()[4..6],
+            [50, 25]
+        );
+        assert_eq!(
+            pad.process_feedback(true, [gain(0)], at(200))?,
+            Some(stop_rumble())
+        );
+        assert!(pad.process_feedback(true, [], at(2800))?.is_none());
+        assert_eq!(
+            pad.process_feedback(true, [gain(65535)], at(3000))?
+                .unwrap()[4..6],
+            [100, 50]
+        );
+        assert_eq!(
+            pad.process_feedback(true, [ff(0, 0)], at(3010))?,
+            Some(stop_rumble())
+        );
+        assert!(
+            pad.process_feedback(true, [gain(32768)], at(3020))?
+                .is_none()
+        );
+
+        pad.process_feedback(true, [play], at(3100))?;
+        assert_eq!(
+            pad.process_feedback(false, [], at(3200))?,
+            Some(stop_rumble())
+        );
+        assert!(
+            pad.process_feedback(true, [gain(65535)], at(3300))?
+                .is_none()
+        );
+
+        pad.effect = Some(effect(100, 200));
+        assert_eq!(
+            pad.process_feedback(true, [gain(32768), ff(0, 2)], at(4000))?
+                .unwrap()[6..],
+            [20, 10, 1]
+        );
+        assert_eq!(
+            pad.process_feedback(true, [gain(65535)], at(4050))?,
+            Some(stop_rumble())
+        );
+        assert_eq!(
+            pad.process_feedback(true, [], at(4100))?.unwrap()[4..],
+            [100, 50, 20, 0, 0]
+        );
+        assert_eq!(
+            pad.process_feedback(true, [gain(32768)], at(4200))?
+                .unwrap()[4..],
+            [50, 25, 10, 0, 0]
+        );
+        assert_eq!(
+            pad.process_feedback(true, [], at(4300))?,
+            Some(stop_rumble())
+        );
+        assert_eq!(
+            pad.process_feedback(true, [], at(4400))?.unwrap()[4..],
+            [50, 25, 20, 0, 0]
+        );
+        assert_eq!(
+            pad.process_feedback(true, [], at(4600))?,
+            Some(stop_rumble())
+        );
+        assert!(
+            pad.process_feedback(true, [gain(65535)], at(4700))?
+                .is_none()
+        );
+        Ok(())
+    }
+
+    #[test]
     fn class_vibration_stops_and_repeats_on_schedule() {
         let start = Instant::now();
         let delay = Duration::from_millis(10);
         let duration = Duration::from_millis(100);
         let on = [0, 15, 0, 0, 100, 50, 0, 0, 0];
         let mut cycle = MotorCycle {
-            command: on,
+            magnitudes: [u16::MAX, 32768],
             start,
             replay: FFReplay {
                 delay: 10,
@@ -903,22 +1030,29 @@ pub(crate) mod tests {
             gamepad: false,
             next_write: Some(start),
         };
-        assert_eq!(cycle.next(start), Some(stop_rumble()));
-        assert_eq!(cycle.next(start + delay), Some(on));
-        assert_eq!(cycle.next(start + delay + duration), Some(stop_rumble()));
-        assert_eq!(cycle.next(start + delay * 2 + duration), Some(on));
+        assert_eq!(cycle.next(start, u16::MAX), Some(stop_rumble()));
+        assert_eq!(cycle.next(start + delay, u16::MAX), Some(on));
         assert_eq!(
-            cycle.next(start + delay * 2 + duration * 2),
+            cycle.next(start + delay + duration, u16::MAX),
             Some(stop_rumble())
         );
-        assert!(cycle.next(start + Duration::from_secs(1)).is_none());
+        assert_eq!(cycle.next(start + delay * 2 + duration, u16::MAX), Some(on));
+        assert_eq!(
+            cycle.next(start + delay * 2 + duration * 2, u16::MAX),
+            Some(stop_rumble())
+        );
+        assert!(
+            cycle
+                .next(start + Duration::from_secs(1), u16::MAX)
+                .is_none()
+        );
     }
     #[test]
     fn gamepad_rumble_preserves_native_timing_and_schedules_overflow() {
         let start = Instant::now();
         let at = |ms| start + Duration::from_millis(ms);
         let cycle = |length, delay, count| MotorCycle {
-            command: [0, 15, 0, 0, 100, 50, 0, 0, 0],
+            magnitudes: [u16::MAX, 32768],
             replay: FFReplay { length, delay },
             count,
             start,
@@ -926,26 +1060,26 @@ pub(crate) mod tests {
             next_write: Some(start),
         };
         let mut native = cycle(2550, 2550, 256);
-        assert_eq!(native.next(start).unwrap()[6..], [255, 255, 255]);
-        assert!(native.next(at(100)).is_none());
+        assert_eq!(native.next(start, u16::MAX).unwrap()[6..], [255, 255, 255]);
+        assert!(native.next(at(100), u16::MAX).is_none());
 
         let mut long = cycle(4000, 3000, 2);
-        assert_eq!(long.next(start), Some(stop_rumble()));
-        assert!(long.next(at(2999)).is_none());
-        assert_eq!(long.next(at(3000)).unwrap()[6..], [255, 0, 0]);
-        assert_eq!(long.next(at(5500)).unwrap()[6..], [150, 0, 0]);
-        assert_eq!(long.next(at(7000)), Some(stop_rumble()));
+        assert_eq!(long.next(start, u16::MAX), Some(stop_rumble()));
+        assert!(long.next(at(2999), u16::MAX).is_none());
+        assert_eq!(long.next(at(3000), u16::MAX).unwrap()[6..], [255, 0, 0]);
+        assert_eq!(long.next(at(5500), u16::MAX).unwrap()[6..], [150, 0, 0]);
+        assert_eq!(long.next(at(7000), u16::MAX), Some(stop_rumble()));
         // Resume in the middle of the second pulse, then expire on schedule.
-        assert_eq!(long.next(at(13000)).unwrap()[6..], [100, 0, 0]);
-        assert_eq!(long.next(at(14000)), Some(stop_rumble()));
-        assert!(long.next(at(15000)).is_none());
+        assert_eq!(long.next(at(13000), u16::MAX).unwrap()[6..], [100, 0, 0]);
+        assert_eq!(long.next(at(14000), u16::MAX), Some(stop_rumble()));
+        assert!(long.next(at(15000), u16::MAX).is_none());
 
         let mut repeats = cycle(100, 0, 257);
-        assert_eq!(repeats.next(at(25600)).unwrap()[6..], [10, 0, 0]);
-        assert_eq!(repeats.next(at(25700)), Some(stop_rumble()));
+        assert_eq!(repeats.next(at(25600), u16::MAX).unwrap()[6..], [10, 0, 0]);
+        assert_eq!(repeats.next(at(25700), u16::MAX), Some(stop_rumble()));
         let mut indefinite = cycle(0, 0, 1);
         for ms in [0, 2500, 9000] {
-            assert_eq!(indefinite.next(at(ms)).unwrap()[6..], [255, 0, 0]);
+            assert_eq!(indefinite.next(at(ms), u16::MAX).unwrap()[6..], [255, 0, 0]);
         }
     }
 

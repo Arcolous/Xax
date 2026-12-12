@@ -204,12 +204,12 @@ impl Wheel {
         self.motion.position = x;
         self.moved = Some(now);
     }
-    pub fn upload(
-        &mut self,
+    pub fn upload_slot(
+        &self,
         id: i16,
         data: FFEffectData,
         derivative: Option<FFCondition>,
-    ) -> Result<i16, i32> {
+    ) -> Result<usize, i32> {
         use FFEffectKind::*;
         let supported = match data.kind {
             Rumble { .. } => self.motors != 0,
@@ -229,13 +229,19 @@ impl Wheel {
         } else {
             usize::try_from(id).map_err(|_| nix::libc::EINVAL)?
         };
-        let slot = self.slots.get_mut(id).ok_or(nix::libc::EINVAL)?;
+        if id >= self.slots.len() {
+            return Err(nix::libc::EINVAL);
+        }
+        Ok(id)
+    }
+
+    pub fn store(&mut self, id: usize, data: FFEffectData, derivative: Option<FFCondition>) {
+        let slot = &mut self.slots[id];
         *slot = Some(Effect {
             data,
             derivative,
             play: slot.and_then(|s| s.play),
         });
-        Ok(id as i16)
     }
     pub fn erase(&mut self, id: u32) {
         if let Some(s) = self.slots.get_mut(id as usize) {
@@ -381,7 +387,9 @@ mod tests {
             strong_magnitude: u16::MAX,
             weak_magnitude: 0,
         });
-        let id = wheel.upload(-1, rumble, None).unwrap() as u16;
+        let slot = wheel.upload_slot(-1, rumble, None).unwrap();
+        wheel.store(slot, rumble, None);
+        let id = slot as u16;
         wheel.play(id, 1, now);
         assert_eq!(wheel.tick(now, true), [(10, vec![3, 255, 0])]);
         let t = now + PERIOD;
@@ -411,7 +419,8 @@ mod tests {
             delay: 20,
             length: 30,
         };
-        let id = wheel.upload(-1, data, None).unwrap();
+        let id = wheel.upload_slot(-1, data, None).unwrap();
+        wheel.store(id, data, None);
         wheel.gain(32768);
         wheel.play(id as u16, 2, now);
         assert!(wheel.tick(now, true).is_empty());

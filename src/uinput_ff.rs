@@ -1,12 +1,23 @@
-//! Preserve EVIOCSFF conditional parameters for all four Linux condition types.
+//! Complete uinput force-feedback requests before applying them to local state.
 //! evdev 0.13 drops both condition records for FF_DAMPER and FF_INERTIA.
 use crate::wheel::Wheel;
 use evdev::{FFCondition, FFEffectCode as Code, FFEffectData, FFEffectKind as Kind, FFWaveform};
-use nix::libc;
+use nix::{errno::Errno, libc};
 use std::{io, os::fd::AsRawFd};
 
 nix::ioctl_readwrite!(begin_upload, b'U', 200, libc::uinput_ff_upload);
 nix::ioctl_write_ptr!(end_upload, b'U', 201, libc::uinput_ff_upload);
+
+nix::ioctl_readwrite!(begin_erase, b'U', 202, libc::uinput_ff_erase);
+nix::ioctl_write_ptr!(end_erase, b'U', 203, libc::uinput_ff_erase);
+
+// uinput returns EINVAL when a queued request has timed out or was canceled.
+fn pending<T>(result: nix::Result<T>) -> io::Result<Option<T>> {
+    match result {
+        Err(Errno::EINVAL) => Ok(None),
+        result => result.map(Some).map_err(Into::into),
+    }
+}
 
 fn decode(raw: &libc::ff_effect) -> Result<(FFEffectData, Option<FFCondition>), i32> {
     let payload = raw.u.as_ptr();
@@ -87,29 +98,112 @@ fn decode(raw: &libc::ff_effect) -> Result<(FFEffectData, Option<FFCondition>), 
         derivative,
     ))
 }
-pub fn handle(dev: &impl AsRawFd, request_id: i32, wheel: &mut Wheel) -> io::Result<()> {
-    // This ioctl structure contains only integers and an inline byte union.
+pub fn upload(
+    dev: &impl AsRawFd,
+    request_id: i32,
+    wheel: Option<&mut Wheel>,
+    effect: &mut Option<FFEffectData>,
+) -> io::Result<()> {
+    // uinput fills the inline structure for this request ID.
     let mut request: libc::uinput_ff_upload = unsafe { std::mem::zeroed() };
     request.request_id = request_id as u32;
-    unsafe {
-        begin_upload(dev.as_raw_fd(), &mut request)?;
+    if pending(unsafe { begin_upload(dev.as_raw_fd(), &mut request) })?.is_some() {
+        complete_upload(&mut request, wheel, effect, |r| unsafe {
+            end_upload(dev.as_raw_fd(), r)
+        })?;
     }
-    match decode(&request.effect).and_then(|(data, c)| wheel.upload(request.effect.id, data, c)) {
-        Ok(id) => {
-            request.effect.id = id;
+    Ok(())
+}
+
+fn complete_upload(
+    request: &mut libc::uinput_ff_upload,
+    wheel: Option<&mut Wheel>,
+    effect: &mut Option<FFEffectData>,
+    acknowledge: impl FnOnce(&libc::uinput_ff_upload) -> nix::Result<i32>,
+) -> io::Result<()> {
+    let prepared = decode(&request.effect).and_then(|(data, condition)| {
+        let slot = match &wheel {
+            Some(wheel) => wheel.upload_slot(request.effect.id, data, condition)?,
+            None if matches!(data.kind, Kind::Rumble { .. }) => 0,
+            None => return Err(libc::EINVAL),
+        };
+        Ok((slot, data, condition))
+    });
+    match prepared {
+        Ok((slot, _, _)) => {
+            request.effect.id = slot as i16;
             request.retval = 0;
         }
         Err(errno) => request.retval = -errno,
     }
-    unsafe {
-        end_upload(dev.as_raw_fd(), &request)?;
+    if pending(acknowledge(request))?.is_some()
+        && let Ok((slot, data, condition)) = prepared
+    {
+        if let Some(wheel) = wheel {
+            wheel.store(slot, data, condition);
+        } else {
+            *effect = Some(data);
+        }
     }
     Ok(())
+}
+
+pub fn erase(dev: &impl AsRawFd, request_id: i32) -> io::Result<Option<u32>> {
+    let mut request: libc::uinput_ff_erase = unsafe { std::mem::zeroed() };
+    request.request_id = request_id as u32;
+    if pending(unsafe { begin_erase(dev.as_raw_fd(), &mut request) })?.is_none() {
+        return Ok(None);
+    }
+    request.retval = 0;
+    Ok(pending(unsafe { end_erase(dev.as_raw_fd(), &request) })?.map(|_| request.effect_id))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn stale_requests_leave_effects_unchanged_and_later_requests_succeed() -> io::Result<()> {
+        use std::time::Instant;
+        let mut request: libc::uinput_ff_upload = unsafe { std::mem::zeroed() };
+        request.effect.type_ = Code::FF_RUMBLE.0;
+        unsafe {
+            request
+                .effect
+                .u
+                .as_mut_ptr()
+                .cast::<libc::ff_rumble_effect>()
+                .write_unaligned(libc::ff_rumble_effect {
+                    strong_magnitude: u16::MAX,
+                    weak_magnitude: 0,
+                });
+        }
+        let mut gamepad = None;
+        complete_upload(&mut request, None, &mut gamepad, |_| Err(Errno::EINVAL))?;
+        assert!(gamepad.is_none());
+        let error =
+            complete_upload(&mut request, None, &mut gamepad, |_| Err(Errno::ENODEV)).unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(libc::ENODEV));
+        assert!(gamepad.is_none());
+        let accepted = |r: &libc::uinput_ff_upload| {
+            assert_eq!((r.effect.id, r.retval), (0, 0));
+            Ok(0)
+        };
+        complete_upload(&mut request, None, &mut gamepad, accepted)?;
+        assert!(gamepad.is_some());
+
+        let now = Instant::now();
+        let mut wheel = Wheel::new(0, 2, now);
+        complete_upload(&mut request, Some(&mut wheel), &mut None, accepted)?;
+        // Attempt to replace playing vibration with silence after its caller has gone.
+        wheel.play(0, 1, now);
+        request.effect.u.fill(0);
+        complete_upload(&mut request, Some(&mut wheel), &mut None, |_| {
+            Err(Errno::EINVAL)
+        })?;
+        assert_eq!(wheel.tick(now, true), [(10, vec![3, 255, 0])]);
+        Ok(())
+    }
+
     #[test]
     fn linux_damping_and_inertia_keep_both_directions_and_saturation() {
         let mut raw: libc::ff_effect = unsafe { std::mem::zeroed() };

@@ -59,6 +59,9 @@ pub struct Profile {
     pub dli: bool,
 }
 
+pub const SHARE_BYTES: usize = 18;
+pub const DLI_BYTES: usize = 8;
+
 const SHARE: [u8; 16] = [
     0xfe, 0xd2, 0xdd, 0xec, 0x87, 0xd3, 0x94, 0x42, 0xbd, 0x96, 0x1a, 0x71, 0x2e, 0x3d, 0xc7, 0x7d,
 ];
@@ -296,6 +299,16 @@ pub fn profile(
     if profile.input_max < layout.minimum() {
         return Err(Unsupported("missing compatible upstream input report"));
     }
+    let extensions =
+        SHARE_BYTES * usize::from(profile.share) + DLI_BYTES * usize::from(profile.dli);
+    if profile.share && profile.input_max < layout.minimum() + extensions {
+        return Err(Unsupported(
+            "input report too short for the Share map and advertised extensions",
+        ));
+    }
+    if profile.overflow_share && profile.overflow_max < SHARE_BYTES {
+        return Err(Unsupported("missing or short Share overflow report"));
+    }
     if layout == Layout::Gamepad
         && hardware == (0x045e, 0x02e3)
         && profile.input_max == 29
@@ -307,7 +320,6 @@ pub fn profile(
     if layout == Layout::Gamepad && hardware == (0x045e, 0x0b00) {
         // Elite Series 2 offsets are relative to the GIP payload. Never
         // interpret the function map or DLI timestamp as paddle data.
-        let extensions = 18 * usize::from(profile.share) + 8 * usize::from(profile.dli);
         let body = profile.input_max.saturating_sub(extensions);
         profile.paddles = match (major, minor) {
             (4, _) if body >= 16 => Some(Paddles::Inline(14)),
@@ -426,6 +438,30 @@ mod tests {
         ] {
             assert_eq!(parse(elite, gamepad, (5, 11), 46, extra), None);
         }
+    }
+
+    #[test]
+    fn share_reports_must_fit_their_advertised_extensions() {
+        let parse = |interfaces: &[[u8; 16]], main, overflow| {
+            let blob = example(
+                "Windows.Xbox.Input.Gamepad",
+                &[],
+                &[],
+                &[(0x20, main, 0x10), (0x26, overflow, 0x10)],
+                (5, 23),
+                interfaces,
+            );
+            profile(&blob, (0x045e, 0x0b12), (5, 23))
+        };
+        assert!(parse(&[], 14, 0).is_ok());
+        for (interfaces, minimum) in [(&[SHARE][..], 32), (&[SHARE, DLI], 40)] {
+            assert!(parse(interfaces, minimum - 1, 0).is_err());
+            assert!(parse(interfaces, minimum, 0).unwrap().share);
+        }
+        for size in [0, 17] {
+            assert!(parse(&[OVERFLOW_SHARE], 14, size).is_err());
+        }
+        assert!(parse(&[OVERFLOW_SHARE], 14, 18).unwrap().overflow_share);
     }
 
     #[test]

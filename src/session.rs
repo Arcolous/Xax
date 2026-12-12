@@ -228,13 +228,39 @@ struct Client {
     last_association: Instant,
     signal_dbm: Option<i8>,
     link: Link,
-    retire: bool,
     mac: Mac,
     endpoints: BTreeMap<u8, Endpoint>,
     counters: Option<[u64; 16]>,
 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Retirement {
+    Reset,
+    Authentication,
+    Security,
+    ActiveStatus,
+    Configuration,
+    Metadata,
+    InputFailed,
+}
+
+impl Retirement {
+    fn message(self) -> &'static str {
+        match self {
+            Self::Reset => "controller session reset",
+            Self::Authentication => "controller authentication timed out",
+            Self::Security => "security exchange timed out",
+            Self::ActiveStatus => "timed out awaiting active status",
+            Self::Configuration => "class configuration timed out",
+            Self::Metadata => "timed out waiting for metadata",
+            Self::InputFailed => "Linux input device failed",
+        }
+    }
+}
+
 #[derive(Default)]
 struct Endpoint {
+    retirement: Option<Retirement>,
+    rebuilt_input: bool,
     name: String,
     // uinput fixes the name when the device is created. Keep the name
     // used by this connection until the next authenticated reconnect.
@@ -330,17 +356,42 @@ impl Client {
             signal_dbm: None,
             mac,
             link,
-            retire: false,
             endpoints: BTreeMap::new(),
             counters: None,
         }
     }
 
-    fn connected(&self) -> bool {
-        self.link == Link::Encrypted && !self.validating()
+    fn retirement(&self) -> Option<Retirement> {
+        self.endpoints.get(&0)?.retirement
     }
 
-    fn validating(&self) -> bool {
+    fn connected(&self) -> bool {
+        self.link == Link::Encrypted
+            && !self.awaiting_metadata()
+            && self.endpoints.get(&0).is_none_or(|ep| ep.config.is_none())
+    }
+
+    fn stop_outputs(&mut self, id: u8, radio: &Radio) {
+        if self.link != Link::Encrypted {
+            return;
+        }
+        let transmit = |data: &[u8]| radio.gip(id, self.mac, true, data);
+        for (&index, ep) in &mut self.endpoints {
+            let route = Route {
+                transmit: &transmit,
+                id,
+                index,
+            };
+            if let Err(e) = ep.stop_outputs(&route) {
+                eprintln!(
+                    "{}: stopping controller feedback: {e}",
+                    route.label(&ep.name)
+                );
+            }
+        }
+    }
+
+    fn awaiting_metadata(&self) -> bool {
         self.endpoints
             .get(&0)
             .is_some_and(|ep| ep.protected && ep.request.is_some())
@@ -378,7 +429,7 @@ impl Client {
             data = rest;
             if frame.valid_flags() {
                 let index = frame.endpoint();
-                if self.validating()
+                if self.awaiting_metadata()
                     && (index != 0 || frame.flags & SYSTEM == 0 || !matches!(frame.command, 3 | 4))
                 {
                     continue;
@@ -423,10 +474,11 @@ impl Client {
                     break;
                 }
                 if index == 0 && previous.is_some() && previous != endpoint.identity {
-                    self.retire =
-                        endpoint.identity.is_none() || !matches!(self.link, Link::Open { .. });
+                    if endpoint.identity.is_none() || !matches!(self.link, Link::Open { .. }) {
+                        endpoint.retirement.get_or_insert(Retirement::Reset);
+                    }
                     self.endpoints.retain(|&index, _| index == 0);
-                    if self.retire {
+                    if self.retirement().is_some() {
                         break;
                     }
                 }
@@ -452,9 +504,6 @@ impl Client {
                     .battery
                     .service(self.mac, id, index, &endpoint.name, now);
             }
-            let discovering = index == 0
-                && (matches!(self.link, Link::Open { .. }) || endpoint.request.is_some())
-                && (endpoint.identity.is_some() || endpoint.auth_deadline.is_some());
             endpoint.tick(
                 &Route {
                     transmit,
@@ -465,8 +514,8 @@ impl Client {
                 now,
                 rumble_enabled,
             )?;
-            if discovering && endpoint.identity.is_none() {
-                self.retire = true;
+            if endpoint.retirement.is_some() {
+                break;
             }
         }
         Ok(())
@@ -506,8 +555,24 @@ impl Endpoint {
         };
         *self = Self {
             returning,
+            // Keep the primary label for the final disconnect message.
+            name: if route.index == 0 {
+                std::mem::take(&mut self.name)
+            } else {
+                String::new()
+            },
             ..Self::default()
         };
+    }
+
+    fn fail(&mut self, route: &Route, test: &mut TriggerTest, reason: Retirement) {
+        if route.index != 0 {
+            eprintln!("{}: {}", route.label(&self.name), reason.message());
+        }
+        self.reset(route, test);
+        if route.index == 0 {
+            self.retirement = Some(reason);
+        }
     }
 
     fn receive(
@@ -710,10 +775,8 @@ impl Endpoint {
                 }
             }
             (true, 7) if data.get(1) == Some(&0x5b) => {
-                if let Some(pad) = &mut self.pad
-                    && pad.profile.guide
-                {
-                    pad.guide(data[0] != 0)?;
+                if self.pad.as_ref().is_some_and(|pad| pad.profile.guide) {
+                    self.deliver_input(route, test, |pad| pad.guide(data[0] != 0).map(|()| true))?;
                 }
             }
             (false, cmd)
@@ -742,6 +805,7 @@ impl Endpoint {
                     }
                     self.bind_pad(self.identity.unwrap(), configured, Some(controls), route);
                     self.config = None;
+                    self.stop_vibration(route)?;
                 }
             }
             (false, 1) if self.lights.is_some() => {
@@ -755,9 +819,9 @@ impl Endpoint {
                 }
             }
             (false, cmd @ (0x0c | 0x20 | 0x26)) => {
-                if let Some(pad) = &mut self.pad
-                    && pad.input(cmd, &data)?
+                if self.deliver_input(route, test, |pad| pad.input(cmd, &data))?
                     && cmd == 0x20
+                    && let Some(pad) = &self.pad
                 {
                     if index == 0
                         && self.check.is_none()
@@ -875,6 +939,18 @@ impl Endpoint {
         {
             self.bind_pad(identity, profile, None, route);
         }
+        self.stop_vibration(route)
+    }
+
+    fn stop_outputs(&mut self, route: &Route) -> io::Result<()> {
+        let result = self.restore_outputs(route, true);
+        if self.pad.as_ref().is_some_and(|p| p.wheel.is_some()) {
+            self.send(route, 5, SYSTEM, &[5])?;
+        }
+        result
+    }
+
+    fn stop_vibration(&mut self, route: &Route) -> io::Result<()> {
         if self.pad.as_ref().is_some_and(|p| p.profile.rumble) {
             self.rumble(route, &stop_rumble())?;
         }
@@ -983,6 +1059,54 @@ impl Endpoint {
             )),
         }
     }
+    fn deliver_input(
+        &mut self,
+        route: &Route,
+        test: &mut TriggerTest,
+        deliver: impl Fn(&mut Pad) -> io::Result<bool>,
+    ) -> io::Result<bool> {
+        // Retry the current state on the replacement device, including held buttons.
+        while let Some(pad) = &mut self.pad {
+            match deliver(pad) {
+                Ok(delivered) => return Ok(delivered),
+                Err(error) => self.recover_input(route, test, error)?,
+            }
+        }
+        Ok(false)
+    }
+
+    fn recover_input(
+        &mut self,
+        route: &Route,
+        test: &mut TriggerTest,
+        error: io::Error,
+    ) -> io::Result<()> {
+        eprintln!(
+            "{}: Linux input device failed: {error}",
+            route.label(&self.name)
+        );
+        if route.index == 0 {
+            test.cancel(route.id, &self.name, "input device failed");
+        }
+        // Radio errors here still belong to the adapter. Only uinput errors
+        // are local to this endpoint, even when both report ENODEV.
+        self.stop_outputs(route)?;
+        let pad = self.pad.take().unwrap();
+        self.input_seen = false;
+        // Allow one rebuild per connection. Never retain a failed handle for reconnect.
+        if !self.rebuilt_input
+            && let Some(identity) = self.identity
+        {
+            self.rebuilt_input = true;
+            self.bind_pad(identity, pad.profile, pad.into_controls(), route);
+            if self.pad.is_some() {
+                return Ok(());
+            }
+        }
+        self.fail(route, test, Retirement::InputFailed);
+        Ok(())
+    }
+
     fn bind_pad(
         &mut self,
         identity: Identity,
@@ -1141,18 +1265,13 @@ impl Endpoint {
             }
         }
         if self.auth_deadline.is_some_and(|due| now >= due) {
-            eprintln!("{}: security exchange timed out", route.label(&self.name));
-            self.reset(route, test);
+            self.fail(route, test, Retirement::Security);
         }
         if let Some(wait) = &mut self.wait_for_status {
             match wait.tick(now) {
                 Retry::Send => self.send(route, 5, SYSTEM, &[0])?,
                 Retry::Expired => {
-                    eprintln!(
-                        "{}: timed out awaiting active status",
-                        route.label(&self.name)
-                    );
-                    self.reset(route, test);
+                    self.fail(route, test, Retirement::ActiveStatus);
                 }
                 Retry::Wait => {}
             }
@@ -1165,8 +1284,7 @@ impl Endpoint {
                     self.send(route, cmd, 0, payload)?;
                 }
                 Retry::Expired => {
-                    eprintln!("{}: class configuration timed out", route.label(&self.name));
-                    self.config = None;
+                    self.fail(route, test, Retirement::Configuration);
                 }
             }
         }
@@ -1183,11 +1301,7 @@ impl Endpoint {
                     self.send(route, 4, SYSTEM, &[])?;
                 }
                 Retry::Expired => {
-                    eprintln!(
-                        "{}: timed out waiting for metadata",
-                        route.label(&self.name)
-                    );
-                    self.reset(route, test);
+                    self.fail(route, test, Retirement::Metadata);
                 }
             }
         }
@@ -1202,14 +1316,10 @@ impl Endpoint {
             return Ok(());
         }
         let testing_triggers = route.index == 0 && test.owns(route.id);
-        let feedback = pad
-            .feedback(rumble_enabled && !checking_motors && !testing_triggers)
-            .inspect_err(|e| {
-                eprintln!(
-                    "{} processing Linux force feedback: {e}",
-                    route.label(&self.name)
-                );
-            })?;
+        let feedback = match pad.feedback(rumble_enabled && !checking_motors && !testing_triggers) {
+            Ok(feedback) => feedback,
+            Err(error) => return self.recover_input(route, test, error),
+        };
         if let Some(w) = &mut pad.wheel {
             for (cmd, payload) in w.tick(now, rumble_enabled) {
                 self.send(route, cmd, 0, &payload)?
@@ -1412,6 +1522,8 @@ struct Session<'a, 'b> {
     pair: Pairing,
     bonds: Bonds,
     trigger_test: TriggerTest,
+    #[cfg(test)]
+    last_disconnect: Option<String>,
 }
 impl<'a, 'b> Session<'a, 'b> {
     fn new(r: &'a mut Radio<'b>, test_triggers: bool, now: Instant, bonds: Bonds) -> Self {
@@ -1420,6 +1532,8 @@ impl<'a, 'b> Session<'a, 'b> {
             clients: Clients::default(),
             reconnects: Reconnects::default(),
             trigger_test: TriggerTest::new(test_triggers),
+            #[cfg(test)]
+            last_disconnect: None,
             pair: Pairing::new(now),
             bonds,
         }
@@ -1477,8 +1591,9 @@ impl<'a, 'b> Session<'a, 'b> {
 
     fn disconnect_unpaired(&mut self, mac: Mac, reason: &str) -> io::Result<()> {
         if !self.bonds.paired().contains_key(&mac)
-            && let Some(slot) = self.clients.existing_slot(mac)
+            && let Some((&slot, client)) = self.clients.0.iter_mut().find(|(_, c)| c.mac == mac)
         {
+            client.stop_outputs(slot, self.r);
             self.r.disassociate(mac)?;
             self.remove(slot, reason)?;
         }
@@ -1669,15 +1784,16 @@ impl<'a, 'b> Session<'a, 'b> {
                 // Only the invited peer completing protected discovery counts.
                 let verifying = self.pair.candidate == Some(mac)
                     && now < self.pair.until
-                    && client.validating();
+                    && secure
+                    && !client.connected();
                 client.receive(
                     id,
                     bytes,
                     &|data| self.r.gip(id, mac, secure, data),
                     &mut self.trigger_test,
                 )?;
-                if client.retire {
-                    return self.link_lost(id, "controller session reset");
+                if let Some(reason) = client.retirement() {
+                    return self.link_lost(id, reason.message());
                 }
                 if verifying && client.connected() {
                     self.pair.finish(PairingFeedback::Paired {
@@ -1776,11 +1892,15 @@ impl<'a, 'b> Session<'a, 'b> {
         if let Some(client) = self.clients.0.get_mut(&id)
             && client.link == Link::Encrypted
         {
+            let retirement = client.retirement();
+            if retirement.is_some_and(|reason| reason != Retirement::Reset) {
+                self.r.disassociate(client.mac)?;
+            }
             let pad = client
                 .endpoints
                 .get_mut(&0)
                 .and_then(|ep| PausedPad::take(ep, Instant::now()));
-            if !client.retire || pad.is_some() {
+            if retirement.is_none() || pad.is_some() {
                 self.reconnects.lost(client.mac, id, pad);
             }
         }
@@ -1790,7 +1910,12 @@ impl<'a, 'b> Session<'a, 'b> {
         if let Some(client) = self.clients.0.remove(&id) {
             // A lost association can retry while its invitation is valid.
             let now = Instant::now();
-            println!("{}: disconnected ({reason})", client.label(id));
+            let message = format!("{}: disconnected ({reason})", client.label(id));
+            println!("{message}");
+            #[cfg(test)]
+            {
+                self.last_disconnect = Some(message);
+            }
             self.trigger_test.cancel(
                 id,
                 client.endpoints.get(&0).map_or("", |ep| ep.name.as_str()),
@@ -1893,7 +2018,7 @@ impl<'a, 'b> Session<'a, 'b> {
         let mut abandoned = Vec::new();
         for (&id, client) in &mut self.clients.0 {
             if matches!(client.link, Link::Open { deadline } if now >= deadline) {
-                abandoned.push(id);
+                abandoned.push((id, Retirement::Authentication));
                 continue;
             }
             let mac = client.mac;
@@ -1904,15 +2029,12 @@ impl<'a, 'b> Session<'a, 'b> {
                 &mut self.trigger_test,
                 self.bonds.rumble_enabled(mac),
             )?;
-            if client.retire {
-                if secure {
-                    self.r.disassociate(mac)?;
-                }
-                abandoned.push(id);
+            if let Some(reason) = client.retirement() {
+                abandoned.push((id, reason));
             }
         }
-        for id in abandoned {
-            self.link_lost(id, "controller authentication timed out")?;
+        for (id, reason) in abandoned {
+            self.link_lost(id, reason.message())?;
         }
         Ok(())
     }
@@ -2081,19 +2203,8 @@ pub fn run(
     });
     if !result.as_ref().is_err_and(crate::usb::disconnected) {
         for (&id, client) in &mut session.clients.0 {
-            if client.link == Link::Encrypted && !matches!(result, Ok(SessionEnd::Suspend)) {
-                let tx = |data: &[u8]| session.r.gip(id, client.mac, true, data);
-                for (&index, ep) in &mut client.endpoints {
-                    let route = Route {
-                        transmit: &tx,
-                        id,
-                        index,
-                    };
-                    let _ = ep.finish_check(&route);
-                    if ep.pad.as_ref().is_some_and(|p| p.wheel.is_some()) {
-                        let _ = ep.send(&route, 5, SYSTEM, &[5]);
-                    }
-                }
+            if !matches!(result, Ok(SessionEnd::Suspend)) {
+                client.stop_outputs(id, session.r);
             }
             let _ = session.r.remove(id);
         }
@@ -2245,6 +2356,18 @@ mod tests {
         })
     }
 
+    fn expired_request() -> RequestTimer {
+        let start = Instant::now() - Duration::from_secs(3);
+        let mut timer = RequestTimer::new(start);
+        for step in 1..=3 {
+            assert!(matches!(
+                timer.tick(start + Duration::from_millis(500 * step)),
+                Retry::Send
+            ));
+        }
+        timer
+    }
+
     #[test]
     fn failed_and_silent_associations_release_slots_without_disturbing_players() -> io::Result<()> {
         crate::radio::synthetic_slim::with_original_radio(|radio, writes| {
@@ -2278,6 +2401,12 @@ mod tests {
             writes.try_iter().for_each(drop);
             s.tick()?;
             assert!(s.clients.0.is_empty());
+            assert!(
+                s.last_disconnect
+                    .as_ref()
+                    .unwrap()
+                    .ends_with("(security exchange timed out)")
+            );
             assert_eq!(
                 writes
                     .try_iter()
@@ -2294,7 +2423,38 @@ mod tests {
             };
             s.event(&packet(2, 0, &[]))?; // duplicates cannot extend the deadline
             s.tick()?;
+            assert!(
+                s.last_disconnect
+                    .as_ref()
+                    .unwrap()
+                    .ends_with("(controller authentication timed out)")
+            );
             assert_eq!(s.clients.slot([4; 6], &s.reconnects), Some(2));
+
+            s.event(&packet(2, 0, &[]))?;
+            s.event(&packet(2, 0x88, &announce))?;
+            s.event(&packet(
+                2,
+                0x88,
+                &gip::packet(4, SYSTEM, 2, &metadata::SAMPLE),
+            ))?;
+            let ep = s
+                .clients
+                .0
+                .get_mut(&2)
+                .unwrap()
+                .endpoints
+                .get_mut(&0)
+                .unwrap();
+            *ep.wait_for_status.as_mut().unwrap() = expired_request();
+            s.tick()?;
+            assert!(
+                s.last_disconnect
+                    .as_ref()
+                    .unwrap()
+                    .ends_with("(timed out awaiting active status)")
+            );
+            assert!(s.clients.0[&1].connected());
 
             s.event(&packet(2, 0, &[]))?;
             s.event(&packet(2, 0x88, &announce))?;
@@ -2643,7 +2803,7 @@ mod tests {
             assert_eq!(view.connected, 0);
             let identify = gip::packet(4, SYSTEM, 2, &metadata::SAMPLE);
             s.event(&pkt(0x88, &identify))?;
-            assert!(s.clients.0[&1].validating());
+            assert!(s.clients.0[&1].awaiting_metadata());
             s.event(&pkt(0x4188, &identify))?;
             assert_eq!(
                 s.clients
@@ -3290,9 +3450,33 @@ mod tests {
             s.reconnects.lost([2; 6], 1, None);
             assert!(command(&mut s, "unpair ABABABABABAB")?.starts_with("OK "));
             assert!(writes.try_recv().is_err());
+            let profile = metadata::profile(&metadata::SAMPLE, (0, 0), (1, 0)).unwrap();
+            let client = s.clients.0.get_mut(&1).unwrap();
+            for (index, layout) in [
+                (0, metadata::Layout::Gamepad),
+                (1, metadata::Layout::Arcade),
+                (2, metadata::Layout::Wheel),
+            ] {
+                let mut pad = Pad::recording(metadata::Profile { layout, ..profile });
+                if layout == metadata::Layout::Wheel {
+                    pad.wheel = Some(crate::wheel::Wheel::new(1, 2, now));
+                }
+                client.endpoints.entry(index).or_default().pad = Some(pad);
+            }
             assert_eq!(command(&mut s, "unpair 1")?, "OK Unpaired 020202020202");
             assert!(command(&mut s, "unpair 1")?.starts_with("ERR "));
-            assert!(writes.try_recv().is_ok());
+            let packets: Vec<_> = writes.try_iter().collect();
+            for (p, expected) in packets.iter().zip([
+                gip::packet(9, 0, 1, &stop_rumble()),
+                gip::packet(9, 1, 1, &[0, 0]),
+                gip::packet(10, 2, 1, &[3, 0, 0]),
+                gip::packet(5, SYSTEM | 2, 1, &[5]),
+            ]) {
+                assert_eq!(p.get(60..60 + expected.len()), Some(expected.as_slice()));
+                assert_eq!(&p[36..42], &[2; 6]);
+            }
+            let leave = wire::frame(0xa0, ap, [2; 6], &[1, 0]);
+            assert_eq!(packets[4].get(24..24 + leave.len()), Some(leave.as_slice()));
             assert!(s.reconnects.0.is_empty());
             s.event(&pkt(0, &[]))?;
             assert_eq!(s.clients.0.len(), 1);
@@ -3349,15 +3533,158 @@ mod tests {
         })
     }
 
-    fn controller_packets(ap: Mac) -> impl Fn(u16, &[u8]) -> Vec<u8> {
-        move |kind, body| {
-            let mut bytes = wire::tests::incoming(1, [2; 6], kind, body, false);
-            bytes[40..46].copy_from_slice(&ap);
-            if kind == 0x4188 {
-                bytes[6] |= 1; // Adapter successfully decrypted the frame.
-            }
-            bytes
+    fn controller_packet(ap: Mac, slot: u8, kind: u16, body: &[u8]) -> Vec<u8> {
+        let mut bytes = wire::tests::incoming(slot, [slot * 2; 6], kind, body, false);
+        bytes[40..46].copy_from_slice(&ap);
+        if kind == 0x4188 {
+            bytes[6] |= 1; // Adapter successfully decrypted the frame.
         }
+        bytes
+    }
+
+    fn controller_packets(ap: Mac) -> impl Fn(u16, &[u8]) -> Vec<u8> {
+        move |kind, body| controller_packet(ap, 1, kind, body)
+    }
+
+    #[test]
+    fn impossible_share_layout_never_completes_pairing() -> io::Result<()> {
+        crate::radio::synthetic_slim::with_original_radio(|radio, _| {
+            let pkt = controller_packets(radio.mac);
+            let mut s = Session::new(radio, false, Instant::now(), Bonds::fixture([[2; 6]]));
+            command(&mut s, "pair")?;
+            s.event(&pkt(0x70, &[0x70, 1]))?;
+            s.event(&pkt(0, &[]))?;
+            s.event(&pkt(0x88, &hello(0, 0x045e, 0x0b12, [5, 23, 0, 0])))?;
+            let client = s.clients.0.get_mut(&1).unwrap();
+            client.link = Link::key_installed(3, Instant::now());
+            client.endpoints.get_mut(&0).unwrap().record_input = true;
+            s.event(&pkt(0x70, &wire::ENCRYPT_CONFIRM))?;
+            let metadata = metadata::gamepad_example((5, 23), 14, true);
+            s.event(&pkt(0x4188, &gip::packet(4, SYSTEM, 2, &metadata)))?;
+            let view = s.clients.snapshot(&s.pair, &s.bonds, Instant::now());
+            assert_eq!(view.connected, 0);
+            assert!(!matches!(
+                view.pairing_feedback,
+                Some(PairingFeedback::Paired { .. })
+            ));
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn usb_disconnect_during_input_recovery_reaches_adapter() {
+        let mut pad = Pad::recording(metadata::profile(&metadata::SAMPLE, (0, 0), (1, 0)).unwrap());
+        pad.fail_device();
+        let mut client = Client::new([2; 6], Link::Encrypted);
+        client.endpoints.entry(0).or_default().pad = Some(pad);
+        let error = client
+            .tick(
+                1,
+                &|_| Err(io::Error::from_raw_os_error(nix::libc::ENODEV)),
+                &mut TriggerTest::new(false),
+                true,
+            )
+            .unwrap_err();
+        assert!(crate::usb::disconnected(&error));
+    }
+
+    #[test]
+    fn failed_uinput_is_isolated_and_rebuilt_once() -> io::Result<()> {
+        crate::radio::synthetic_slim::with_original_radio(|radio, writes| {
+            let ap = radio.mac;
+            let pkt = controller_packets(ap);
+            let profile = metadata::profile(&metadata::SAMPLE, (0, 0), (1, 0)).unwrap();
+            let mut s = Session::new(
+                radio,
+                false,
+                Instant::now(),
+                Bonds::fixture([[2; 6], [4; 6]]),
+            );
+            let mut other = Client::new([4; 6], Link::Encrypted);
+            other.endpoints.entry(0).or_default().pad = Some(Pad::recording(profile));
+            s.clients.0.insert(2, other);
+            let mut data = [0; 14];
+            data[0] = 0x10;
+            let input = gip::packet(0x20, 0, 3, &data);
+            let guide = gip::packet(7, SYSTEM, 4, &[1, 0x5b]);
+            for (seq, fault) in (1u8..).zip([Some(&input), Some(&guide), None]) {
+                let mut client = Client::new([2; 6], Link::Encrypted);
+                let ep = client.endpoints.entry(0).or_default();
+                ep.identity = Identity::parse(&hello(0, 0x045e, 0x02d1, [1, 0, 0, 0])[4..]);
+                ep.record_input = true;
+                let mut pad = Pad::recording(profile);
+                pad.fail_device();
+                ep.pad = Some(pad);
+                s.clients.0.insert(1, client);
+                let other_input = |s: &mut Session, down: bool| {
+                    let report = gip::packet(
+                        0x20,
+                        0,
+                        2 * seq - u8::from(down),
+                        if down { &data } else { &[0; 14] },
+                    );
+                    s.event(&controller_packet(ap, 2, 0x4188, &report))
+                };
+                other_input(&mut s, true)?;
+                writes.try_iter().for_each(drop);
+                if let Some(report) = fault {
+                    s.event(&pkt(0x4188, report))?;
+                } else {
+                    s.tick()?;
+                }
+                let stop = gip::packet(9, 0, 1, &stop_rumble());
+                assert!(
+                    writes
+                        .try_iter()
+                        .any(|p| p.get(60..60 + stop.len()) == Some(&stop))
+                );
+                if fault.is_none() {
+                    s.event(&pkt(0x4188, &input))?;
+                }
+                let ep = s
+                    .clients
+                    .0
+                    .get_mut(&1)
+                    .unwrap()
+                    .endpoints
+                    .get_mut(&0)
+                    .unwrap();
+                let key = if fault == Some(&guide) {
+                    evdev::KeyCode::BTN_MODE
+                } else {
+                    evdev::KeyCode::BTN_SOUTH
+                };
+                let pad = ep.pad.as_mut().unwrap();
+                assert!(
+                    pad.take_events()
+                        .iter()
+                        .any(|e| e.code() == key.0 && e.value() == 1)
+                );
+                pad.fail_device();
+                ep.next_rumble = None;
+                s.tick()?;
+                assert!(!s.clients.0.contains_key(&1));
+                other_input(&mut s, false)?;
+                let other = s
+                    .clients
+                    .0
+                    .get_mut(&2)
+                    .unwrap()
+                    .endpoints
+                    .get_mut(&0)
+                    .unwrap();
+                let events = other.pad.as_mut().unwrap().take_events();
+                assert_eq!(
+                    events
+                        .iter()
+                        .filter(|e| e.code() == evdev::KeyCode::BTN_SOUTH.0)
+                        .map(|e| e.value())
+                        .collect::<Vec<_>>(),
+                    [1, 0]
+                );
+            }
+            Ok(())
+        })
     }
 
     #[test]
@@ -3372,14 +3699,7 @@ mod tests {
                 Instant::now(),
                 Bonds::fixture([[2; 6], [4; 6], [6; 6]]),
             );
-            let packet = |slot: u8, kind, body: &[u8]| {
-                let mut bytes = wire::tests::incoming(slot, [slot * 2; 6], kind, body, false);
-                bytes[40..46].copy_from_slice(&ap);
-                if kind == 0x4188 {
-                    bytes[6] |= 1;
-                }
-                bytes
-            };
+            let packet = |slot, kind, body: &[u8]| controller_packet(ap, slot, kind, body);
             let encrypt = |s: &mut Session, slot| -> io::Result<()> {
                 s.event(&packet(slot, 0, &[]))?;
                 assert_eq!(s.clients.0[&slot].mac, [slot * 2; 6]);
@@ -3411,14 +3731,6 @@ mod tests {
             // original input handle and deadline must survive the failure.
             let deadline = s.reconnects.0[0].pad.as_ref().unwrap().until;
             encrypt(&mut s, 1)?;
-            let start = Instant::now() - Duration::from_secs(3);
-            let mut timer = RequestTimer::new(start);
-            for step in 1..=3 {
-                assert!(matches!(
-                    timer.tick(start + Duration::from_millis(500 * step)),
-                    Retry::Send
-                ));
-            }
             s.clients
                 .0
                 .get_mut(&1)
@@ -3426,8 +3738,14 @@ mod tests {
                 .endpoints
                 .get_mut(&0)
                 .unwrap()
-                .request = Some(timer);
+                .request = Some(expired_request());
             s.tick()?;
+            assert!(
+                s.last_disconnect
+                    .as_ref()
+                    .unwrap()
+                    .ends_with("(timed out waiting for metadata)")
+            );
             assert_eq!(s.reconnects.0[0].pad.as_ref().unwrap().until, deadline);
             assert!(s.clients.0[&2].connected());
             s.event(&packet(2, 0x4188, &gip::packet(3, SYSTEM, 4, &[0])))?;
@@ -4247,6 +4565,90 @@ mod tests {
         peer.receive(7, &[3, SYSTEM | index, 24, 4, 0, 0, 0, 0], &tx, &mut test)?;
         assert!(peer.endpoints[&index].pad.is_none());
         Ok(())
+    }
+
+    #[test]
+    fn class_configuration_controls_pair_completion_and_timeout_recovery() -> io::Result<()> {
+        crate::radio::synthetic_slim::with_original_radio(|radio, writes| {
+            let pkt = controller_packets(radio.mac);
+            let mut s = Session::new(radio, false, Instant::now(), Bonds::fixture([[2; 6]]));
+            let blob = metadata::class_example(
+                "Microsoft.Xbox.Input.Wheel",
+                &[],
+                &[],
+                &[(32, 17, 16), (33, 11, 16), (10, 3, 8)],
+            );
+            let begin = |s: &mut Session, index| -> io::Result<()> {
+                s.event(&pkt(0x4188, &hello(index, 0xfade, 0x24, [1, 0, 4, 2])))?;
+                s.clients
+                    .0
+                    .get_mut(&1)
+                    .unwrap()
+                    .endpoints
+                    .get_mut(&index)
+                    .unwrap()
+                    .record_input = true;
+                s.event(&pkt(0x4188, &gip::packet(4, SYSTEM | index, 2, &blob)))
+            };
+            let expire = |s: &mut Session, index| -> io::Result<()> {
+                s.clients
+                    .0
+                    .get_mut(&1)
+                    .unwrap()
+                    .endpoints
+                    .get_mut(&index)
+                    .unwrap()
+                    .config
+                    .as_mut()
+                    .unwrap()
+                    .1 = expired_request();
+                s.tick()
+            };
+            command(&mut s, "pair")?;
+            s.event(&pkt(0x70, &[0x70, 1]))?;
+            s.clients.0.insert(1, Client::new([2; 6], Link::Encrypted));
+            begin(&mut s, 0)?;
+            s.event(&pkt(0x4188, &gip::packet(33, 0, 3, &[0; 11])))?;
+            assert!(!s.clients.0[&1].connected());
+            assert_eq!(s.pair.feedback, Some(PairingFeedback::Verifying));
+            let config = [12, 8, 8, 0, 0, 0, 0, 0, 0, 0, 2];
+            writes.try_iter().for_each(drop);
+            s.event(&pkt(0x4188, &gip::packet(33, 0, 4, &config)))?;
+            let stop = gip::packet(10, 0, 2, &[3, 0, 0]);
+            assert!(
+                writes
+                    .try_iter()
+                    .any(|p| p.get(60..60 + stop.len()) == Some(&stop))
+            );
+            assert!(s.clients.0[&1].connected());
+            assert!(matches!(
+                s.pair.feedback,
+                Some(PairingFeedback::Paired { slot: 1, .. })
+            ));
+
+            begin(&mut s, 2)?;
+            expire(&mut s, 2)?;
+            assert!(s.last_disconnect.is_none());
+            assert!(s.clients.0[&1].endpoints[&0].pad.is_some());
+            begin(&mut s, 2)?;
+            s.event(&pkt(0x4188, &gip::packet(33, 2, 4, &config)))?;
+            assert!(s.clients.0[&1].endpoints[&2].pad.is_some());
+
+            s.clients.0.insert(1, Client::new([2; 6], Link::Encrypted));
+            s.clients.0.insert(2, Client::new([4; 6], Link::Encrypted));
+            begin(&mut s, 0)?;
+            let label = s.clients.0[&1].label(1);
+            expire(&mut s, 0)?;
+            assert_eq!(
+                s.last_disconnect,
+                Some(format!(
+                    "{label}: disconnected (class configuration timed out)"
+                ))
+            );
+            assert!(!s.clients.0.contains_key(&1));
+            assert!(s.clients.0[&2].connected());
+            Ok(())
+        })
     }
 
     #[test]

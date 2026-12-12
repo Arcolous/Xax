@@ -130,7 +130,7 @@ impl Endpoint {
         };
         let owns_motors = !check.pulses.is_empty();
         if check.flash_until.is_some_and(|end| now >= end) {
-            self.finish_check(route)?;
+            self.restore_outputs(route, owns_motors)?;
         } else if owns_motors && (!enabled || now >= check.due) {
             if !enabled || check.pulses.len() == 1 {
                 // Release the motors to games while the light keeps flashing.
@@ -149,15 +149,15 @@ impl Endpoint {
         Ok(owns_motors)
     }
 
-    pub(super) fn finish_check(&mut self, route: &Route) -> io::Result<()> {
-        if let Some(check) = self.check.take() {
-            if check.flash_until.is_some() {
-                self.light(route, STEADY)?;
-            }
-            if !check.pulses.is_empty() {
-                self.rumble(route, &stop_rumble())?;
-            }
+    pub(super) fn restore_outputs(&mut self, route: &Route, stop_motors: bool) -> io::Result<()> {
+        let light = if self.check.take().is_some_and(|c| c.flash_until.is_some()) {
+            self.light(route, STEADY)
+        } else {
+            Ok(())
+        };
+        if stop_motors {
+            self.stop_vibration(route)?;
         }
-        Ok(())
+        light
     }
 }

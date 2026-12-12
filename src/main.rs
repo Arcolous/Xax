@@ -20,10 +20,10 @@ mod session;
 mod status;
 mod trigger_test;
 mod trust;
+mod uinput_ff;
 mod usb;
 mod watch;
 mod wheel;
-mod wheel_upload;
 mod wire;
 
 use signal_hook::{
