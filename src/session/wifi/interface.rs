@@ -1,6 +1,8 @@
 //! Use a separate AP for hardware ACKs and timed beacons, and a passive
 //! monitor alongside it for Xbox management subtypes and QoS frames.
 //! The original managed interface is only queried unless --pause-nm is explicit.
+mod health;
+
 use super::netlink::{self, Attributes, Nl80211, attributes, get, number};
 use crate::wire::{self, Mac};
 use std::{
@@ -125,6 +127,9 @@ fn check_channel(mode: Mode, current: Option<u32>) -> io::Result<u8> {
             "Wi-Fi is already in use. Use --share on a compatible channel or choose an idle radio",
         )),
         (Mode::Share, None) => Err(io::Error::other("--share needs an active Wi-Fi connection")),
+        (Mode::Share, Some(mhz @ 5925..=7125)) => Err(io::Error::other(format!(
+            "cannot share {mhz} MHz. Xbox Wireless needs a compatible 2.4 or 5 GHz channel. The 6 GHz connection was left unchanged"
+        ))),
         (Mode::Share, Some(mhz)) => CHANNELS
             .into_iter()
             .find(|&ch| frequency(ch) == mhz)
@@ -394,12 +399,13 @@ impl Plan {
         let ap = self
             .create(AP, &format!("xax{}ap", self.phy), Some(&self.mac))
             .map_err(|e| io::Error::other(format!("cannot add temporary Xbox AP: {e}")))?;
+        let monitor_name = format!("xax{}rx", self.phy);
         let monitor = self
-            .create(MONITOR, &format!("xax{}rx", self.phy), None)
+            .create(MONITOR, &monitor_name, None)
             .map_err(|e| io::Error::other(format!("cannot add companion monitor: {e}")))?;
         let channels = Channels {
             parent: self.parent,
-            shared: self.shared,
+            shared_monitor: self.shared.then_some(monitor_name),
             saved: self.saved,
             ap,
             mac: self.mac,
@@ -436,10 +442,11 @@ pub(super) struct Interfaces {
     pub monitor: u32,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub(super) struct Channels {
     parent: u32,
-    shared: bool,
+    // Only shared sessions watch for loss of reception on both interfaces.
+    shared_monitor: Option<String>,
     saved: bool,
     ap: u32,
     mac: Mac,
@@ -452,7 +459,10 @@ impl Channels {
             super::saved::require_unplugged()?;
         }
         let parent = query(nl, self.parent)?;
-        let expected = self.shared.then(|| frequency(self.channel));
+        let expected = self
+            .shared_monitor
+            .as_ref()
+            .map(|_| frequency(self.channel));
         if number(&parent, IFTYPE) != Some(STATION) || number(&parent, FREQ) != expected {
             return Err(io::Error::other(
                 "Wi-Fi connection changed. Stopping Xbox Wi-Fi instead of retuning the network",
@@ -482,12 +492,21 @@ impl Channels {
         thread::scope(|scope| {
             let (done, rx) = mpsc::channel::<()>();
             let watcher = scope.spawn(move || {
+                let mut health = self.shared_monitor.as_deref().and_then(health::Watch::new);
                 while let Err(mpsc::RecvTimeoutError::Timeout) =
                     rx.recv_timeout(Duration::from_secs(1))
                 {
                     if let Err(e) = self.check(&nl) {
                         stop.store(true, Ordering::Relaxed);
                         return Err(e);
+                    }
+                    if let Some(watch) = &mut health
+                        && watch.stalled(self.parent)
+                    {
+                        stop.store(true, Ordering::Relaxed);
+                        return Err(io::Error::other(
+                            "Shared Wi-Fi stopped receiving on both the station and controller monitor. Stopping Xbox Wi-Fi. Check Wi-Fi connectivity before retrying",
+                        ));
                     }
                 }
                 Ok(())
@@ -501,7 +520,7 @@ impl Channels {
 
 impl Interfaces {
     pub fn pause_nm<'a>(&self, name: &'a str) -> io::Result<super::nm::Pause<'a>> {
-        if self.channels.shared {
+        if self.channels.shared_monitor.is_some() {
             return Err(io::Error::other("Cannot pause a shared station"));
         }
         self.check()?;
@@ -557,9 +576,15 @@ mod tests {
             assert_eq!(check_channel(Mode::Share, Some(frequency(ch))).unwrap(), ch);
             assert!(check_channel(Mode::Dedicated(ch), Some(frequency(ch))).is_err());
         }
-        for freq in [None, Some(6135), Some(5260), Some(2417)] {
+        for freq in [None, Some(5260), Some(2417)] {
             assert!(check_channel(Mode::Share, freq).is_err());
         }
+        let error = check_channel(Mode::Share, Some(6135)).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("6 GHz connection was left unchanged")
+        );
         assert_eq!(check_channel(Mode::Dedicated(36), None).unwrap(), 36);
         assert!(check_channel(Mode::Dedicated(52), None).is_err());
     }

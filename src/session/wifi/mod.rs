@@ -34,7 +34,8 @@ Usage: xax wifi probe INTERFACE [--channel N | --share]
 probe checks capabilities without creating any interfaces.
 test-radio briefly starts the temporary interfaces with pairing closed.
 run uses an idle radio on channel 36 by default. --share requires a compatible
-connected channel. Xax never retunes the internet connection.
+2.4 or 5 GHz connection. Sharing can interrupt Wi-Fi even after Xax exits.
+Keep an independent network connection available during tests.
 --pause-nm temporarily releases a disconnected station from NetworkManager
 to reduce background scans. Requires NetworkManager 1.58+ and excludes --share.
 --pair opens pairing at startup. While running, use
@@ -80,6 +81,11 @@ pub(crate) fn command(args: &[String]) -> io::Result<()> {
         _ => return Err(invalid()),
     };
     let mut plan = Plan::inspect(name, mode)?;
+    if mode == Mode::Share {
+        eprintln!(
+            "Experimental sharing can interrupt Wi-Fi even after Xax exits. An MT7922 needed its driver reattached to recover. Keep an independent connection available."
+        );
+    }
     if action == "probe" {
         println!(
             "Channel {} is a candidate. Simultaneous interface creation, Xbox traffic and latency require a live test.",
@@ -131,7 +137,7 @@ pub(crate) fn command(args: &[String]) -> io::Result<()> {
     let _paused;
     let io = socket::Socket::bind(plan.start()?, mac)?;
     _paused = pause.then(|| io.interfaces.pause_nm(name)).transpose()?;
-    let channels = io.interfaces.channels;
+    let channels = io.interfaces.channels.clone();
     let mut radio = Wifi::new(mac, channel, io);
     let mut session = Session::new(&mut radio, false, Instant::now(), bonds);
     println!("Experimental Xbox Wi-Fi on {port}, channel {channel}. Ctrl-C to stop.");

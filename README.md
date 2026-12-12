@@ -15,7 +15,7 @@ Available features depend on the device. See the [hardware checklist](#hardware-
 - **Power management** — Xax inhibits automatic sleep during controller use. It arms wireless wake before systemd suspend and restarts the radio after resume.
 - **Share button** — Use the physical Share button on supported controllers.
 
-[Experimental native Wi-Fi](WIFI.md) is an opt-in build for testing direct controller connections without the USB adapter. Hardware compatibility and latency are still under evaluation.
+[Experimental native Wi-Fi](WIFI.md) is an opt-in build for testing direct controller connections without the USB adapter. Use a dedicated radio. [Sharing a radio with internet traffic](WIFI.md#observed-sharing-failures) caused a persistent loss of Wi-Fi reception on a MediaTek MT7922.
 
 ## Install
 

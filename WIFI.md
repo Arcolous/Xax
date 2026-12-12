@@ -1,6 +1,8 @@
 # Experimental Xbox Wireless over Linux Wi-Fi
 
-**Two saved Xbox One controllers delivered about 120 input reports/s each on one MT7922.** This is disabled by default. Startup can require retries. Fresh pairing, simultaneous internet use, other radio manufacturers and button-to-input latency still need hardware validation.
+**Two saved Xbox One controllers delivered about 120 input reports/s each on a dedicated MT7922.** This experiment is disabled by default. Startup can require retries. Fresh pairing, reliable shared internet, other radio manufacturers and button-to-input latency still need hardware validation.
+
+**Shared mode can interrupt Wi-Fi access even after Xax stops.** On one MT7922, both gamepads and the internet connection stopped receiving at the same time. Only use `--share` with an independent way to access the machine. See [shared radio testing](#internet-on-the-same-radio).
 
 The experiment uses the system's existing Linux wireless driver, a temporary AP for Xbox beacons and management replies, and a companion monitor for Xbox frames. Xax performs the controller protocol, CCMP and input processing in userspace. It needs no custom kernel module, Wi-Fi firmware replacement, Bluetooth stack or Xbox USB adapter. Linux still requires permission to administer the new interfaces, use a packet socket, and open `/dev/uinput`. The examples use sudo only for active operations.
 
@@ -126,6 +128,33 @@ sudo ./target/release/xax wifi run wlp96s0 --share --saved
 ```
 
 The controller AP stays on the station's primary channel. Xax rejects 6 GHz, DFS, disabled channels, and frequencies where initiating a transmission is prohibited. It checks for channel changes and stops the controller session if the station leaves the selected channel. It never switches bands or disconnects the station to make sharing work. Firmware may refuse concurrency, affect roaming, or add jitter under load. A second radio or Ethernet can keep internet traffic separate.
+
+### Observed sharing failures
+
+The MT7922 (`mt7921e`, PCI `14c3:0616`, Fedora kernel `7.3.8-300.fc45.x86_64`) accepted a 20 MHz Xbox AP alongside the 80 MHz Wi-Fi station on channel 44. Both controllers authenticated and delivered input, then timed out 7 ms apart. The monitor receive counter froze. The station still reported an association but its receive count stayed at 3,322 packets while its transmit count rose from 291 to 349. Gateway and HTTPS checks failed after Xax exited. Toggling Wi-Fi did not restore scanning. Reattaching the card to the stock driver restored reception.
+
+Follow-up tests used the same 5 GHz access point via a temporary NetworkManager profile, with station power saving on and Ethernet available for recovery. HTTPS requests were bound to the Wi-Fi interface.
+
+| Workload | Wi-Fi result | Controller result |
+| --- | --- | --- |
+| 190 seconds of sharing | All 66 small requests succeeded. A separate attempted download transferred zero bytes. Eight scans lasted about 13 seconds each. | The second pad needed a retry. During 14 seconds of stick movement, input averaged 93.2 and 93.1 Hz. Longest observed wake gaps were 153 and 149 ms. |
+| Download with the desktop's Wi-Fi settings closed | A 128 KiB download succeeded before Xax started. A 6 MiB transfer capped at 512 KiB/s stalled during play. The station froze at 4,796 received packets and HTTPS still failed after Xax exited. | Both pads reached encrypted input, then both stopped responding. No scan event was reported during the failure. |
+
+These results demonstrate a shared receive stall. They do not establish which hardware, firmware or driver condition triggers it. A successful handshake, association status or short network request is insufficient evidence of stable sharing.
+
+### Checking the link
+
+The shared-mode guard samples receive counters once per second outside the input loop. It looks for eight consecutive checks with no new station packets, monitor packets or beacons. Xax stops if at least three new transmit failures occurred in that window, or if previously advancing beacon counts froze while the station sent at least three packets. When the radio omits beacon counts and reports no failures, similar outgoing traffic triggers a warning only. A missing station sample clears the observation window. Xax never resets the card or changes network settings to recover it. The guard cannot guarantee internet access or repair a stalled driver.
+
+Test the Wi-Fi route before starting Xax, during continuous stick movement, and again after stopping. For example, this explicit check sends a small HTTPS request through the Wi-Fi interface even when Ethernet is the default route. Xax itself never sends these requests.
+
+```sh
+curl -q -4 --interface 'if!wlp96s0' --max-time 5 --fail --silent --show-error \
+    --output /dev/null --write-out 'Wi-Fi HTTP %{http_code} in %{time_total}s\n' \
+    https://1.1.1.1/cdn-cgi/trace
+```
+
+Also check throughput and controller reports together under sustained load. A successful short request alone cannot establish that the connection is usable for gaming. If both controllers stop responding together, stop Xax and verify Wi-Fi connectivity before trying to reconnect them.
 
 ## Check polling and input rates
 
