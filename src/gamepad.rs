@@ -157,6 +157,9 @@ pub fn report(profile: Profile, command: u8, d: &[u8]) -> Option<Vec<InputEvent>
     Some(events)
 }
 
+pub(super) const RUMBLE_TICK_MS: u64 = 10;
+const MAX_RUMBLE_MS: u64 = 255 * RUMBLE_TICK_MS;
+
 struct MotorCycle {
     magnitudes: [u16; 2],
     start: Instant,
@@ -178,8 +181,6 @@ impl MotorCycle {
         if now < self.next_write? {
             return None;
         }
-        let length = u64::from(self.replay.length);
-        let delay = u64::from(self.replay.delay);
         if gain == 0 || self.expired(now) {
             self.next_write = None;
             return Some(stop_rumble());
@@ -188,65 +189,103 @@ impl MotorCycle {
         for (level, raw) in packet[4..6].iter_mut().zip(self.magnitudes) {
             *level = (u64::from(raw) * u64::from(gain) * 100 / (65535u64 * 65535)) as u8;
         }
-        // Only the initial write can delegate the full timeline to the controller.
-        // A gain change replaces that packet with the remaining software-timed pulses.
+        let mut length = u64::from(self.replay.length);
+        let mut delay = u64::from(self.replay.delay);
+        let mut count = self.count;
+        if self.gamepad && length != 0 {
+            // A pulse shorter than one write interval can disappear between
+            // polls. Borrow from its delay while preserving the period.
+            let extra = RUMBLE_TICK_MS.saturating_sub(length).min(delay);
+            length += extra;
+            delay -= extra;
+            // Merge adjacent pulses before rounding to avoid cumulative drift.
+            if delay == 0 && !length.is_multiple_of(RUMBLE_TICK_MS) {
+                length *= u64::from(count);
+                count = 1;
+            }
+        }
+        // Only delegate an exact timeline. Gain changes and other timings
+        // follow the original Linux deadlines below.
         if now == self.start
             && self.gamepad
-            && (1..=2550).contains(&length)
-            && delay <= 2550
-            && self.count <= 256
+            && (1..=MAX_RUMBLE_MS).contains(&length)
+            && delay <= MAX_RUMBLE_MS
+            && length.is_multiple_of(RUMBLE_TICK_MS)
+            && delay.is_multiple_of(RUMBLE_TICK_MS)
+            && count <= 256
         {
-            packet[6] = length.div_ceil(10) as u8;
-            packet[7] = delay.div_ceil(10) as u8;
-            packet[8] = (self.count - 1) as u8;
+            packet[6] = (length / RUMBLE_TICK_MS) as u8;
+            packet[7] = (delay / RUMBLE_TICK_MS) as u8;
+            packet[8] = (count - 1) as u8;
             self.next_write = None;
             return Some(packet);
         }
 
         // Follow the original Linux timeline even if the radio loop missed a tick.
         // A zero length plays until stopped. Class vibration messages latch the levels.
-        let elapsed = now.duration_since(self.start).as_millis();
+        let elapsed = now.duration_since(self.start).as_millis() as u64;
+        let deadline = |ms| self.start + Duration::from_millis(elapsed + ms);
         let phase = if length == 0 {
             elapsed
         } else {
-            elapsed % u128::from(delay + length)
+            elapsed % (delay + length)
         };
-        if phase < u128::from(delay) {
-            self.next_write = Some(now + Duration::from_millis(delay - phase as u64));
+        if phase < delay {
+            self.next_write = Some(deadline(delay - phase));
             return Some(stop_rumble());
         }
-        let remaining = (length != 0).then(|| delay + length - phase as u64);
+        let remaining = (length != 0).then(|| delay + length - phase);
         let wait = if self.gamepad {
             let ms = remaining.unwrap_or(u64::MAX);
-            packet[6] = ms.div_ceil(10).min(255) as u8;
+            packet[6] = ms.div_ceil(RUMBLE_TICK_MS).min(255) as u8;
             // Renew a long pulse before its 2.55-second hardware timeout.
-            Some(if ms > 2550 { 2500 } else { ms })
+            Some(if ms > MAX_RUMBLE_MS { 2500 } else { ms })
         } else {
             remaining
         };
-        self.next_write = wait.map(|ms| now + Duration::from_millis(ms));
+        self.next_write = wait.map(deadline);
         Some(packet)
     }
 }
 
-// Track only decoded controls. In particular, report timestamps, vendor
-// extensions and the inverted Y axes' resting value of -1 are not input.
-#[derive(Default)]
-struct Activity {
+// Guide, Share and paddles can arrive independently of the main report.
+// Keep the latest decoded value of each control across uinput replacements.
+pub(super) struct InputState {
+    held: AttributeSet<Key>,
+    axes: [Option<i32>; nix::libc::ABS_CNT],
     last: Option<Instant>,
-    profile_slot: Option<u8>,
     // Wheel, pedal and flight axes can rest anywhere in their configured range.
     baselines: Vec<i32>,
 }
 
-impl Activity {
+impl InputState {
+    fn new() -> Self {
+        Self {
+            held: AttributeSet::new(),
+            axes: [None; nix::libc::ABS_CNT],
+            last: None,
+            baselines: Vec::new(),
+        }
+    }
+
     fn observe(&mut self, events: &[InputEvent], controls: Option<&Controls>, now: Instant) {
         let mut active = false;
         let mut axes = controls.into_iter().flat_map(|c| &c.axes).enumerate();
         for event in events {
-            active |= match event.destructure() {
-                EventSummary::Key(_, _, value)
-                | EventSummary::AbsoluteAxis(_, Axis::ABS_HAT0X | Axis::ABS_HAT0Y, value) => {
+            let summary = event.destructure();
+            if let EventSummary::AbsoluteAxis(_, code, value) = &summary {
+                self.axes[usize::from(code.0)] = Some(*value);
+            }
+            active |= match summary {
+                EventSummary::Key(_, code, value) => {
+                    if value == 0 {
+                        self.held.remove(code);
+                    } else {
+                        self.held.insert(code);
+                    }
+                    value != 0
+                }
+                EventSummary::AbsoluteAxis(_, Axis::ABS_HAT0X | Axis::ABS_HAT0Y, value) => {
                     value != 0
                 }
                 EventSummary::AbsoluteAxis(_, _, value) if controls.is_some() => {
@@ -264,10 +303,7 @@ impl Activity {
                     }
                     moved
                 }
-                EventSummary::AbsoluteAxis(_, ABS_PROFILE, value) => {
-                    self.profile_slot = Some(value as u8);
-                    false
-                }
+                EventSummary::AbsoluteAxis(_, ABS_PROFILE, _) => false,
                 EventSummary::AbsoluteAxis(_, Axis::ABS_Z | Axis::ABS_RZ, value) => value > 30,
                 EventSummary::AbsoluteAxis(_, _, value) => value.abs() > 8000,
                 _ => false,
@@ -364,7 +400,7 @@ fn keys(profile: Profile, controls: Option<&Controls>) -> impl Iterator<Item = K
 }
 
 pub struct Pad {
-    activity: Activity,
+    state: InputState,
     pub profile: Profile,
     pub event_path: Option<String>,
     dev: Output,
@@ -516,7 +552,7 @@ impl Pad {
         let capacity = keys(profile, controls.as_ref()).count() + axes + 2;
         Self {
             event_path,
-            activity: Activity::default(),
+            state: InputState::new(),
             profile,
             controls,
             dev,
@@ -534,8 +570,25 @@ impl Pad {
         Self::new(Output::Recording(Vec::new()), profile, None, None)
     }
 
-    pub fn into_controls(self) -> Option<Controls> {
-        self.controls
+    pub fn into_recovery(self) -> (Option<Controls>, InputState) {
+        (self.controls, self.state)
+    }
+
+    pub fn restore(&mut self, state: InputState) -> io::Result<()> {
+        self.events.clear();
+        self.events
+            .extend(state.held.iter().map(|key| *KeyEvent::new(key, 1)));
+        for (code, value) in state.axes.iter().enumerate() {
+            if let Some(value) = value {
+                self.events
+                    .push(*AbsoluteAxisEvent::new(Axis(code as u16), *value));
+            }
+        }
+        self.state = state;
+        if !self.events.is_empty() {
+            self.dev.emit(&mut self.events)?;
+        }
+        Ok(())
     }
 
     #[cfg(test)]
@@ -579,9 +632,11 @@ impl Pad {
                     Instant::now(),
                 );
             }
-            self.dev.emit(events)?;
-            self.activity
+            // Merge only fully validated input, including the update that
+            // triggers a rebuild if the write fails.
+            self.state
                 .observe(events, self.controls.as_ref(), Instant::now());
+            self.dev.emit(events)?;
             return Ok(true);
         }
         Ok(false)
@@ -611,26 +666,25 @@ impl Pad {
         ) {
             events.push(*AbsoluteAxisEvent::new(ABS_PROFILE, 0));
         }
-        self.activity = Activity::default();
+        self.state = InputState::new();
         self.dev.emit(events)
     }
 
     pub fn last_activity(&self) -> Option<Instant> {
-        self.activity.last
+        self.state.last
     }
     pub fn profile_slot(&self) -> Option<u8> {
-        self.activity.profile_slot
+        self.state.axes[usize::from(ABS_PROFILE.0)].map(|value| value as u8)
     }
     pub fn active(&self, now: Instant) -> bool {
-        self.activity.recent(now)
+        self.state.recent(now)
     }
 
     pub fn guide(&mut self, down: bool) -> io::Result<()> {
         self.events.clear();
         self.events.push(*KeyEvent::new(Key::BTN_MODE, down.into()));
-        self.dev.emit(&mut self.events)?;
-        self.activity.observe(&self.events, None, Instant::now());
-        Ok(())
+        self.state.observe(&self.events, None, Instant::now());
+        self.dev.emit(&mut self.events)
     }
     pub fn feedback(&mut self, enabled: bool) -> io::Result<Option<[u8; 9]>> {
         #[cfg(test)]
@@ -821,10 +875,32 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn restored_input_excludes_rejected_reports_and_clears_on_disconnect() -> io::Result<()> {
+        let profile = original_elite(29);
+        let mut pad = Pad::recording(profile);
+        pad.guide(true)?;
+        assert!(!pad.input(0x20, &[0xff; 28])?);
+        let mut replacement = Pad::recording(profile);
+        replacement.restore(pad.into_recovery().1)?;
+        assert_eq!(
+            replacement.take_events(),
+            [*KeyEvent::new(Key::BTN_MODE, 1)]
+        );
+
+        assert!(replacement.input(0x20, &[0xff; 29])?);
+        replacement.neutralize()?;
+        let mut fresh = Pad::recording(profile);
+        fresh.restore(replacement.into_recovery().1)?;
+        assert!(fresh.take_events().is_empty());
+        assert!(fresh.last_activity().is_none());
+        Ok(())
+    }
+
+    #[test]
     fn activity_filters_resting_reports_and_expires_after_last_use() {
         let now = Instant::now();
         let profile = crate::metadata::profile(&crate::metadata::SAMPLE, (0, 0), (1, 0)).unwrap();
-        let mut activity = Activity::default();
+        let mut activity = InputState::new();
         let mut data = [0; 14];
         data[2] = 12;
         data[6..8].copy_from_slice(&(-3500i16).to_le_bytes());
@@ -843,12 +919,12 @@ pub(crate) mod tests {
             activity.observe(&idle, None, later + Duration::from_secs(59));
             assert!(activity.recent(later + Duration::from_secs(59)));
             assert!(!activity.recent(later + Duration::from_secs(60)));
-            activity = Activity::default();
+            activity = InputState::new();
         }
         for key in [Key::BTN_MODE, Key::KEY_RECORD] {
             activity.observe(&[*KeyEvent::new(key, 1)], None, now);
             assert!(activity.recent(now));
-            activity = Activity::default();
+            activity = InputState::new();
         }
     }
 
@@ -856,7 +932,7 @@ pub(crate) mod tests {
     fn wheel_activity_accumulates_motion_and_ignores_parked_axes() {
         let now = Instant::now();
         let wheel = Controls::parse(Layout::Wheel, &[10, 8, 8, 0, 0, 0, 0, 0, 0, 0, 0]).unwrap();
-        let mut activity = Activity::default();
+        let mut activity = InputState::new();
         for (seconds, position, active) in [
             (0, 512u16, false),
             (1, 532, false),
@@ -1183,6 +1259,68 @@ pub(crate) mod tests {
         for ms in [0, 2500, 9000] {
             assert_eq!(indefinite.next(at(ms), u16::MAX).unwrap()[6..], [255, 0, 0]);
         }
+    }
+
+    #[test]
+    fn gamepad_rumble_does_not_round_each_repeat_up() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let mut continuous = MotorCycle {
+            magnitudes: [u16::MAX, 0],
+            replay: FFReplay {
+                length: 11,
+                delay: 0,
+            },
+            count: 100,
+            start,
+            gamepad: true,
+            next_write: Some(start),
+        };
+        // Back-to-back pulses are one continuous 1.1 s effect.
+        assert_eq!(continuous.next(start, u16::MAX).unwrap()[6..], [110, 0, 0]);
+        assert!(continuous.next(at(11), u16::MAX).is_none());
+        assert!(continuous.expired(at(1100)));
+
+        // Non-representable delays and lengths follow the original timeline,
+        // even when a poll missed part of a pulse.
+        let mut pulsed = MotorCycle {
+            replay: FFReplay {
+                length: 21,
+                delay: 13,
+            },
+            count: 3,
+            next_write: Some(start),
+            ..continuous
+        };
+        assert_eq!(pulsed.next(start, u16::MAX), Some(stop_rumble()));
+        assert!(pulsed.next(at(12), u16::MAX).is_none());
+        assert_eq!(pulsed.next(at(13), u16::MAX).unwrap()[6..], [3, 0, 0]);
+        assert_eq!(pulsed.next(at(34), u16::MAX), Some(stop_rumble()));
+        let late = at(50) + Duration::from_micros(900);
+        assert_eq!(pulsed.next(late, u16::MAX).unwrap()[6..], [2, 0, 0]);
+        assert_eq!(pulsed.next(at(68), u16::MAX), Some(stop_rumble()));
+        assert_eq!(pulsed.next(at(81), u16::MAX).unwrap()[6..], [3, 0, 0]);
+        assert_eq!(pulsed.next(at(102), u16::MAX), Some(stop_rumble()));
+        assert!(pulsed.next(at(112), u16::MAX).is_none());
+    }
+
+    #[test]
+    fn delayed_rumble_shorter_than_the_write_interval_still_plays() {
+        let start = Instant::now();
+        let mut cycle = MotorCycle {
+            magnitudes: [u16::MAX, 0],
+            replay: FFReplay {
+                length: 4,
+                delay: 6,
+            },
+            count: 1,
+            start,
+            gamepad: true,
+            next_write: Some(start),
+        };
+        // Sending a stop first would suppress the entire effect until expiry.
+        assert_eq!(cycle.next(start, u16::MAX).unwrap()[4..], [100, 0, 1, 0, 0]);
+        assert!(cycle.expired(start + Duration::from_millis(10)));
     }
 
     #[test]

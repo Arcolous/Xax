@@ -50,11 +50,14 @@ impl Clients {
             .map(|(&slot, client)| {
                 let primary = client.endpoints.get(&0);
                 let authenticating =
-                    primary.is_some_and(|ep| ep.security.is_some() || ep.wait_for_status.is_some());
+                    primary.is_some_and(|ep| ep.security.is_some() || ep.start_request.is_some());
                 let state = match client.link {
                     Link::Open { .. } if authenticating => State::Authenticating,
                     Link::Open { .. } => State::Identifying,
                     Link::KeyInstalled { .. } => State::Encrypting,
+                    Link::Encrypted if primary.is_some_and(|ep| ep.start_request.is_some()) => {
+                        State::Starting
+                    }
                     Link::Encrypted if client.connected() => State::Connected,
                     Link::Encrypted => State::Identifying,
                 };

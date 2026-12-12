@@ -59,6 +59,7 @@ pub enum State {
     Identifying,
     Authenticating,
     Encrypting,
+    Starting,
     Connected,
 }
 

@@ -129,7 +129,7 @@ Plug in the adapter. Xax starts a service for each adapter and stops it when you
 2. Hold the controller’s pairing button until the light stays on. Repeat both steps for each new controller.
 3. To reconnect a paired controller, press the Xbox button.
 
-Use `xax pair --wait` to keep the command open until the controller connects. It prints the device name and slot after encrypted identification succeeds. It exits with an error if pairing times out, fails or is cancelled. Only one command can wait per adapter. A second waiter replaces the first.
+Use `xax pair --wait` to keep the command open until the controller connects. It prints the device name and slot once setup is complete. For gamepads, Xax waits for the first valid main input report to reach Linux. A resting report counts, so you can leave the controls untouched. It exits with an error if pairing times out, fails or is cancelled. Only one command can wait per adapter. A second waiter replaces the first.
 
 Plain `xax pair` returns immediately. Use `xax status --watch` to follow pairing started from the command line or the adapter button. The window closes when a device responds. Verification can take up to another 60 seconds.
 
@@ -165,7 +165,9 @@ Run `xax status` as your regular user. It reads the running driver's state witho
 | `xax status --json` | One JSON object with an `adapters` array. |
 | `xax status --watch --json` | One complete JSON object per line for scripts. |
 
-Slots (1–16) and control IDs can change on reconnect. A slot filter limits the device list while `connected` counts links that have completed encrypted device discovery. Battery percentages are estimates. Audio status indicates whether Xax has opened the desktop streams.
+Slots (1–16) and control IDs can change on reconnect. A slot filter limits the device list while `connected` counts all ready devices on the adapter. Battery percentages are estimates. Audio status indicates whether Xax has opened the desktop streams.
+
+A gamepad shows `Starting` (`starting` in JSON) while Xax waits for its first main report after encrypted discovery. If the report is missing, Xax retries START up to three times at 500 ms intervals. After about two seconds, Xax disconnects that gamepad and records the reason in `xax status SLOT`. This timeout ends with the first report and never applies to idle play.
 
 Each connection starts with fresh signal and input readings. Unavailable values appear as `null` in JSON.
 
