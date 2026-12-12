@@ -249,6 +249,8 @@ fn diagnostic_snapshot() -> Snapshot {
         signal_age_ms: Some(40),
         packet_age_ms: Some(30),
         report_age_ms: Some(50),
+        #[cfg(feature = "experimental-wifi")]
+        wifi_polling: None,
     };
     view.devices[1].wireless = Some(Wireless {
         packets: 100,
@@ -257,6 +259,8 @@ fn diagnostic_snapshot() -> Snapshot {
         last_report_ms_ago: Some(10),
         report_interval_us: Some(8125),
         max_report_interval_us: Some(20450),
+        #[cfg(feature = "experimental-wifi")]
+        wifi_polling: None,
         driver_delay: Some(DriverDelay {
             samples: 80,
             p50_us: 12,
@@ -392,4 +396,57 @@ fn full_radio_with_history_fits_one_status_reply() {
     let snapshot: Snapshot = serde_json::from_value(view).unwrap();
     let bytes = serde_json::to_vec(&snapshot).unwrap();
     assert!(bytes.len() <= socket::LIMIT, "{} bytes", bytes.len());
+}
+
+#[cfg(feature = "experimental-wifi")]
+#[test]
+fn native_wifi_is_explicit_and_keeps_usb_status_separate() -> io::Result<()> {
+    let usb = serde_json::to_value(diagnostic_snapshot())?;
+    assert!(usb["devices"][1]["wireless"].get("wifi_polling").is_none());
+    for json in [true, false] {
+        let mut options = parse("2 --port wifi:wlp96s0").unwrap();
+        options.json = json;
+        let mut out = Vec::new();
+        options.write(&mut out, false, vec![adapter("1-2")], |port| {
+            assert_eq!(port, "wifi:wlp96s0");
+            let mut view = diagnostic_snapshot();
+            view.usb = None;
+            let wireless = view.devices[1].wireless.as_mut().unwrap();
+            wireless.wifi_polling = Some(WifiPolling {
+                window_ms: 10_000,
+                wake_hz: 124.8,
+                report_hz: 123.,
+                intervals: 256,
+                p50_us: 8000,
+                p95_us: 8200,
+                max_us: 16100,
+            });
+            wireless.history.recent_disconnects[0].wifi_polling = Some(WifiPolling {
+                report_hz: 56.,
+                ..wireless.wifi_polling.unwrap()
+            });
+            Ok(view)
+        })?;
+        if json {
+            let view: Value = serde_json::from_slice(&out)?;
+            let adapters = view["adapters"].as_array().unwrap();
+            assert_eq!(adapters.len(), 1);
+            assert!(adapters[0]["usb"].is_null());
+            assert!(adapters[0]["product_id"].is_null());
+            assert_eq!(adapters[0]["devices"][0]["slot"], 2);
+            let rate = &adapters[0]["devices"][0]["wireless"]["wifi_polling"];
+            assert_eq!(rate["wake_hz"], 124.8);
+            assert_eq!(rate["report_hz"], 123.);
+            let previous = &adapters[0]["devices"][0]["wireless"]["recent_disconnects"][0];
+            assert_eq!(previous["wifi_polling"]["report_hz"], 56.);
+        } else {
+            let text = String::from_utf8(out).unwrap();
+            assert!(text.contains("Xbox Wireless over Wi-Fi"));
+            assert!(text.contains("124.8 Hz wake · 123.0 Hz input over 10.0 s"));
+            assert!(text.contains("8.00 ms p50 · 8.20 ms p95 · 16.10 ms max (n=256)"));
+            assert!(text.contains("Before loss · 124.8 Hz wake · 56.0 Hz input"));
+            assert!(!text.contains("USB") && !text.contains("Update the running driver"));
+        }
+    }
+    Ok(())
 }

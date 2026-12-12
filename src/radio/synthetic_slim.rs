@@ -849,7 +849,7 @@ fn pair_associate_reconnect_and_exchange_gip_on_both_endpoints() -> io::Result<(
 #[test]
 fn routes_keys_and_protected_rumble_to_eight_slots() -> io::Result<()> {
     let (usb, host) = adapter();
-    let radio = Radio::init(&usb, "02fe", None, &firmware(), &AtomicBool::new(false))?;
+    let mut radio = Radio::init(&usb, "02fe", None, &firmware(), &AtomicBool::new(false))?;
     for id in 1..=8 {
         let peer = [0x7e, 1, 2, 3, 4, id];
         radio.associate(id, peer)?;

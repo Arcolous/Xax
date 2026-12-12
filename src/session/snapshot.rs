@@ -91,7 +91,7 @@ impl Clients {
     }
 }
 
-impl Session<'_, '_> {
+impl<R: super::Wireless> Session<'_, R> {
     pub(super) fn snapshot(&self, now: Instant) -> Snapshot {
         let pair = &self.pair;
         let pairing_seconds = if pair.accepts(now) {
@@ -104,7 +104,7 @@ impl Session<'_, '_> {
         Snapshot {
             global_rumble: self.bonds.global_rumble,
             channel: Some(self.r.channel()),
-            usb: Some(self.r.usb_stats()),
+            usb: self.r.usb_stats(),
             offline: self.archive.offline(now),
             connected: devices
                 .iter()

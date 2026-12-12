@@ -3,7 +3,9 @@
 
 pub type Mac = [u8; 6];
 const WLAN_HEADER: usize = 24;
-// Both Windows adapter captures carry this entire payload in each direction.
+// Xbox-specific payloads from the Windows adapter captures.
+pub const PAIR_RESPONSE: [u8; 11] = [0x70, 2, 0, 0x45, 0x55, 1, 15, 0x8f, 255, 0x87, 31];
+pub const ASSOC_RESPONSE: [u8; 14] = [0, 0, 16, 1, 0, 15, 0, 0, 0, 0, 0, 0, 0, 0];
 pub const ENCRYPT_CONFIRM: [u8; 4] = [0x70, 0x10, 0, 0];
 
 pub fn txwi(client: u8, length: usize, beacon: bool) -> [u8; 20] {
@@ -26,14 +28,18 @@ pub fn frame(control: u16, source: Mac, destination: Mac, body: &[u8]) -> Vec<u8
     [header.as_slice(), body].concat()
 }
 
-pub fn beacon(mac: Mac, channel: u8, pairing: bool) -> Vec<u8> {
+pub fn beacon_frame(mac: Mac, channel: u8, pairing: bool) -> Vec<u8> {
     // Timestamp, interval, capabilities, empty SSID and vendor information element.
     let mut fields = [0; 32];
     fields[8..10].copy_from_slice(&100u16.to_le_bytes());
     fields[10..12].copy_from_slice(&0xc631u16.to_le_bytes());
     fields[14..22].copy_from_slice(&[221, 16, 0, 0x50, 0xf2, 0x11, 1, 16]);
     fields[22..27].copy_from_slice(&[u8::from(pairing), 0xa5, 0x30, 0x99, channel]);
-    let packet = frame(0x80, mac, [0xff; 6], &fields);
+    frame(0x80, mac, [0xff; 6], &fields)
+}
+
+pub fn beacon(mac: Mac, channel: u8, pairing: bool) -> Vec<u8> {
+    let packet = beacon_frame(mac, channel, pairing);
     [txwi(0, packet.len(), true).as_slice(), &packet].concat()
 }
 

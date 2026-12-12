@@ -1,0 +1,286 @@
+//! Small synchronous Linux UAPI client. Large radio capabilities span multiple messages.
+//! Never subscribe to scan, station or traffic notifications.
+use nix::{
+    libc,
+    poll::{PollFd, PollFlags, poll},
+    sys::socket::{self, AddressFamily, MsgFlags, NetlinkAddr, SockFlag, SockProtocol, SockType},
+};
+use std::{
+    cell::Cell,
+    io,
+    os::fd::{AsFd, AsRawFd, OwnedFd},
+};
+
+#[derive(Default)]
+pub(super) struct Attributes(Vec<u8>);
+
+impl Attributes {
+    pub fn put(&mut self, kind: u16, bytes: &[u8]) {
+        let length = 4 + bytes.len();
+        self.0.extend((length as u16).to_ne_bytes());
+        self.0.extend(kind.to_ne_bytes());
+        self.0.extend(bytes);
+        self.0.resize(self.0.len().next_multiple_of(4), 0);
+    }
+
+    pub fn number(&mut self, kind: u16, value: u32) {
+        self.put(kind, &value.to_ne_bytes());
+    }
+
+    pub fn bytes(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+pub(super) fn attributes(mut data: &[u8]) -> impl Iterator<Item = (u16, &[u8])> {
+    std::iter::from_fn(move || {
+        let &[a, b, c, d] = data.first_chunk()?;
+        let len = usize::from(u16::from_ne_bytes([a, b]));
+        let value = data.get(4..len)?;
+        data = data.get(len.next_multiple_of(4)..)?;
+        Some((u16::from_ne_bytes([c, d]) & 0x3fff, value))
+    })
+}
+
+pub(super) fn get(data: &[u8], kind: u16) -> Option<&[u8]> {
+    attributes(data).find(|(id, _)| *id == kind).map(|(_, v)| v)
+}
+
+pub(super) fn number(data: &[u8], kind: u16) -> Option<u32> {
+    Some(u32::from_ne_bytes(get(data, kind)?.try_into().ok()?))
+}
+
+fn invalid() -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, "invalid kernel netlink reply")
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum Reply {
+    Ack,
+    Query,
+    Dump,
+}
+
+struct Socket {
+    fd: OwnedFd,
+    seq: Cell<u32>,
+}
+
+impl Socket {
+    fn new(protocol: SockProtocol) -> io::Result<Self> {
+        let fd = socket::socket(
+            AddressFamily::Netlink,
+            SockType::Raw,
+            SockFlag::SOCK_CLOEXEC,
+            protocol,
+        )?;
+        Ok(Self {
+            fd,
+            seq: Cell::new(0),
+        })
+    }
+
+    fn request(
+        &self,
+        kind: u16,
+        header: &[u8],
+        attrs: &Attributes,
+        reply: Reply,
+    ) -> io::Result<Vec<u8>> {
+        let seq = self.seq.get().wrapping_add(1);
+        self.seq.set(seq);
+        let len = 16 + header.len() + attrs.bytes().len();
+        let mut bytes = Vec::with_capacity(len);
+        bytes.extend((len as u32).to_ne_bytes());
+        bytes.extend(kind.to_ne_bytes());
+        let flags = libc::NLM_F_REQUEST
+            | match reply {
+                Reply::Query => 0,
+                Reply::Dump => libc::NLM_F_DUMP,
+                Reply::Ack => libc::NLM_F_ACK,
+            };
+        bytes.extend((flags as u16).to_ne_bytes());
+        bytes.extend(seq.to_ne_bytes());
+        bytes.extend([0; 4]);
+        bytes.extend(header);
+        bytes.extend(attrs.bytes());
+        let fd = self.fd.as_raw_fd();
+        socket::sendto(fd, &bytes, &NetlinkAddr::new(0, 0), MsgFlags::empty())?;
+        bytes.resize(if reply == Reply::Dump { 65536 } else { 8192 }, 0);
+        let mut result = Vec::new();
+        loop {
+            if poll(
+                &mut [PollFd::new(self.fd.as_fd(), PollFlags::POLLIN)],
+                1000u16,
+            )? == 0
+            {
+                return Err(io::ErrorKind::TimedOut.into());
+            }
+            let (n, origin) = socket::recvfrom::<NetlinkAddr>(fd, &mut bytes)?;
+            if !origin.is_some_and(|a| a.pid() == 0) || n == 0 {
+                return Err(invalid());
+            }
+            if parse(&bytes[..n], kind, seq, reply, &mut result)? {
+                return Ok(result);
+            }
+        }
+    }
+}
+
+// Append generic netlink attributes only. For a split dump, wait for DONE
+// and discard the whole snapshot if the kernel flags a concurrent change.
+fn parse(
+    mut bytes: &[u8],
+    kind: u16,
+    seq: u32,
+    reply: Reply,
+    result: &mut Vec<u8>,
+) -> io::Result<bool> {
+    while !bytes.is_empty() {
+        let h = bytes.first_chunk::<20>().ok_or_else(invalid)?;
+        let size = u32::from_ne_bytes(h[..4].try_into().unwrap()) as usize;
+        let flags = u16::from_ne_bytes([h[6], h[7]]);
+        if !(20..=bytes.len()).contains(&size)
+            || h[8..12] != seq.to_ne_bytes()
+            || flags & libc::NLM_F_DUMP_INTR as u16 != 0
+        {
+            return Err(invalid());
+        }
+        let msg = u16::from_ne_bytes([h[4], h[5]]);
+        if msg == libc::NLMSG_ERROR as u16 || msg == libc::NLMSG_DONE as u16 {
+            let code = i32::from_ne_bytes(h[16..20].try_into().unwrap());
+            if code < 0 {
+                return Err(io::Error::from_raw_os_error(
+                    code.checked_neg().ok_or_else(invalid)?,
+                ));
+            }
+            let expected = if msg == libc::NLMSG_DONE as u16 {
+                Reply::Dump
+            } else {
+                Reply::Ack
+            };
+            if code != 0 || reply != expected {
+                return Err(invalid());
+            }
+            return Ok(true);
+        }
+        if msg != kind || reply == Reply::Ack {
+            return Err(invalid());
+        }
+        result.extend_from_slice(&bytes[20..size]);
+        if reply == Reply::Query {
+            return Ok(true);
+        }
+        bytes = bytes.get(size.next_multiple_of(4)..).ok_or_else(invalid)?;
+    }
+    Ok(false)
+}
+
+pub(super) struct Nl80211 {
+    socket: Socket,
+    family: u16,
+}
+
+impl Nl80211 {
+    pub fn open() -> io::Result<Self> {
+        let socket = Socket::new(SockProtocol::NetlinkGeneric)?;
+        let mut attrs = Attributes::default();
+        attrs.put(libc::CTRL_ATTR_FAMILY_NAME as u16, b"nl80211\0");
+        let data = socket.request(
+            libc::GENL_ID_CTRL as u16,
+            &[libc::CTRL_CMD_GETFAMILY as u8, 1, 0, 0],
+            &attrs,
+            Reply::Query,
+        )?;
+        let family = get(&data, libc::CTRL_ATTR_FAMILY_ID as u16)
+            .and_then(|b| b.try_into().ok())
+            .map(u16::from_ne_bytes)
+            .ok_or_else(invalid)?;
+        Ok(Self { socket, family })
+    }
+
+    pub fn query(&self, cmd: u8, attrs: &Attributes) -> io::Result<Vec<u8>> {
+        self.socket
+            .request(self.family, &[cmd, 1, 0, 0], attrs, Reply::Query)
+    }
+
+    pub fn dump(&self, cmd: u8, attrs: &Attributes) -> io::Result<Vec<u8>> {
+        self.socket
+            .request(self.family, &[cmd, 1, 0, 0], attrs, Reply::Dump)
+    }
+
+    pub fn apply(&self, cmd: u8, attrs: &Attributes) -> io::Result<()> {
+        self.socket
+            .request(self.family, &[cmd, 1, 0, 0], attrs, Reply::Ack)
+            .map(drop)
+    }
+}
+
+// RTM_SETLINK addresses only the newly-created device by kernel index, never
+// the user's interface by name. Only the IFF_UP bit is changed.
+pub(super) fn set_link(index: u32, up: bool, mac: Option<&crate::wire::Mac>) -> io::Result<()> {
+    let mut info = [0; 16]; // struct ifinfomsg
+    info[4..8].copy_from_slice(&index.to_ne_bytes());
+    if up {
+        info[8..12].copy_from_slice(&libc::IFF_UP.to_ne_bytes());
+    }
+    info[12..16].copy_from_slice(&libc::IFF_UP.to_ne_bytes());
+    let mut attrs = Attributes::default();
+    if let Some(mac) = mac {
+        attrs.put(1, mac); // IFLA_ADDRESS
+    }
+    Socket::new(SockProtocol::NetlinkRoute)?
+        .request(libc::RTM_SETLINK, &info, &attrs, Reply::Ack)
+        .map(drop)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn checked_attribute_lengths_and_kernel_ack() {
+        let mut a = Attributes::default();
+        a.put(1, &[8, 9, 10]);
+        a.number(3, 42);
+        assert_eq!(get(a.bytes(), 1), Some([8, 9, 10].as_slice()));
+        assert_eq!(number(a.bytes(), 3), Some(42));
+        for n in 0..a.bytes().len() {
+            assert_eq!(number(&a.bytes()[..n], 3), None);
+        }
+        for len in [0, 1, 3, 5, 255] {
+            assert_eq!(attributes(&[len, 0, 1, 0]).next(), None);
+        }
+        let mut ack = [0; 20];
+        ack[..4].copy_from_slice(&20u32.to_ne_bytes());
+        ack[4..6].copy_from_slice(&(libc::NLMSG_ERROR as u16).to_ne_bytes());
+        ack[8..12].copy_from_slice(&1u32.to_ne_bytes());
+        assert!(parse(&ack, 32, 2, Reply::Ack, &mut Vec::new()).is_err());
+        assert!(parse(&ack, 32, 1, Reply::Query, &mut Vec::new()).is_err());
+        assert!(parse(&ack, 32, 1, Reply::Ack, &mut Vec::new()).unwrap());
+        ack[16..20].copy_from_slice(&(-libc::EBUSY).to_ne_bytes());
+        assert_eq!(
+            parse(&ack, 32, 1, Reply::Ack, &mut Vec::new())
+                .unwrap_err()
+                .raw_os_error(),
+            Some(libc::EBUSY)
+        );
+    }
+
+    #[test]
+    fn multipart_replies_require_completion_and_consistency() {
+        let mut msg = [0; 24];
+        msg[..4].copy_from_slice(&24u32.to_ne_bytes());
+        msg[4..6].copy_from_slice(&32u16.to_ne_bytes());
+        msg[8..12].copy_from_slice(&9u32.to_ne_bytes());
+        msg[20..].copy_from_slice(&[4, 0, 1, 0]);
+        let mut result = Vec::new();
+        assert!(!parse(&msg.repeat(2), 32, 9, Reply::Dump, &mut result).unwrap());
+        assert_eq!(result, msg[20..].repeat(2));
+        assert!(parse(&msg[..23], 32, 9, Reply::Dump, &mut result).is_err());
+        msg[4..6].copy_from_slice(&(libc::NLMSG_DONE as u16).to_ne_bytes());
+        assert!(parse(&msg, 32, 9, Reply::Dump, &mut result).unwrap());
+        msg[6..8].copy_from_slice(&(libc::NLM_F_DUMP_INTR as u16).to_ne_bytes());
+        assert!(parse(&msg, 32, 9, Reply::Dump, &mut result).is_err());
+    }
+}

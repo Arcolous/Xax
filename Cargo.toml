@@ -8,6 +8,9 @@ description = "Linux userspace driver for the Xbox Wireless Adapter"
 
 exclude = ["/.xax-local", "/target", "/tests/fixtures", "/packaging/*.pem"]
 
+[features]
+experimental-wifi = []
+
 [dependencies]
 evdev = "0.13.2"
 nix = { version = "0.32.0", features = ["ioctl", "fs", "mman", "poll", "socket", "user"] }

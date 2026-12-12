@@ -17,8 +17,23 @@ pub struct Wireless {
     pub report_interval_us: Option<u64>,
     pub max_report_interval_us: Option<u64>,
     pub driver_delay: Option<DriverDelay>,
+    #[cfg(feature = "experimental-wifi")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wifi_polling: Option<WifiPolling>,
     #[serde(flatten)]
     pub history: History,
+}
+
+#[cfg(feature = "experimental-wifi")]
+#[derive(Clone, Copy, Serialize, Deserialize)]
+pub struct WifiPolling {
+    pub window_ms: u64,
+    pub wake_hz: f64,
+    pub report_hz: f64,
+    pub intervals: usize,
+    pub p50_us: u64,
+    pub p95_us: u64,
+    pub max_us: u64,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -52,6 +67,9 @@ pub struct Disconnect {
     pub signal_age_ms: Option<u64>,
     pub packet_age_ms: Option<u64>,
     pub report_age_ms: Option<u64>,
+    #[cfg(feature = "experimental-wifi")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wifi_polling: Option<WifiPolling>,
 }
 
 #[derive(Serialize, Deserialize)]

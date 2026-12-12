@@ -355,6 +355,10 @@ Global off mutes all adapters without changing device preferences."
                 && session::DeviceTarget::parse(id).is_some() => {}
         _ => return Err(invalid()),
     }
+    #[cfg(feature = "experimental-wifi")]
+    if let Some(port) = port.filter(|p| session::wifi::port(p)) {
+        return control_socket::command(control_socket::adapter(port)?, &request.join(" "));
+    }
     let adapter = if let Some(port) = port {
         find(port)?
     } else {
@@ -393,12 +397,10 @@ fn main() -> ExitCode {
         return ExitCode::from(2);
     };
     let result = match args.as_slice() {
-        [] => {
+        args if args.is_empty() || matches!(args, [s] if matches!(s.as_str(), "-h" | "--help")) => {
             println!("{USAGE}");
-            Ok(())
-        }
-        [s] if matches!(&**s, "-h" | "--help") => {
-            println!("{USAGE}");
+            #[cfg(feature = "experimental-wifi")]
+            println!("\nExperimental native Wi-Fi support · xax wifi --help");
             Ok(())
         }
         [s, id, args @ ..] if s == "control" && !args.is_empty() => control_socket::accessory(id)
@@ -425,6 +427,8 @@ fn main() -> ExitCode {
             };
             options.run()
         }
+        #[cfg(feature = "experimental-wifi")]
+        [s, args @ ..] if s == "wifi" => session::wifi::command(args),
         [s] if s == "probe" => probe(),
         [s] if s == "prepare-sleep" => power::wait_for_adapters(),
         [s, path] if s == "serve" => serve_device(path),

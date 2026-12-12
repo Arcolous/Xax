@@ -114,7 +114,7 @@ fn rumble_on() -> bool {
 struct Adapter {
     port: String,
     name: &'static str,
-    product_id: String,
+    product_id: Option<String>,
     online: bool,
     error: Option<String>,
     #[serde(flatten)]
@@ -171,11 +171,8 @@ impl Options {
         let mut report = Report {
             adapters: Vec::with_capacity(adapters.len()),
         };
-        for a in adapters {
-            if self.port.as_ref().is_some_and(|port| port != &a.port) {
-                continue;
-            }
-            let mut reply = read(&a.port);
+        let mut include = |port: String, name, product_id| {
+            let mut reply = read(&port);
             if let Ok(snapshot) = &mut reply
                 && let Some(slot) = self.slot
             {
@@ -183,9 +180,9 @@ impl Options {
                 snapshot.offline.retain(|d| d.slot == slot);
             }
             report.adapters.push(Adapter {
-                name: a.name(),
-                port: a.port,
-                product_id: a.pid,
+                name,
+                port,
+                product_id,
                 online: reply.is_ok(),
                 error: reply.as_ref().err().map(|e| match e.kind() {
                     io::ErrorKind::ConnectionRefused => {
@@ -195,6 +192,20 @@ impl Options {
                 }),
                 snapshot: reply.ok(),
             });
+        };
+        #[cfg(feature = "experimental-wifi")]
+        if let Some(port) = self.port.as_ref().filter(|p| crate::session::wifi::port(p)) {
+            include(
+                port.clone(),
+                "Xbox Wireless over Wi-Fi (experimental)",
+                None,
+            );
+        }
+        for a in adapters {
+            if self.port.as_ref().is_none_or(|port| port == &a.port) {
+                let name = a.name();
+                include(a.port, name, Some(a.pid));
+            }
         }
         if self.json {
             serde_json::to_writer(&mut *out, &report)?;
@@ -219,13 +230,21 @@ impl Options {
         out.flush()
     }
 
+    fn adapters(&self) -> io::Result<Vec<usb::Adapter>> {
+        #[cfg(feature = "experimental-wifi")]
+        if self.port.as_deref().is_some_and(crate::session::wifi::port) {
+            return Ok(Vec::new());
+        }
+        usb::adapters()
+    }
+
     pub fn run(&self) -> io::Result<()> {
         let stop = crate::stop_signals()?;
         let mut out = io::stdout().lock();
         let terminal = out.is_terminal();
         while !stop.load(Ordering::Relaxed) {
             let next = Instant::now() + Duration::from_secs(1);
-            if let Err(e) = self.write(&mut out, terminal, usb::adapters()?, read) {
+            if let Err(e) = self.write(&mut out, terminal, self.adapters()?, read) {
                 if e.kind() == io::ErrorKind::BrokenPipe {
                     break;
                 }

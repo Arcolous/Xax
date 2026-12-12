@@ -98,3 +98,60 @@ fn status_shows_help_and_validates_slot_filters() {
     assert!(out.status.success());
     assert_eq!(out.stdout, b"{\"adapters\":[]}\n");
 }
+
+#[test]
+fn native_wifi_is_opt_in() {
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_xax"))
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let help = run(&["--help"]);
+    let wifi = run(&["wifi", "--help"]);
+    let enabled = cfg!(feature = "experimental-wifi");
+    assert_eq!(
+        String::from_utf8_lossy(&help.stdout).contains("xax wifi"),
+        enabled
+    );
+    assert_eq!(wifi.status.success(), enabled);
+    if !enabled {
+        assert_eq!(wifi.status.code(), Some(2));
+        return;
+    }
+    assert!(String::from_utf8_lossy(&wifi.stdout).contains("--share"));
+    assert!(String::from_utf8_lossy(&wifi.stdout).contains("--saved"));
+    assert!(String::from_utf8_lossy(&wifi.stdout).contains("--pause-nm"));
+    for args in [
+        &["wifi", "run", "../lo"][..],
+        &["wifi", "probe", "wlan0", "--channel", "52"],
+        &["wifi", "run", "wlan0", "--share", "--channel", "36"],
+        &["wifi", "run", "wlan0", "--channel", "1", "--share"],
+        &["wifi", "run", "wlan0", "--share", "--pause-nm"],
+        &["wifi", "run", "wlan0", "--pause-nm", "--share", "--saved"],
+        &["wifi", "probe", "wlan0", "--pause-nm"],
+        &["wifi", "test-radio", "wlan0", "--pause-nm"],
+        &["wifi", "run", "wlan0", "--pause-nm", "--pause-nm"],
+        &["wifi", "run", "wlan0", "--pair", "--saved"],
+        &["wifi", "run", "wlan0", "--saved", "--pair"],
+        &["wifi", "probe", "wlan0", "--saved"],
+        &["wifi", "test-radio", "wlan0", "--saved"],
+        &["wifi", "run", "--share"],
+        &["wifi", "test-radio", "lo", "--takeover"],
+    ] {
+        assert_eq!(run(args).status.code(), Some(2), "{args:?}");
+    }
+    let output = run(&["wifi", "probe", "lo"]);
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("no Wi-Fi radio"));
+    let idle = run(&[
+        "wifi",
+        "run",
+        "lo",
+        "--channel",
+        "36",
+        "--pause-nm",
+        "--saved",
+    ]);
+    assert!(String::from_utf8_lossy(&idle.stderr).contains("no Wi-Fi radio"));
+}

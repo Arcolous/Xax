@@ -67,7 +67,17 @@ pub fn command(address: SocketAddr, request: &str) -> io::Result<()> {
     s.write_all(request.as_bytes())?;
     s.shutdown(Shutdown::Write)?;
     if waiting {
-        eprintln!("Hold the device's pairing button. Run xax pair --stop to cancel.");
+        #[cfg(feature = "experimental-wifi")]
+        let suffix = address
+            .as_abstract_name()
+            .and_then(|s| s.strip_prefix(b"xax.adapter."))
+            .and_then(|s| std::str::from_utf8(s).ok())
+            .filter(|p| crate::session::wifi::port(p))
+            .map(|p| format!(" --port {p}"))
+            .unwrap_or_default();
+        #[cfg(not(feature = "experimental-wifi"))]
+        let suffix = "";
+        eprintln!("Hold the device's pairing button. Run xax pair --stop{suffix} to cancel.");
     }
     let mut reply = String::new();
     s.take(128 * 1024).read_to_string(&mut reply)?;

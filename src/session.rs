@@ -2,6 +2,8 @@
 mod check;
 mod diagnostics;
 mod snapshot;
+#[cfg(feature = "experimental-wifi")]
+pub(crate) mod wifi;
 use crate::{
     bonds::{Bond, Bonds},
     control_socket,
@@ -10,7 +12,7 @@ use crate::{
     gamepad::{Pad, RUMBLE_TICK_MS, stop_rumble},
     gip::{self, Frame, Identity, RequestTimer, Retry, SYSTEM},
     metadata,
-    radio::Radio,
+    radio::{Radio, Wireless},
     security::{Exchange, LinkKey, Reply},
     status::PairingFeedback,
     trigger_test::TriggerTest,
@@ -385,7 +387,7 @@ impl Client {
                 .is_none_or(|ep| ep.config.is_none() && ep.start_request.is_none())
     }
 
-    fn stop_outputs(&mut self, id: u8, radio: &Radio) {
+    fn stop_outputs(&mut self, id: u8, radio: &impl Wireless) {
         if self.link != Link::Encrypted {
             return;
         }
@@ -786,11 +788,7 @@ impl Endpoint {
                     println!("{}: powering off or resetting", route.label(&self.name));
                     self.reset(route, test);
                 } else if data[0] >> 6 == 2 {
-                    if !self.protected && self.start_request.take().is_some() {
-                        let (auth, hello) = Exchange::begin()?;
-                        self.security = Some(auth);
-                        self.send_security(route, hello)?;
-                    }
+                    self.acknowledge_start(route)?;
                     self.battery.update(data[0], id, index, &self.name);
                 }
             }
@@ -1252,6 +1250,15 @@ impl Endpoint {
         }
     }
 
+    fn acknowledge_start(&mut self, route: &Route) -> io::Result<()> {
+        if !self.protected && self.start_request.take().is_some() {
+            let (auth, hello) = Exchange::begin()?;
+            self.security = Some(auth);
+            self.send_security(route, hello)?;
+        }
+        Ok(())
+    }
+
     fn send_security(&mut self, route: &Route, data: Vec<u8>) -> io::Result<()> {
         self.security_sequence = self.security_sequence.wrapping_add(1).max(1);
         self.tx = Some(route.start_reliable(6, SYSTEM, self.security_sequence, data)?);
@@ -1622,8 +1629,8 @@ struct Packet {
 
 type Inbox = mpsc::Receiver<io::Result<Packet>>;
 
-struct Session<'a, 'b> {
-    r: &'a mut Radio<'b>,
+struct Session<'a, R> {
+    r: &'a mut R,
     clients: Clients,
     reconnects: Reconnects,
     archive: diagnostics::Archive,
@@ -1633,8 +1640,8 @@ struct Session<'a, 'b> {
     #[cfg(test)]
     last_disconnect: Option<String>,
 }
-impl<'a, 'b> Session<'a, 'b> {
-    fn new(r: &'a mut Radio<'b>, test_triggers: bool, now: Instant, bonds: Bonds) -> Self {
+impl<'a, R: Wireless> Session<'a, R> {
+    fn new(r: &'a mut R, test_triggers: bool, now: Instant, bonds: Bonds) -> Self {
         Self {
             r,
             clients: Clients::default(),
@@ -1850,27 +1857,39 @@ impl<'a, 'b> Session<'a, 'b> {
         Ok(())
     }
 
-    // Never wait to fill a batch. Give queued input a turn before polling
-    // feedback for every pad, but yield to timers and audio even under load.
-    fn dispatch(&mut self, first: Packet, rx: &Inbox, deadline: Instant) -> io::Result<()> {
-        for packet in std::iter::once(Ok(first))
-            .chain(rx.try_iter())
-            .take(MAX_SLOTS.into())
-        {
-            let packet = packet?;
-            let event = wire::decode(&packet.data, self.r.mac);
-            let input = matches!(event, Some(Event::Gip(_, _, true, [0x20, 0, ..], ..)));
-            self.handle(event, packet.received)?;
-            if !input || Instant::now() >= deadline {
-                break;
-            }
-        }
-        Ok(())
+    fn update_power(&mut self, inhibitor: &mut crate::power::Inhibitor, now: Instant) {
+        self.bonds.refresh_global_rumble();
+        let active = self
+            .clients
+            .0
+            .values()
+            .flat_map(|client| client.endpoints.values())
+            .filter_map(|ep| ep.pad.as_ref())
+            .any(|pad| pad.active(now));
+        inhibitor.update(active, now);
     }
 
-    #[cfg(test)]
-    fn event(&mut self, data: &[u8]) -> io::Result<()> {
-        self.handle(wire::decode(data, self.r.mac), Instant::now())
+    fn service(
+        &mut self,
+        control: Option<&mut control_socket::Server>,
+        status: Option<&mut crate::status::Server>,
+        now: Instant,
+    ) -> io::Result<()> {
+        if let Some(server) = control
+            && let Ok(Some((peer, request))) = server.poll(now)
+        {
+            // A global mute may have changed since the last periodic check.
+            self.bonds.refresh_global_rumble();
+            if request == "pair --wait" {
+                self.wait_for_pairing(now, peer)?;
+            } else {
+                self.adapter_command(&request, now, peer)?;
+            }
+        }
+        if let Some(server) = status {
+            server.poll(now, || self.snapshot(now));
+        }
+        Ok(())
     }
 
     fn handle(&mut self, event: Option<Event<'_>>, received: Instant) -> io::Result<()> {
@@ -1919,6 +1938,7 @@ impl<'a, 'b> Session<'a, 'b> {
                 if protected != secure || (secure && !client.fresh(pn)) {
                     return Ok(());
                 }
+                self.r.received(id, received, bytes)?;
                 self.pair.activity(now);
                 client
                     .rx_stats
@@ -2093,45 +2113,6 @@ impl<'a, 'b> Session<'a, 'b> {
         }
         Ok(())
     }
-    fn power_off_clients(&mut self, rx: &Inbox) -> io::Result<()> {
-        for (&id, client) in &mut self.clients.0 {
-            if client.link == Link::Encrypted
-                && let Some(ep) = client.endpoints.get_mut(&0)
-            {
-                let tx = |data: &[u8]| self.r.gip(id, client.mac, true, data);
-                if let Err(e) = ep.send(
-                    &Route {
-                        id,
-                        index: 0,
-                        transmit: &tx,
-                    },
-                    5,
-                    SYSTEM,
-                    &[4],
-                ) {
-                    if crate::usb::disconnected(&e) {
-                        return Err(e);
-                    }
-                    eprintln!("Slot {id}: power-off request failed: {e}");
-                }
-            }
-        }
-        // Consume departures before removing keys, without admitting new clients.
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while !self.clients.0.is_empty() && Instant::now() < deadline {
-            let Ok(packet) = rx.recv_timeout(deadline.saturating_duration_since(Instant::now()))
-            else {
-                break;
-            };
-            let packet = packet?;
-            let event = wire::decode(&packet.data, self.r.mac);
-            if let Some((id, _)) = self.clients.departure(event, packet.received) {
-                self.remove(id, "system suspend")?;
-            }
-        }
-        Ok(())
-    }
-
     fn tick(&mut self) -> io::Result<()> {
         match self.pair.tick(Instant::now(), !self.clients.0.is_empty()) {
             Tick::Close => self.finish_scan()?,
@@ -2186,6 +2167,70 @@ impl<'a, 'b> Session<'a, 'b> {
         }
         for (id, reason) in abandoned {
             self.link_lost(id, reason.message())?;
+        }
+        Ok(())
+    }
+}
+
+impl Session<'_, Radio<'_>> {
+    // Never wait to fill a batch. Give queued input a turn before polling
+    // feedback for every pad, but yield to timers and audio even under load.
+    fn dispatch(&mut self, first: Packet, rx: &Inbox, deadline: Instant) -> io::Result<()> {
+        for packet in std::iter::once(Ok(first))
+            .chain(rx.try_iter())
+            .take(MAX_SLOTS.into())
+        {
+            let packet = packet?;
+            let event = wire::decode(&packet.data, self.r.mac);
+            let input = matches!(event, Some(Event::Gip(_, _, true, [0x20, 0, ..], ..)));
+            self.handle(event, packet.received)?;
+            if !input || Instant::now() >= deadline {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    fn event(&mut self, data: &[u8]) -> io::Result<()> {
+        self.handle(wire::decode(data, self.r.mac), Instant::now())
+    }
+
+    fn power_off_clients(&mut self, rx: &Inbox) -> io::Result<()> {
+        for (&id, client) in &mut self.clients.0 {
+            if client.link == Link::Encrypted
+                && let Some(ep) = client.endpoints.get_mut(&0)
+            {
+                let tx = |data: &[u8]| self.r.gip(id, client.mac, true, data);
+                if let Err(e) = ep.send(
+                    &Route {
+                        id,
+                        index: 0,
+                        transmit: &tx,
+                    },
+                    5,
+                    SYSTEM,
+                    &[4],
+                ) {
+                    if crate::usb::disconnected(&e) {
+                        return Err(e);
+                    }
+                    eprintln!("Slot {id}: power-off request failed: {e}");
+                }
+            }
+        }
+        // Consume departures before removing keys, without admitting new clients.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !self.clients.0.is_empty() && Instant::now() < deadline {
+            let Ok(packet) = rx.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            else {
+                break;
+            };
+            let packet = packet?;
+            let event = wire::decode(&packet.data, self.r.mac);
+            if let Some((id, _)) = self.clients.departure(event, packet.received) {
+                self.remove(id, "system suspend")?;
+            }
         }
         Ok(())
     }
@@ -2306,15 +2351,7 @@ pub fn run(
                         return Ok(SessionEnd::Suspend);
                     }
                     let now = Instant::now();
-                    session.bonds.refresh_global_rumble();
-                    let active = session
-                        .clients
-                        .0
-                        .values()
-                        .flat_map(|client| client.endpoints.values())
-                        .filter_map(|ep| ep.pad.as_ref())
-                        .any(|pad| pad.active(now));
-                    inhibitor.update(active, now);
+                    session.update_power(&mut inhibitor, now);
                     check_sleep = now + crate::power::POLL;
                 }
                 let now = Instant::now();
@@ -2326,20 +2363,7 @@ pub fn run(
                 }
                 session.tick()?;
                 let now = Instant::now();
-                if let Some(server) = &mut control
-                    && let Ok(Some((peer, request))) = server.poll(now)
-                {
-                    // A global mute may have changed since the last periodic check.
-                    session.bonds.refresh_global_rumble();
-                    if request == "pair --wait" {
-                        session.wait_for_pairing(now, peer)?;
-                    } else {
-                        session.adapter_command(&request, now, peer)?;
-                    }
-                }
-                if let Some(server) = &mut status {
-                    server.poll(now, || session.snapshot(now));
-                }
+                session.service(control.as_mut(), status.as_mut(), now)?;
                 if session
                     .reconnects
                     .reset_due(&session.clients, &session.pair, now)
@@ -2977,7 +3001,7 @@ mod tests {
         ));
     }
 
-    fn hello(index: u8, vendor: u16, product: u16, firmware: [u16; 4]) -> Vec<u8> {
+    pub(super) fn hello(index: u8, vendor: u16, product: u16, firmware: [u16; 4]) -> Vec<u8> {
         let mut payload = [0; 28];
         payload[..6].copy_from_slice(&[99, 1, 2, 3, 0xfb, 0xff]);
         payload[8..10].copy_from_slice(&vendor.to_le_bytes());
@@ -3701,7 +3725,7 @@ mod tests {
         })
     }
 
-    fn command(s: &mut Session, request: &str) -> io::Result<String> {
+    fn command(s: &mut Session<Radio>, request: &str) -> io::Result<String> {
         let mut reply = Vec::new();
         s.adapter_command(request, Instant::now(), &mut reply)?;
         Ok(String::from_utf8(reply).unwrap())
@@ -4118,7 +4142,7 @@ mod tests {
         })
     }
 
-    fn pair_until_metadata(s: &mut Session, hello: &[u8]) -> io::Result<()> {
+    fn pair_until_metadata(s: &mut Session<Radio>, hello: &[u8]) -> io::Result<()> {
         let pkt = controller_packets(s.r.mac);
         command(s, "pair")?;
         s.event(&pkt(0x70, &[0x70, 1]))?;
@@ -4387,7 +4411,7 @@ mod tests {
                 pad.fail_device();
                 ep.pad = Some(pad);
                 s.clients.0.insert(1, client);
-                let other_input = |s: &mut Session, down: bool| {
+                let other_input = |s: &mut Session<Radio>, down: bool| {
                     let report = gip::packet(
                         0x20,
                         0,
@@ -4471,7 +4495,7 @@ mod tests {
                 Bonds::fixture([[2; 6], [4; 6], [6; 6]]),
             );
             let packet = |slot, kind, body: &[u8]| controller_packet(ap, slot, kind, body);
-            let encrypt = |s: &mut Session, slot| -> io::Result<()> {
+            let encrypt = |s: &mut Session<Radio>, slot| -> io::Result<()> {
                 s.event(&packet(slot, 0, &[]))?;
                 assert_eq!(s.clients.0[&slot].mac, [slot * 2; 6]);
                 s.event(&packet(slot, 0x88, &hello(0, 0x045e, 0x02d1, [1, 0, 0, 0])))?;
@@ -4482,7 +4506,7 @@ mod tests {
                 assert!(s.clients.0[&slot].endpoints[&0].pad.is_none());
                 Ok(())
             };
-            let connect = |s: &mut Session, slot| -> io::Result<()> {
+            let connect = |s: &mut Session<Radio>, slot| -> io::Result<()> {
                 encrypt(s, slot)?;
                 s.event(&packet(
                     slot,
@@ -4883,7 +4907,7 @@ mod tests {
             // Reconnect the first gamepad under its saved name. A live
             // rename must not replace its input handle until it reconnects.
             let packet = controller_packets(ap);
-            let connect = |s: &mut Session, rename: bool| -> io::Result<()> {
+            let connect = |s: &mut Session<Radio>, rename: bool| -> io::Result<()> {
                 s.event(&packet(0, &[]))?;
                 s.event(&packet(0x88, &hello(0, 0x045e, 0x02ea, [1, 0, 0, 0])))?;
                 let client = s.clients.0.get_mut(&1).unwrap();
@@ -5404,7 +5428,7 @@ mod tests {
                 &[],
                 &[(32, 17, 16), (33, 11, 16), (10, 3, 8)],
             );
-            let begin = |s: &mut Session, index| -> io::Result<()> {
+            let begin = |s: &mut Session<Radio>, index| -> io::Result<()> {
                 s.event(&pkt(0x4188, &hello(index, 0xfade, 0x24, [1, 0, 4, 2])))?;
                 s.clients
                     .0
@@ -5416,7 +5440,7 @@ mod tests {
                     .record_input = true;
                 s.event(&pkt(0x4188, &gip::packet(4, SYSTEM | index, 2, &blob)))
             };
-            let expire = |s: &mut Session, index| -> io::Result<()> {
+            let expire = |s: &mut Session<Radio>, index| -> io::Result<()> {
                 s.clients
                     .0
                     .get_mut(&1)

@@ -28,7 +28,7 @@ pub(super) struct ControllerCheck {
     due: Instant,
 }
 
-impl Session<'_, '_> {
+impl<R: super::Wireless> Session<'_, R> {
     pub(super) fn controller_check(
         &mut self,
         target: &str,

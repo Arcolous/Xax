@@ -15,6 +15,8 @@ Available features depend on the device. See the [hardware checklist](#hardware-
 - **Power management** — Xax inhibits automatic sleep during controller use. It arms wireless wake before systemd suspend and restarts the radio after resume.
 - **Share button** — Use the physical Share button on supported controllers.
 
+[Experimental native Wi-Fi](WIFI.md) is an opt-in build for testing direct controller connections without the USB adapter. Hardware compatibility and latency are still under evaluation.
+
 ## Install
 
 To install the [latest stable release](https://github.com/Arcolous/Xax/releases/latest), open a terminal and run these commands as your regular user.

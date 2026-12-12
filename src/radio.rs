@@ -79,34 +79,6 @@ impl<'a> Radio<'a> {
         })
     }
 
-    pub fn channel(&self) -> u8 {
-        self.tuning.current()
-    }
-
-    pub fn usb_stats(&self) -> crate::usb::Stats {
-        self.bus.0.stats()
-    }
-
-    pub fn led(&self, mode: u8) -> io::Result<()> {
-        self.bus.words(Destination::Indicator, [mode.into()])
-    }
-
-    pub fn next_channel(&mut self, pairing: bool) -> io::Result<()> {
-        self.tuning.advance(self.bus)?;
-        self.pairing(pairing)
-    }
-
-    pub fn restore_preferred_channel(&mut self) -> io::Result<()> {
-        self.tuning.restore_preferred(self.bus)
-    }
-
-    pub fn pairing(&self, enabled: bool) -> io::Result<()> {
-        calibration::filter(self.bus, enabled)?;
-        let beacon = wire::beacon(self.mac, self.tuning.current(), enabled);
-        self.bus.memory(0xc000, &beacon)?;
-        Reg(0x1114).put(self.bus, 0x1f0640)
-    }
-
     fn transition(&self, mode: Operation) -> io::Result<()> {
         let channel = u32::from(self.tuning.current()) << 8;
         // Arm the wake channel before enabling wake routing.
@@ -176,30 +148,76 @@ impl Radio<'_> {
         self.bus
             .send(Destination::Management, &[&descriptor, &frame])
     }
+}
 
-    pub fn pair(&self, peer: Mac) -> io::Result<()> {
-        self.management(
-            peer,
-            0x70,
-            &[0x70, 2, 0, 0x45, 0x55, 1, 15, 0x8f, 255, 0x87, 31],
-        )
+// Only the controller session is shared. Hardware setup and packet I/O stay
+// with their respective transports. Static dispatch keeps USB input monomorphic.
+pub trait Wireless {
+    fn channel(&self) -> u8;
+    fn usb_stats(&self) -> Option<crate::usb::Stats>;
+    fn led(&self, mode: u8) -> io::Result<()>;
+    fn next_channel(&mut self, pairing: bool) -> io::Result<()>;
+    fn restore_preferred_channel(&mut self) -> io::Result<()>;
+    fn pairing(&self, enabled: bool) -> io::Result<()>;
+    fn pair(&mut self, peer: Mac) -> io::Result<()>;
+    fn associate(&mut self, id: u8, peer: Mac) -> io::Result<()>;
+    fn disassociate(&self, peer: Mac) -> io::Result<()>;
+    fn remove(&mut self, id: u8) -> io::Result<()>;
+    // Native USB radio firmware monitors link activity itself.
+    fn received(&mut self, _id: u8, _at: std::time::Instant, _data: &[u8]) -> io::Result<()> {
+        Ok(())
+    }
+    fn install_key(&mut self, id: u8, key: &[u8; 16], pn: u64) -> io::Result<()>;
+    fn enable_encryption(&self, id: u8, peer: Mac) -> io::Result<()>;
+    fn gip(&self, id: u8, peer: Mac, secure: bool, data: &[u8]) -> io::Result<()>;
+}
+
+impl Wireless for Radio<'_> {
+    fn channel(&self) -> u8 {
+        self.tuning.current()
     }
 
-    pub fn associate(&self, id: u8, peer: Mac) -> io::Result<()> {
+    fn usb_stats(&self) -> Option<crate::usb::Stats> {
+        Some(self.bus.0.stats())
+    }
+
+    fn led(&self, mode: u8) -> io::Result<()> {
+        self.bus.words(Destination::Indicator, [mode.into()])
+    }
+
+    fn next_channel(&mut self, pairing: bool) -> io::Result<()> {
+        self.tuning.advance(self.bus)?;
+        self.pairing(pairing)
+    }
+
+    fn restore_preferred_channel(&mut self) -> io::Result<()> {
+        self.tuning.restore_preferred(self.bus)
+    }
+
+    fn pairing(&self, enabled: bool) -> io::Result<()> {
+        calibration::filter(self.bus, enabled)?;
+        let beacon = wire::beacon(self.mac, self.tuning.current(), enabled);
+        self.bus.memory(0xc000, &beacon)?;
+        Reg(0x1114).put(self.bus, 0x1f0640)
+    }
+
+    fn pair(&mut self, peer: Mac) -> io::Result<()> {
+        self.management(peer, 0x70, &wire::PAIR_RESPONSE)
+    }
+
+    fn associate(&mut self, id: u8, peer: Mac) -> io::Result<()> {
         let station = Station::new(id)?;
         station.write(self.bus, 0x1800, 8, &peer)?;
         self.bus
             .words(Destination::Adapter, [1, station.0.into(), 8000])?;
-        let mut response = [0; 14];
-        response[2..6].copy_from_slice(&[16, 1, 0, 15]);
-        self.management(peer, 0x10, &response)
+        self.management(peer, 0x10, &wire::ASSOC_RESPONSE)
     }
 
-    pub fn disassociate(&self, peer: Mac) -> io::Result<()> {
+    fn disassociate(&self, peer: Mac) -> io::Result<()> {
         self.management(peer, 0xa0, &[1, 0])
     }
 
-    pub fn remove(&self, id: u8) -> io::Result<()> {
+    fn remove(&mut self, id: u8) -> io::Result<()> {
         let station = Station::new(id)?;
         self.bus
             .words(Destination::Adapter, [2, station.0.into()])?;
@@ -209,7 +227,7 @@ impl Radio<'_> {
         station.write(self.bus, 0x8000, 32, &[0; 16])
     }
 
-    pub fn install_key(&self, id: u8, key: &[u8; 16], pn: u64) -> io::Result<()> {
+    fn install_key(&mut self, id: u8, key: &[u8; 16], pn: u64) -> io::Result<()> {
         if !(1..(1u64 << 48)).contains(&pn) {
             return Err(io::Error::other("invalid initial CCMP packet number"));
         }
@@ -221,12 +239,12 @@ impl Radio<'_> {
         station.write(self.bus, 0xa800, 4, &9u32.to_le_bytes())
     }
 
-    pub fn enable_encryption(&self, id: u8, peer: Mac) -> io::Result<()> {
+    fn enable_encryption(&self, id: u8, peer: Mac) -> io::Result<()> {
         let frame = wire::frame(0x70, self.mac, peer, &wire::ENCRYPT_CONFIRM);
         Station::new(id)?.transmit(self.bus, frame, &[])
     }
 
-    pub fn gip(&self, id: u8, peer: Mac, secure: bool, data: &[u8]) -> io::Result<()> {
+    fn gip(&self, id: u8, peer: Mac, secure: bool, data: &[u8]) -> io::Result<()> {
         let control = if secure { 0x4288 } else { 0x0288 };
         let mut header = wire::frame(control, self.mac, peer, &[0, 0]);
         header[2] = 144;

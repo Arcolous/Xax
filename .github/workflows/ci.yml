@@ -37,6 +37,8 @@ jobs:
       - name: Test debug and optimized builds
         run: |
           cargo test --locked
+          cargo test --locked --features experimental-wifi
+          cargo test --locked --features experimental-wifi linux_wifi_filter -- --ignored
           cargo test --locked linux_status -- --ignored
           cargo test --release --locked
           cargo build --release --locked
@@ -71,6 +73,7 @@ jobs:
           cargo fmt --manifest-path fuzz/Cargo.toml --check
           cargo check --locked --manifest-path fuzz/Cargo.toml
           cargo clippy --locked --all-targets -- -D warnings
+          cargo clippy --locked --all-targets --all-features -- -D warnings
           shellcheck -S warning -x -P SCRIPTDIR install.sh uninstall.sh packaging/{build-*,deploy,fetch-*,install-*}.sh tests/*.sh
           grep -Fx 'license = "GPL-3.0-only"' Cargo.toml
           grep -F '[GPL-3.0-only](LICENSE)' README.md

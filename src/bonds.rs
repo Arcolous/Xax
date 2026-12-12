@@ -58,7 +58,7 @@ impl Bonds {
         Self::load(&Self::state_dir()?, adapter)
     }
 
-    fn state_dir() -> io::Result<PathBuf> {
+    pub(crate) fn state_dir() -> io::Result<PathBuf> {
         let dir = if Uid::effective().is_root() {
             PathBuf::from("/var/lib/xax-bonds")
         } else {

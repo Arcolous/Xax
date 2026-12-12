@@ -25,7 +25,11 @@ fn duration(seconds: u64) -> String {
 
 impl Adapter {
     pub(super) fn display(&self, out: &mut impl Write, selected: Option<u8>) -> io::Result<()> {
-        writeln!(out, "{}  [045e:{}]", self.name, self.product_id)?;
+        if let Some(id) = &self.product_id {
+            writeln!(out, "{}  [045e:{id}]", self.name)?;
+        } else {
+            writeln!(out, "{}", self.name)?;
+        }
         write!(out, "  Port {}  ·  ", self.port)?;
         let Some(snapshot) = &self.snapshot else {
             writeln!(out, "Status unavailable")?;
@@ -59,7 +63,7 @@ impl Adapter {
                     usb.control_errors
                 )?;
                 writeln!(out, "  USB resets   {}", usb.resets)?;
-            } else {
+            } else if self.product_id.is_some() {
                 writeln!(
                     out,
                     "  Wireless diagnostics unavailable. Update the running driver."
@@ -115,6 +119,14 @@ impl Adapter {
                 write!(out, " · {:?}", d.state)?;
                 if let Some(dbm) = d.signal_dbm {
                     write!(out, " · ~{dbm} dBm")?;
+                }
+                #[cfg(feature = "experimental-wifi")]
+                if let Some(rate) = d.wireless.as_ref().and_then(|w| w.wifi_polling.as_ref()) {
+                    write!(
+                        out,
+                        " · {:.1} Hz wake · {:.1} Hz input",
+                        rate.wake_hz, rate.report_hz
+                    )?;
                 }
             }
             d.endpoint.display(out, detail, d.rumble_enabled)?;
@@ -293,6 +305,24 @@ impl Wireless {
                 max as f64 / 1000.
             )?;
         }
+        #[cfg(feature = "experimental-wifi")]
+        if let Some(rate) = &self.wifi_polling {
+            writeln!(
+                out,
+                "      Wi-Fi rate   {:.1} Hz wake · {:.1} Hz input over {:.1} s",
+                rate.wake_hz,
+                rate.report_hz,
+                rate.window_ms as f64 / 1000.
+            )?;
+            writeln!(
+                out,
+                "      Wake gaps    {:.2} ms p50 · {:.2} ms p95 · {:.2} ms max (n={})",
+                rate.p50_us as f64 / 1000.,
+                rate.p95_us as f64 / 1000.,
+                rate.max_us as f64 / 1000.,
+                rate.intervals
+            )?;
+        }
         if let Some(d) = &self.driver_delay {
             writeln!(
                 out,
@@ -340,6 +370,17 @@ impl History {
                     write!(out, " · report age {}", elapsed(report))?;
                 }
                 writeln!(out)?;
+            }
+            #[cfg(feature = "experimental-wifi")]
+            if let Some(rate) = &loss.wifi_polling {
+                writeln!(
+                    out,
+                    "                   Before loss · {:.1} Hz wake · {:.1} Hz input over {:.1} s · {:.2} ms p95 wake gap",
+                    rate.wake_hz,
+                    rate.report_hz,
+                    rate.window_ms as f64 / 1000.,
+                    rate.p95_us as f64 / 1000.
+                )?;
             }
         }
         Ok(())
