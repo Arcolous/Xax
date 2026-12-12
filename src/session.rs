@@ -1319,7 +1319,7 @@ impl Endpoint {
             }
         }
         if let Some(request) = &mut self.request {
-            match request.tick(now) {
+            match request.tick_metadata(now, &self.rx) {
                 Retry::Wait => {}
                 Retry::Send => {
                     if route.index == 0 && self.protected {
@@ -1442,14 +1442,35 @@ impl Clients {
             .iter()
             .find_map(|(&id, c)| (c.mac == mac).then_some(id))
     }
-    // Unauthenticated management frames cannot end a protected session.
-    fn accepts_disassociation(&self, id: u8, mac: Mac) -> bool {
+    // The two USB readers can enqueue packets out of order. A slot (even
+    // with the same MAC) must never inherit packets from an older association.
+    fn current(&mut self, id: u8, received: Instant) -> Option<&mut Client> {
         self.0
-            .get(&id)
-            .is_some_and(|c| c.mac == mac && matches!(c.link, Link::Open { .. }))
+            .get_mut(&id)
+            .filter(|c| received >= c.last_association)
     }
-    fn matched(&mut self, id: u8, mac: Mac) -> Option<&mut Client> {
-        self.0.get_mut(&id).filter(|c| c.mac == mac)
+    fn matched(&mut self, id: u8, mac: Mac, received: Instant) -> Option<&mut Client> {
+        self.current(id, received).filter(|c| c.mac == mac)
+    }
+    fn departure(
+        &mut self,
+        event: Option<Event<'_>>,
+        received: Instant,
+    ) -> Option<(u8, &'static str)> {
+        match event? {
+            Event::Lost(id) if self.current(id, received).is_some() => {
+                Some((id, "adapter reported link loss"))
+            }
+            // Unauthenticated management frames cannot end a protected session.
+            Event::Disassociate(id, mac)
+                if self
+                    .matched(id, mac, received)
+                    .is_some_and(|c| matches!(c.link, Link::Open { .. })) =>
+            {
+                Some((id, "wireless disassociation"))
+            }
+            _ => None,
+        }
     }
 }
 // Keep the last 16 dropped encrypted peers (the radio's slot count). A peer
@@ -1518,9 +1539,9 @@ impl Reconnects {
             reset_at: None,
         });
     }
-    fn confirmation_expired(&mut self, mac: Mac, now: Instant) -> bool {
+    fn confirmation_expired(&mut self, mac: Mac, now: Instant) {
         let Some(peer) = self.0.iter_mut().find(|p| p.mac == mac) else {
-            return false;
+            return;
         };
         // Give a fresh association and authentication time to complete. A
         // second confirmation timeout on that attempt exhausts the retry.
@@ -1529,22 +1550,27 @@ impl Reconnects {
         } else {
             now + Duration::from_secs(15)
         });
-        true
     }
-    fn reset_due(&mut self, clients: &Clients, now: Instant) -> bool {
+    fn reset_due(&mut self, clients: &Clients, pair: &Pairing, now: Instant) -> bool {
         for peer in &mut self.0 {
             if peer.reset_at.is_none_or(|at| now < at) {
                 continue;
             }
-            // Consume the deadline even when another controller prevents
-            // reset, so its later departure cannot trigger a stale reset.
-            peer.reset_at = None;
-            if clients.0.values().all(|c| c.mac == peer.mac) {
+            if pair.open
+                || pair.candidate.is_some()
+                || clients.0.values().any(|c| c.mac != peer.mac)
+            {
+                // Never carry a suppressed reset past another player's session.
+                peer.reset_at = None;
+                eprintln!("Skipping USB reset while pairing or another controller is active");
+                continue;
+            }
+            // The returning peer's handshake has its own deadline. Let it
+            // finish first. Successful confirmation removes this entry.
+            if clients.0.is_empty() {
+                peer.reset_at = None;
                 return true;
             }
-            eprintln!(
-                "Skipping USB reset after reconnect timeout while another controller is connected"
-            );
         }
         false
     }
@@ -1819,9 +1845,9 @@ impl<'a, 'b> Session<'a, 'b> {
             }
             Some(Event::Associate(mac)) if self.bonds.admits(mac, now) => {
                 if let Some(id) = self.clients.slot(mac, &self.reconnects) {
-                    if self.clients.matched(id, mac).is_some_and(|c| {
+                    if self.clients.0.get(&id).is_some_and(|c| {
                         !matches!(c.link, Link::Open { .. })
-                            || now.saturating_duration_since(c.last_association)
+                            || received.saturating_duration_since(c.last_association)
                                 < Duration::from_millis(250)
                     }) {
                         return Ok(());
@@ -1831,18 +1857,21 @@ impl<'a, 'b> Session<'a, 'b> {
                     self.clients
                         .0
                         .entry(id)
+                        // A fresh association restarts discovery, even for the
+                        // same Hello. Keep the original authentication deadline.
+                        .and_modify(|client| client.endpoints.clear())
                         .or_insert_with(|| {
                             let mut client = Client::new(mac, Link::open(now));
                             client.history = self.archive.associate(id, mac, now);
                             client
                         })
-                        .last_association = now;
+                        .last_association = received;
                     self.r.led(self.pair.led(self.clients.0.len()))?;
                     println!("Slot {id}.0: wireless device associated");
                 }
             }
             Some(Event::Gip(id, mac, protected, bytes, signal, pn)) => {
-                let Some(client) = self.clients.matched(id, mac) else {
+                let Some(client) = self.clients.matched(id, mac, received) else {
                     return Ok(());
                 };
                 let secure = client.link == Link::Encrypted;
@@ -1915,7 +1944,7 @@ impl<'a, 'b> Session<'a, 'b> {
                 }
             }
             Some(Event::Encrypt(id, mac)) => {
-                if let Some(client) = self.clients.matched(id, mac)
+                if let Some(client) = self.clients.matched(id, mac, received)
                     && client.link.accepts_confirmation(now)
                 {
                     self.r.enable_encryption(id, mac)?;
@@ -1956,11 +1985,11 @@ impl<'a, 'b> Session<'a, 'b> {
                     }
                 }
             }
-            Some(Event::Disassociate(id, mac)) if self.clients.accepts_disassociation(id, mac) => {
-                self.link_lost(id, "wireless disassociation")?
+            other => {
+                if let Some((id, reason)) = self.clients.departure(other, received) {
+                    self.link_lost(id, reason)?;
+                }
             }
-            Some(Event::Lost(id)) => self.link_lost(id, "adapter reported link loss")?,
-            _ => {}
         }
         Ok(())
     }
@@ -1997,6 +2026,11 @@ impl<'a, 'b> Session<'a, 'b> {
                 reason,
             );
             self.r.remove(id)?;
+            // A handshake can outlast a scan interval. Give the controller
+            // time to reassociate on this channel before the next scan.
+            if self.clients.0.is_empty() {
+                self.pair.activity(Instant::now());
+            }
             let mac = client.mac;
             let rejected = matches!(client.retirement(), Some(Retirement::RejectedMetadata(_)));
             if self.bonds.paired().contains_key(&mac) {
@@ -2048,14 +2082,10 @@ impl<'a, 'b> Session<'a, 'b> {
             else {
                 break;
             };
-            match wire::decode(&packet?.data, self.r.mac) {
-                Some(Event::Lost(id)) => self.remove(id, "system suspend")?,
-                Some(Event::Disassociate(id, mac))
-                    if self.clients.accepts_disassociation(id, mac) =>
-                {
-                    self.remove(id, "system suspend")?
-                }
-                _ => {}
+            let packet = packet?;
+            let event = wire::decode(&packet.data, self.r.mac);
+            if let Some((id, _)) = self.clients.departure(event, packet.received) {
+                self.remove(id, "system suspend")?;
             }
         }
         Ok(())
@@ -2086,15 +2116,13 @@ impl<'a, 'b> Session<'a, 'b> {
         for id in expired {
             let mac = self.clients.0[&id].mac;
             eprintln!(
-                "{}: timed out enabling wireless encryption",
+                "{}: timed out enabling wireless encryption, requesting fresh association",
                 self.clients.0[&id].label(id)
             );
-            if self.reconnects.confirmation_expired(mac, now) {
-                println!(
-                    "Slot {id}: requesting fresh wireless association after encryption timeout"
-                );
-                self.r.disassociate(mac)?;
-            }
+            // The controller can still think it is associated after a warm
+            // restart. Only a previously lost link can arm adapter recovery.
+            self.reconnects.confirmation_expired(mac, now);
+            self.r.disassociate(mac)?;
             self.remove(id, "encryption confirmation timed out")?;
         }
         let mut abandoned = Vec::new();
@@ -2271,7 +2299,10 @@ pub fn run(
                 if let Some(server) = &mut status {
                     server.poll(now, || session.snapshot(now));
                 }
-                if session.reconnects.reset_due(&session.clients, now) {
+                if session
+                    .reconnects
+                    .reset_due(&session.clients, &session.pair, now)
+                {
                     return Ok(SessionEnd::Reset);
                 }
             }
@@ -2441,7 +2472,7 @@ mod tests {
     }
 
     fn expired_request() -> RequestTimer {
-        let start = Instant::now() - Duration::from_secs(3);
+        let start = Instant::now() - Duration::from_secs(2);
         let mut timer = RequestTimer::new(start);
         for step in 1..=3 {
             assert!(matches!(
@@ -2557,17 +2588,121 @@ mod tests {
     }
 
     #[test]
+    fn reassociation_restarts_discovery_with_the_original_deadline() -> io::Result<()> {
+        crate::radio::synthetic_slim::with_original_radio(|radio, writes| {
+            let pkt = controller_packets(radio.mac);
+            let mut s = Session::new(radio, false, Instant::now(), Bonds::fixture([[2; 6]]));
+            let first = Instant::now() - Duration::from_secs(1);
+            let hello = pkt(0x88, &hello(0, 0x045e, 0x02d1, [1, 0, 0, 0]));
+            let metadata = pkt(0x88, &gip::packet(4, SYSTEM, 2, &metadata::SAMPLE));
+            let active = pkt(0x88, &gip::packet(3, SYSTEM, 3, &[0x80]));
+            s.handle(Some(Event::Associate([2; 6])), first)?;
+            s.event(&hello)?;
+            s.event(&metadata)?;
+            s.event(&active)?;
+            let original = s.clients.0[&1].link;
+            assert!(s.clients.0[&1].endpoints[&0].security.is_some());
+            writes.try_iter().for_each(drop);
+            // An immediate duplicate can wait in the USB queue during authentication.
+            s.handle(
+                Some(Event::Associate([2; 6])),
+                first + Duration::from_millis(249),
+            )?;
+            assert!(writes.try_recv().is_err());
+            assert!(s.clients.0[&1].endpoints[&0].security.is_some());
+
+            // The controller restarts before Finished, with the same identity.
+            s.event(&pkt(0, &[]))?;
+            s.event(&hello)?;
+            assert!(s.clients.0[&1].link == original);
+            assert!(
+                writes
+                    .try_iter()
+                    .any(|p| p.get(60..64) == Some(&[4, SYSTEM, 1, 0]))
+            );
+            let ep = &s.clients.0[&1].endpoints[&0];
+            assert!(ep.request.is_some() && ep.security.is_none() && ep.tx.is_none());
+            s.event(&metadata)?;
+            s.event(&active)?;
+            assert!(s.clients.0[&1].endpoints[&0].security.is_some());
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn delayed_usb_events_cannot_cross_a_reconnect() -> io::Result<()> {
+        crate::radio::synthetic_slim::with_original_radio(|radio, writes| {
+            let mac = [2; 6];
+            let mut s = Session::new(radio, false, Instant::now(), Bonds::fixture([mac]));
+            // The WLAN and command readers can enqueue packets out of read order.
+            let old = Instant::now() - Duration::from_millis(10);
+            let new = old + Duration::from_millis(5);
+            s.handle(Some(Event::Associate(mac)), old)?;
+            s.handle(Some(Event::Lost(1)), old)?;
+            s.handle(Some(Event::Associate(mac)), new)?;
+            writes.try_iter().for_each(drop);
+            s.handle(Some(Event::Lost(1)), old)?;
+            s.handle(Some(Event::Disassociate(1, mac)), old)?;
+            assert_eq!(s.clients.existing_slot(mac), Some(1));
+            let hello = hello(0, 0x045e, 0x02d1, [1, 0, 0, 0]);
+            let announce = || Event::Gip(1, mac, false, &hello, None, None);
+            s.handle(Some(announce()), old)?;
+            assert!(writes.try_recv().is_err());
+            // Even queued packets read before dispatch time belong to this attempt.
+            s.handle(Some(announce()), new + Duration::from_millis(1))?;
+            let client = s.clients.0.get_mut(&1).unwrap();
+            assert!(client.endpoints[&0].request.is_some());
+            client.link = Link::key_installed(3, Instant::now());
+            s.handle(Some(Event::Encrypt(1, mac)), old)?;
+            assert!(matches!(s.clients.0[&1].link, Link::KeyInstalled { .. }));
+            s.handle(Some(Event::Encrypt(1, mac)), Instant::now())?;
+            assert!(s.clients.0[&1].awaiting_metadata());
+            s.handle(Some(Event::Lost(1)), Instant::now())?;
+            assert!(s.clients.0.is_empty());
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn first_confirmation_timeout_requests_reassociation_without_reset() -> io::Result<()> {
+        crate::radio::synthetic_slim::with_original_radio(|radio, writes| {
+            let mac = [2; 6];
+            let now = Instant::now();
+            let mut s = Session::new(radio, false, now, Bonds::fixture([mac]));
+            let channel = s.r.channel();
+            s.handle(Some(Event::Associate(mac)), now)?;
+            s.clients.0.get_mut(&1).unwrap().link =
+                Link::key_installed(3, now - Duration::from_secs(5));
+            s.pair.next_scan = Some(now);
+            writes.try_iter().for_each(drop);
+            s.tick()?;
+            assert!(s.clients.0.is_empty() && s.reconnects.0.is_empty());
+            let retry = wire::frame(0xa0, s.r.mac, mac, &[1, 0]);
+            assert_eq!(
+                writes
+                    .try_iter()
+                    .filter(|p| p.get(24..24 + retry.len()) == Some(&retry))
+                    .count(),
+                1
+            );
+            assert!(s.bonds.paired().contains_key(&mac));
+            s.tick()?;
+            assert_eq!(s.r.channel(), channel);
+            s.pair.next_scan = Some(Instant::now());
+            s.tick()?;
+            assert_ne!(s.r.channel(), channel);
+            Ok(())
+        })
+    }
+
+    #[test]
     fn encryption_timeout_after_loss_requests_reassociation_and_cancels_reset_on_success()
     -> io::Result<()> {
         crate::radio::synthetic_slim::with_original_radio(|radio, writes| {
             let start = Instant::now();
             let station = [2; 6];
             let ap = radio.mac;
-            let packet = |kind, body: &[u8]| {
-                let mut bytes = wire::tests::incoming(1, station, kind, body, false);
-                bytes[40..46].copy_from_slice(&ap);
-                bytes
-            };
+            let packet = controller_packets(ap);
             let assoc = packet(0, &[]);
             let confirm = packet(0x70, &wire::ENCRYPT_CONFIRM);
             let mut s = Session::new(radio, false, start, Bonds::fixture([station]));
@@ -2589,18 +2724,22 @@ mod tests {
                     .try_iter()
                     .any(|p| p.get(24..24 + retry.len()) == Some(&retry))
             );
-            assert!(!s.reconnects.reset_due(&s.clients, start));
+            assert!(!s.reconnects.reset_due(&s.clients, &s.pair, start));
 
             s.event(&assoc)?;
             s.event(&confirm)?; // a stale confirmation cannot finish the new association
             assert!(matches!(s.clients.0[&1].link, Link::Open { .. }));
+            let due = s.reconnects.0[0].reset_at.unwrap();
+            assert!(!s.reconnects.reset_due(&s.clients, &s.pair, due));
             s.clients.0.get_mut(&1).unwrap().link = Link::key_installed(5, Instant::now());
+            assert!(!s.reconnects.reset_due(&s.clients, &s.pair, due));
             s.event(&confirm)?;
             assert!(s.clients.0[&1].link == Link::Encrypted);
             assert!(
                 !s.reconnects
-                    .reset_due(&s.clients, start + Duration::from_secs(60))
+                    .reset_due(&s.clients, &s.pair, start + Duration::from_secs(60))
             );
+            assert!(s.reconnects.0.is_empty());
             Ok(())
         })
     }
@@ -2611,25 +2750,37 @@ mod tests {
         let peer = [2; 6];
         let mut recovery = Reconnects::default();
         let mut clients = Clients::default();
-        assert!(!recovery.confirmation_expired(peer, now));
+        let mut pair = Pairing::new(now);
+        let at = |seconds| now + Duration::from_secs(seconds);
+        recovery.confirmation_expired(peer, now);
+        assert!(!recovery.reset_due(&clients, &pair, at(60)));
         recovery.lost(peer, 1, None);
-        assert!(!recovery.reset_due(&clients, now + Duration::from_secs(60)));
-        assert!(recovery.confirmation_expired(peer, now));
-        assert!(!recovery.reset_due(&clients, now + Duration::from_secs(14)));
-        assert!(recovery.reset_due(&clients, now + Duration::from_secs(15)));
-        assert!(!recovery.reset_due(&clients, now + Duration::from_secs(16)));
+        assert!(!recovery.reset_due(&clients, &pair, at(60)));
+        recovery.confirmation_expired(peer, now);
+        assert!(!recovery.reset_due(&clients, &pair, at(14)));
+        assert!(recovery.reset_due(&clients, &pair, at(15)));
+        assert!(!recovery.reset_due(&clients, &pair, at(16)));
 
         recovery.lost(peer, 1, None);
         recovery.confirmation_expired(peer, now);
-        recovery.confirmation_expired(peer, now + Duration::from_secs(6));
-        assert!(recovery.reset_due(&clients, now + Duration::from_secs(6)));
+        recovery.confirmation_expired(peer, at(6));
+        assert!(recovery.reset_due(&clients, &pair, at(6)));
 
         recovery.lost(peer, 1, None);
         recovery.confirmation_expired(peer, now);
         clients.0.insert(1, Client::new([4; 6], Link::Encrypted));
-        assert!(!recovery.reset_due(&clients, now + Duration::from_secs(15)));
+        assert!(!recovery.reset_due(&clients, &pair, at(15)));
         clients.0.clear();
-        assert!(!recovery.reset_due(&clients, now + Duration::from_secs(20)));
+        assert!(!recovery.reset_due(&clients, &pair, at(20)));
+
+        pair.start(now);
+        recovery.confirmation_expired(peer, now);
+        assert!(!recovery.reset_due(&clients, &pair, at(15)));
+        pair.verify([4; 6], at(60));
+        recovery.confirmation_expired(peer, now);
+        assert!(!recovery.reset_due(&clients, &pair, at(15)));
+        pair.finish(PairingFeedback::Cancelled);
+        assert!(!recovery.reset_due(&clients, &pair, at(20)));
     }
 
     #[test]
@@ -3027,6 +3178,24 @@ mod tests {
             assert!(s.clients.0[&1].endpoints[&0].pad.is_some());
             Ok(())
         })
+    }
+
+    #[test]
+    fn protected_metadata_can_finish_across_the_last_request_deadline() -> io::Result<()> {
+        let mut peer = Client::new([2; 6], Link::Encrypted);
+        let mut test = TriggerTest::new(false);
+        let tx = |_: &[u8]| Ok(());
+        peer.receive(1, &hello(0, 0x045e, 0x02d1, [1, 0, 0, 0]), &tx, &mut test)?;
+        peer.endpoints.get_mut(&0).unwrap().record_input = true;
+        peer.receive(1, &metadata_fragments(0), &tx, &mut test)?;
+        // All bytes arrived, but the controller still owes the GIP terminator.
+        peer.endpoints.get_mut(&0).unwrap().request = Some(expired_request());
+        peer.tick(1, &tx, &mut test, true)?;
+        assert!(peer.awaiting_metadata());
+        peer.receive(1, &[4, 0xa0, 23, 0, 0xb6, 1], &tx, &mut test)?;
+        peer.receive(1, &gip::packet(0x20, 0, 1, &[0; 14]), &tx, &mut test)?;
+        assert!(peer.connected() && peer.endpoints[&0].input_seen);
+        Ok(())
     }
 
     #[test]
@@ -3633,9 +3802,11 @@ mod tests {
                 Bonds::fixture([[2; 6], [4; 6]]),
             );
             for slot in [1, 2] {
-                let mut client = Client::new([slot * 2; 6], Link::Encrypted);
+                let read = Instant::now() - Duration::from_millis(5);
+                s.handle(Some(Event::Associate([slot * 2; 6])), read)?;
+                let client = s.clients.0.get_mut(&slot).unwrap();
+                client.link = Link::Encrypted;
                 client.endpoints.entry(0).or_default().pad = Some(Pad::recording(profile));
-                s.clients.0.insert(slot, client);
             }
             let (tx, rx) = mpsc::channel();
             let packet = |slot, sequence, button| {
@@ -4780,6 +4951,18 @@ mod tests {
         Ok(())
     }
 
+    fn metadata_fragments(index: u8) -> Vec<u8> {
+        let mut chunks = vec![4, 0xf0 | index, 23, 58, 0xb6, 1];
+        chunks.extend(&metadata::SAMPLE[..58]);
+        chunks.extend([4, 0xa0 | index, 23, 0xba, 0, 58]);
+        chunks.extend(&metadata::SAMPLE[58..116]);
+        chunks.extend([4, 0xa0 | index, 23, 0xba, 0, 116]);
+        chunks.extend(&metadata::SAMPLE[116..174]);
+        chunks.extend([4, 0xb0 | index, 23, 8, 0xae, 1]);
+        chunks.extend(&metadata::SAMPLE[174..]);
+        chunks
+    }
+
     #[test]
     #[ignore = "requires writable /dev/uinput"]
     fn linux_gip_metadata_session() -> io::Result<()> {
@@ -4793,15 +4976,7 @@ mod tests {
         let index = 2;
         let hello = hello(index, 0x045e, 0x0b12, [1, 0, 42, 3]);
         peer.receive(7, &hello, &tx, &mut test)?;
-        let mut chunks = vec![4, 0xf2, 23, 58, 0xb6, 1];
-        chunks.extend(&metadata::SAMPLE[..58]);
-        chunks.extend([4, 0xa2, 23, 0xba, 0, 58]);
-        chunks.extend(&metadata::SAMPLE[58..116]);
-        chunks.extend([4, 0xa2, 23, 0xba, 0, 116]);
-        chunks.extend(&metadata::SAMPLE[116..174]);
-        chunks.extend([4, 0xb2, 23, 8, 0xae, 1]);
-        chunks.extend(&metadata::SAMPLE[174..]);
-        peer.receive(7, &chunks, &tx, &mut test)?;
+        peer.receive(7, &metadata_fragments(index), &tx, &mut test)?;
         assert!(peer.endpoints[&index].pad.is_none());
         peer.receive(7, &[4, 0xa2, 23, 0, 0xb6, 1], &tx, &mut test)?;
         assert_eq!(writes.borrow()[0], [4, 0x22, 1, 0]);
@@ -5462,9 +5637,12 @@ mod tests {
         }
         assert_eq!(table.slot([8; 6], &reconnects), Some(8));
         assert_eq!(table.slot([42; 6], &reconnects), None);
-        assert!(table.matched(3, [4; 6]).is_none());
+        assert!(table.matched(3, [4; 6], Instant::now()).is_none());
         table.0.remove(&3);
         assert_eq!(table.slot([42; 6], &reconnects), Some(3));
-        assert_eq!(table.matched(4, [4; 6]).unwrap().mac, [4; 6]);
+        assert_eq!(
+            table.matched(4, [4; 6], Instant::now()).unwrap().mac,
+            [4; 6]
+        );
     }
 }

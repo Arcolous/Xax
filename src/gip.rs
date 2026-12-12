@@ -415,6 +415,20 @@ impl RequestTimer {
         }
     }
 
+    // Let fragment ACKs finish an Identify reply before restarting the
+    // command stream. A new fragment sequence cannot move this bound.
+    pub fn tick_metadata(&mut self, now: Instant, rx: &Receiver) -> Retry {
+        if let Some(t) = &rx.transfer
+            && t.id.command == 4
+            && t.id.flags & SYSTEM != 0
+            && !t.data.is_empty()
+            && now < self.due + TIMEOUT
+        {
+            return Retry::Wait;
+        }
+        self.tick(now)
+    }
+
     pub fn tick(&mut self, now: Instant) -> Retry {
         if now < self.due {
             return Retry::Wait;
@@ -470,6 +484,26 @@ mod tests {
             receive(&mut rx, &[9, 0x13, 8, 1, 0], now).ack.unwrap()[..7],
             [1, 0x23, 8, 9, 0, 9, 3]
         );
+    }
+
+    #[test]
+    fn metadata_fragments_cannot_keep_a_request_alive_indefinitely() {
+        let mut rx = Receiver::default();
+        let mut request = RequestTimer::new(Instant::now());
+        for attempt in 1..=4 {
+            let due = request.due;
+            let first = [4, 0xf0, attempt, 1, 2, 0];
+            receive(&mut rx, &first, due);
+            assert!(matches!(request.tick_metadata(due, &rx), Retry::Wait));
+            let limit = due + TIMEOUT;
+            receive(&mut rx, &[4, 0xf0, 99, 1, 2, 0], limit - ACK_INTERVAL);
+            let action = request.tick_metadata(limit, &rx);
+            if attempt == 4 {
+                assert!(matches!(action, Retry::Expired));
+            } else {
+                assert!(matches!(action, Retry::Send));
+            }
+        }
     }
 
     #[test]
