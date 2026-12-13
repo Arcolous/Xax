@@ -75,6 +75,19 @@ fn a_saved_probe_defers_the_idle_scan_without_opening_pairing() -> io::Result<()
 }
 
 #[test]
+fn a_rejected_probe_does_not_pin_the_idle_scan() -> io::Result<()> {
+    let start = Instant::now() - Duration::from_secs(3);
+    let mut radio = Wifi::new(AP, vec![36, 44], Recording::default());
+    let mut s = Session::new(&mut radio, false, start, Bonds::fixture([FIRST]));
+    s.r.io.error.set(Some(nix::libc::ENOBUFS));
+    s.wifi_packet(&mut packet(FIRST, 0x40, &[]), Instant::now())?;
+    s.tick()?;
+    assert_eq!(s.r.channel(), 44);
+    assert!(s.r.io.frames.borrow().is_empty());
+    Ok(())
+}
+
+#[test]
 fn idle_scan_preserves_pairing_and_stays_put_with_active_peers() -> io::Result<()> {
     let mut radio = Wifi::new(AP, vec![36, 44, 1], Recording::default());
     radio.next_channel(false)?;
@@ -879,6 +892,10 @@ fn acknowledged_identify_yields_the_next_wake_only_for_matching_status() -> io::
     poll(&mut s, FIRST)?;
     let mut status = vec![0, 0, 11, 0, 0, 128, 2, 0, 0, 0, 0];
     status.extend_from_slice(s.r.io.frames.borrow().last().unwrap());
+    // A rejected retry never went on air. Its sequence must not claim
+    // the original's acknowledgment or invalidate it when it arrives.
+    s.r.io.error.set(Some(nix::libc::ENOBUFS));
+    poll(&mut s, FIRST)?;
     let mut stale = status.clone();
     stale[11 + 22] = 16;
     s.wifi_packet(&mut stale, Instant::now())?;
@@ -1269,8 +1286,8 @@ fn polling_survives_timeout_and_reauthentication_without_counting_outage() -> io
 }
 
 #[test]
-fn busy_management_replies_leave_the_other_player_and_handshake_intact() -> io::Result<()> {
-    use nix::libc::{EAGAIN, EBUSY, ENETDOWN, ENOBUFS};
+fn failed_management_replies_leave_the_other_player_and_handshake_intact() -> io::Result<()> {
+    use nix::libc::{EAGAIN, EBUSY, EINTR, ENETDOWN, ENOBUFS, ETIMEDOUT};
     let mut radio = Wifi::new(AP, vec![36], Recording::default());
     let mut s = Session::new(
         &mut radio,
@@ -1282,7 +1299,7 @@ fn busy_management_replies_leave_the_other_player_and_handshake_intact() -> io::
     s.r.io.frames.borrow_mut().clear();
     let mut probe = packet(SECOND, 0x40, &[]);
     let mut assoc = packet(SECOND, 0, &[0; 14]);
-    for errno in [ENOBUFS, EAGAIN, EBUSY] {
+    for errno in [ENOBUFS, EAGAIN, EBUSY, ETIMEDOUT, EINTR] {
         for request in [&mut probe, &mut assoc, &mut packet(FIRST, 0x20, &[0; 14])] {
             s.r.io.error.set(Some(errno));
             s.wifi_packet(request, Instant::now())?;
@@ -1297,7 +1314,7 @@ fn busy_management_replies_leave_the_other_player_and_handshake_intact() -> io::
     s.r.install_key(2, &[2; 16], 1)?;
     s.r.gip(2, SECOND, false, &super::super::security_complete(0, 1))?;
     let mut confirm = packet(SECOND, 0x70, &wire::ENCRYPT_CONFIRM);
-    s.r.io.error.set(Some(ENOBUFS));
+    s.r.io.error.set(Some(ETIMEDOUT));
     s.wifi_packet(&mut confirm, Instant::now())?;
     assert!(matches!(s.clients.0[&2].link, Link::KeyInstalled { .. }));
     assert_eq!(s.r.peers[&2].pending.borrow().len(), 1);
@@ -1356,8 +1373,10 @@ fn temporary_tx_pressure_does_not_block_input_or_drop_the_command() -> io::Resul
     s.r.gip(1, FIRST, true, &command)?;
     s.r.io.error.set(Some(libc::EAGAIN));
     s.wifi_packet(&mut encrypted(FIRST, 1, 4, &input), Instant::now())?;
-    s.r.io.error.set(Some(libc::EBUSY));
-    poll(&mut s, FIRST)?;
+    for errno in [libc::EBUSY, libc::EINTR] {
+        s.r.io.error.set(Some(errno));
+        poll(&mut s, FIRST)?;
+    }
     assert_eq!(s.clients.0[&1].wireless(Instant::now()).input_reports, 3);
     assert_eq!(s.r.peers[&1].pending.borrow().len(), 1);
     poll(&mut s, FIRST)?;

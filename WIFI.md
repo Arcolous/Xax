@@ -25,7 +25,7 @@ Run `xax probe` to check the USB layout and driver. Xax verifies the chip revisi
 
 Before suspend, Xax closes pairing, cancels unfinished invitations and [checks the receiver](src/radio/handoff.rs) for a closed beacon. Saved controllers stay paired. It loads a [listener](firmware/wake/listener.c) into the dongle’s RAM and keeps the existing channel and beacon. A reconnect request with a saved controller address and matching receiver address can trigger one [USB wake signal](firmware/wake/usb.c). After resume, Linux retakes the adapter and Xax authenticates the controller before accepting input. A wake request alone cannot unlock the desktop.
 
-If wake setup stops before upload, Xax can return the original loader to Linux after verifying the idle radio, reset and USB identity. If Xax cannot verify the device or the upload is incomplete, unplug and reconnect the receiver.
+If wake setup stops before upload, Xax checks the reset, idle radio and USB link before returning the original loader to Linux. If the receiver’s return acknowledgment is lost after wake, Xax checks its original USB descriptors and serial number without repeating the command. If Xax cannot verify the device or the upload is incomplete, unplug and reconnect the receiver.
 
 Continuous listening can increase standby power use. The adapter’s current draw has not been measured against the [USB suspend limit](https://compliance.usb.org/index.asp?UpdateFile=Electrical). To disable the listener, install with `./install.sh --no-native-wake`. Reinstall without the flag to re-enable it.
 
@@ -103,7 +103,9 @@ On channel 36, a capture of the original adapter and the same controller showed 
 
 Xax queues commands separately for each controller and assigns one sequence across empty and data replies. A replay test checks the first 65 sequence numbers and the Identify payload. The computer card requests HT20 MCS 6 with a long guard interval. The receiver requests the 6 Mb/s basic rate during startup, then HT20 MCS 6 for play. The driver may choose a different rate. The time when Linux reports an acknowledgment does not establish when the frame went over the air.
 
-The adapter used traffic ID 0. The successful MT7922 test used traffic ID 6 for commands, kept empty replies at 0 and bypassed software queueing on Xax's monitor socket. These changes were tested together. The managed station retains its normal queues. If Linux is temporarily unable to accept a management reply, Xax waits for the controller to repeat the request. The failed submission leaves other players connected and does not use a pairing attempt.
+The adapter used traffic ID 0. The successful MT7922 test used traffic ID 6 for commands, kept empty replies at 0 and bypassed software queueing on Xax's monitor socket. These changes were tested together. The managed station retains its normal queues.
+
+If Linux is busy or the submission confirmation is lost, Xax waits for that controller to repeat its request. Other players can keep sending input. An unconfirmed reply does not use a pairing attempt or delay the idle channel scan. A radio going offline still triggers adapter recovery.
 
 The queue holds up to 16 outgoing frames per controller. If it overflows, Xax retires only that connection. An unanswered Identify can use one extra wake window. A matching cleartext delivery acknowledgment or a primary metadata response cancels the queued retry. Battery and input reports leave the retry intact. Each protected copy gets a distinct CCMP packet number. Duplicate polls cannot advance the queue. Xax filters duplicate setup frames and processes input immediately after authentication and replay checks. A temporarily busy socket defers the pending command to the next poll while still delivering input.
 

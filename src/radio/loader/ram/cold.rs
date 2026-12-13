@@ -53,12 +53,8 @@ pub(in crate::radio) fn start(bus: Port<'_>, mode: Mode) -> io::Result<()> {
         ));
     }
 
-    check_link(
-        bus,
-        Receiver::Original,
-        &sample,
-        matches!(mode, Mode::Button { .. }),
-    )?;
+    check_link(bus, Receiver::Original)?;
+    check_image(bus, &sample, matches!(mode, Mode::Button { .. }))?;
     upload_sample(bus, Receiver::Original, &sample, mode.flags())?;
     restart(bus)
 }

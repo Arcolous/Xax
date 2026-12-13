@@ -394,9 +394,12 @@ trait Air {
     fn transmit(&self, frame: &[u8], setup: bool) -> io::Result<()>;
 }
 
-fn tx_busy(error: &io::Error) -> bool {
-    use nix::libc::{EAGAIN, EBUSY, ENOBUFS};
-    matches!(error.raw_os_error(), Some(EAGAIN | EBUSY | ENOBUFS))
+fn tx_rejected(error: &io::Error) -> bool {
+    use nix::libc::{EBUSY, ENOBUFS};
+    matches!(
+        error.kind(),
+        io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+    ) || matches!(error.raw_os_error(), Some(EBUSY | ENOBUFS))
 }
 
 struct Peer {
@@ -519,8 +522,9 @@ impl Peer {
     fn transmit(&self, io: &impl Air, frame: &mut [u8]) -> io::Result<()> {
         let seq = self.sequence.get();
         frame[22..24].copy_from_slice(&seq.to_le_bytes());
+        io.transmit(frame, self.next_empty.is_none())?;
         self.sequence.set(seq.wrapping_add(0x10));
-        io.transmit(frame, self.next_empty.is_none())
+        Ok(())
     }
 
     fn respond(&mut self, io: &impl Air, now: Instant) -> io::Result<()> {
@@ -551,7 +555,7 @@ impl Peer {
             // The nonblocking socket can reject a submission under load.
             // Keep the command for the next poll. An empty response expires
             // with this window. Neither should interrupt fresh input.
-            Err(e) if tx_busy(&e) => {
+            Err(e) if tx_rejected(&e) => {
                 if let Some(cmd) = command {
                     self.pending.get_mut().push_front(cmd);
                 }
@@ -609,7 +613,9 @@ impl<T: Air> Wifi<T> {
             .transmit(&wire::frame(kind, self.mac, peer, body), false)
         {
             Ok(()) => Ok(true),
-            Err(e) if tx_busy(&e) => Ok(false),
+            // A missing netlink response leaves submission uncertain. Wait
+            // for a fresh request from the pad instead of replaying the frame.
+            Err(e) if tx_rejected(&e) || e.kind() == io::ErrorKind::TimedOut => Ok(false),
             Err(e) => {
                 eprintln!("Xbox management reply rejected: {e}");
                 Err(e)
@@ -1019,9 +1025,10 @@ impl<T: Air> Session<'_, Wifi<T>> {
             {
                 // Give a saved controller time to associate before leaving
                 // the channel on which it just found the receiver.
-                self.pair.activity(now);
                 let beacon = wire::beacon_frame(self.r.mac, self.r.channel(), false);
-                self.r.send(peer, 0x50, &beacon[24..])?;
+                if self.r.send(peer, 0x50, &beacon[24..])? {
+                    self.pair.activity(now);
+                }
                 None
             }
             _ => self.receive_wifi(frame, now)?,

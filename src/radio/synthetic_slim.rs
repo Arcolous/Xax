@@ -57,6 +57,8 @@ struct State {
     factory: BTreeMap<u32, u32>,
     uploads: Vec<(u32, Vec<u8>)>,
     starts: usize,
+    return_requested: bool,
+    return_error: Option<i32>,
     short_at: Option<u32>,
     bulk_timeouts: usize,
     timeout_after_uploads: usize,
@@ -117,6 +119,7 @@ impl Transfers for Adapter {
         let mut state = self.state.lock().unwrap();
         match (kind, req, value) {
             (0x80, 6, _) => {
+                assert!(state.return_requested);
                 let offset = match (value, reg) {
                     (0x100, 0) => 0,
                     (0x200, 0) => 18,
@@ -154,8 +157,13 @@ impl Transfers for Adapter {
                 assert_eq!((reg, data.len(), state.starts), (0x4158, 0, 1));
                 assert!(matches!(state.uploads[1].1[228], 32 | 64));
                 assert_eq!(state.registers[&(6, 0x1004)], 0);
+                assert!(!state.return_requested, "return command repeated");
+                state.return_requested = true;
                 state.registers.insert((6, 0x730), 0);
                 state.registers.insert((0x46, 0x230), 0);
+                if let Some(errno) = state.return_error {
+                    return Err(io::Error::from_raw_os_error(errno));
+                }
             }
             #[cfg(xax_wake_ram)]
             (0xc0, 0x59, 1 | 2 | u16::MAX) => {
@@ -1219,6 +1227,32 @@ fn quiet_adapter() -> (Adapter, HostTraffic, handoff::Beacon) {
     (usb, traffic, before)
 }
 
+fn stock_adapter(receiver: Receiver) -> (Adapter, HostTraffic, handoff::Beacon) {
+    let (usb, traffic, before) = quiet_adapter();
+    usb.state.lock().unwrap().registers.extend([
+        ((6, 0), receiver.revision()),
+        ((6, 0x730), 1),
+        (
+            (6, 0x708),
+            if receiver == Receiver::Slim7612 {
+                1
+            } else {
+                0x1001
+            },
+        ),
+        ((0x46, 0x200), 1),
+        ((0x46, 0x204), 0x6801),
+        ((0x46, 0x20c), 0x100),
+    ]);
+    (usb, traffic, before)
+}
+
+fn finish_reset(state: &mut State) {
+    state.registers.insert((6, 0x730), 0);
+    let tsf = state.registers.get_mut(&(6, 0x111c)).unwrap();
+    *tsf = tsf.wrapping_add(50_000);
+}
+
 #[test]
 fn wake_handoff_recovers_only_a_verified_stock_loader() -> io::Result<()> {
     use handoff::{ImageMode, Receiver::*};
@@ -1227,6 +1261,8 @@ fn wake_handoff_recovers_only_a_verified_stock_loader() -> io::Result<()> {
         Capture,
         BeforeReset,
         AfterReset,
+        BeforeUpload,
+        WakePower,
         Ready,
     }
     use Stage::*;
@@ -1234,23 +1270,19 @@ fn wake_handoff_recovers_only_a_verified_stock_loader() -> io::Result<()> {
         (Original, Capture, None),
         (Slim7632, BeforeReset, None),
         (Slim7612, AfterReset, None),
+        (Original, BeforeUpload, None),
+        (Slim7632, WakePower, None),
+        (Slim7612, WakePower, None),
         (Original, Capture, Some(0xc000)),    // stale beacon
         (Original, AfterReset, Some(0x730)),  // MCU still running
         (Slim7632, BeforeReset, Some(0x708)), // no ROM patch
+        (Original, Ready, Some(0x2100)),      // wrong endpoint zero
         (Slim7612, Ready, None),
     ] {
-        let (usb, traffic, before) = quiet_adapter();
+        let (usb, traffic, before) = stock_adapter(receiver);
         let bus = Port(&usb);
         {
             let mut state = usb.state.lock().unwrap();
-            state.registers.extend([
-                ((6, 0), receiver.revision()),
-                ((6, 0x730), 1),
-                ((6, 0x708), 0x1001),
-                ((0x46, 0x200), 1),
-                ((0x46, 0x204), 0x6801),
-                ((0x46, 0x20c), 0x100),
-            ]);
             if abort == Capture {
                 state.registers.insert((6, 0x804), 0);
             }
@@ -1266,35 +1298,50 @@ fn wake_handoff_recovers_only_a_verified_stock_loader() -> io::Result<()> {
             &before,
             plan,
             || {
-                let after = usb.state.lock().unwrap().firmware_resets != 0;
-                if matches!((&abort, after), (AfterReset, true) | (BeforeReset, false)) {
+                let state = usb.state.lock().unwrap();
+                let after = state.firmware_resets != 0;
+                if matches!((&abort, after), (AfterReset, true) | (BeforeReset, false))
+                    || (abort == BeforeUpload && state.mac_writes.contains(&(0x7bc, 1)))
+                {
                     return Err(io::ErrorKind::Interrupted.into());
                 }
                 Ok(())
             },
             || {
                 let mut state = usb.state.lock().unwrap();
-                state
-                    .registers
-                    .insert((6, 0x730), u32::from(corrupt == Some(0x730)));
-                let tsf = state.registers.get_mut(&(6, 0x111c)).unwrap();
-                *tsf = tsf.wrapping_add(50_000);
+                finish_reset(&mut state);
+                if corrupt == Some(0x730) {
+                    state.registers.insert((6, 0x730), 1);
+                }
+                if abort == WakePower {
+                    state.registers.insert((0x46, 0x4404), 0);
+                }
+                if corrupt == Some(0x2100) {
+                    state.registers.insert((0x46, 0x2100), 9);
+                }
             },
         );
         if corrupt.is_some() {
             assert!(prepared.is_err());
         } else {
-            let plan = prepared?.plan;
+            let plan = prepared?.image;
             assert_eq!(plan.is_ok(), abort == Ready);
             if let Err(e) = plan {
-                assert_eq!(e.kind() == io::ErrorKind::Interrupted, abort != Capture);
+                assert_eq!(
+                    e.kind() == io::ErrorKind::Interrupted,
+                    !matches!(abort, Capture | WakePower)
+                );
             }
         }
         let state = usb.state.lock().unwrap();
         assert_eq!(state.firmware_resets, usize::from(corrupt != Some(0xc000)));
         assert_eq!(
-            state.mac_writes.contains(&(0x7bc, 1)),
-            corrupt.is_none() && receiver != Slim7612
+            state
+                .mac_writes
+                .iter()
+                .filter(|&&write| write == (0x7bc, 1))
+                .count(),
+            usize::from(corrupt.is_none() && receiver != Slim7612)
         );
         assert_eq!((state.starts, state.usb_resets), (0, 0));
         assert!(state.uploads.is_empty() && traffic.writes.try_recv().is_err());
@@ -1302,37 +1349,77 @@ fn wake_handoff_recovers_only_a_verified_stock_loader() -> io::Result<()> {
     Ok(())
 }
 
+fn wake_identity(receiver: Receiver) -> io::Result<loader::ram::descriptors::Descriptors> {
+    use super::loader::ram::descriptors;
+    let (pid, product) = if receiver.slim() {
+        ("02fe", 0xfe)
+    } else {
+        ("02e6", 0xe6)
+    };
+    descriptors::Descriptors::from_cached(pid, &descriptors::test_layout(product), "123456")
+}
+
+fn start_wake_image(
+    usb: &Adapter,
+    receiver: Receiver,
+    before: &handoff::Beacon,
+    original: &loader::ram::descriptors::Descriptors,
+) -> io::Result<()> {
+    let bus = Port(usb);
+    let plan = loader::ram::rx::Plan::capture(
+        bus,
+        receiver,
+        before,
+        &[PEER],
+        handoff::ImageMode::Continuous,
+    );
+    let loader = handoff::prepare_image(
+        bus,
+        receiver,
+        before,
+        plan,
+        || Ok(()),
+        || finish_reset(&mut usb.state.lock().unwrap()),
+    )?;
+    loader.image?.start(bus, original)
+}
+
+#[test]
+fn wake_handoff_partial_transfer_never_starts_or_rebinds() -> io::Result<()> {
+    for (receiver, section) in [
+        (Receiver::Original, 0x110800),
+        (Receiver::Slim7632, 0x80000),
+    ] {
+        let (usb, _traffic, before) = stock_adapter(receiver);
+        usb.state.lock().unwrap().short_at = Some(section);
+        let original = wake_identity(receiver)?;
+        assert!(start_wake_image(&usb, receiver, &before, &original).is_err());
+        let state = usb.state.lock().unwrap();
+        assert_eq!(state.uploads.len(), if receiver.slim() { 2 } else { 1 });
+        assert_eq!(
+            (state.starts, state.firmware_resets, state.usb_resets),
+            (0, 1, 0)
+        );
+        assert!(!state.return_requested);
+    }
+    Ok(())
+}
+
 #[test]
 fn wake_handoff_continuous_upload_and_return_preserve_each_receiver() -> io::Result<()> {
-    use super::loader::ram::{self, descriptors, rx::Plan};
+    use super::loader::ram::{self, descriptors};
     for (pid, revision, product, lock) in [
         ("02e6", 0x76320044, 0xe6, true),
         ("02fe", 0x76320044, 0xfe, true),
         ("02fe", 0x76120044, 0xfe, false),
     ] {
         let receiver = Receiver::detect(pid, revision)?;
-        let (usb, traffic, before) = quiet_adapter();
+        let (usb, traffic, before) = stock_adapter(receiver);
         let bus = Port(&usb);
-        usb.state.lock().unwrap().registers.extend([
-            ((6, 0), revision),
-            ((6, 0x708), if lock { 0x1001 } else { 1 }),
-            ((6, 0x7bc), 0),
-        ]);
-        let mut plan = Plan::capture(
-            bus,
-            receiver,
-            &before,
-            &[PEER],
-            handoff::ImageMode::Continuous,
-        )?;
         let layout = descriptors::test_layout(product);
-        plan.usb = Some(descriptors::Descriptors::from_cached(
-            pid, &layout, "123456",
-        )?);
-        handoff::release_patch_lock(bus, receiver)?;
-        ram::verify_handoff(bus, receiver, &before, Some(&plan))?;
-        ram::prepare_rebind(bus)?;
-        plan.usb.as_ref().unwrap().verify(bus)?;
+        let original = wake_identity(receiver)?;
+        start_wake_image(&usb, receiver, &before, &original)?;
+        ram::prepare_rebind(bus, &original)?;
         let mut state = usb.state.lock().unwrap();
         assert_eq!(state.starts, 1);
         assert_eq!(state.mac_writes.contains(&(0x7bc, 1)), lock);
@@ -1356,7 +1443,39 @@ fn wake_handoff_continuous_upload_and_return_preserve_each_receiver() -> io::Res
         assert!(traffic.writes.try_recv().is_err());
         data[612 + 10] ^= 1;
         drop(state);
-        assert!(plan.usb.unwrap().verify(bus).is_err());
+        assert!(original.verify(bus).is_err());
+    }
+    Ok(())
+}
+
+#[test]
+fn wake_handoff_lost_return_ack_requires_the_complete_original_usb_identity() -> io::Result<()> {
+    use super::loader::ram;
+    use nix::libc::{EINTR, ENODEV, ETIMEDOUT};
+    for (errno, changed) in [
+        (ETIMEDOUT, false),
+        (EINTR, false),
+        (ETIMEDOUT, true),
+        (ENODEV, false),
+    ] {
+        let (usb, _traffic, before) = stock_adapter(Receiver::Original);
+        let original = wake_identity(Receiver::Original)?;
+        start_wake_image(&usb, Receiver::Original, &before, &original)?;
+        {
+            let mut state = usb.state.lock().unwrap();
+            state.return_error = Some(errno);
+            if changed {
+                state.uploads[1].1[612 + 110] ^= 1; // different serial
+            }
+        }
+        let result = ram::prepare_rebind(Port(&usb), &original);
+        assert_eq!(result.is_ok(), !changed && errno != ENODEV);
+        let state = usb.state.lock().unwrap();
+        assert!(state.return_requested);
+        assert_eq!(
+            (state.starts, state.firmware_resets, state.usb_resets),
+            (1, 1, 0)
+        );
     }
     Ok(())
 }
@@ -1390,6 +1509,7 @@ fn wake_ram_upload_live_rx_requires_unchanged_linux_controls() -> io::Result<()>
         assert!(Plan::capture(bus, Receiver::Original, &before, &[], Receive).is_err());
         assert!(Plan::capture(bus, Receiver::Original, &before, &[PEER; 17], Receive).is_err());
         let plan = Plan::capture(bus, Receiver::Original, &before, &[PEER], kind)?;
+        let original = wake_identity(Receiver::Original)?;
         if let Some(reg) = change {
             let value = if reg == 0x808 { u32::MAX } else { 7 };
             usb.state.lock().unwrap().registers.insert((6, reg), value);
@@ -1400,14 +1520,19 @@ fn wake_ram_upload_live_rx_requires_unchanged_linux_controls() -> io::Result<()>
                 // The firmware transfer itself restores the upload value.
                 continue;
             }
-            assert!(ram::verify_handoff(bus, Receiver::Original, &before, Some(&plan)).is_err());
+            assert!(
+                ram::Handoff::prepare(bus, Receiver::Original, &before, Some(plan))?
+                    .start(bus, &original)
+                    .is_err()
+            );
             assert_eq!(usb.state.lock().unwrap().starts, 0);
             continue;
         }
-        ram::verify_handoff(bus, Receiver::Original, &before, Some(&plan))?;
+        ram::Handoff::prepare(bus, Receiver::Original, &before, Some(plan))?
+            .start(bus, &original)?;
         match kind {
             Receive => ram::rx::listen(bus, &AtomicBool::new(false))?,
-            Return => ram::prepare_rebind(bus)?,
+            Return => ram::prepare_rebind(bus, &original)?,
             PortWake | SystemWake | Continuous => (),
         }
         let state = usb.state.lock().unwrap();
@@ -1423,14 +1548,14 @@ fn wake_ram_upload_live_rx_requires_unchanged_linux_controls() -> io::Result<()>
                 Continuous => 64,
             }
         );
+        assert_eq!(data.len(), if kind == Receive { 612 } else { 736 });
         if kind == Return {
-            assert!(data[512..].iter().all(|&b| b == 0));
+            assert!(data[512..612].iter().all(|&b| b == 0));
             continue;
         }
-        assert_eq!(data.len(), 612);
         assert_eq!(&data[512..516], &1u32.to_le_bytes());
         assert_eq!(&data[516..522], &PEER);
-        assert!(data[522..].iter().all(|&b| b == 0));
+        assert!(data[522..612].iter().all(|&b| b == 0));
         assert!(traffic.writes.try_recv().is_err());
     }
     Ok(())
@@ -1462,7 +1587,7 @@ fn wake_ram_upload_preserves_the_quiet_linux_beacon() -> io::Result<()> {
             .registers
             .insert((6, reg), value)
             .unwrap();
-        assert!(ram::handoff_image(bus, Receiver::Original, &before, None).is_err());
+        assert!(ram::Handoff::prepare(bus, Receiver::Original, &before, None).is_err());
         usb.state
             .lock()
             .unwrap()
@@ -1471,9 +1596,10 @@ fn wake_ram_upload_preserves_the_quiet_linux_beacon() -> io::Result<()> {
     }
     let mut open = before;
     open.slot[20 + 46] = 1;
-    assert!(ram::handoff_image(bus, Receiver::Original, &open, None).is_err());
+    assert!(ram::Handoff::prepare(bus, Receiver::Original, &open, None).is_err());
     assert!(usb.state.lock().unwrap().uploads.is_empty());
-    ram::verify_handoff(bus, Receiver::Original, &before, None)?;
+    ram::Handoff::prepare(bus, Receiver::Original, &before, None)?
+        .start(bus, &wake_identity(Receiver::Original)?)?;
     let state = usb.state.lock().unwrap();
     assert_eq!(
         (state.starts, state.usb_resets, state.firmware_resets),

@@ -35,7 +35,6 @@ const CONTROLS: [u16; 24] = [
 pub(in crate::radio) struct Plan<'a> {
     peers: &'a [[u8; 6]],
     controls: [u32; CONTROLS.len()],
-    pub(in crate::radio) usb: Option<descriptors::Descriptors>,
     pub(in crate::radio) kind: handoff::ImageMode,
 }
 
@@ -94,7 +93,6 @@ impl<'a> Plan<'a> {
                 _ => peers,
             },
             controls: snapshot(bus, CONTROLS)?,
-            usb: None,
             kind,
         })
     }
@@ -146,9 +144,6 @@ impl<'a> Plan<'a> {
         data.extend((self.peers.len() as u32).to_le_bytes());
         data.extend(self.peers.as_flattened());
         data.resize(512 + 4 + 16 * 6, 0);
-        if let Some(usb) = &self.usb {
-            usb.append(data);
-        }
     }
 }
 

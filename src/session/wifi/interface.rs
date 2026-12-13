@@ -28,7 +28,6 @@ const SET_BEACON: u8 = 14;
 const START_AP: u8 = 15;
 const STOP_AP: u8 = 16;
 const SET_BSS: u8 = 25;
-const FRAME: u8 = 59;
 
 // Stable values from linux/nl80211.h.
 const WIPHY: u16 = 1;
@@ -713,7 +712,7 @@ impl Interfaces {
         attrs.number(IFINDEX, self.channels.ap);
         attrs.put(FRAME_DATA, frame);
         attrs.put(TX_NO_CCK_RATE, &[]);
-        self.nl.query(FRAME, &attrs).map(drop)
+        self.nl.submit_frame(&attrs)
     }
 
     pub fn tune(&self, next: u8, pairing: bool) -> io::Result<()> {

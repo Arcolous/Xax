@@ -54,10 +54,15 @@ fn invalid() -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, "invalid kernel netlink reply")
 }
 
+// NL80211_CMD_FRAME and NL80211_ATTR_COOKIE from linux/nl80211.h.
+const FRAME: u8 = 59;
+const COOKIE: u16 = 88;
+
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum Reply {
     Ack,
     Query,
+    Frame,
     Dump,
 }
 
@@ -95,7 +100,7 @@ impl Socket {
         bytes.extend(kind.to_ne_bytes());
         let flags = libc::NLM_F_REQUEST
             | match reply {
-                Reply::Query => 0,
+                Reply::Query | Reply::Frame => 0,
                 Reply::Dump => libc::NLM_F_DUMP,
                 Reply::Ack => libc::NLM_F_ACK,
             };
@@ -105,13 +110,20 @@ impl Socket {
         bytes.extend(header);
         bytes.extend(attrs.bytes());
         let fd = self.fd.as_raw_fd();
-        socket::sendto(fd, &bytes, &NetlinkAddr::new(0, 0), MsgFlags::empty())?;
+        // nl80211 returns the submission cookie in the FRAME request
+        // handler. Never wait for a lost cookie on the controller input loop.
+        let (flags, timeout) = if reply == Reply::Frame {
+            (MsgFlags::MSG_DONTWAIT, 0u16)
+        } else {
+            (MsgFlags::empty(), 1000u16)
+        };
+        socket::sendto(fd, &bytes, &NetlinkAddr::new(0, 0), flags)?;
         bytes.resize(if reply == Reply::Dump { 65536 } else { 8192 }, 0);
         let mut result = Vec::new();
         loop {
             if poll(
                 &mut [PollFd::new(self.fd.as_fd(), PollFlags::POLLIN)],
-                1000u16,
+                timeout,
             )? == 0
             {
                 return Err(io::ErrorKind::TimedOut.into());
@@ -140,10 +152,17 @@ fn parse(
         let h = bytes.first_chunk::<20>().ok_or_else(invalid)?;
         let size = u32::from_ne_bytes(h[..4].try_into().unwrap()) as usize;
         let flags = u16::from_ne_bytes([h[6], h[7]]);
-        if !(20..=bytes.len()).contains(&size)
-            || h[8..12] != seq.to_ne_bytes()
-            || flags & libc::NLM_F_DUMP_INTR as u16 != 0
-        {
+        if !(20..=bytes.len()).contains(&size) {
+            return Err(invalid());
+        }
+        // An interrupted request can leave a reply queued on this socket.
+        // Discard older replies (including errors) before interpreting them.
+        let received = u32::from_ne_bytes(h[8..12].try_into().unwrap());
+        if seq.wrapping_sub(received) as i32 > 0 {
+            bytes = bytes.get(size.next_multiple_of(4)..).ok_or_else(invalid)?;
+            continue;
+        }
+        if received != seq || flags & libc::NLM_F_DUMP_INTR as u16 != 0 {
             return Err(invalid());
         }
         let msg = u16::from_ne_bytes([h[4], h[5]]);
@@ -166,6 +185,12 @@ fn parse(
         }
         if msg != kind || reply == Reply::Ack {
             return Err(invalid());
+        }
+        if reply == Reply::Frame {
+            if h[16] != FRAME || get(&bytes[20..size], COOKIE).is_none_or(|v| v.len() != 8) {
+                return Err(invalid());
+            }
+            return Ok(true);
         }
         result.extend_from_slice(&bytes[20..size]);
         if reply == Reply::Query {
@@ -202,6 +227,12 @@ impl Nl80211 {
     pub fn query(&self, cmd: u8, attrs: &Attributes) -> io::Result<Vec<u8>> {
         self.socket
             .request(self.family, &[cmd, 1, 0, 0], attrs, Reply::Query)
+    }
+
+    pub fn submit_frame(&self, attrs: &Attributes) -> io::Result<()> {
+        self.socket
+            .request(self.family, &[FRAME, 1, 0, 0], attrs, Reply::Frame)
+            .map(drop)
     }
 
     pub fn dump(&self, cmd: u8, attrs: &Attributes) -> io::Result<Vec<u8>> {
@@ -255,7 +286,7 @@ mod tests {
         ack[..4].copy_from_slice(&20u32.to_ne_bytes());
         ack[4..6].copy_from_slice(&(libc::NLMSG_ERROR as u16).to_ne_bytes());
         ack[8..12].copy_from_slice(&1u32.to_ne_bytes());
-        assert!(parse(&ack, 32, 2, Reply::Ack, &mut Vec::new()).is_err());
+        assert!(parse(&ack, 32, 0, Reply::Ack, &mut Vec::new()).is_err());
         assert!(parse(&ack, 32, 1, Reply::Query, &mut Vec::new()).is_err());
         assert!(parse(&ack, 32, 1, Reply::Ack, &mut Vec::new()).unwrap());
         ack[16..20].copy_from_slice(&(-libc::EBUSY).to_ne_bytes());
@@ -265,6 +296,54 @@ mod tests {
                 .raw_os_error(),
             Some(libc::EBUSY)
         );
+    }
+
+    #[test]
+    fn stale_frame_replies_cannot_complete_or_fail_the_next_request() -> io::Result<()> {
+        let mut stale = [0; 24];
+        stale[..4].copy_from_slice(&24u32.to_ne_bytes());
+        stale[4..6].copy_from_slice(&32u16.to_ne_bytes());
+        stale[8..12].copy_from_slice(&u32::MAX.to_ne_bytes());
+        stale[20..].copy_from_slice(&[4, 0, 1, 0]);
+        let mut result = Vec::new();
+        assert!(!parse(&stale, 32, 0, Reply::Query, &mut result)?);
+        assert!(result.is_empty());
+
+        let mut current = stale;
+        current[8..12].copy_from_slice(&0u32.to_ne_bytes());
+        stale[4..6].copy_from_slice(&(libc::NLMSG_ERROR as u16).to_ne_bytes());
+        stale[16..20].copy_from_slice(&(-libc::EBUSY).to_ne_bytes());
+        assert!(parse(
+            &[stale, current].concat(),
+            32,
+            0,
+            Reply::Query,
+            &mut result
+        )?);
+        assert_eq!(result, current[20..]);
+        assert!(parse(&stale[..23], 32, 0, Reply::Query, &mut result).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn frame_submission_needs_a_matching_kernel_cookie() -> io::Result<()> {
+        let mut msg = [0; 32];
+        msg[..4].copy_from_slice(&32u32.to_ne_bytes());
+        msg[4..6].copy_from_slice(&42u16.to_ne_bytes());
+        msg[8..12].copy_from_slice(&7u32.to_ne_bytes());
+        msg[16] = FRAME;
+        msg[20..22].copy_from_slice(&12u16.to_ne_bytes());
+        msg[22..24].copy_from_slice(&COOKIE.to_ne_bytes());
+        let submitted = |msg: &[u8]| parse(msg, 42, 7, Reply::Frame, &mut Vec::new());
+        assert!(submitted(&msg)?);
+        for index in [16, 20, 22] {
+            let mut bad = msg;
+            bad[index] ^= 1;
+            assert!(submitted(&bad).is_err());
+        }
+        msg[8..12].copy_from_slice(&6u32.to_ne_bytes());
+        assert!(!submitted(&msg)?);
+        Ok(())
     }
 
     #[test]

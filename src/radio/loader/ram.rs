@@ -38,11 +38,7 @@ impl Sample {
     }
 }
 
-fn check_link(bus: Port<'_>, receiver: Receiver, _sample: &Sample, wake: bool) -> io::Result<()> {
-    #[cfg(xax_wake_lab)]
-    if _sample.check() != 0 {
-        return Err(io::Error::other("host listener self-test failed"));
-    }
+fn check_link(bus: Port<'_>, receiver: Receiver) -> io::Result<()> {
     let chip = Radio(0).get(bus)?;
     if chip != receiver.revision() {
         return Err(io::Error::other("unexpected ASIC revision"));
@@ -54,6 +50,14 @@ fn check_link(bus: Port<'_>, receiver: Receiver, _sample: &Sample, wake: bool) -
     wake_trace!("USB link {link:08x}, endpoint zero {ep0:08x}");
     if link & 7 != 3 || link & 0x7f00_0000 == 0 || ep0 & 0x3ff != 64 {
         return Err(io::Error::other("unexpected USB controller layout"));
+    }
+    Ok(())
+}
+
+fn check_image(bus: Port<'_>, _sample: &Sample, wake: bool) -> io::Result<()> {
+    #[cfg(xax_wake_lab)]
+    if _sample.check() != 0 {
+        return Err(io::Error::other("host listener self-test failed"));
     }
     if wake {
         let power = System(0x4404).get(bus)?;
@@ -81,40 +85,24 @@ fn upload(bus: Port<'_>, receiver: Receiver, code: &[u8], data: &[u8]) -> io::Re
     Ok(())
 }
 
-pub(in crate::radio) fn handoff_image(
+// The stock loader is still intact throughout preparation. Once the
+// first upload write is attempted, only a verified RAM image can return.
+pub(in crate::radio) struct Handoff<'a> {
+    receiver: Receiver,
+    sample: Sample,
+    tsf: u32,
+    profile: Option<rx::Plan<'a>>,
+}
+
+pub(in crate::radio) fn check_loader(
     bus: Port<'_>,
     receiver: Receiver,
     before: &handoff::Beacon,
-    live: Option<&rx::Plan<'_>>,
 ) -> io::Result<()> {
-    let sample = Sample::from_beacon(*before);
-    if handoff::quiet_sample(bus, before, "Before upload")? & 1 != 0 {
+    if handoff::quiet_sample(bus, before, "Stock loader")? & 1 != 0 {
         return Err(io::Error::other("firmware still running"));
     }
-    check_link(
-        bus,
-        receiver,
-        &sample,
-        live.is_some_and(|plan| plan.kind.wake_controls()),
-    )?;
-    match live {
-        Some(plan) => {
-            let mut data = sample.data(plan.kind.flags());
-            plan.append(&mut data);
-            upload(bus, receiver, rx::CODE, &data)?;
-        }
-        #[cfg(xax_wake_ram)]
-        None => cold::upload_sample(bus, receiver, &sample, 4)?,
-        #[cfg(not(xax_wake_ram))]
-        None => return Err(io::Error::other("a wake profile is required")),
-    }
-    if handoff::quiet_sample(bus, before, "After transfer")? & 1 != 0 {
-        return Err(io::Error::other("unexpected MCU restart"));
-    }
-    if let Some(plan) = live {
-        plan.verify(bus)?;
-    }
-    restart(bus)
+    check_link(bus, receiver)
 }
 
 fn query(bus: Port<'_>, tag: u16) -> io::Result<[u8; 16]> {
@@ -161,28 +149,78 @@ impl Clocks {
     }
 }
 
-pub(in crate::radio) fn verify_handoff(
-    bus: Port<'_>,
-    receiver: Receiver,
-    before: &handoff::Beacon,
-    live: Option<&rx::Plan<'_>>,
-) -> io::Result<()> {
-    let tsf = Radio(0x111c).get(bus)?;
-    handoff_image(bus, receiver, before, live)?;
-    // The bootloader's register requests are no longer available.
-    let clocks = |tag| Clocks::decode(query(bus, tag)?, tag);
-    sleep(Duration::from_millis(100));
-    let first = clocks(0x190a)?;
-    sleep(Duration::from_millis(50));
-    let second = clocks(0x62b5)?;
-    first.verify(tsf, &second)?;
-    wake_trace!("RAM program verified the closed beacon twice. MAC idle, both clocks advancing.");
-    Ok(())
+impl<'a> Handoff<'a> {
+    pub(in crate::radio) fn prepare(
+        bus: Port<'_>,
+        receiver: Receiver,
+        before: &handoff::Beacon,
+        profile: Option<rx::Plan<'a>>,
+    ) -> io::Result<Self> {
+        let tsf = Radio(0x111c).get(bus)?;
+        check_loader(bus, receiver, before)?;
+        let sample = Sample::from_beacon(*before);
+        let wake = profile.as_ref().is_some_and(|p| p.kind.wake_controls());
+        check_image(bus, &sample, wake)?;
+        Ok(Self {
+            receiver,
+            sample,
+            tsf,
+            profile,
+        })
+    }
+
+    pub(in crate::radio) fn start(
+        self,
+        bus: Port<'_>,
+        original: &descriptors::Descriptors,
+    ) -> io::Result<()> {
+        let Self {
+            receiver,
+            sample,
+            tsf,
+            profile,
+        } = self;
+        match &profile {
+            Some(plan) => {
+                let mut data = sample.data(plan.kind.flags());
+                plan.append(&mut data);
+                if plan.kind.wake_controls() {
+                    original.append(&mut data);
+                }
+                upload(bus, receiver, rx::CODE, &data)?;
+            }
+            #[cfg(xax_wake_ram)]
+            None => cold::upload_sample(bus, receiver, &sample, 4)?,
+            #[cfg(not(xax_wake_ram))]
+            None => return Err(io::Error::other("a wake profile is required")),
+        }
+        if handoff::quiet_sample(bus, &sample.radio, "After transfer")? & 1 != 0 {
+            return Err(io::Error::other("unexpected MCU restart"));
+        }
+        if let Some(plan) = profile {
+            plan.verify(bus)?;
+        }
+        restart(bus)?;
+        // The bootloader's register requests are no longer available.
+        let clocks = |tag| Clocks::decode(query(bus, tag)?, tag);
+        sleep(Duration::from_millis(100));
+        let first = clocks(0x190a)?;
+        sleep(Duration::from_millis(50));
+        let second = clocks(0x62b5)?;
+        first.verify(tsf, &second)?;
+        wake_trace!(
+            "RAM program verified the closed beacon twice. MAC idle, both clocks advancing."
+        );
+        Ok(())
+    }
 }
 
 // The return image only accepts these fixed requests after both clocks
 // have been proved. It implements neither of the ROM's register requests.
-pub(in crate::radio) fn prepare_rebind(bus: Port<'_>) -> io::Result<()> {
+pub(in crate::radio) fn prepare_rebind(
+    bus: Port<'_>,
+    original: &descriptors::Descriptors,
+) -> io::Result<()> {
     let mut reply = [[0; 4]; 4];
     bus.0
         .control(0xc0, 0x5a, 0x524f, 0x4158, reply.as_flattened_mut())?;
@@ -194,7 +232,19 @@ pub(in crate::radio) fn prepare_rebind(bus: Port<'_>) -> io::Result<()> {
         ));
     }
     wake_trace!("Preparing the original high-speed configuration for driver reset.");
-    bus.0.control(0x40, 0x5a, 0x5253, 0x4158, &mut [])
+    // The listener only serves GET_DESCRIPTOR after entering rebind mode.
+    // A lost status stage can be resolved by reading the full identity.
+    // Never repeat the transition or accept a partial match.
+    if let Err(e) = bus.0.control(0x40, 0x5a, 0x5253, 0x4158, &mut []) {
+        if !matches!(
+            e.kind(),
+            io::ErrorKind::TimedOut | io::ErrorKind::Interrupted
+        ) {
+            return Err(e);
+        }
+        eprintln!("USB return acknowledgment lost ({e}). Checking the receiver identity.");
+    }
+    original.verify(bus)
 }
 
 #[derive(Debug, PartialEq)]

@@ -169,7 +169,7 @@ pub trait Wireless {
     fn next_channel(&mut self, pairing: bool) -> io::Result<()>;
     fn restore_preferred_channel(&mut self) -> io::Result<()>;
     fn pairing(&self, enabled: bool) -> io::Result<()>;
-    // For handshake replies, false means the transmit queue was busy.
+    // For handshake replies, false means submission was not confirmed.
     // Leave the current step intact for the controller's next request.
     fn pair(&mut self, peer: Mac) -> io::Result<bool>;
     fn associate(&mut self, id: u8, peer: Mac) -> io::Result<bool>;

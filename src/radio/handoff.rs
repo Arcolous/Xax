@@ -477,7 +477,7 @@ pub(crate) fn sleep(
 // when sleep was canceled. Only an intact, idle receiver may take this
 // path. Once an upload starts the stock return path no longer applies.
 pub(super) struct StockLoader<'a> {
-    pub(super) plan: io::Result<ram::rx::Plan<'a>>,
+    pub(super) image: io::Result<ram::Handoff<'a>>,
 }
 
 pub(super) fn prepare_image<'a>(
@@ -498,13 +498,24 @@ pub(super) fn prepare_image<'a>(
     }
     check_reset(bus, receiver, before, wait)?;
     let plan = plan.and_then(checked);
-    if plan.as_ref().is_ok_and(|plan| !plan.kind.wake_controls()) {
+    let receive_only = plan.as_ref().is_ok_and(|plan| !plan.kind.wake_controls());
+    let image = plan.and_then(|plan| ram::Handoff::prepare(bus, receiver, before, Some(plan)));
+    if receive_only {
         // The receive-only lab stage deliberately leaves the driver detached.
-        return Ok(StockLoader { plan });
+        let ready = image?;
+        check_active()?;
+        return Ok(StockLoader { image: Ok(ready) });
+    }
+    if image.is_err() {
+        // A failed preflight may itself indicate a changed radio or USB
+        // link. Prove the loader is intact independently of wake support.
+        ram::check_loader(bus, receiver, before)?;
     }
     boot_state(bus, "Stock loader")?;
     release_patch_lock(bus, receiver)?;
-    Ok(StockLoader { plan })
+    // Sleep may have been cancelled during the last control transfers.
+    let image = image.and_then(|ready| check_active().map(|()| ready));
+    Ok(StockLoader { image })
 }
 
 pub(crate) fn run(
@@ -549,15 +560,12 @@ pub(crate) fn run(
         let plan =
             observed.and_then(|()| ram::rx::Plan::capture(bus, receiver, before, peers, kind));
         let loader = prepare_image(bus, receiver, before, plan, check_active, wait)?;
-        let mut plan = match loader.plan {
-            Ok(plan) => plan,
+        let image = match loader.image {
+            Ok(ready) => ready,
             Err(e) => return rebind(usb, adapter, receiver).and(Err(e)),
         };
-        if plan.kind.wake_controls() {
-            plan.usb = Some(descriptors);
-        }
-        ram::verify_handoff(bus, receiver, before, Some(&plan))?;
-        let outcome = match plan.kind {
+        image.start(bus, &descriptors)?;
+        let outcome = match kind {
             #[cfg(xax_wake_ram)]
             ImageMode::Receive => return ram::rx::listen(bus, stop),
             #[cfg(xax_wake_ram)]
@@ -566,18 +574,14 @@ pub(crate) fn run(
             ImageMode::Return => Ok(()),
             _ => system
                 .ok_or_else(|| io::Error::other("missing USB wake policy"))?
-                .run(&usb, active, stop, plan.kind == ImageMode::Continuous),
+                .run(&usb, active, stop, kind == ImageMode::Continuous),
         };
         // Even after a missed association or a manual resume, return the
         // same USB device to Linux before reporting the outcome.
         if let Err(e) = &outcome {
             eprintln!("Wake check failed ({e}). Checking for a safe return to Linux.");
         }
-        ram::prepare_rebind(bus)?;
-        plan.usb
-            .as_ref()
-            .ok_or_else(|| io::Error::other("no original USB configuration"))?
-            .verify(bus)?;
+        ram::prepare_rebind(bus, &descriptors)?;
         outcome
     } else {
         observed?;
@@ -598,7 +602,7 @@ pub(crate) fn run(
         #[cfg(xax_wake_ram)]
         if matches!(stage, Stage::Ram) {
             check_active()?;
-            return ram::verify_handoff(bus, receiver, before, None);
+            return ram::Handoff::prepare(bus, receiver, before, None)?.start(bus, &descriptors);
         }
         boot_state(bus, "After reset")?;
         release_patch_lock(bus, receiver)?;
