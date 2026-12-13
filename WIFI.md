@@ -16,7 +16,9 @@ Integrated models `045e:02f9` and `045e:091e` may lack a static `mt76x2u` driver
 
 On some kernels a warm reboot can leave an MT7632 receiver unbound with `could not get hardware semaphore for ROM PATCH` in the kernel log. On startup, Xax checks the original or slim adapter’s USB identity, chip revision, firmware state and idle radio under an exclusive claim. If the patch is ready and the lock is stuck, Xax releases it and asks Linux to probe that interface once. Xax leaves bound drivers alone. An unsuccessful retry requires a replug.
 
-Each receiver saves its channel separately from its pairings after the first encrypted gamepad report reaches Linux. A permitted channel from suspend takes priority over the saved channel. The receiver tries its usual starting channel if neither is available. With saved controllers, it listens there for five seconds before checking both bands, allowing one second of listening per empty channel and at least two seconds after answering a saved controller’s probe. The startup scan keeps pairing closed and ends on successful input or after one minute. Computer Wi-Fi stays on its selected channel.
+Each receiver saves its channel separately from its pairings after the first encrypted gamepad report reaches Linux. A permitted channel from suspend takes priority over the saved channel. With paired controllers, the receiver stays on that resume or saved channel for the first 15 seconds so you have time to turn on a controller after startup. If neither channel is available, it tries its usual starting channel for five seconds.
+
+If no controller has connected, the receiver then checks both bands. It listens for one second per empty channel and at least two seconds after answering a saved controller’s probe. The startup scan keeps pairing closed and ends on successful input or one minute after startup. Computer Wi-Fi stays on its selected channel.
 
 ## Automatic channel optimization
 
@@ -127,7 +129,9 @@ If Linux is busy or the submission confirmation is lost, Xax waits for that cont
 
 The queue holds up to 16 outgoing frames per controller. If it overflows, Xax retires only that connection. An unanswered Identify can use one extra wake window. A matching cleartext delivery acknowledgment or a primary metadata response cancels the queued retry. Battery and input reports leave the retry intact. Each protected copy gets a distinct CCMP packet number. Duplicate polls cannot advance the queue. Xax filters duplicate setup frames and processes input immediately after authentication and replay checks. A temporarily busy socket defers the pending command to the next poll while still delivering input.
 
-Xax can acknowledge a metadata or authentication fragment in the same wake window, even if another message precedes it. During the second metadata exchange after encryption, a new request replaces an unsent discovery sequence. A late first fragment cancels that sequence. If the transmit queue stays busy, only the latest cumulative acknowledgment for each transfer remains pending.
+Xax can acknowledge a metadata or authentication fragment in the same wake window, even if another message precedes it. A new Identify request replaces unsent copies from the previous request. After encryption, this includes the associated Pause and Start commands. A late first fragment cancels that sequence. If a transfer restarts while the transmit queue is busy, Xax drops obsolete partial acknowledgments and preserves completed acknowledgments for other messages.
+
+If a saved controller times out waiting for initial metadata or a security reply, Xax asks that controller to associate again. Other controllers stay connected and pairing stays closed. The service log reports byte counts for stalled transfers and the expected reply for a security timeout. For example, the controller can acknowledge every byte of the host key and still time out before sending the separate security acknowledgment. These diagnostics contain no packet contents or keys.
 
 Identical pending authentication messages share one queue entry. A valid security acknowledgment can advance the sender and deliver the next fragment in the same window. Repeated cold starts with two physical controllers are still needed to measure first-attempt reliability.
 

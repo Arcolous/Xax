@@ -422,24 +422,34 @@ fn older_snapshots_do_not_invent_measurements() -> io::Result<()> {
     Ok(())
 }
 
-#[test]
-fn full_radio_with_history_fits_one_status_reply() {
+fn full_radio() -> Snapshot {
     let mut view = serde_json::to_value(diagnostic_snapshot()).unwrap();
+    view["offline"] = json!([]);
+    view["transport"] = json!("wifi");
+    view["usb"] = Value::Null;
+    view["connected"] = json!(crate::session::MAX_SLOTS);
     let mut device = view["devices"][1].take();
-    device["nickname"] = json!("Living Room Controller");
+    device["nickname"] = json!("🎮".repeat(16));
     device["name"] = json!("Xbox Elite Wireless Controller Series 2");
     let mut acc = device["accessories"][0].take();
     acc["battery"] = device["battery"].clone();
-    acc["name"] = json!("Xbox One Stereo Headset Adapter");
+    // Third-party models may have long names in the local hardware database.
+    acc["name"] = json!("A".repeat(78));
+    acc["control_id"] = json!("1234567.16.7");
     acc["firmware"] = json!("5.23.1001.2345");
     acc["capabilities"] = device["capabilities"].clone();
     acc["event_path"] = json!("/dev/input/event123");
     device["accessories"] = Value::Array(vec![acc; 7]);
     let wireless = &mut device["wireless"];
+    wireless["packets"] = json!(12_345_678);
+    wireless["input_reports"] = json!(7_654_321);
     let sample = wireless["signal_history"][0].take();
     let mut loss = wireless["recent_disconnects"][0].take();
     loss["reason"] = json!("Wi-Fi controller stopped responding");
     loss["ms_ago"] = json!(12_345_678);
+    loss["report_age_ms"] = json!(123_456);
+    loss["signal_age_ms"] = json!(2000);
+    loss["packet_age_ms"] = json!(2000);
     let polling = json!({
         "window_ms": 10000, "wake_hz": 124.8, "report_hz": 125.1, "intervals": 256,
         "p50_us": 8000, "p95_us": 8200, "max_us": 16100
@@ -454,9 +464,40 @@ fn full_radio_with_history_fits_one_status_reply() {
     wireless["signal_history"] = Value::Array(vec![sample; 8]);
     wireless["recent_disconnects"] = Value::Array(vec![loss; 6]);
     view["devices"] = Value::Array(vec![device; crate::session::MAX_SLOTS as usize]);
-    let snapshot: Snapshot = serde_json::from_value(view).unwrap();
-    let bytes = serde_json::to_vec(&snapshot).unwrap();
+    let mut snapshot: Snapshot = serde_json::from_value(view).unwrap();
+    for (i, device) in snapshot.devices.iter_mut().enumerate() {
+        device.slot = (i + 1) as u8;
+        for (j, accessory) in device.accessories.iter_mut().enumerate() {
+            accessory.index = (j + 1) as u8;
+        }
+    }
+    snapshot
+}
+
+#[test]
+fn full_radio_with_history_fits_one_status_reply() {
+    let bytes = serde_json::to_vec(&full_radio()).unwrap();
     assert!(bytes.len() <= socket::LIMIT, "{} bytes", bytes.len());
+}
+
+#[test]
+#[ignore = "requires Linux abstract Unix sockets"]
+fn linux_status_delivers_a_full_radio_with_history() -> io::Result<()> {
+    let port = format!("full-{}", std::process::id());
+    let mut server = Server::bind(&port)?;
+    let snapshot = full_radio();
+    let expected = serde_json::to_value(&snapshot)?;
+    let reply = thread::scope(|scope| {
+        let reader = scope.spawn(|| read(&port));
+        let mut pending = Some(snapshot);
+        while pending.is_some() && !reader.is_finished() {
+            server.poll(Instant::now(), || pending.take().unwrap());
+            thread::sleep(Duration::from_millis(1));
+        }
+        reader.join().unwrap()
+    })?;
+    assert_eq!(serde_json::to_value(reply)?, expected);
+    Ok(())
 }
 
 #[test]

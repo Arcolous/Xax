@@ -125,6 +125,20 @@ impl Exchange {
         self.version as u8
     }
 
+    // Keep handshake diagnostics independent of credential and key data.
+    pub fn waiting_for(&self) -> &'static str {
+        match self.phase {
+            Phase::HelloAck => "Hello acknowledgment",
+            Phase::PeerHello => "device Hello",
+            Phase::Certificate(_) => "device certificate",
+            Phase::DeviceKey(_) => "signed device key",
+            Phase::KeyAck => "host key acknowledgment",
+            Phase::FinishedAck => "host Finished acknowledgment",
+            Phase::PeerFinished => "device Finished",
+            Phase::Complete => "encryption confirmation",
+        }
+    }
+
     pub fn begin() -> io::Result<(Self, Vec<u8>)> {
         let mut session = Self {
             version: Version::V1,

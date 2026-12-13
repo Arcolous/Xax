@@ -311,10 +311,10 @@ fn run(
     }
     let saved = (matches!(role, Role::Receiver(..)) && start == Start::Normal)
         .then(|| saved::Channel::load(&bonds));
-    let reconnect = saved.as_ref().filter(|_| !bonds.paired().is_empty());
-    if let Some(hint) = reconnect {
-        plan.mode.prefer_saved(&mut plan.scan, hint.last);
-    }
+    let reconnect = saved
+        .as_ref()
+        .filter(|_| !bonds.paired().is_empty())
+        .map(|hint| plan.mode.prefer_saved(&mut plan.scan, hint.last));
     let mut status = status::Server::bind(port)?;
     let mac = plan.mac;
     let channel = plan.scan[0];
@@ -328,8 +328,8 @@ fn run(
     }
     let now = Instant::now();
     let mut session = Session::new(&mut radio, start == Start::Triggers, now, bonds);
-    if reconnect.is_some() {
-        session.pair.reconnect_scan(now);
+    if let Some(first) = reconnect {
+        session.pair.reconnect_scan(now, first);
     }
     println!(
         "Xbox Wireless over Linux Wi-Fi on {port} ({name}), channel {channel} · {} paired device(s)",
@@ -440,7 +440,11 @@ struct Command {
 enum CommandKind {
     Discovery,
     IdentifyRetry(u8),
-    SetupAck { command: u8, sequence: u8 },
+    SetupAck {
+        command: u8,
+        sequence: u8,
+        partial: bool,
+    },
     Other,
 }
 
@@ -646,11 +650,6 @@ impl<T: Air> Session<'_, Wifi<T>> {
         if confirmed.load(Ordering::Relaxed) != channel
             && self.clients.0.values().any(super::Client::input_ready)
         {
-            // End the startup search once protected discovery has completed.
-            // A manual pairing window still belongs to the user.
-            if self.pair.opened_at.is_none() {
-                self.pair.close();
-            }
             self.r.scan[..=self.r.selected].rotate_right(1);
             self.r.selected = 0;
             confirmed.store(channel, Ordering::Relaxed);
@@ -938,12 +937,33 @@ impl<T: Air> Wireless for Wifi<T> {
         }
         let identify = matches!(data, [4, SYSTEM, _, 0]);
         let kind = match *data {
-            [1, SYSTEM, sequence, 9, 0, command @ (4 | 6), SYSTEM, ..] => {
-                // Never replay an older offset after send pressure. Append
-                // the replacement in packet-number order, with a fresh nonce.
-                let ack = CommandKind::SetupAck { command, sequence };
-                pending.retain(|c| c.kind != ack);
-                ack
+            [
+                1,
+                SYSTEM,
+                sequence,
+                9,
+                0,
+                command @ (4 | 6),
+                SYSTEM,
+                ..,
+                lo,
+                hi,
+            ] if data.len() == 13 => {
+                // Only one fragmented transfer can make progress per endpoint.
+                // Retire stale offsets, but preserve completed ACKs for other
+                // messages. Append in packet-number order with a fresh nonce.
+                let partial = lo != 0 || hi != 0;
+                pending.retain(|c| {
+                    !matches!(c.kind,
+                        CommandKind::SetupAck { command: cmd, sequence: seq, partial: unfinished }
+                            if cmd == command && (seq == sequence || partial && unfinished)
+                    )
+                });
+                CommandKind::SetupAck {
+                    command,
+                    sequence,
+                    partial,
+                }
             }
             [5, SYSTEM, _, 1, state @ (0 | 1)] if secure => {
                 // Each protected metadata retry starts with Pause. Replace
@@ -953,7 +973,13 @@ impl<T: Air> Wireless for Wifi<T> {
                 }
                 CommandKind::Discovery
             }
-            _ if identify => CommandKind::Discovery,
+            _ if identify => {
+                // Plain discovery starts at Identify, without a preceding Pause.
+                if !secure {
+                    Command::retire_discovery(&mut pending);
+                }
+                CommandKind::Discovery
+            }
             _ => CommandKind::Other,
         };
         if pending.len() + 1 + usize::from(identify) > MAX_PENDING {

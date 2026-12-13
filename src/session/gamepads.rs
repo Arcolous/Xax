@@ -67,7 +67,6 @@ impl<R: Wireless> Session<'_, R> {
         for (&slot, client) in &mut self.clients.0 {
             if client.link == super::Link::Encrypted
                 && let Some(ep) = client.endpoints.get_mut(&0)
-                && (ep.input_seen || ep.returning.is_some() || ep.reserved_until.is_some())
                 && let Some(pad) = PausedPad::take(ep, now)
             {
                 self.reconnects.lost(client.mac, slot, Some(pad));

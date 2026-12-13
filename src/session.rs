@@ -11,7 +11,7 @@ use crate::{
     controls::Controls,
     device_name,
     gamepad::{Pad, RUMBLE_TICK_MS, stop_rumble},
-    gip::{self, Frame, Identity, RequestTimer, Retry, SYSTEM},
+    gip::{self, Frame, Identity, ReceiveTick, RequestTimer, Retry, SYSTEM},
     metadata,
     radio::{Radio, Wireless},
     security::{Exchange, LinkKey, Reply},
@@ -31,6 +31,12 @@ use std::{
     thread,
     time::{Duration, Instant, SystemTime},
 };
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReconnectChannel {
+    Confirmed,
+    Candidate,
+}
 
 struct Pairing {
     opened_at: Option<Instant>,
@@ -54,12 +60,17 @@ impl Pairing {
             reconnecting: false,
         }
     }
-    // The first channel needs to cover controller power-on. Once scanning,
-    // shorten only empty receiver stops. A saved probe still gets two seconds.
-    fn reconnect_scan(&mut self, now: Instant) {
+    fn reconnect_scan(&mut self, now: Instant, first: ReconnectChannel) {
+        // The receiver is already live when installation finishes. Allow
+        // ten seconds to turn on a pad, then its usual discovery window.
+        // A default or newly chosen channel hasn't earned the extra wait.
+        let dwell = match first {
+            ReconnectChannel::Confirmed => Duration::from_secs(15),
+            ReconnectChannel::Candidate => Duration::from_secs(5),
+        };
         self.reconnecting = true;
         self.until = now + Duration::from_secs(60);
-        self.next_scan = Some(now + Duration::from_secs(5));
+        self.next_scan = Some(now + dwell);
     }
     fn scan_complete(&mut self, now: Instant) {
         // Restarting the Linux AP can take longer than an entire stop.
@@ -123,7 +134,7 @@ impl Pairing {
             2
         }
     }
-    fn tick(&mut self, now: Instant, has_clients: bool) -> Tick {
+    fn tick(&mut self, now: Instant, clients: &Clients) -> Tick {
         if now >= self.until {
             if self.candidate.is_some() {
                 return Tick::VerificationExpired;
@@ -135,16 +146,22 @@ impl Pairing {
         let Some(next_scan) = self.next_scan else {
             return Tick::Idle;
         };
+        let idle = clients.0.is_empty();
         if now >= self.until {
-            let was_open = self.opened_at.is_some();
-            self.close();
-            return if was_open || !has_clients {
+            // Close advertising on time. If setup is still in progress,
+            // keep the expired deadline so a failed attempt restores the
+            // preferred channel as soon as the receiver becomes idle.
+            let was_open = self.opened_at.take().is_some();
+            if idle || clients.0.values().any(Client::connected) {
+                self.close();
+            }
+            return if was_open || idle {
                 Tick::Close
             } else {
                 Tick::Idle
             };
         }
-        if !has_clients && now >= next_scan {
+        if idle && now >= next_scan {
             self.activity(now);
             return Tick::Scan;
         }
@@ -833,7 +850,9 @@ impl Endpoint {
             }
             (true, 7) if data.get(1) == Some(&0x5b) => {
                 if self.pad.as_ref().is_some_and(|pad| pad.profile.guide) {
-                    self.deliver_input(route, test, |pad| pad.guide(data[0] != 0).map(|()| true))?;
+                    self.deliver_input(route, test, now, |pad| {
+                        pad.guide(data[0] != 0).map(|()| true)
+                    })?;
                 }
             }
             (false, cmd)
@@ -876,7 +895,7 @@ impl Endpoint {
                 }
             }
             (false, cmd @ (0x0c | 0x20 | 0x26)) => {
-                if self.deliver_input(route, test, |pad| pad.input(cmd, &data))?
+                if self.deliver_input(route, test, now, |pad| pad.input(cmd, &data))?
                     && cmd == 0x20
                     && let Some(pad) = &self.pad
                 {
@@ -1125,8 +1144,10 @@ impl Endpoint {
         &mut self,
         route: &Route,
         test: &mut TriggerTest,
+        now: Instant,
         deliver: impl FnOnce(&mut Pad) -> io::Result<bool>,
     ) -> io::Result<bool> {
+        self.expire_reservation(route, test, now);
         // Playback can arrive between protected identification and the first
         // report, while the motor stop command is still in its quiet period.
         if self.reserved_until.is_some()
@@ -1164,18 +1185,36 @@ impl Endpoint {
         // Radio errors here still belong to the adapter. Only uinput errors
         // are local to this endpoint, even when both report ENODEV.
         self.stop_outputs(route)?;
-        let pad = self.pad.take().unwrap();
         // Allow one rebuild per connection. Never retain a failed handle for reconnect.
-        if !self.rebuilt_input
+        if self.rebuilt_input {
+            self.pad = None;
+            self.fail(route, test, Retirement::InputFailed);
+        } else {
+            self.rebuilt_input = true;
+            self.rebind_input(route, test);
+        }
+        Ok(())
+    }
+
+    // A matching device can finish identification just before the deadline.
+    // Expire the old handle even if the first report beats the next timer tick.
+    fn expire_reservation(&mut self, route: &Route, test: &mut TriggerTest, now: Instant) {
+        if self.reserved_until.is_some_and(|until| now >= until) {
+            self.rebind_input(route, test);
+        }
+    }
+
+    fn rebind_input(&mut self, route: &Route, test: &mut TriggerTest) {
+        self.reserved_until = None;
+        if let Some(pad) = self.pad.take()
             && let Some(identity) = self.identity
         {
-            self.rebuilt_input = true;
             let profile = pad.profile;
             let (controls, state) = pad.into_recovery();
             self.bind_pad(identity, profile, controls, route);
             if let Some(replacement) = &mut self.pad {
                 match replacement.restore(state) {
-                    Ok(()) => return Ok(()),
+                    Ok(()) => return,
                     Err(error) => eprintln!(
                         "{}: restoring input failed: {error}",
                         route.label(&self.name)
@@ -1185,7 +1224,6 @@ impl Endpoint {
             }
         }
         self.fail(route, test, Retirement::InputFailed);
-        Ok(())
     }
 
     fn bind_pad(
@@ -1343,8 +1381,20 @@ impl Endpoint {
             eprintln!("{}: UHID failed: {e}", route.label(&self.name));
             self.reset(route, test);
         }
-        if let Some(ack) = self.rx.tick(now) {
-            (route.transmit)(&ack)?;
+        match self.rx.tick(now) {
+            ReceiveTick::Ack(ack) => (route.transmit)(&ack)?,
+            ReceiveTick::Expired {
+                command: command @ (4 | 6),
+                received,
+                total,
+            } if self.request.is_some() || self.security.is_some() => {
+                let stage = if command == 4 { "metadata" } else { "security" };
+                eprintln!(
+                    "{}: {stage} transfer expired after {received}/{total} bytes received",
+                    route.label(&self.name)
+                );
+            }
+            _ => {}
         }
         if let Some(tx) = &mut self.tx {
             match tx.tick(now) {
@@ -1355,6 +1405,14 @@ impl Endpoint {
                             "{}: paddle request was not acknowledged",
                             route.label(&self.name)
                         );
+                    } else if tx.command() == 6 {
+                        let (acked, total) = tx.progress();
+                        if acked < total {
+                            eprintln!(
+                                "{}: security transfer expired after {acked}/{total} bytes acknowledged",
+                                route.label(&self.name)
+                            );
+                        }
                     }
                     self.tx = None;
                 }
@@ -1362,6 +1420,13 @@ impl Endpoint {
             }
         }
         if self.auth_deadline.is_some_and(|due| now >= due) {
+            if let Some(exchange) = &self.security {
+                eprintln!(
+                    "{}: waiting for {}",
+                    route.label(&self.name),
+                    exchange.waiting_for()
+                );
+            }
             self.fail(route, test, Retirement::Security);
         }
         if let Some(wait) = &mut self.start_request {
@@ -1410,6 +1475,7 @@ impl Endpoint {
                 }
             }
         }
+        self.expire_reservation(route, test, now);
         if rumble_enabled && self.next_rumble.is_some_and(|t| now < t) {
             return Ok(());
         }
@@ -1562,11 +1628,17 @@ struct PausedPad {
 impl PausedPad {
     fn take(ep: &mut Endpoint, now: Instant) -> Option<Box<Self>> {
         if ep.returning.is_some() {
-            return ep.returning.take();
+            return ep.returning.take().filter(|p| now < p.until);
         }
         let identity = ep.identity?;
         let mut pad = ep.pad.take()?;
-        let until = ep.reserved_until.unwrap_or(now + gamepads::GRACE);
+        // Guide or paddle presses can precede the first main report.
+        // Keep those devices, but don't reserve a new, silent gamepad.
+        let until = match ep.reserved_until {
+            Some(until) => until,
+            None if ep.input_seen || pad.last_activity().is_some() => now + gamepads::GRACE,
+            None => return None,
+        };
         if now >= until || pad.profile.layout != metadata::Layout::Gamepad {
             return None;
         }
@@ -2037,9 +2109,12 @@ impl<'a, R: Wireless> Session<'a, R> {
                 }
                 if secure {
                     client.observe_recovery();
-                    // A reconnect can succeed on the previously saved channel.
-                    // Stop looking even when there is no new preference to save.
-                    if self.pair.reconnecting && client.input_ready() {
+                    // Both startup and reconnect scans end on protected input.
+                    // A manual pairing window still belongs to the user.
+                    if self.pair.next_scan.is_some()
+                        && self.pair.opened_at.is_none()
+                        && client.input_ready()
+                    {
                         self.pair.close();
                     }
                 }
@@ -2200,7 +2275,7 @@ impl<'a, R: Wireless> Session<'a, R> {
         Ok(())
     }
     fn tick(&mut self) -> io::Result<()> {
-        match self.pair.tick(Instant::now(), !self.clients.0.is_empty()) {
+        match self.pair.tick(Instant::now(), &self.clients) {
             Tick::Close => self.finish_scan()?,
             Tick::VerificationExpired => self.end_pairing(PairingFeedback::TimedOut)?,
             Tick::Scan => {
@@ -2255,10 +2330,10 @@ impl<'a, R: Wireless> Session<'a, R> {
             }
         }
         for (id, reason) in abandoned {
-            // A saved pad can keep polling a dead association after its
-            // handshake stalls. Tell just that pad to start over.
+            // A saved pad can keep polling a dead association after Identify
+            // or authentication stalls. Encrypted links are handled in link_lost.
             let client = &self.clients.0[&id];
-            if reason == Retirement::Security
+            if matches!(reason, Retirement::Metadata | Retirement::Security)
                 && matches!(client.link, Link::Open { .. })
                 && self.bonds.paired().contains_key(&client.mac)
             {
@@ -2504,8 +2579,8 @@ mod tests {
                 client.endpoints.entry(0).or_default().pad = Some(Pad::recording(profile));
                 s.event(&input)?;
                 assert!(s.clients.0[&1].input_ready());
+                assert!(s.pair.next_scan.is_none());
                 if attempt == 2 {
-                    assert!(s.pair.next_scan.is_none());
                     break;
                 }
                 assert_eq!(s.r.channel(), 36);
@@ -2569,33 +2644,54 @@ mod tests {
     }
 
     #[test]
+    fn confirmed_startup_channel_still_scans_and_respects_manual_pairing() {
+        let start = Instant::now();
+        let at = |secs| start + Duration::from_secs(secs);
+        let mut p = Pairing::new(start);
+        let idle = Clients::default();
+        p.reconnect_scan(start, ReconnectChannel::Confirmed);
+        assert_eq!(p.tick(at(14), &idle), Tick::Idle);
+        assert_eq!(p.tick(at(15), &idle), Tick::Scan);
+        p.scan_complete(at(16));
+        assert_eq!(p.tick(at(17), &idle), Tick::Scan);
+        assert_eq!(p.tick(at(60), &idle), Tick::Close);
+
+        p.reconnect_scan(at(61), ReconnectChannel::Confirmed);
+        assert!(p.start(at(62)));
+        assert!(p.accepts(at(64)));
+        assert_eq!(p.tick(at(64), &idle), Tick::Scan);
+    }
+
+    #[test]
     fn reconnect_scan_shortens_only_empty_stops_and_keeps_the_pairing_window() {
         let start = Instant::now();
         let at = |secs| start + Duration::from_secs(secs);
         let mut p = Pairing::new(start);
-        p.reconnect_scan(start);
+        let idle = Clients::default();
+        let active = Clients(BTreeMap::from([(1, Client::new([2; 6], Link::Encrypted))]));
+        p.reconnect_scan(start, ReconnectChannel::Candidate);
         p.activity(start);
         assert!(!p.accepts(start));
-        assert_eq!(p.tick(at(4), false), Tick::Idle);
-        assert_eq!(p.tick(at(5), false), Tick::Scan);
+        assert_eq!(p.tick(at(4), &idle), Tick::Idle);
+        assert_eq!(p.tick(at(5), &idle), Tick::Scan);
         p.scan_complete(at(5));
-        assert_eq!(p.tick(at(6), false), Tick::Scan);
+        assert_eq!(p.tick(at(6), &idle), Tick::Scan);
         p.scan_complete(at(8));
-        assert_eq!(p.tick(at(8), false), Tick::Idle);
-        assert_eq!(p.tick(at(9), false), Tick::Scan);
+        assert_eq!(p.tick(at(8), &idle), Tick::Idle);
+        assert_eq!(p.tick(at(9), &idle), Tick::Scan);
         p.scan_complete(at(9));
         p.activity(at(9));
-        assert_eq!(p.tick(at(10), false), Tick::Idle);
-        assert_eq!(p.tick(at(11), true), Tick::Idle);
-        assert_eq!(p.tick(at(11), false), Tick::Scan);
-        assert_eq!(p.tick(at(60), false), Tick::Close);
+        assert_eq!(p.tick(at(10), &idle), Tick::Idle);
+        assert_eq!(p.tick(at(11), &active), Tick::Idle);
+        assert_eq!(p.tick(at(11), &idle), Tick::Scan);
+        assert_eq!(p.tick(at(60), &idle), Tick::Close);
         assert!(p.start(at(61)));
-        assert_eq!(p.tick(at(63), false), Tick::Scan);
+        assert_eq!(p.tick(at(63), &idle), Tick::Scan);
         p.scan_complete(at(63));
-        assert_eq!(p.tick(at(64), false), Tick::Idle);
-        assert_eq!(p.tick(at(65), false), Tick::Scan);
+        assert_eq!(p.tick(at(64), &idle), Tick::Idle);
+        assert_eq!(p.tick(at(65), &idle), Tick::Scan);
         assert!(p.accepts(at(120)));
-        assert_eq!(p.tick(at(121), false), Tick::Close);
+        assert_eq!(p.tick(at(121), &idle), Tick::Close);
     }
 
     #[test]
@@ -2603,12 +2699,14 @@ mod tests {
         let start = Instant::now();
         let end = start + Duration::from_secs(60);
         let mut p = Pairing::new(start);
-        assert_eq!(p.tick(end, true), Tick::Idle);
-        assert_eq!(p.tick(end, false), Tick::Idle);
+        let idle = Clients::default();
+        let active = Clients(BTreeMap::from([(1, Client::new([2; 6], Link::Encrypted))]));
+        assert_eq!(p.tick(end, &active), Tick::Idle);
+        assert_eq!(p.tick(end, &idle), Tick::Idle);
         assert!(p.start(end));
         p.verify([2; 6], end + Duration::from_secs(60));
         p.activity(end);
-        assert_eq!(p.tick(end + Duration::from_secs(3), false), Tick::Idle);
+        assert_eq!(p.tick(end + Duration::from_secs(3), &idle), Tick::Idle);
     }
 
     #[test]
@@ -2697,7 +2795,7 @@ mod tests {
         })
     }
 
-    fn expired_request() -> RequestTimer {
+    pub(super) fn expired_request() -> RequestTimer {
         let start = Instant::now() - Duration::from_secs(2);
         let mut timer = RequestTimer::new(start);
         for step in 1..=3 {
@@ -6183,14 +6281,19 @@ mod tests {
     fn windows_and_leds() {
         let start = Instant::now();
         let mut p = Pairing::new(start);
+        let idle = Clients::default();
+        let active = Clients(BTreeMap::from([(1, Client::new([2; 6], Link::Encrypted))]));
         assert_eq!(p.led(0), 2);
         assert!(p.start(start));
         assert_eq!(p.led(2), 0);
         assert!(!p.start(start + Duration::from_secs(1)));
-        assert_eq!(p.tick(start + Duration::from_secs(2), false), Tick::Scan);
-        assert_eq!(p.tick(start + Duration::from_secs(3), false), Tick::Idle);
-        assert_eq!(p.tick(start + Duration::from_secs(6), true), Tick::Idle);
-        assert_eq!(p.tick(start + Duration::from_secs(60), true), Tick::Close);
+        assert_eq!(p.tick(start + Duration::from_secs(2), &idle), Tick::Scan);
+        assert_eq!(p.tick(start + Duration::from_secs(3), &idle), Tick::Idle);
+        assert_eq!(p.tick(start + Duration::from_secs(6), &active), Tick::Idle);
+        assert_eq!(
+            p.tick(start + Duration::from_secs(60), &active),
+            Tick::Close
+        );
         assert_eq!(p.led(1), 1);
         assert_eq!(p.led(0), 2);
     }

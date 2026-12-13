@@ -1,7 +1,7 @@
 //! Choose the first stop of a closed reconnect scan from observed link health.
 //! Never interrupt a controller or retune a computer's Wi-Fi connection.
 use super::{
-    Client, Session, Wireless,
+    Client, ReconnectChannel, Session, Wireless,
     diagnostics::{HEALTH_PERIOD, ms},
 };
 use crate::status::{ChannelChange, ChannelOptimization, ChannelReason, HealthSample};
@@ -23,16 +23,12 @@ pub(super) struct Optimizer {
 
 fn stalled(sample: &HealthSample) -> bool {
     // A quiet gamepad can stop sending input. Polls continue at rest. Avoid
-    // penalizing a slower polling cadence or a slow local delivery.
+    // penalizing a slower polling cadence.
     let (Some(hz), Some(gap)) = (sample.wake_hz, sample.max_wake_interval_us) else {
         return false;
     };
     let periods = gap as f64 / 1_000_000. * hz;
-    gap >= 50_000
-        && periods >= 5.
-        && sample
-            .max_driver_delay_us
-            .is_none_or(|delay| delay < 10_000)
+    gap >= 50_000 && periods >= 5.
 }
 
 impl Optimizer {
@@ -52,12 +48,23 @@ impl Optimizer {
             return None;
         }
 
+        // Slow local delivery is evidence neither for nor against a channel.
+        // Stop at that window so earlier stalls cannot form a consecutive pair.
         let samples = |channel| {
-            client.history.health.iter().filter(move |(at, sample)| {
-                sample.channel == channel
-                    && recent(*at)
-                    && Duration::from_millis(sample.window_ms) >= HEALTH_PERIOD
-            })
+            client
+                .history
+                .health
+                .iter()
+                .filter(move |(at, sample)| {
+                    sample.channel == channel
+                        && recent(*at)
+                        && Duration::from_millis(sample.window_ms) >= HEALTH_PERIOD
+                })
+                .take_while(|(_, sample)| {
+                    sample
+                        .max_driver_delay_us
+                        .is_none_or(|delay| delay < 10_000)
+                })
         };
         let reason = if previous.is_some_and(recent) {
             ChannelReason::RepeatedLoss
@@ -131,7 +138,8 @@ impl<R: Wireless> Session<'_, R> {
         if let (Some(optimizer), Some(change)) = (&mut self.optimizer, change) {
             self.r.tune(change.to_channel, false)?;
             let started = Instant::now();
-            self.pair.reconnect_scan(started);
+            self.pair
+                .reconnect_scan(started, ReconnectChannel::Candidate);
             optimizer.last_change = Some((started, change));
             println!(
                 "Automatic channel optimization: {} → {} ({})",
@@ -201,6 +209,34 @@ mod tests {
             opt.choose(at(301), &client, 36, list()).unwrap().to_channel,
             1
         );
+    }
+
+    #[test]
+    fn slow_local_delivery_cannot_prove_a_channel_is_smooth_or_bridge_bad_windows() {
+        let mut client = Client::new([2; 6], Link::Encrypted);
+        let at = |secs| client.associated + Duration::from_secs(secs);
+        let delayed = HealthSample {
+            max_driver_delay_us: Some(10_000),
+            ..sample(44, 80_000)
+        };
+        client.history.health.extend([
+            (at(15), sample(36, 80_000)),
+            (
+                at(10),
+                HealthSample {
+                    channel: 36,
+                    ..delayed
+                },
+            ),
+            (at(5), sample(36, 80_000)),
+            (at(0), delayed),
+        ]);
+        let mut opt = Optimizer::default();
+        let list = || [1, 44].into_iter();
+        assert!(opt.choose(at(16), &client, 36, list()).is_none());
+        let change = opt.choose(at(17), &client, 36, list()).unwrap();
+        assert_eq!(change.to_channel, 1);
+        assert_eq!(change.reason, ChannelReason::RepeatedLoss);
     }
 
     #[test]

@@ -6,6 +6,7 @@ mod health;
 mod wake_lab;
 
 use super::netlink::{self, Attributes, Nl80211, attributes, get, number};
+use crate::session::ReconnectChannel;
 use crate::wire::{self, Mac};
 use std::{
     fs, io,
@@ -381,13 +382,19 @@ fn prefer_channel(scan: &mut [u8], channel: u8) {
 impl Mode {
     // Inspection already put any permitted resume channel first. A saved
     // hint cannot displace it or add a channel to the approved list.
-    pub fn prefer_saved(self, scan: &mut [u8], saved: Option<u8>) {
-        if let Self::Receiver { resume, .. } = self
-            && resume != Some(scan[0])
-            && let Some(ch) = saved
-        {
-            prefer_channel(scan, ch);
+    pub fn prefer_saved(self, scan: &mut [u8], saved: Option<u8>) -> ReconnectChannel {
+        if let Self::Receiver { resume, .. } = self {
+            if resume == Some(scan[0]) {
+                return ReconnectChannel::Confirmed;
+            }
+            if let Some(ch) = saved {
+                prefer_channel(scan, ch);
+                if scan[0] == ch {
+                    return ReconnectChannel::Confirmed;
+                }
+            }
         }
+        ReconnectChannel::Candidate
     }
 }
 
@@ -824,25 +831,28 @@ mod tests {
 
     #[test]
     fn receiver_prefers_resume_then_saved_then_the_first_permitted_channel() {
-        for (resume, saved, expected) in [
-            (Some(44), Some(1), 44),
-            (Some(52), Some(1), 1),
-            (None, Some(165), 165),
-            (None, Some(36), 36),
-            (None, Some(52), 36),
-            (None, None, 36),
+        use ReconnectChannel::{Candidate, Confirmed};
+        for (resume, saved, expected, first_channel) in [
+            (Some(44), Some(1), 44, Confirmed),
+            (Some(36), None, 36, Confirmed),
+            (Some(52), Some(1), 1, Confirmed),
+            (Some(52), Some(52), 36, Candidate),
+            (None, Some(165), 165, Confirmed),
+            (None, Some(36), 36, Confirmed),
+            (None, Some(52), 36, Candidate),
+            (None, None, 36, Candidate),
         ] {
             let mode = Mode::Receiver { ifindex: 7, resume };
             let first = check_channel(mode, None, &CHANNELS).unwrap();
             let mut scan = scan_order(mode, first, CHANNELS.to_vec());
-            mode.prefer_saved(&mut scan, saved);
+            assert_eq!(mode.prefer_saved(&mut scan, saved), first_channel);
             assert_eq!(scan[0], expected);
             assert!(CHANNELS.iter().all(|c| scan.contains(c)));
             assert_eq!(scan.len(), CHANNELS.len());
         }
         for mode in [Mode::Share, Mode::Dedicated(44)] {
             let mut scan = scan_order(mode, 44, CHANNELS.to_vec());
-            mode.prefer_saved(&mut scan, Some(1));
+            assert_eq!(mode.prefer_saved(&mut scan, Some(1)), Candidate);
             assert_eq!(scan, [44]);
         }
     }

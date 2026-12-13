@@ -134,6 +134,16 @@ pub struct Received<'a> {
     pub message: Option<Cow<'a, [u8]>>,
 }
 
+pub enum ReceiveTick {
+    Idle,
+    Ack(Ack),
+    Expired {
+        command: u8,
+        received: usize,
+        total: usize,
+    },
+}
+
 impl Receiver {
     pub fn receive<'a>(&mut self, frame: Frame<'a>, now: Instant) -> Received<'a> {
         let mut result = Received::default();
@@ -196,17 +206,24 @@ impl Receiver {
         result
     }
 
-    pub fn tick(&mut self, now: Instant) -> Option<Ack> {
-        let t = self.transfer.as_mut()?;
+    pub fn tick(&mut self, now: Instant) -> ReceiveTick {
+        let Some(t) = self.transfer.as_mut() else {
+            return ReceiveTick::Idle;
+        };
         if now.duration_since(t.last_progress) >= TIMEOUT {
+            let expired = ReceiveTick::Expired {
+                command: t.id.command,
+                received: t.data.len(),
+                total: t.total,
+            };
             self.transfer = None;
-            return None;
+            return expired;
         }
         if t.retries < 8 && now.duration_since(t.last_ack) >= ACK_INTERVAL {
             t.retries += 1;
-            return Some(t.ack(now));
+            return ReceiveTick::Ack(t.ack(now));
         }
-        None
+        ReceiveTick::Idle
     }
 }
 
@@ -314,6 +331,10 @@ impl Reliable {
 
     pub fn command(&self) -> u8 {
         self.id.command
+    }
+
+    pub fn progress(&self) -> (usize, usize) {
+        (self.offset, self.data.len())
     }
 
     pub fn initial_write_completed(&mut self, now: Instant) {
@@ -534,12 +555,26 @@ mod tests {
         );
         assert!(rx.transfer.is_none());
         receive(&mut rx, &[4, 0xf0, 1, 1, 0x80, 1, 0], now);
-        assert!(rx.tick(now + Duration::from_millis(99)).is_none());
+        assert!(matches!(
+            rx.tick(now + Duration::from_millis(99)),
+            ReceiveTick::Idle
+        ));
         for n in 1..=8 {
-            assert!(rx.tick(now + ACK_INTERVAL * n).is_some());
+            assert!(matches!(
+                rx.tick(now + ACK_INTERVAL * n),
+                ReceiveTick::Ack(_)
+            ));
         }
-        assert!(rx.tick(now + ACK_INTERVAL * 9).is_none());
-        assert!(rx.tick(now + TIMEOUT).is_none() && rx.transfer.is_none());
+        assert!(matches!(rx.tick(now + ACK_INTERVAL * 9), ReceiveTick::Idle));
+        assert!(matches!(
+            rx.tick(now + TIMEOUT),
+            ReceiveTick::Expired {
+                command: 4,
+                received: 1,
+                total: 128
+            }
+        ));
+        assert!(rx.transfer.is_none());
         assert!(Frame::decode(&[4, 0xf0, 1, 0, 0x80, 0x80, 0x80, 0x80, 0]).is_none());
     }
 }

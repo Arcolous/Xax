@@ -15,7 +15,9 @@ use std::{
     time::{Duration, Instant},
 };
 
-pub(super) const LIMIT: usize = 128 * 1024;
+// Leave room for all 16 histories and seven named accessories per slot
+// within a single Linux Unix-domain packet.
+pub(super) const LIMIT: usize = 160 * 1024;
 const FLAGS: SockFlag = SockFlag::SOCK_NONBLOCK.union(SockFlag::SOCK_CLOEXEC);
 
 fn open(port: &str) -> io::Result<(OwnedFd, UnixAddr)> {

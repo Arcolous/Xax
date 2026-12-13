@@ -1,7 +1,10 @@
 use super::*;
 use crate::{
     gip, metadata,
-    session::{Link, tests::hello},
+    session::{
+        Link, ReconnectChannel,
+        tests::{expired_request, hello},
+    },
     wire::tests::AP,
 };
 use std::cell::RefCell;
@@ -281,16 +284,166 @@ fn begin_protected_discovery(
     Ok(())
 }
 
-fn connect(s: &mut Session<Wifi<Recording>>, slot: u8, mac: Mac, key: u8) -> io::Result<()> {
+fn identify(s: &mut Session<Wifi<Recording>>, slot: u8, mac: Mac, key: u8) -> io::Result<()> {
     begin_protected_discovery(s, slot, mac, key)?;
     let identify = gip::packet(4, SYSTEM, 2, &metadata::SAMPLE);
     drain(s, slot)?;
     s.wifi_packet(&mut encrypted(mac, key, 1, &identify), Instant::now())?;
-    drain(s, slot)?;
+    drain(s, slot)
+}
+
+fn connect(s: &mut Session<Wifi<Recording>>, slot: u8, mac: Mac, key: u8) -> io::Result<()> {
+    identify(s, slot, mac, key)?;
     let input = gip::packet(0x20, 0, 1, &[0; 14]);
     s.wifi_packet(&mut encrypted(mac, key, 2, &input), Instant::now())?;
     drain(s, slot)?;
     assert!(s.clients.0[&slot].connected());
+    Ok(())
+}
+
+#[test]
+fn controller_powered_on_after_install_finds_the_saved_channel() -> io::Result<()> {
+    let mode = Mode::Receiver {
+        ifindex: 7,
+        resume: None,
+    };
+    let mut scan = vec![36, 1, 40, 6, 44, 11];
+    let first = mode.prefer_saved(&mut scan, Some(6));
+    let mut radio = Wifi::new(AP, scan, Recording::default());
+    let start = Instant::now() - Duration::from_secs(10);
+    let mut s = Session::new(&mut radio, false, start, Bonds::fixture([FIRST]));
+    s.pair.reconnect_scan(start, first);
+    s.tick()?;
+    assert_eq!(s.r.channel(), 6);
+    assert!(!s.pair.accepts(Instant::now()));
+    s.wifi_packet(&mut packet(FIRST, 0x40, &[]), Instant::now())?;
+    connect(&mut s, 1, FIRST, 7)?;
+    assert!(s.pair.next_scan.is_none());
+    assert!(s.r.io.changes.borrow().is_empty());
+    Ok(())
+}
+
+#[test]
+fn reconnect_scan_expiring_during_setup_restores_only_after_failure() -> io::Result<()> {
+    for succeeds in [false, true] {
+        let mut radio = Wifi::new(AP, vec![36, 44], Recording::default());
+        let mut s = Session::new(&mut radio, false, Instant::now(), Bonds::fixture([FIRST]));
+        s.r.tune(44, false)?;
+        s.pair
+            .reconnect_scan(Instant::now(), ReconnectChannel::Candidate);
+        identify(&mut s, 1, FIRST, 1)?;
+        s.pair.until = Instant::now();
+        s.tick()?;
+        assert_eq!(s.r.channel(), 44);
+        if succeeds {
+            let input = gip::packet(0x20, 0, 1, &[0; 14]);
+            s.wifi_packet(&mut encrypted(FIRST, 1, 2, &input), Instant::now())?;
+            assert!(s.clients.0[&1].input_ready());
+        }
+        let timeout = s.r.peers[&1].last_seen + Duration::from_secs(2);
+        assert_eq!(s.expire_wifi(timeout)?, succeeds);
+        s.tick()?;
+        assert_eq!(s.r.channel(), if succeeds { 44 } else { 36 });
+        assert!(s.pair.next_scan.is_none());
+        assert!(!s.pair.accepts(Instant::now()));
+    }
+    Ok(())
+}
+
+#[test]
+fn loss_before_first_input_does_not_reserve_a_new_gamepad() -> io::Result<()> {
+    let mut radio = Wifi::new(AP, vec![36], Recording::default());
+    let mut s = Session::new(&mut radio, false, Instant::now(), Bonds::fixture([FIRST]));
+    identify(&mut s, 1, FIRST, 1)?;
+    assert!(!s.expire_wifi(s.r.peers[&1].last_seen + Duration::from_secs(2))?);
+    assert!(s.clients.0.is_empty());
+    assert!(s.reconnects.0.iter().all(|p| p.pad.is_none()));
+    Ok(())
+}
+
+#[test]
+fn rejoining_gamepad_expires_while_waiting_for_first_input() -> io::Result<()> {
+    for tick_first in [false, true] {
+        let mut radio = Wifi::new(AP, vec![36], Recording::default());
+        let mut s = Session::new(&mut radio, false, Instant::now(), Bonds::fixture([FIRST]));
+        connect(&mut s, 1, FIRST, 1)?;
+        s.link_lost(1, "test")?;
+        let paused = s.reconnects.0[0].pad.as_mut().unwrap();
+        paused.pad.event_path = Some("/dev/input/event1".into());
+        identify(&mut s, 1, FIRST, 2)?;
+        let ep = s
+            .clients
+            .0
+            .get_mut(&1)
+            .unwrap()
+            .endpoints
+            .get_mut(&0)
+            .unwrap();
+        assert!(ep.reserved_until.is_some());
+        assert!(ep.pad.as_ref().unwrap().event_path.is_some());
+        ep.reserved_until = Some(Instant::now());
+        if tick_first {
+            s.tick()?;
+            assert!(
+                s.snapshot(Instant::now()).devices[0]
+                    .endpoint
+                    .event_path
+                    .is_none()
+            );
+        }
+        let input = gip::packet(0x20, 0, 1, &[0; 14]);
+        s.wifi_packet(&mut encrypted(FIRST, 2, 2, &input), Instant::now())?;
+        let view = s.snapshot(Instant::now());
+        assert_eq!(view.connected, 1);
+        assert!(view.devices[0].endpoint.event_path.is_none());
+        assert_eq!(view.devices[0].wireless.as_ref().unwrap().input_reports, 1);
+    }
+    Ok(())
+}
+
+#[test]
+fn metadata_timeout_requests_one_fresh_association_only_for_a_saved_pad() -> io::Result<()> {
+    for (saved, protected) in [(false, false), (true, false), (true, true)] {
+        let mut radio = Wifi::new(AP, vec![11, 36], Recording::default());
+        let mut bonds = Bonds::fixture([FIRST].into_iter().chain(saved.then_some(SECOND)));
+        if !saved {
+            bonds.invite(SECOND, Instant::now());
+        }
+        let mut s = Session::new(&mut radio, false, Instant::now(), bonds);
+        connect(&mut s, 1, FIRST, 1)?;
+        if protected {
+            begin_protected_discovery(&mut s, 2, SECOND, 2)?;
+        } else {
+            s.wifi_packet(&mut packet(SECOND, 0, &[0; 14]), Instant::now())?;
+            let hello = hello(0, 0x045e, 0x02d1, [1, 1, 279, 2]);
+            s.wifi_packet(&mut packet(SECOND, 0x1188, &hello), Instant::now())?;
+        }
+        let ep = s
+            .clients
+            .0
+            .get_mut(&2)
+            .unwrap()
+            .endpoints
+            .get_mut(&0)
+            .unwrap();
+        assert!(ep.request.is_some());
+        ep.request = Some(expired_request());
+        s.r.io.frames.borrow_mut().clear();
+        s.tick()?;
+        s.tick()?;
+        assert!(s.clients.0[&1].input_ready());
+        assert!(!s.r.peers.contains_key(&2));
+        assert!(s.r.io.changes.borrow().is_empty());
+        assert_eq!(s.r.io.frames.borrow().len(), usize::from(saved));
+        if saved {
+            assert_eq!(
+                s.r.io.frames.borrow()[0],
+                wire::frame(0xa0, AP, SECOND, &[1, 0])
+            );
+            connect(&mut s, 2, SECOND, 3)?;
+            assert_eq!(s.snapshot(Instant::now()).connected, 2);
+        }
+    }
     Ok(())
 }
 
@@ -309,6 +462,9 @@ fn stalled_saved_handshake_requests_a_fresh_association_only_for_that_peer() -> 
         hello(0, 0x045e, 0x02d1, [1, 1, 279, 2]),
         gip::packet(4, SYSTEM, 2, &metadata::gamepad_example((1, 1), 14, false)),
         gip::packet(3, SYSTEM, 3, &[0x80]),
+        // This acknowledges all 58 bytes of the host Hello. The controller
+        // must still send a separate security reply before we advance.
+        gip::packet(1, SYSTEM, 1, &[0, 6, SYSTEM, 58, 0, 0, 0, 58, 0]),
     ] {
         s.wifi_packet(&mut packet(SECOND, 0x1188, &data), Instant::now())?;
         drain(&mut s, 2)?;
@@ -321,7 +477,12 @@ fn stalled_saved_handshake_requests_a_fresh_association_only_for_that_peer() -> 
         .endpoints
         .get_mut(&0)
         .unwrap();
-    assert!(ep.security.is_some());
+    assert!(ep.tx.is_none());
+    assert_eq!(
+        ep.security.as_ref().unwrap().waiting_for(),
+        "Hello acknowledgment"
+    );
+    assert!(s.r.peers[&2].key.is_none());
     ep.auth_deadline = Some(Instant::now());
     s.r.io.frames.borrow_mut().clear();
     s.tick()?;
@@ -358,11 +519,12 @@ fn only_completed_protected_discovery_can_replace_the_receivers_preference() -> 
     drain(&mut s, 1)?;
     s.confirm_channel(&guard);
     assert_eq!(confirmed.load(Ordering::Relaxed), 0);
+    assert!(s.pair.next_scan.is_some());
     let input = gip::packet(0x20, 0, 1, &[0; 14]);
     s.wifi_packet(&mut encrypted(FIRST, 7, 2, &input), Instant::now())?;
+    assert!(s.pair.next_scan.is_none());
     s.confirm_channel(&interface::Guard::default());
     assert_eq!(s.r.scan, [36, 1, 44]);
-    assert!(s.pair.next_scan.is_some());
     s.confirm_channel(&guard);
     assert_eq!(confirmed.load(Ordering::Relaxed), 1);
     assert_eq!(s.r.scan, [1, 36, 44]);
@@ -984,6 +1146,74 @@ fn protected_metadata_acks_follow_progress_in_the_same_wake() -> io::Result<()> 
 }
 
 #[test]
+fn initial_identify_retry_replaces_only_the_previous_unsent_request() -> io::Result<()> {
+    let mut radio = Wifi::new(AP, vec![11], Recording::default());
+    let mut s = Session::new(&mut radio, false, Instant::now(), Bonds::fixture([FIRST]));
+    s.wifi_packet(&mut packet(FIRST, 0, &[0; 14]), Instant::now())?;
+    let hello = hello(0, 0x045e, 0x02d1, [1, 1, 279, 2]);
+    s.wifi_packet(&mut packet(FIRST, 0x1188, &hello), Instant::now())?;
+    poll(&mut s, FIRST)?;
+    // The pad stops polling while the first request's duplicate is queued.
+    for sequence in 2..=4 {
+        s.r.gip(1, FIRST, false, &[4, SYSTEM, sequence, 0])?;
+    }
+    poll(&mut s, FIRST)?;
+    assert_eq!(
+        &s.r.io.frames.borrow().last().unwrap()[26..],
+        [4, SYSTEM, 4, 0]
+    );
+    assert_eq!(s.r.peers[&1].pending.borrow().len(), 1);
+    Ok(())
+}
+
+#[test]
+fn a_restarted_transfer_acknowledges_the_new_sequence_in_its_own_wake() -> io::Result<()> {
+    for command in [4, 6] {
+        let mut radio = Wifi::new(AP, vec![11], Recording::default());
+        let mut s = Session::new(&mut radio, false, Instant::now(), Bonds::fixture([FIRST]));
+        s.wifi_packet(&mut packet(FIRST, 0, &[0; 14]), Instant::now())?;
+        let fragment = |seq| packet(FIRST, 0x1188, &[command, 0xf0, seq, 2, 0xba, 1, 1, 2]);
+        s.r.io.error.set(Some(nix::libc::ENOBUFS));
+        s.wifi_packet(&mut fragment(5), Instant::now())?;
+        assert_eq!(s.r.peers[&1].pending.borrow().len(), 1);
+        s.wifi_packet(&mut fragment(6), Instant::now())?;
+        assert_eq!(
+            &s.r.io.frames.borrow().last().unwrap()[26..],
+            [1, SYSTEM, 6, 9, 0, command, SYSTEM, 2, 0, 0, 0, 184, 0]
+        );
+        assert!(s.r.peers[&1].pending.borrow().is_empty());
+    }
+    Ok(())
+}
+
+#[test]
+fn setup_preserves_a_complete_ack_and_retires_superseded_partial_acks() -> io::Result<()> {
+    let mut radio = Wifi::new(AP, vec![11], Recording::default());
+    let mut s = Session::new(&mut radio, false, Instant::now(), Bonds::fixture([FIRST]));
+    s.wifi_packet(&mut packet(FIRST, 0, &[0; 14]), Instant::now())?;
+    let complete = gip::packet(6, SYSTEM | 0x10, 3, &[0, 0xc1, 0, 1, 0, 0]);
+    s.r.io.error.set(Some(nix::libc::ENOBUFS));
+    s.wifi_packet(&mut packet(FIRST, 0x1188, &complete), Instant::now())?;
+    // Two transfers begin within one wake. Only the last can make progress.
+    let mut data = Vec::new();
+    for seq in [4, 5] {
+        data.extend([6, 0xf0, seq, 2, 4, 1, 2]);
+    }
+    s.wifi_packet(&mut packet(FIRST, 0x1188, &data), Instant::now())?;
+    assert_eq!(
+        &s.r.io.frames.borrow().last().unwrap()[26..],
+        [1, SYSTEM, 3, 9, 0, 6, SYSTEM, 6, 0, 0, 0, 0, 0]
+    );
+    poll(&mut s, FIRST)?;
+    assert_eq!(
+        &s.r.io.frames.borrow().last().unwrap()[26..],
+        [1, SYSTEM, 5, 9, 0, 6, SYSTEM, 2, 0, 0, 0, 2, 0]
+    );
+    assert!(s.r.peers[&1].pending.borrow().is_empty());
+    Ok(())
+}
+
+#[test]
 fn stalled_setup_sends_only_the_latest_cumulative_ack() -> io::Result<()> {
     let mut radio = Wifi::new(AP, vec![36], Recording::default());
     let mut s = Session::new(&mut radio, false, Instant::now(), Bonds::fixture([FIRST]));
@@ -1013,7 +1243,9 @@ fn security_ack_delivers_the_next_fragment_without_an_extra_poll() -> io::Result
     let hello = hello(0, 0x045e, 0x02d1, [1, 1, 279, 2]);
     s.wifi_packet(&mut packet(FIRST, 0x1188, &hello), Instant::now())?;
     drain(&mut s, 1)?;
-    let tx = gip::Reliable::start(6, SYSTEM, 5, vec![1; 90], Instant::now())?;
+    // Original 045e:02d1 host key transfer. The last ACK has a nonzero
+    // receive window even though all 274 bytes have been acknowledged.
+    let tx = gip::Reliable::start(6, SYSTEM, 4, vec![1; 274], Instant::now())?;
     s.r.gip(1, FIRST, false, tx.packet())?;
     s.clients
         .0
@@ -1024,13 +1256,38 @@ fn security_ack_delivers_the_next_fragment_without_an_extra_poll() -> io::Result
         .unwrap()
         .tx = Some(tx);
     poll(&mut s, FIRST)?;
-    for (offset, remaining) in [(58, 32), (90, 0)] {
-        let ack = gip::packet(1, SYSTEM, 5, &[0, 6, SYSTEM, offset, 0, 0, 0, remaining, 0]);
+    for (offset, window) in [(58u16, 227), (116, 169), (174, 111), (232, 53), (274, 11)] {
+        let [lo, hi] = offset.to_le_bytes();
+        let ack = gip::packet(1, SYSTEM, 4, &[0, 6, SYSTEM, lo, hi, 0, 0, window, 0]);
         s.wifi_packet(&mut packet(FIRST, 0x1188, &ack), Instant::now())?;
         let expected = s.clients.0[&1].endpoints[&0].tx.as_ref().unwrap().packet();
         assert_eq!(&s.r.io.frames.borrow().last().unwrap()[26..], expected);
         assert!(s.r.peers[&1].pending.borrow().is_empty());
     }
+    let ep = s
+        .clients
+        .0
+        .get_mut(&1)
+        .unwrap()
+        .endpoints
+        .get_mut(&0)
+        .unwrap();
+    let tx = ep.tx.as_mut().unwrap();
+    assert_eq!(tx.progress(), (274, 274));
+    assert!(
+        gip::Frame::decode(tx.packet())
+            .unwrap()
+            .0
+            .payload
+            .is_empty()
+    );
+    // The real pad took another 650 ms to acknowledge the key. Do not
+    // duplicate the completed transfer or infer authentication from the ACK.
+    assert!(matches!(
+        tx.tick(tx.last_sent() + Duration::from_millis(650)),
+        gip::Retry::Wait
+    ));
+    assert!(s.r.peers[&1].key.is_none());
     Ok(())
 }
 
@@ -1694,9 +1951,15 @@ fn stalled_output_retires_only_that_peer_and_reassociation_starts_empty() -> io:
     for mac in [FIRST, SECOND] {
         s.wifi_packet(&mut packet(mac, 0, &[0; 14]), now)?;
     }
-    for _ in 0..=MAX_PENDING {
-        s.r.gip(1, FIRST, false, &[4, SYSTEM, 1, 0])?;
+    // Identify retries supersede one another. Fill the queue with distinct
+    // commands that cannot be coalesced and check the exact overflow boundary.
+    for sequence in 1..=MAX_PENDING {
+        s.r.gip(1, FIRST, false, &[5, SYSTEM, sequence as u8, 1, 0])?;
     }
+    assert_eq!(s.r.peers[&1].pending.borrow().len(), MAX_PENDING);
+    assert!(!s.r.peers[&1].stalled.get());
+    s.r.gip(1, FIRST, false, &[4, SYSTEM, 1, 0])?;
+    assert!(s.r.peers[&1].stalled.get());
     assert!(!s.expire_wifi(now)?);
     assert!(!s.r.peers.contains_key(&1));
     assert_eq!(s.r.peers[&2].mac, SECOND);
