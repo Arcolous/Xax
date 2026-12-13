@@ -23,6 +23,15 @@ fn duration(seconds: u64) -> String {
     }
 }
 
+impl fmt::Display for super::ChannelReason {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::RepeatedLoss => "repeated link loss",
+            Self::WakeGaps => "wake gaps before link loss",
+        })
+    }
+}
+
 impl Adapter {
     pub(super) fn display(&self, out: &mut impl Write, selected: Option<u8>) -> io::Result<()> {
         if let Some(id) = &self.product_id {
@@ -58,6 +67,19 @@ impl Adapter {
         writeln!(out)?;
         let detail = selected.is_some();
         if detail {
+            if let Some(optimizer) = &snapshot.channel_optimization {
+                writeln!(out, "  Automatic channel optimization enabled")?;
+                if let Some(change) = optimizer.last_change {
+                    writeln!(
+                        out,
+                        "  Last switch  {} → {} · {} ago · {}",
+                        change.from_channel,
+                        change.to_channel,
+                        elapsed(change.ms_ago),
+                        change.reason
+                    )?;
+                }
+            }
             if let Some(usb) = snapshot.usb {
                 writeln!(
                     out,
@@ -339,6 +361,42 @@ impl Wireless {
 
 impl History {
     fn display(&self, out: &mut impl Write) -> io::Result<()> {
+        if !self.health_history.is_empty() {
+            let wifi = self.health_history.iter().any(|s| s.wake_hz.is_some());
+            writeln!(
+                out,
+                "      Health history (newest first, maximum gaps and driver delay)"
+            )?;
+            write!(
+                out,
+                "             Age  Span s   Ch  dBm  Input Hz  Gap ms  Delay µs"
+            )?;
+            if wifi {
+                write!(out, "  Wake Hz  Gap ms")?;
+            }
+            writeln!(out)?;
+            let gap = |us: Option<u64>| {
+                us.map_or_else(|| "-".into(), |us| format!("{:.2}", us as f64 / 1000.))
+            };
+            for s in &self.health_history {
+                write!(
+                    out,
+                    "      {:>10} {:7.1} {:4} {:>4} {:9.1} {:>7} {:>9}",
+                    elapsed(s.ms_ago),
+                    s.window_ms as f64 / 1000.,
+                    s.channel,
+                    s.signal_dbm.map_or_else(|| "-".into(), |v| v.to_string()),
+                    s.report_hz,
+                    gap(s.max_report_interval_us),
+                    s.max_driver_delay_us
+                        .map_or_else(|| "-".into(), |v| v.to_string()),
+                )?;
+                if let Some(rate) = s.wake_hz {
+                    write!(out, " {rate:8.1} {:>7}", gap(s.max_wake_interval_us))?;
+                }
+                writeln!(out)?;
+            }
+        }
         writeln!(out, "      Reconnects   {}", self.reconnects)?;
         if let Some(r) = self.last_reconnect {
             writeln!(
@@ -353,13 +411,11 @@ impl History {
         }
         for (i, loss) in self.recent_disconnects.iter().enumerate() {
             let label = if i == 0 { "Last drop" } else { "Earlier" };
-            writeln!(
-                out,
-                "      {label:13}{} ago · slot {} · {}",
-                elapsed(loss.ms_ago),
-                loss.slot,
-                loss.reason
-            )?;
+            write!(out, "      {label:13}{} ago", elapsed(loss.ms_ago))?;
+            if let Some(channel) = loss.channel {
+                write!(out, " · ch {channel}")?;
+            }
+            writeln!(out, " · slot {} · {}", loss.slot, loss.reason)?;
             if let (Some(dbm), Some(age)) = (loss.signal_dbm, loss.signal_age_ms) {
                 writeln!(
                     out,

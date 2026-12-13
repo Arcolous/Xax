@@ -237,6 +237,14 @@ fn summary_keeps_one_row_per_device_and_detail_fits_a_terminal() -> io::Result<(
 fn diagnostic_snapshot() -> Snapshot {
     let mut view = snapshot();
     view.channel = Some(36);
+    view.channel_optimization = Some(ChannelOptimization {
+        last_change: Some(ChannelChange {
+            ms_ago: 12_000,
+            from_channel: 44,
+            to_channel: 36,
+            reason: ChannelReason::RepeatedLoss,
+        }),
+    });
     view.transport = Some(Transport::DirectUsb);
     view.usb = Some(usb::Stats {
         wlan_read_errors: 2,
@@ -244,6 +252,7 @@ fn diagnostic_snapshot() -> Snapshot {
     });
     let loss = |slot| Disconnect {
         slot,
+        channel: Some(44),
         ms_ago: 12000,
         reason: "adapter reported link loss".into(),
         signal_dbm: Some(-84),
@@ -251,6 +260,17 @@ fn diagnostic_snapshot() -> Snapshot {
         packet_age_ms: Some(30),
         report_age_ms: Some(50),
         wifi_polling: None,
+    };
+    let sample = HealthSample {
+        ms_ago: 1234,
+        window_ms: 5000,
+        channel: 44,
+        signal_dbm: Some(-64),
+        report_hz: 105.2,
+        max_report_interval_us: Some(18300),
+        max_driver_delay_us: Some(135),
+        wake_hz: None,
+        max_wake_interval_us: None,
     };
     view.devices[1].wireless = Some(Wireless {
         packets: 100,
@@ -284,6 +304,7 @@ fn diagnostic_snapshot() -> Snapshot {
                 input_gap_ms: Some(10200),
             }),
             recent_disconnects: vec![loss(2), loss(4)],
+            health_history: vec![sample],
         },
     });
     view.offline.push(Offline {
@@ -292,6 +313,7 @@ fn diagnostic_snapshot() -> Snapshot {
             reconnects: 0,
             last_reconnect: None,
             recent_disconnects: vec![loss(3)],
+            health_history: vec![sample],
         },
     });
     // Exercise the actual serialized driver-to-CLI boundary.
@@ -317,6 +339,8 @@ fn diagnostics_are_scoped_and_work_while_a_slot_is_empty() -> io::Result<()> {
     let text = render("2 --port 1-2 --watch")?;
     for field in [
         "Channel 36",
+        "Automatic channel optimization enabled",
+        "44 → 36 · 12.000 s ago · repeated link loss",
         "USB errors   WLAN 2",
         "Signal       ~-51 dBm · 15 ms ago",
         "-65 -51",
@@ -324,10 +348,14 @@ fn diagnostics_are_scoped_and_work_while_a_slot_is_empty() -> io::Result<()> {
         "Last report  10 ms ago",
         "8.125 ms latest · 20.450 ms longest",
         "Driver delay 12 µs p50 · 47 µs p95 · 135 µs max (n=80)",
+        "Health history",
+        "1.234 s",
+        "105.2",
+        "18.30",
         "Reconnects   1",
         "Associated in 3.600 s · ready in 9.900 s",
         "10.200 s across reconnect",
-        "slot 4 · adapter reported link loss",
+        "ch 44 · slot 4 · adapter reported link loss",
         "Packet age 30 ms · report age 50 ms",
     ] {
         assert!(text.contains(field), "{field} in {text}");
@@ -338,10 +366,12 @@ fn diagnostics_are_scoped_and_work_while_a_slot_is_empty() -> io::Result<()> {
     let overview = render("--port 1-2")?;
     assert!(overview.contains("~-51 dBm"));
     for detail in [
+        "Automatic channel optimization",
         "USB errors",
         "RSSI (dBm)",
         "Last report",
         "Driver delay",
+        "Health history",
         "Last drop",
         "Earlier",
     ] {
@@ -352,11 +382,20 @@ fn diagnostics_are_scoped_and_work_while_a_slot_is_empty() -> io::Result<()> {
         empty.contains("Slot 3 is empty.") && empty.contains("slot 3 · adapter reported link loss")
     );
     assert!(!empty.contains("Last report"));
+    assert!(empty.contains("Health history") && empty.contains("105.2"));
     let json: Value = serde_json::from_str(&render("--port 1-2 2 --json")?)?;
     let a = &json["adapters"][0];
     assert_eq!(a["connected"], 2);
+    assert_eq!(
+        a["channel_optimization"]["last_change"]["reason"],
+        "repeated_loss"
+    );
     assert_eq!(a["usb"]["wlan_read_errors"], 2);
     assert_eq!(a["devices"][0]["wireless"]["driver_delay"]["p95_us"], 47);
+    assert_eq!(
+        a["devices"][0]["wireless"]["health_history"][0]["channel"],
+        44
+    );
     assert!(a.get("offline").is_none());
     assert_eq!(
         a["devices"][0]["wireless"]["last_reconnect"]["input_gap_ms"],
@@ -364,6 +403,10 @@ fn diagnostics_are_scoped_and_work_while_a_slot_is_empty() -> io::Result<()> {
     );
     let offline: Value = serde_json::from_str(&render("--port 1-2 3 --json")?)?;
     assert_eq!(offline["adapters"][0]["offline"][0]["slot"], 3);
+    assert_eq!(
+        offline["adapters"][0]["offline"][0]["health_history"][0]["signal_dbm"],
+        -64
+    );
     assert_eq!(offline["adapters"][0]["devices"], json!([]));
     Ok(())
 }
@@ -383,12 +426,31 @@ fn older_snapshots_do_not_invent_measurements() -> io::Result<()> {
 fn full_radio_with_history_fits_one_status_reply() {
     let mut view = serde_json::to_value(diagnostic_snapshot()).unwrap();
     let mut device = view["devices"][1].take();
+    device["nickname"] = json!("Living Room Controller");
+    device["name"] = json!("Xbox Elite Wireless Controller Series 2");
     let mut acc = device["accessories"][0].take();
     acc["battery"] = device["battery"].clone();
+    acc["name"] = json!("Xbox One Stereo Headset Adapter");
+    acc["firmware"] = json!("5.23.1001.2345");
+    acc["capabilities"] = device["capabilities"].clone();
+    acc["event_path"] = json!("/dev/input/event123");
     device["accessories"] = Value::Array(vec![acc; 7]);
     let wireless = &mut device["wireless"];
     let sample = wireless["signal_history"][0].take();
-    let loss = wireless["recent_disconnects"][0].take();
+    let mut loss = wireless["recent_disconnects"][0].take();
+    loss["reason"] = json!("Wi-Fi controller stopped responding");
+    loss["ms_ago"] = json!(12_345_678);
+    let polling = json!({
+        "window_ms": 10000, "wake_hz": 124.8, "report_hz": 125.1, "intervals": 256,
+        "p50_us": 8000, "p95_us": 8200, "max_us": 16100
+    });
+    loss["wifi_polling"] = polling.clone();
+    wireless["wifi_polling"] = polling;
+    let mut health = wireless["health_history"][0].take();
+    health["ms_ago"] = json!(12_345_678);
+    health["wake_hz"] = json!(123.4);
+    health["max_wake_interval_us"] = json!(18420);
+    wireless["health_history"] = Value::Array(vec![health; HEALTH_SAMPLES]);
     wireless["signal_history"] = Value::Array(vec![sample; 8]);
     wireless["recent_disconnects"] = Value::Array(vec![loss; 6]);
     view["devices"] = Value::Array(vec![device; crate::session::MAX_SLOTS as usize]);
@@ -411,7 +473,10 @@ fn native_wifi_is_explicit_and_keeps_usb_status_separate() -> io::Result<()> {
             let mut view = diagnostic_snapshot();
             view.usb = None;
             view.transport = Some(Transport::Wifi);
+            view.channel_optimization = None;
             let wireless = view.devices[1].wireless.as_mut().unwrap();
+            wireless.history.health_history[0].wake_hz = Some(121.5);
+            wireless.history.health_history[0].max_wake_interval_us = Some(56000);
             wireless.wifi_polling = Some(WifiPolling {
                 window_ms: 10_000,
                 wake_hz: 124.8,
@@ -434,6 +499,7 @@ fn native_wifi_is_explicit_and_keeps_usb_status_separate() -> io::Result<()> {
             assert_eq!(adapters[0]["transport"], "wifi");
             assert!(adapters[0]["usb"].is_null());
             assert!(adapters[0]["product_id"].is_null());
+            assert!(adapters[0].get("channel_optimization").is_none());
             assert_eq!(adapters[0]["devices"][0]["slot"], 2);
             let rate = &adapters[0]["devices"][0]["wireless"]["wifi_polling"];
             assert_eq!(rate["wake_hz"], 124.8);
@@ -443,6 +509,11 @@ fn native_wifi_is_explicit_and_keeps_usb_status_separate() -> io::Result<()> {
         } else {
             let text = String::from_utf8(out).unwrap();
             assert!(text.contains("Xbox Wireless over Wi-Fi"));
+            assert!(
+                text.contains("Wake Hz") && text.contains("121.5   56.00"),
+                "{text}"
+            );
+            assert!(!text.contains("Automatic channel optimization"));
             assert!(text.contains("124.8 Hz wake · 123.0 Hz input over 10.0 s"));
             assert!(text.contains("8.00 ms p50 · 8.20 ms p95 · 16.10 ms max (n=256)"));
             assert!(text.contains("Before loss · 124.8 Hz wake · 56.0 Hz input"));

@@ -644,14 +644,12 @@ impl<T: Air> Session<'_, Wifi<T>> {
         };
         let channel = self.r.channel();
         if confirmed.load(Ordering::Relaxed) != channel
-            && self.clients.0.values().any(|client| {
-                client.connected() && client.endpoints.get(&0).is_some_and(|ep| ep.input_seen)
-            })
+            && self.clients.0.values().any(super::Client::input_ready)
         {
             // End the startup search once protected discovery has completed.
             // A manual pairing window still belongs to the user.
             if self.pair.opened_at.is_none() {
-                self.pair.next_scan = None;
+                self.pair.close();
             }
             self.r.scan[..=self.r.selected].rotate_right(1);
             self.r.selected = 0;
@@ -794,20 +792,26 @@ impl<T: Air> Wireless for Wifi<T> {
         }
         Ok(())
     }
-    fn next_channel(&mut self, pairing: bool) -> io::Result<()> {
-        if self.scan.len() > 1 && self.peers.is_empty() {
-            let next = (self.selected + 1) % self.scan.len();
-            self.io.tune(self.scan[next], pairing)?;
+    fn alternatives(&self) -> impl Iterator<Item = u8> {
+        self.scan[self.selected + 1..]
+            .iter()
+            .chain(&self.scan[..self.selected])
+            .copied()
+    }
+    fn tune(&mut self, channel: u8, pairing: bool) -> io::Result<()> {
+        if self.peers.is_empty() && self.channel() != channel {
+            let next = self
+                .scan
+                .iter()
+                .position(|&ch| ch == channel)
+                .ok_or_else(|| io::Error::other("unavailable receiver channel"))?;
+            self.io.tune(channel, pairing)?;
             self.selected = next;
         }
         Ok(())
     }
     fn restore_preferred_channel(&mut self) -> io::Result<()> {
-        if self.selected != 0 && self.peers.is_empty() {
-            self.io.tune(self.scan[0], false)?;
-            self.selected = 0;
-        }
-        Ok(())
+        self.tune(self.scan[0], false)
     }
     fn pairing(&self, enabled: bool) -> io::Result<()> {
         self.io.beacon(enabled)
@@ -1121,7 +1125,7 @@ impl<T: Air> Session<'_, Wifi<T>> {
                 && now.saturating_duration_since(peer.last_seen) >= Duration::from_secs(2)
             {
                 timed_out |= client.connected() && client.retirement().is_none();
-                self.link_lost(slot, "Wi-Fi controller stopped responding")?;
+                self.signal_lost(slot, "Wi-Fi controller stopped responding", now)?;
             } else if client.connected() {
                 still_connected = true;
                 peer.next_empty.get_or_insert(now);
@@ -1167,10 +1171,10 @@ impl Session<'_, Wifi<socket::Socket>> {
                     }
                     return Ok(());
                 }
-                self.update_power(&mut inhibitor, now);
                 if self.expire_wifi(now)? {
                     guard.controller_timeout.store(true, Ordering::Relaxed);
                 }
+                self.maintenance(&mut inhibitor, now);
                 self.confirm_channel(guard);
                 next_power = now + power::POLL;
             }

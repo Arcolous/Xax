@@ -90,6 +90,8 @@ fn a_rejected_probe_does_not_pin_the_idle_scan() -> io::Result<()> {
 #[test]
 fn idle_scan_preserves_pairing_and_stays_put_with_active_peers() -> io::Result<()> {
     let mut radio = Wifi::new(AP, vec![36, 44, 1], Recording::default());
+    assert!(radio.tune(6, false).is_err());
+    assert!(radio.io.changes.borrow().is_empty());
     radio.next_channel(false)?;
     assert_eq!(radio.channel(), 44);
     radio.next_channel(true)?;
@@ -367,6 +369,154 @@ fn only_completed_protected_discovery_can_replace_the_receivers_preference() -> 
     assert_eq!(s.r.channel(), 1);
     assert!(s.pair.next_scan.is_none());
     assert_eq!(*s.r.io.changes.borrow(), [(1, false)]);
+    Ok(())
+}
+
+#[test]
+fn repeated_timeouts_start_a_closed_scan_and_only_input_confirms_the_new_channel() -> io::Result<()>
+{
+    let mut radio = Wifi::new(AP, vec![36, 1, 44], Recording::default());
+    let mut s = Session::new(&mut radio, false, Instant::now(), Bonds::fixture([FIRST]));
+    let guard = interface::Guard {
+        confirmed_channel: Some(AtomicU8::new(0)),
+        ..interface::Guard::default()
+    };
+    let saved = || {
+        guard
+            .confirmed_channel
+            .as_ref()
+            .unwrap()
+            .load(Ordering::Relaxed)
+    };
+    for key in [1, 2] {
+        connect(&mut s, 1, FIRST, key)?;
+        s.confirm_channel(&guard);
+        assert_eq!(saved(), 36);
+        assert!(s.pair.next_scan.is_none());
+        assert!(s.expire_wifi(s.r.peers[&1].last_seen + Duration::from_secs(2))?);
+        if key == 1 {
+            assert!(s.r.io.changes.borrow().is_empty());
+        }
+    }
+    let view = s.snapshot(Instant::now());
+    assert_eq!(view.channel, Some(1));
+    assert!(!view.pairing);
+    assert_eq!(
+        view.offline[0].history.recent_disconnects[0].channel,
+        Some(36)
+    );
+    let change = view.channel_optimization.unwrap().last_change.unwrap();
+    assert_eq!((change.from_channel, change.to_channel), (36, 1));
+    assert_eq!(change.reason, status::ChannelReason::RepeatedLoss);
+    assert_eq!(*s.r.io.changes.borrow(), [(1, false)]);
+    s.confirm_channel(&guard);
+    assert_eq!(saved(), 36);
+    assert!(s.pair.reconnecting && s.pair.next_scan.is_some());
+    connect(&mut s, 1, FIRST, 3)?;
+    assert!(s.pair.next_scan.is_none());
+    s.confirm_channel(&guard);
+    assert_eq!(saved(), 1);
+    assert_eq!(s.r.scan, [1, 36, 44]);
+    assert_eq!(
+        s.snapshot(Instant::now()).devices[0]
+            .wireless
+            .as_ref()
+            .unwrap()
+            .history
+            .reconnects,
+        2
+    );
+    Ok(())
+}
+
+#[test]
+fn repeated_wake_gaps_do_not_switch_a_live_or_idle_controller_until_loss() -> io::Result<()> {
+    let mut radio = Wifi::new(AP, vec![44, 6], Recording::default());
+    let mut s = Session::new(&mut radio, false, Instant::now(), Bonds::fixture([FIRST]));
+    connect(&mut s, 1, FIRST, 1)?;
+    let start = Instant::now();
+    let at = |ms| start + Duration::from_millis(ms);
+    let mut power = power::Inhibitor::default();
+    for n in 0..=1250 {
+        if n != 0 && !(20..30).contains(&(n % 625)) {
+            s.wifi_packet(&mut packet(FIRST, 0x11c8, &[1, 0]), at(n * 8))?;
+        }
+        if n % 25 == 0 {
+            assert!(!s.expire_wifi(at(n * 8))?);
+            s.maintenance(&mut power, at(n * 8));
+        }
+    }
+    let view = s.snapshot(at(10_000));
+    let wireless = view.devices[0].wireless.as_ref().unwrap();
+    assert_eq!(wireless.history.health_history.len(), 2);
+    for sample in &wireless.history.health_history {
+        assert_eq!(sample.report_hz, 0.);
+        assert_eq!(sample.wake_hz, Some(123.));
+        assert_eq!(sample.max_wake_interval_us, Some(88_000));
+    }
+    assert_eq!(wireless.wifi_polling.unwrap().max_us, 8000);
+    assert!(s.r.io.changes.borrow().is_empty());
+    assert!(s.expire_wifi(at(12_000))?);
+    assert_eq!(*s.r.io.changes.borrow(), [(6, false)]);
+    let change = s
+        .snapshot(at(12_000))
+        .channel_optimization
+        .unwrap()
+        .last_change
+        .unwrap();
+    assert_eq!(change.reason, status::ChannelReason::WakeGaps);
+    // An unsuccessful search must still restore the original preference.
+    s.pair.until = Instant::now();
+    s.tick()?;
+    assert_eq!(s.r.channel(), 44);
+    assert!(s.pair.next_scan.is_none());
+    Ok(())
+}
+
+#[test]
+fn fixed_channels_pairing_other_players_and_setup_failures_never_arm_optimization() -> io::Result<()>
+{
+    let mut radio = Wifi::new(AP, vec![36], Recording::default());
+    let mut card = Session::new(&mut radio, false, Instant::now(), Bonds::fixture([FIRST]));
+    for key in [1, 2] {
+        connect(&mut card, 1, FIRST, key)?;
+        assert!(card.expire_wifi(Instant::now() + Duration::from_secs(3))?);
+    }
+    assert!(card.snapshot(Instant::now()).channel_optimization.is_none());
+    assert!(card.r.io.changes.borrow().is_empty());
+
+    let mut radio = Wifi::new(AP, vec![36, 44], Recording::default());
+    let trigger_test = Session::new(&mut radio, true, Instant::now(), Bonds::fixture([FIRST]));
+    assert!(trigger_test.optimizer.is_none());
+    let mut s = Session::new(
+        &mut radio,
+        false,
+        Instant::now(),
+        Bonds::fixture([FIRST, SECOND]),
+    );
+    for key in [1, 2] {
+        begin_protected_discovery(&mut s, 1, FIRST, key)?;
+        assert!(!s.expire_wifi(Instant::now() + Duration::from_secs(3))?);
+    }
+    s.start_pairing(Instant::now())?;
+    for key in [3, 4] {
+        connect(&mut s, 1, FIRST, key)?;
+        assert!(s.expire_wifi(Instant::now() + Duration::from_secs(3))?);
+        assert!(s.pair.opened_at.is_some());
+    }
+    s.end_pairing(status::PairingFeedback::Cancelled)?;
+    connect(&mut s, 1, FIRST, 5)?;
+    for key in [6, 7] {
+        connect(&mut s, 2, SECOND, key)?;
+        let later = Instant::now() + Duration::from_secs(3);
+        s.wifi_packet(&mut packet(FIRST, 0x11c8, &[1, 0]), later)?;
+        assert!(!s.expire_wifi(later)?);
+        assert!(s.clients.0[&1].input_ready());
+    }
+    // The first eligible loss must still be a first loss.
+    assert!(s.expire_wifi(s.r.peers[&1].last_seen + Duration::from_secs(2))?);
+    assert!(s.r.io.changes.borrow().is_empty());
+    assert!(s.pair.next_scan.is_none());
     Ok(())
 }
 

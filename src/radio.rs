@@ -164,9 +164,18 @@ impl Radio<'_> {
 // with their respective transports. Static dispatch keeps USB input monomorphic.
 pub trait Wireless {
     fn channel(&self) -> u8;
+    // Only the transport knows the permitted channels and their scan order.
+    fn alternatives(&self) -> impl Iterator<Item = u8>;
+    fn tune(&mut self, channel: u8, pairing: bool) -> io::Result<()>;
     fn usb_stats(&self) -> Option<crate::usb::Stats>;
     fn led(&self, mode: u8) -> io::Result<()>;
-    fn next_channel(&mut self, pairing: bool) -> io::Result<()>;
+    fn next_channel(&mut self, pairing: bool) -> io::Result<()> {
+        let next = self.alternatives().next();
+        if let Some(channel) = next {
+            self.tune(channel, pairing)?;
+        }
+        Ok(())
+    }
     fn restore_preferred_channel(&mut self) -> io::Result<()>;
     fn pairing(&self, enabled: bool) -> io::Result<()>;
     // For handshake replies, false means submission was not confirmed.
@@ -197,8 +206,12 @@ impl Wireless for Radio<'_> {
         self.bus.words(Destination::Indicator, [mode.into()])
     }
 
-    fn next_channel(&mut self, pairing: bool) -> io::Result<()> {
-        self.tuning.advance(self.bus)?;
+    fn alternatives(&self) -> impl Iterator<Item = u8> {
+        self.tuning.alternatives()
+    }
+
+    fn tune(&mut self, channel: u8, pairing: bool) -> io::Result<()> {
+        self.tuning.select(self.bus, channel)?;
         self.pairing(pairing)
     }
 

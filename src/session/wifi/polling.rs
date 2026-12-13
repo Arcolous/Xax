@@ -1,6 +1,6 @@
 //! Passive measurements. The controller schedules its own wake windows.
 //! An input frame can replace a null poll and must count as the same wake.
-use crate::status::WifiPolling;
+use crate::{session::diagnostics::hz, status::WifiPolling};
 use std::{
     collections::VecDeque,
     time::{Duration, Instant},
@@ -21,6 +21,8 @@ pub(in crate::session) struct Meter {
     last: Option<Instant>,
     gaps: VecDeque<u64>,
     history: VecDeque<Sample>,
+    window_start: u64,
+    window_max: Option<u64>,
 }
 
 impl Meter {
@@ -35,9 +37,17 @@ impl Meter {
             if self.gaps.len() == INTERVALS {
                 self.gaps.pop_front();
             }
-            self.gaps
-                .push_back(at.saturating_duration_since(prev).as_micros() as u64);
+            let gap = at.saturating_duration_since(prev).as_micros() as u64;
+            self.gaps.push_back(gap);
+            self.window_max = self.window_max.max(Some(gap));
         }
+    }
+
+    // The non-overlapping health windows are independent of the live rolling rate.
+    pub fn finish_window(&mut self) -> (u64, Option<u64>) {
+        let count = self.wakes - self.window_start;
+        self.window_start = self.wakes;
+        (count, self.window_max.take())
     }
 
     // Sample cumulative counts on the existing 100 ms maintenance tick.
@@ -72,14 +82,13 @@ impl Meter {
         if window < Duration::from_secs(1) || self.gaps.is_empty() {
             return None;
         }
-        let hz = |count: u64| (count as f64 * 10. / window.as_secs_f64()).round() / 10.;
         let mut sorted: Vec<_> = self.gaps.iter().copied().collect();
         sorted.sort_unstable();
         let intervals = sorted.len();
         Some(WifiPolling {
             window_ms: window.as_millis() as u64,
-            wake_hz: hz(self.wakes - first.wakes),
-            report_hz: hz(reports.saturating_sub(first.reports)),
+            wake_hz: hz(self.wakes - first.wakes, window),
+            report_hz: hz(reports.saturating_sub(first.reports), window),
             intervals,
             p50_us: sorted[(intervals - 1) / 2],
             p95_us: sorted[(95 * intervals).div_ceil(100) - 1],

@@ -557,7 +557,7 @@ fn main() -> ExitCode {
             adapter_command(&args)
         }
         [s, args @ ..] if s == "status" => {
-            const STATUS_USAGE: &str = "Usage: xax status [SLOT] [--port PORT] [--watch] [--json]\nSelect a slot (1–16) to see wireless history, input timing and USB errors.";
+            const STATUS_USAGE: &str = "Usage: xax status [SLOT] [--port PORT] [--watch] [--json]\nSelect a slot (1–16) to see connection health history, channel changes,\ninput timing and USB errors.";
             if let [arg] = args
                 && matches!(arg.as_str(), "-h" | "--help")
             {

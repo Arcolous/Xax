@@ -18,6 +18,18 @@ On some kernels a warm reboot can leave an MT7632 receiver unbound with `could n
 
 Each receiver saves its channel separately from its pairings after the first encrypted gamepad report reaches Linux. A permitted channel from suspend takes priority over the saved channel. The receiver tries its usual starting channel if neither is available. With saved controllers, it listens there for five seconds before checking both bands, allowing one second of listening per empty channel and at least two seconds after answering a saved controller’s probe. The startup scan keeps pairing closed and ends on successful input or after one minute. Computer Wi-Fi stays on its selected channel.
 
+## Automatic channel optimization
+
+On a receiver with multiple permitted channels, Xax can change the starting channel of a reconnect scan after the last controller loses its link. The controller must have delivered encrypted input. Optimization never interrupts play, setup, a pairing scan or verification. Computer cards, shared connections and trigger tests do not use automatic optimization.
+
+Two link losses on the same channel within two minutes qualify. On Linux Wi-Fi, a receive timeout also qualifies after two consecutive five-second windows with unusually long wake gaps. In each window, the longest gap must reach 50 ms and span at least five average wake intervals. A measured driver delay of 10 ms or more excludes that window. A low input rate or weak signal alone cannot trigger a change.
+
+The receiver first tries a channel with recent smooth traffic for that controller, then considers unmeasured channels in its normal scan order. It excludes channels with a recent loss or a poor latest window from that first choice. If none qualify, Xax keeps the current channel. Automatic changes are at least 30 seconds apart.
+
+The scan starts with pairing closed and stops on successful input. An empty scan returns to the receiver’s preferred channel after one minute. Direct USB uses its calibrated channel list. Only the Linux receiver saves a new preference to disk, after encrypted input arrives. No network scan or separate test traffic is required.
+
+Use `xax status SLOT` to see the last automatic change and [connection health history](README.md#connection-health-history). The reported change is the first channel tried. Check **Channel** for the current one.
+
 ## Wireless wake
 
 Xax enables continuous wake from suspend by default on compatible original and slim adapters with systemd. Connect it to a powered, wake-capable USB port and pair a controller first. The listener has no time limit. It cannot start a shut-down or hibernating PC.

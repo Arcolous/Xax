@@ -1,9 +1,18 @@
 //! Passive measurements only. Neither timeouts nor slot selection depend on these records.
 use super::{Client, MAX_SLOTS, Mac};
-use crate::status;
-use std::{collections::VecDeque, time::Instant};
+use crate::status::{self, HEALTH_SAMPLES};
+use std::{
+    collections::VecDeque,
+    time::{Duration, Instant},
+};
 
-fn ms(now: Instant, then: Instant) -> u64 {
+pub(super) const HEALTH_PERIOD: Duration = Duration::from_secs(5);
+
+pub(super) fn hz(count: u64, window: Duration) -> f64 {
+    (count as f64 * 10. / window.as_secs_f64()).round() / 10.
+}
+
+pub(super) fn ms(now: Instant, then: Instant) -> u64 {
     now.saturating_duration_since(then).as_millis() as u64
 }
 
@@ -18,11 +27,20 @@ struct Reports {
 
 const DELAY_SAMPLES: usize = 256;
 
+#[derive(Default)]
+struct Window {
+    start: Option<Instant>,
+    reports_at_start: u64,
+    max_gap: Option<u64>,
+    max_delay: Option<u64>,
+}
+
 pub(super) struct Reception {
     current: Option<Instant>,
     last: Option<Instant>,
     packets: u64,
     reports: Reports,
+    window: Window,
     delays: VecDeque<u64>,
     wifi: Option<Box<super::wifi::polling::Meter>>,
     // Store only the latest valid sample in each second of the association.
@@ -36,6 +54,7 @@ impl Default for Reception {
             last: None,
             packets: 0,
             reports: Reports::default(),
+            window: Window::default(),
             delays: VecDeque::with_capacity(DELAY_SAMPLES),
             wifi: None,
             signal: VecDeque::with_capacity(8),
@@ -90,6 +109,7 @@ impl Reception {
         if let Some(last) = reports.last.replace(now) {
             reports.interval = Some(now.saturating_duration_since(last).as_micros() as u64);
             reports.longest = reports.longest.max(reports.interval);
+            self.window.max_gap = self.window.max_gap.max(reports.interval);
         } else {
             reports.first = Some(now);
         }
@@ -100,9 +120,42 @@ impl Reception {
             if self.delays.len() == DELAY_SAMPLES {
                 self.delays.pop_front();
             }
-            self.delays
-                .push_back(now.saturating_duration_since(read).as_micros() as u64);
+            let delay = now.saturating_duration_since(read).as_micros() as u64;
+            self.delays.push_back(delay);
+            self.window.max_delay = self.window.max_delay.max(Some(delay));
         }
+    }
+
+    // Track peaks as reports arrive. The live percentile rings can turn over
+    // several times during one history window.
+    fn finish_window(&mut self, now: Instant, channel: u8) -> Option<status::HealthSample> {
+        let next = Window {
+            start: Some(now),
+            reports_at_start: self.reports.count,
+            ..Window::default()
+        };
+        let window = std::mem::replace(&mut self.window, next);
+        let wifi = self.wifi.as_mut().map(|meter| meter.finish_window());
+        let start = window.start?;
+        let elapsed = now.saturating_duration_since(start);
+        if elapsed < Duration::from_secs(1) {
+            return None;
+        }
+        Some(status::HealthSample {
+            ms_ago: 0,
+            window_ms: ms(now, start),
+            channel,
+            signal_dbm: self
+                .signal
+                .back()
+                .filter(|(at, _)| *at > start)
+                .map(|&(_, dbm)| dbm),
+            report_hz: hz(self.reports.count - window.reports_at_start, elapsed),
+            max_report_interval_us: window.max_gap,
+            max_driver_delay_us: window.max_delay,
+            wake_hz: wifi.map(|(count, _)| hz(count, elapsed)),
+            max_wake_interval_us: wifi.and_then(|(_, gap)| gap),
+        })
     }
 
     fn driver_delay(&self) -> Option<status::DriverDelay> {
@@ -125,6 +178,7 @@ impl Reception {
 struct Loss {
     at: Instant,
     slot: u8,
+    channel: u8,
     reason: &'static str,
     signal: Option<(Instant, i8)>,
     packet: Option<Instant>,
@@ -135,6 +189,7 @@ struct Loss {
 #[derive(Default)]
 pub(super) struct History {
     recent: VecDeque<Loss>,
+    pub(super) health: VecDeque<(Instant, status::HealthSample)>,
     connected: bool,
     reconnects: u64,
     last_reconnect: Option<status::Recovery>,
@@ -166,6 +221,7 @@ impl History {
                 .iter()
                 .map(|loss| status::Disconnect {
                     slot: loss.slot,
+                    channel: Some(loss.channel),
                     ms_ago: ms(now, loss.at),
                     reason: loss.reason.into(),
                     signal_dbm: loss.signal.map(|(_, dbm)| dbm),
@@ -175,11 +231,41 @@ impl History {
                     wifi_polling: loss.wifi_polling,
                 })
                 .collect(),
+            health_history: self
+                .health
+                .iter()
+                .map(|&(at, sample)| status::HealthSample {
+                    ms_ago: ms(now, at),
+                    ..sample
+                })
+                .collect(),
         }
     }
 }
 
 impl Client {
+    pub(super) fn sample_health(&mut self, now: Instant, channel: u8) {
+        if self.history.connected
+            && self
+                .rx_stats
+                .window
+                .start
+                .is_none_or(|start| now.saturating_duration_since(start) >= HEALTH_PERIOD)
+        {
+            self.record_health(now, channel);
+        }
+    }
+
+    fn record_health(&mut self, now: Instant, channel: u8) {
+        if let Some(sample) = self.rx_stats.finish_window(now, channel) {
+            let health = &mut self.history.health;
+            if health.len() == HEALTH_SAMPLES {
+                health.pop_back();
+            }
+            health.push_front((now, sample));
+        }
+    }
+
     pub(super) fn observe_recovery(&mut self) {
         if !self.history.connected && self.connected() {
             self.history.ready(Instant::now());
@@ -254,7 +340,18 @@ impl Archive {
         history
     }
 
-    pub fn store(&mut self, slot: u8, client: Client, reason: &'static str, now: Instant) {
+    pub fn store(
+        &mut self,
+        slot: u8,
+        mut client: Client,
+        channel: u8,
+        reason: &'static str,
+        now: Instant,
+    ) {
+        // Retain the last partial window as well, including short connections.
+        if client.history.connected {
+            client.record_health(now, channel);
+        }
         let report = client.rx_stats.reports.last;
         let mut history = client.history;
         if std::mem::take(&mut history.connected) {
@@ -267,6 +364,7 @@ impl Archive {
         history.recent.push_front(Loss {
             at: now,
             slot,
+            channel,
             reason,
             report,
             signal: client.rx_stats.signal.back().copied(),
@@ -305,6 +403,92 @@ mod tests {
     use super::*;
     use crate::session::Link;
     use std::time::Duration;
+
+    #[test]
+    fn health_windows_measure_elapsed_time_and_keep_peaks_after_the_live_ring_turns_over() {
+        let mut client = Client::new([2; 6], Link::Encrypted);
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        client.sample_health(start, 36);
+        client.history.ready(at(100));
+        client.sample_health(at(100), 36);
+        client.rx_stats.received(start, at(101), Some(-72));
+        client.rx_stats.delivered(at(104));
+        for i in 0..299 {
+            let read = at(200 + i * 8);
+            client.rx_stats.received(start, read, Some(-58));
+            client.rx_stats.delivered(read + Duration::from_micros(30));
+        }
+        client.sample_health(at(5099), 36);
+        assert!(client.wireless(at(5100)).history.health_history.is_empty());
+        client.sample_health(at(6100), 36);
+        client.sample_health(at(11100), 36);
+        let view = client.wireless(at(11200));
+        let [idle, active] = view.history.health_history.as_slice() else {
+            panic!("expected two completed windows");
+        };
+        assert_eq!(
+            (active.ms_ago, active.window_ms, active.channel),
+            (5100, 6000, 36)
+        );
+        assert_eq!((active.signal_dbm, active.report_hz), (Some(-58), 50.));
+        assert_eq!(active.max_report_interval_us, Some(96_030));
+        assert_eq!(active.max_driver_delay_us, Some(3000));
+        assert_eq!(view.driver_delay.unwrap().max_us, 30);
+        assert!(active.wake_hz.is_none() && active.max_wake_interval_us.is_none());
+        assert_eq!(
+            (idle.ms_ago, idle.window_ms, idle.report_hz),
+            (100, 5000, 0.)
+        );
+        assert!(idle.max_report_interval_us.is_none() && idle.max_driver_delay_us.is_none());
+        assert_eq!((idle.signal_dbm, client.rx_stats.dbm()), (None, Some(-58)));
+    }
+
+    #[test]
+    fn health_follows_the_bond_across_slots_without_sampling_handshakes_or_outages() {
+        let mut archive = Archive::default();
+        let mac = [2; 6];
+        let mut client = Client::new(mac, Link::Encrypted);
+        let start = Instant::now();
+        let at = |secs| start + Duration::from_secs(secs);
+        client.history.ready(start);
+        for t in 0..=15 {
+            client.sample_health(at(t * 5), 1);
+        }
+        client.rx_stats.received(start, at(76), Some(-45));
+        client.rx_stats.delivered(at(76));
+        archive.store(1, client, 1, "adapter reported link loss", at(77));
+        let offline = archive.offline(at(79));
+        let samples = &offline[0].history.health_history;
+        assert_eq!(samples.len(), HEALTH_SAMPLES);
+        assert_eq!((samples[0].window_ms, samples[0].ms_ago), (2000, 2000));
+        assert_eq!(
+            (samples[0].report_hz, samples[0].signal_dbm),
+            (0.5, Some(-45))
+        );
+        assert_eq!(samples[HEALTH_SAMPLES - 1].ms_ago, 34_000);
+        let other = archive.associate(1, [4; 6], at(80));
+        assert!(other.health.is_empty());
+        let mut retry = Client::new(mac, Link::open(at(90)));
+        retry.history = archive.associate(2, mac, at(90));
+        retry.sample_health(at(90), 6);
+        retry.sample_health(at(96), 6);
+        archive.store(2, retry, 6, "authentication timed out", at(97));
+        let mut active = Client::new(mac, Link::Encrypted);
+        active.history = archive.associate(3, mac, at(100));
+        active.history.ready(at(101));
+        active.sample_health(at(101), 44);
+        active.rx_stats.delivered(at(102));
+        active.sample_health(at(106), 44);
+        let view = active.wireless(at(107));
+        let samples = view.history.health_history;
+        assert_eq!(samples.len(), HEALTH_SAMPLES);
+        assert_eq!((samples[0].channel, samples[0].report_hz), (44, 0.2));
+        assert!(samples[0].max_report_interval_us.is_none());
+        assert_eq!((samples[1].channel, samples[1].ms_ago), (1, 30_000));
+        assert_eq!(view.history.recent_disconnects[0].channel, Some(6));
+        assert_eq!(view.history.recent_disconnects[1].channel, Some(1));
+    }
 
     #[test]
     fn driver_delay_tracks_only_the_recent_delivery_window() {
@@ -391,7 +575,7 @@ mod tests {
         client.history.ready(start);
         client.rx_stats.delivered(start);
         client.rx_stats.received(start, at(40), Some(-72));
-        archive.store(1, client, "adapter reported link loss", at(100));
+        archive.store(1, client, 36, "adapter reported link loss", at(100));
         let offline = archive.offline(at(120));
         let loss = &offline[0].history.recent_disconnects[0];
         assert_eq!(loss.ms_ago, 20);
@@ -403,7 +587,7 @@ mod tests {
 
         let mut attempt = Client::new(mac, Link::Encrypted);
         attempt.history = archive.associate(3, mac, at(3700));
-        archive.store(3, attempt, "timed out waiting for metadata", at(6500));
+        archive.store(3, attempt, 1, "timed out waiting for metadata", at(6500));
         let mut active = Client::new(mac, Link::Encrypted);
         active.history = archive.associate(2, mac, at(7600));
         active.history.ready(at(10000));
@@ -440,7 +624,7 @@ mod tests {
             for _ in 0..8 {
                 let mut client = Client::new(mac, Link::open(now));
                 client.history = archive.associate(1, mac, now);
-                archive.store(1, client, "timeout", now);
+                archive.store(1, client, 36, "timeout", now);
             }
         }
         assert_eq!(archive.0.len(), usize::from(MAX_SLOTS));

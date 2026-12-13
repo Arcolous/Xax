@@ -109,6 +109,8 @@ pub struct Snapshot {
     pub pairing_feedback: Option<PairingFeedback>,
     pub devices: Vec<Device>,
     pub channel: Option<u8>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub channel_optimization: Option<ChannelOptimization>,
     pub usb: Option<usb::Stats>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub offline: Vec<Offline>,

@@ -103,7 +103,7 @@ pub(super) fn filter(bus: Port, discovery: bool) -> io::Result<()> {
 pub(super) struct Tuning {
     channels: Vec<Channel>,
     selected: usize,
-    preferred: usize,
+    preferred: u8,
 }
 
 impl Tuning {
@@ -111,20 +111,28 @@ impl Tuning {
         self.channels[self.selected].number
     }
 
-    pub fn advance(&mut self, bus: Port) -> io::Result<()> {
-        self.tune(bus, (self.selected + 1) % self.channels.len())
+    pub fn alternatives(&self) -> impl Iterator<Item = u8> {
+        self.channels[self.selected + 1..]
+            .iter()
+            .chain(&self.channels[..self.selected])
+            .map(|ch| ch.number)
     }
 
-    pub fn restore_preferred(&mut self, bus: Port) -> io::Result<()> {
-        if self.selected != self.preferred {
-            self.tune(bus, self.preferred)?;
-        }
+    pub fn select(&mut self, bus: Port, channel: u8) -> io::Result<()> {
+        let next = self
+            .channels
+            .iter()
+            .position(|ch| ch.number == channel)
+            .ok_or_else(|| io::Error::other("uncalibrated receiver channel"))?;
+        self.channels[next].select(bus, false)?;
+        self.selected = next;
         Ok(())
     }
 
-    fn tune(&mut self, bus: Port, next: usize) -> io::Result<()> {
-        self.channels[next].select(bus, false)?;
-        self.selected = next;
+    pub fn restore_preferred(&mut self, bus: Port) -> io::Result<()> {
+        if self.current() != self.preferred {
+            self.select(bus, self.preferred)?;
+        }
         Ok(())
     }
 
@@ -176,7 +184,7 @@ impl Tuning {
         Ok(Self {
             channels,
             selected,
-            preferred: selected,
+            preferred: best.number,
         })
     }
 }

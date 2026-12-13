@@ -1,6 +1,29 @@
 //! Public, read-only measurements. Peer addresses and internal timers stay in the driver.
 use serde::{Deserialize, Serialize};
 
+// Leave room in a single status reply for all 16 slots and their accessories.
+pub(crate) const HEALTH_SAMPLES: usize = 8;
+
+#[derive(Serialize, Deserialize)]
+pub struct ChannelOptimization {
+    pub last_change: Option<ChannelChange>,
+}
+
+#[derive(Clone, Copy, Serialize, Deserialize)]
+pub struct ChannelChange {
+    pub ms_ago: u64,
+    pub from_channel: u8,
+    pub to_channel: u8,
+    pub reason: ChannelReason,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChannelReason {
+    RepeatedLoss,
+    WakeGaps,
+}
+
 #[derive(Serialize, Deserialize)]
 pub struct SignalSample {
     pub ms_ago: u64,
@@ -47,6 +70,21 @@ pub struct History {
     pub reconnects: u64,
     pub last_reconnect: Option<Recovery>,
     pub recent_disconnects: Vec<Disconnect>,
+    #[serde(default)]
+    pub health_history: Vec<HealthSample>,
+}
+
+#[derive(Clone, Copy, Serialize, Deserialize)]
+pub struct HealthSample {
+    pub ms_ago: u64,
+    pub window_ms: u64,
+    pub channel: u8,
+    pub signal_dbm: Option<i8>,
+    pub report_hz: f64,
+    pub max_report_interval_us: Option<u64>,
+    pub max_driver_delay_us: Option<u64>,
+    pub wake_hz: Option<f64>,
+    pub max_wake_interval_us: Option<u64>,
 }
 
 #[derive(Clone, Copy, Serialize, Deserialize)]
@@ -59,6 +97,7 @@ pub struct Recovery {
 #[derive(Serialize, Deserialize)]
 pub struct Disconnect {
     pub slot: u8,
+    pub channel: Option<u8>,
     pub ms_ago: u64,
     pub reason: String,
     pub signal_dbm: Option<i8>,

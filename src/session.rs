@@ -1,4 +1,5 @@
 //! One event loop owns the radio and all wireless client IDs (WCIDs).
+mod channels;
 mod check;
 mod diagnostics;
 pub(crate) mod gamepads;
@@ -57,6 +58,7 @@ impl Pairing {
     // shorten only empty receiver stops. A saved probe still gets two seconds.
     fn reconnect_scan(&mut self, now: Instant) {
         self.reconnecting = true;
+        self.until = now + Duration::from_secs(60);
         self.next_scan = Some(now + Duration::from_secs(5));
     }
     fn scan_complete(&mut self, now: Instant) {
@@ -105,6 +107,7 @@ impl Pairing {
     fn close(&mut self) {
         self.opened_at = None;
         self.next_scan = None;
+        self.reconnecting = false;
     }
     fn activity(&mut self, now: Instant) {
         if let Some(deadline) = &mut self.next_scan {
@@ -401,6 +404,10 @@ impl Client {
                 .endpoints
                 .get(&0)
                 .is_none_or(|ep| ep.config.is_none() && ep.start_request.is_none())
+    }
+
+    fn input_ready(&self) -> bool {
+        self.connected() && self.endpoints.get(&0).is_some_and(|ep| ep.input_seen)
     }
 
     fn stop_outputs(&mut self, id: u8, radio: &impl Wireless) {
@@ -1659,6 +1666,7 @@ type Inbox = mpsc::Receiver<io::Result<Packet>>;
 
 struct Session<'a, R> {
     r: &'a mut R,
+    optimizer: Option<channels::Optimizer>,
     clients: Clients,
     reconnects: Reconnects,
     archive: diagnostics::Archive,
@@ -1675,8 +1683,11 @@ impl<'a, R: Wireless> Session<'a, R> {
                 "Trigger test armed. When input is ready, rest a finger on each trigger and tap A to begin."
             );
         }
+        let optimizer = (!test_triggers && r.alternatives().next().is_some())
+            .then(channels::Optimizer::default);
         Self {
             r,
+            optimizer,
             clients: Clients::default(),
             reconnects: Reconnects::default(),
             archive: diagnostics::Archive::default(),
@@ -1916,7 +1927,11 @@ impl<'a, R: Wireless> Session<'a, R> {
         Ok(())
     }
 
-    fn update_power(&mut self, inhibitor: &mut crate::power::Inhibitor, now: Instant) {
+    fn maintenance(&mut self, inhibitor: &mut crate::power::Inhibitor, now: Instant) {
+        let channel = self.r.channel();
+        for client in self.clients.0.values_mut() {
+            client.sample_health(now, channel);
+        }
         self.bonds.refresh_global_rumble();
         let active = self
             .clients
@@ -2022,6 +2037,11 @@ impl<'a, R: Wireless> Session<'a, R> {
                 }
                 if secure {
                     client.observe_recovery();
+                    // A reconnect can succeed on the previously saved channel.
+                    // Stop looking even when there is no new preference to save.
+                    if self.pair.reconnecting && client.input_ready() {
+                        self.pair.close();
+                    }
                 }
                 if verifying && client.connected() {
                     self.pair.finish(PairingFeedback::Paired {
@@ -2113,7 +2133,7 @@ impl<'a, R: Wireless> Session<'a, R> {
             }
             other => {
                 if let Some((id, reason)) = self.clients.departure(other, received) {
-                    self.link_lost(id, reason)?;
+                    self.signal_lost(id, reason, now)?;
                 }
             }
         }
@@ -2160,7 +2180,8 @@ impl<'a, R: Wireless> Session<'a, R> {
             let mac = client.mac;
             let rejected = matches!(client.retirement(), Some(Retirement::RejectedMetadata(_)));
             if self.bonds.paired().contains_key(&mac) {
-                self.archive.store(id, client, reason, now);
+                self.archive
+                    .store(id, client, self.r.channel(), reason, now);
             }
             // A transient loss can retry under the same invitation.
             if self.pair.candidate == Some(mac) && (rejected || !self.bonds.invited(mac, now)) {
@@ -2405,7 +2426,7 @@ pub fn run(
                         return Ok(SessionEnd::Suspend);
                     }
                     let now = Instant::now();
-                    session.update_power(&mut inhibitor, now);
+                    session.maintenance(&mut inhibitor, now);
                     check_sleep = now + crate::power::POLL;
                 }
                 let now = Instant::now();
@@ -2459,6 +2480,54 @@ pub fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn direct_usb_optimizes_after_repeated_authenticated_losses_and_keeps_pairing_closed()
+    -> io::Result<()> {
+        crate::radio::synthetic_slim::with_original_radio(|radio, writes| {
+            let mac = [2; 6];
+            let pkt = controller_packets(radio.mac);
+            let mut s = Session::new(radio, false, Instant::now(), Bonds::fixture([mac]));
+            let profile = metadata::profile(&metadata::SAMPLE, (0, 0), (1, 0)).unwrap();
+            let input = pkt(0x4188, &gip::packet(0x20, 0, 1, &[0; 14]));
+            let lost = [0, 0, 0xe0, 8, 1, 0, 0, 0, 0];
+            writes.try_iter().for_each(drop);
+            assert!(s.r.tune(52, false).is_err());
+            for _ in 0..2 {
+                s.event(&pkt(0, &[]))?;
+                s.event(&lost)?;
+            }
+            for attempt in 0..3 {
+                s.event(&pkt(0, &[]))?;
+                let client = s.clients.0.get_mut(&1).unwrap();
+                client.link = Link::Encrypted;
+                client.endpoints.entry(0).or_default().pad = Some(Pad::recording(profile));
+                s.event(&input)?;
+                assert!(s.clients.0[&1].input_ready());
+                if attempt == 2 {
+                    assert!(s.pair.next_scan.is_none());
+                    break;
+                }
+                assert_eq!(s.r.channel(), 36);
+                s.event(&lost)?;
+            }
+            assert_eq!(s.r.channel(), 40);
+            assert!(!s.pair.accepts(Instant::now()));
+            let packets: Vec<_> = writes.try_iter().collect();
+            let tunes: Vec<_> = packets
+                .iter()
+                .filter(|p| p[2..4] == [0xe0, 0x51])
+                .map(|p| p[4])
+                .collect();
+            assert_eq!(tunes, [40]);
+            let beacon = packets
+                .iter()
+                .find(|p| p[4..8] == 0x41c000u32.to_le_bytes())
+                .unwrap();
+            assert_eq!((beacon[74], beacon[78]), (0, 40));
+            Ok(())
+        })
+    }
 
     #[test]
     fn idle_scan_restores_calibrated_channel_and_closed_beacon_once() -> io::Result<()> {
