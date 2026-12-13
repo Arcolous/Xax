@@ -17,7 +17,7 @@ fn hash_pair(first: &[u8], second: &[u8]) -> [u8; 32] {
     hash.update(second);
     hash.finish()
 }
-fn point(xy: &[u8]) -> io::Result<EcKey<Public>> {
+pub(crate) fn point(xy: &[u8]) -> io::Result<EcKey<Public>> {
     let raw: &[u8; 64] = xy
         .try_into()
         .map_err(|_| Error::other("invalid GIP v2 public key length"))?;
@@ -68,11 +68,7 @@ impl Measurement {
         Ok(Self(measurement))
     }
 
-    pub fn credential(&self, body: &[u8], issuer_pem: &[u8]) -> io::Result<Credential> {
-        let issuer = PKey::public_key_from_pem(issuer_pem)?.ec_key()?;
-        self.verify_credential(body, &issuer)
-    }
-    fn verify_credential(&self, body: &[u8], issuer: &EcKey<Public>) -> io::Result<Credential> {
+    pub fn verify_credential(&self, body: &[u8], issuer: &EcKey<Public>) -> io::Result<Credential> {
         let body: &[u8; 768] = body
             .try_into()
             .map_err(|_| Error::other("invalid IPCS credential length"))?;
@@ -203,8 +199,8 @@ pub(crate) mod tests {
         let issuer = point(&public(&issuer)?)?;
         let boot = hello(0x44, 2);
         let measurement = Measurement::hello(&boot)?;
-        let wrong_issuer = PKey::from_ec_key(EcKey::generate(&curve)?)?.public_key_to_pem()?;
-        assert!(measurement.credential(&cert, &wrong_issuer).is_err());
+        let wrong_issuer = &crate::trust::issuers()?.ipcs;
+        assert!(measurement.verify_credential(&cert, wrong_issuer).is_err());
         assert!(
             measurement
                 .verify_credential(&cert[..767], &issuer)

@@ -47,6 +47,11 @@ impl Adapter {
         writeln!(out, "  ·  {} connected", snapshot.connected)?;
         let rumble = if snapshot.global_rumble { "on" } else { "off" };
         write!(out, "  Global rumble {rumble}")?;
+        match snapshot.transport {
+            Some(super::Transport::Wifi) => write!(out, "  ·  Linux Wi-Fi")?,
+            Some(super::Transport::DirectUsb) => write!(out, "  ·  Direct USB")?,
+            None => {}
+        }
         if let Some(channel) = snapshot.channel {
             write!(out, "  ·  Channel {channel}")?;
         }
@@ -63,7 +68,7 @@ impl Adapter {
                     usb.control_errors
                 )?;
                 writeln!(out, "  USB resets   {}", usb.resets)?;
-            } else if self.product_id.is_some() {
+            } else if self.product_id.is_some() && snapshot.transport.is_none() {
                 writeln!(
                     out,
                     "  Wireless diagnostics unavailable. Update the running driver."
@@ -120,7 +125,6 @@ impl Adapter {
                 if let Some(dbm) = d.signal_dbm {
                     write!(out, " · ~{dbm} dBm")?;
                 }
-                #[cfg(feature = "experimental-wifi")]
                 if let Some(rate) = d.wireless.as_ref().and_then(|w| w.wifi_polling.as_ref()) {
                     write!(
                         out,
@@ -305,7 +309,6 @@ impl Wireless {
                 max as f64 / 1000.
             )?;
         }
-        #[cfg(feature = "experimental-wifi")]
         if let Some(rate) = &self.wifi_polling {
             writeln!(
                 out,
@@ -371,7 +374,6 @@ impl History {
                 }
                 writeln!(out)?;
             }
-            #[cfg(feature = "experimental-wifi")]
             if let Some(rate) = &loss.wifi_polling {
                 writeln!(
                     out,

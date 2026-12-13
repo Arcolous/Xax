@@ -11,7 +11,8 @@ if ! command -v podman >/dev/null; then
 fi
 
 echo "Building Xax with Rust $required in Podman." >&2
-tar -cf - Cargo.toml Cargo.lock src packaging/{firmware.list,fetch-firmware.sh,fetch-trust.sh} |
+find src -type f -name '*.rs' -print0 |
+    tar -cf - Cargo.toml Cargo.lock firmware/wake/mt76x2/ram.{text,constants} packaging/usb.sha256 --null -T - |
     podman run --rm -i "docker.io/library/rust:$required-bookworm" bash -euc '
         mkdir /build
         cd /build

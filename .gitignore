@@ -1,6 +1,12 @@
 /target/
 
 /.xax-local/
+/tests/fixtures/
+*.pem
+*.der
+*.crt
+*.cer
+*.sys
 /fuzz/target/
 /fuzz/artifacts/
 /fuzz/corpus/

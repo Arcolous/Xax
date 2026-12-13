@@ -101,10 +101,16 @@ impl<R: super::Wireless> Session<'_, R> {
             0
         };
         let devices = self.clients.devices(&self.bonds, now);
+        let usb = self.r.usb_stats();
         Snapshot {
+            transport: Some(if usb.is_some() {
+                status::Transport::DirectUsb
+            } else {
+                status::Transport::Wifi
+            }),
             global_rumble: self.bonds.global_rumble,
             channel: Some(self.r.channel()),
-            usb: self.r.usb_stats(),
+            usb,
             offline: self.archive.offline(now),
             connected: devices
                 .iter()

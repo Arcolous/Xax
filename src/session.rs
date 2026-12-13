@@ -2,7 +2,6 @@
 mod check;
 mod diagnostics;
 mod snapshot;
-#[cfg(feature = "experimental-wifi")]
 pub(crate) mod wifi;
 use crate::{
     bonds::{Bond, Bonds},
@@ -1642,6 +1641,11 @@ struct Session<'a, R> {
 }
 impl<'a, R: Wireless> Session<'a, R> {
     fn new(r: &'a mut R, test_triggers: bool, now: Instant, bonds: Bonds) -> Self {
+        if test_triggers {
+            println!(
+                "Trigger test armed. When input is ready, rest a finger on each trigger and tap A to begin."
+            );
+        }
         Self {
             r,
             clients: Clients::default(),
@@ -1662,6 +1666,32 @@ impl<'a, R: Wireless> Session<'a, R> {
             .filter_map(|ep| ep.audio.as_ref()?.render_deadline())
             .map(|deadline| deadline.saturating_duration_since(now))
             .fold(Duration::from_millis(5), Duration::min)
+    }
+
+    fn request_power_off(&mut self) -> io::Result<()> {
+        for (&id, client) in &mut self.clients.0 {
+            if client.link == Link::Encrypted
+                && let Some(ep) = client.endpoints.get_mut(&0)
+            {
+                let tx = |data: &[u8]| self.r.gip(id, client.mac, true, data);
+                if let Err(e) = ep.send(
+                    &Route {
+                        id,
+                        index: 0,
+                        transmit: &tx,
+                    },
+                    5,
+                    SYSTEM,
+                    &[4],
+                ) {
+                    if crate::usb::disconnected(&e) {
+                        return Err(e);
+                    }
+                    eprintln!("Slot {id}: power-off request failed: {e}");
+                }
+            }
+        }
+        Ok(())
     }
 
     fn set_pairing(&mut self, on: bool) -> io::Result<()> {
@@ -2197,28 +2227,7 @@ impl Session<'_, Radio<'_>> {
     }
 
     fn power_off_clients(&mut self, rx: &Inbox) -> io::Result<()> {
-        for (&id, client) in &mut self.clients.0 {
-            if client.link == Link::Encrypted
-                && let Some(ep) = client.endpoints.get_mut(&0)
-            {
-                let tx = |data: &[u8]| self.r.gip(id, client.mac, true, data);
-                if let Err(e) = ep.send(
-                    &Route {
-                        id,
-                        index: 0,
-                        transmit: &tx,
-                    },
-                    5,
-                    SYSTEM,
-                    &[4],
-                ) {
-                    if crate::usb::disconnected(&e) {
-                        return Err(e);
-                    }
-                    eprintln!("Slot {id}: power-off request failed: {e}");
-                }
-            }
-        }
+        self.request_power_off()?;
         // Consume departures before removing keys, without admitting new clients.
         let deadline = Instant::now() + Duration::from_secs(2);
         while !self.clients.0.is_empty() && Instant::now() < deadline {
@@ -2302,11 +2311,6 @@ pub fn run(
             .inspect_err(|e| eprintln!("Adapter controls unavailable on {port}: {e}"))
             .ok()
     });
-    if test_triggers {
-        println!(
-            "Trigger test armed. When input is ready, rest a finger on each trigger and tap A to begin."
-        );
-    }
     session.set_pairing(false)?;
     let done = AtomicBool::new(false);
     let result = thread::scope(|scope| {

@@ -9,10 +9,31 @@ use std::{
     time::{Duration, Instant},
 };
 
-pub fn run(port: Option<&str>, stop: &AtomicBool, serve: impl FnMut(Adapter) -> io::Result<()>) {
-    supervise(port, stop, usb::adapters, serve, || {
+pub enum Target<'a> {
+    Usb(Option<&'a str>),
+    Card(&'a mut dyn FnMut() -> io::Result<()>),
+    Supplement {
+        name: &'a str,
+        managed: bool,
+        card: &'a mut dyn FnMut() -> io::Result<()>,
+    },
+}
+
+// An unbound integrated receiver should not keep an opted-in card idle.
+pub fn dongle_present(adapters: &[Adapter]) -> bool {
+    adapters
+        .iter()
+        .any(|a| a.supports_wifi() || a.driver.as_deref() == Some("usbfs"))
+}
+
+pub fn run(
+    target: Target<'_>,
+    stop: &AtomicBool,
+    serve: impl FnMut(Adapter) -> io::Result<()>,
+) -> io::Result<()> {
+    supervise(target, stop, usb::adapters, serve, || {
         thread::sleep(Duration::from_millis(500))
-    });
+    })
 }
 
 struct Failure {
@@ -22,20 +43,29 @@ struct Failure {
 }
 
 fn supervise(
-    port: Option<&str>,
+    mut target: Target<'_>,
     stop: &AtomicBool,
     mut scan: impl FnMut() -> io::Result<Vec<Adapter>>,
     mut serve: impl FnMut(Adapter) -> io::Result<()>,
     mut wait: impl FnMut(),
-) {
+) -> io::Result<()> {
     let mut failures: HashMap<PathBuf, Failure> = HashMap::new();
     let mut scan_error = None;
-    let waiting = match port {
-        Some(p) => format!("Waiting for an Xbox Wireless Adapter on {p}"),
-        None => "Waiting for an Xbox Wireless Adapter on any USB port".into(),
-    };
-    println!("{waiting}");
+    let mut using_dongle = false;
+    if let Target::Usb(port) = target {
+        println!(
+            "Waiting for an Xbox Wireless Adapter on {}",
+            port.unwrap_or("any USB port")
+        );
+    }
     while !stop.load(Ordering::Relaxed) {
+        // An explicit card override has no dependency on USB discovery,
+        // even when the card session has to be recreated after sleep.
+        if let Target::Card(card) = &mut target {
+            card()?;
+            wait();
+            continue;
+        }
         let adapters = match scan() {
             Ok(adapters) => {
                 scan_error = None;
@@ -52,11 +82,33 @@ fn supervise(
             }
         };
         failures.retain(|node, _| adapters.iter().any(|a| &a.node == node));
+        if let Target::Supplement {
+            name,
+            managed,
+            card,
+        } = &mut target
+        {
+            if !dongle_present(&adapters) {
+                using_dongle = false;
+                card()?;
+                wait();
+                continue;
+            }
+            if !using_dongle {
+                println!("Xbox receiver preferred. {name} will resume after unplug.");
+                using_dongle = true;
+            }
+            // Never race the per-device systemd units or change their backend.
+            if *managed {
+                wait();
+                continue;
+            }
+        }
         for a in adapters {
             if stop.load(Ordering::Relaxed) {
-                return;
+                return Ok(());
             }
-            if port.is_some_and(|p| p != a.port)
+            if matches!(target, Target::Usb(Some(p)) if p != a.port)
                 || failures
                     .get(&a.node)
                     .is_some_and(|f| Instant::now() < f.retry_at)
@@ -67,7 +119,7 @@ fn supervise(
             let node = a.node.clone();
             let result = serve(a);
             if stop.load(Ordering::Relaxed) {
-                return;
+                return Ok(());
             }
             match result {
                 Err(e) if !usb::disconnected(&e) => {
@@ -89,7 +141,7 @@ fn supervise(
                     );
                 }
                 _ => {
-                    println!("Adapter on {location} disconnected. {waiting}");
+                    println!("Adapter on {location} disconnected.");
                     failures.remove(&node);
                     // Discard snapshots taken before the blocking session.
                     break;
@@ -98,6 +150,7 @@ fn supervise(
         }
         wait();
     }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -110,6 +163,119 @@ mod tests {
             pid: "02e6".into(),
             node: format!("/dev/bus/usb/005/{number:03}").into(),
             driver: None,
+        }
+    }
+
+    #[test]
+    fn forced_card_survives_resume_without_polling_or_claiming_usb() -> io::Result<()> {
+        let stop = AtomicBool::new(false);
+        let mut sessions = 0;
+        supervise(
+            Target::Card(&mut || {
+                sessions += 1;
+                if sessions == 2 {
+                    stop.store(true, Ordering::Relaxed);
+                }
+                Ok(())
+            }),
+            &stop,
+            || panic!("unexpected USB scan"),
+            |_| panic!("unexpected receiver session"),
+            || {},
+        )?;
+        assert_eq!(sessions, 2);
+        Ok(())
+    }
+
+    #[test]
+    fn card_setup_error_is_surfaced_without_restarting_or_changing_radio() {
+        let result = supervise(
+            Target::Supplement {
+                name: "wlan0",
+                managed: false,
+                card: &mut || Err(io::ErrorKind::PermissionDenied.into()),
+            },
+            &AtomicBool::new(false),
+            || Ok(vec![]),
+            |_| panic!("unexpected receiver session"),
+            || panic!("unexpected retry"),
+        );
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+    }
+
+    #[test]
+    fn opt_in_card_yields_to_first_dongle_and_returns_only_after_last_unplug() -> io::Result<()> {
+        use std::cell::RefCell;
+        for managed in [false, true] {
+            let stop = AtomicBool::new(false);
+            let mut scans = [
+                Ok(vec![]),
+                Ok(vec![adapter("5-3", 12)]),
+                Ok(vec![adapter("5-3", 12), adapter("5-4", 13)]),
+                Err(io::ErrorKind::Interrupted.into()),
+                Ok(vec![adapter("5-4", 13)]),
+                Ok(vec![]),
+            ]
+            .into_iter();
+            let log = RefCell::new(Vec::new());
+            let mut starts = 0;
+            let mut card = || {
+                starts += 1;
+                log.borrow_mut().push("card".to_owned());
+                if starts == 2 {
+                    stop.store(true, Ordering::Relaxed);
+                }
+                Ok(())
+            };
+            supervise(
+                Target::Supplement {
+                    name: "wlan0",
+                    managed,
+                    card: &mut card,
+                },
+                &stop,
+                || scans.next().unwrap(),
+                |a| {
+                    log.borrow_mut().push(a.port);
+                    Ok(())
+                },
+                || {},
+            )?;
+            if managed {
+                assert_eq!(log.into_inner(), ["card", "card"]);
+            } else {
+                assert_eq!(log.into_inner(), ["card", "5-3", "5-3", "5-4", "card"]);
+            }
+            assert!(scans.next().is_none());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn plugged_at_start_and_receiver_errors_never_start_the_card() {
+        let stop = AtomicBool::new(false);
+        let mut integrated = adapter("3-1", 1);
+        integrated.pid = "02f9".into();
+        assert!(!dongle_present(std::slice::from_ref(&integrated)));
+        integrated.driver = Some("usbfs".into());
+        assert!(dongle_present(&[integrated]));
+        for managed in [false, true] {
+            stop.store(false, Ordering::Relaxed);
+            supervise(
+                Target::Supplement {
+                    name: "wlan0",
+                    managed,
+                    card: &mut || panic!("unexpected wireless fallback"),
+                },
+                &stop,
+                || Ok(vec![adapter("5-3", 12)]),
+                |_| {
+                    assert!(!managed);
+                    Err(io::ErrorKind::PermissionDenied.into())
+                },
+                || stop.store(true, Ordering::Relaxed),
+            )
+            .unwrap();
         }
     }
 
@@ -127,7 +293,7 @@ mod tests {
         .into_iter();
         let mut ports = Vec::new();
         supervise(
-            None,
+            Target::Usb(None),
             &stop,
             || scans.next().expect("unexpected scan"),
             |a| {
@@ -142,7 +308,8 @@ mod tests {
                 }
             },
             || {},
-        );
+        )
+        .unwrap();
         assert_eq!(ports, ["5-3", "5-4", "5-4"]);
     }
 
@@ -157,7 +324,7 @@ mod tests {
         .into_iter();
         let mut attempts = Vec::new();
         supervise(
-            None,
+            Target::Usb(None),
             &stop,
             || Ok(scans.next().expect("unexpected scan")),
             |a| {
@@ -168,7 +335,8 @@ mod tests {
                 Err(io::Error::from_raw_os_error(nix::libc::EBUSY))
             },
             || {},
-        );
+        )
+        .unwrap();
         assert_eq!(
             attempts,
             [
@@ -183,11 +351,12 @@ mod tests {
     fn explicit_port_stays_pinned_and_sigterm_can_stop_an_idle_watcher() {
         let stop = AtomicBool::new(false);
         supervise(
-            Some("5-3"),
+            Target::Usb(Some("5-3")),
             &stop,
             || Ok(vec![adapter("5-4", 13)]),
             |_| panic!("claimed the wrong socket"),
             || stop.store(true, Ordering::Relaxed),
-        );
+        )
+        .unwrap();
     }
 }

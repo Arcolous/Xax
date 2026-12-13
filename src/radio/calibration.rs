@@ -31,11 +31,7 @@ impl<'a> Page<'a> {
 
 pub(super) fn address(bus: Port) -> io::Result<Mac> {
     let [[a, b, c, d], [e, f, ..]] = Page::select(bus, 0)?.pair(1)?;
-    Ok(if a == 0x62 {
-        [a, b, c, d, e, f]
-    } else {
-        [0x62, 0x45, 0xbd, d, e, f]
-    })
+    Ok(crate::usb::xbox_address([a, b, c, d, e, f]))
 }
 
 fn oscillator(nominal: u8, adjust: u8) -> u8 {

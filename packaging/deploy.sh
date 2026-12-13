@@ -10,8 +10,9 @@ mode=$1
 receipt=$state/installed-files
 rules=$config/udev/rules.d/80-xax.rules
 unit=$config/systemd/system/xax@.service
+supplement=$config/systemd/system/xax-wifi@.service
 files=("$licenses/LICENSE"
-    "$trust" "$binary" "$config/modprobe.d/80-xax-adapter.conf" "$unit"
+    "$binary" "$unit" "$supplement"
     "${unit%/*}/xax-sleep.service" "${unit%/*}/sleep.target.d/80-xax-sleep.conf")
 
 if [[ $ID == steamos ]]; then
@@ -30,41 +31,46 @@ same_adapter() {
        -r $1/idProduct && $(< "$1/idProduct") == "$2" ]]
 }
 
-# Keep the kernel's driver-name check and firmware replacement together in
-# the service. Unbinding in sysfs would lose the previous driver's identity.
-recover_takeovers() {
-    local path port owner instance tick
+# Only devices explicitly provisioned for direct USB may leave mt76x2u.
+# Check the live session as well as the driver so a failed AP startup is visible.
+verify_sessions() {
+    local path port pid owner tick driver transport snapshot instance
     local -n remaining=$1
-    local -A retried=()
     for ((tick = 0; ${#remaining[@]} && tick <= 100; tick++)); do
         for path in "${!remaining[@]}"; do
             port=${path##*/}
+            pid=${remaining[$path]}
+            if ! same_adapter "$path" "$pid"; then
+                unset 'remaining[$path]'
+                continue
+            fi
             owner=$path/$port:1.0/driver
-            # The adapter may have been unplugged or the port reused.
-            if ! same_adapter "$path" "${remaining[$path]}"; then
-                unset 'remaining[$path]'
-                continue
+            driver=mt76x2u
+            transport=wifi
+            if [[ -f $stage/usb-$pid.bin ]]; then
+                driver=usbfs
+                transport=direct_usb
             fi
-            if [[ $owner -ef /sys/bus/usb/drivers/usbfs ]] &&
-                "$binary" status --port "$port" --json | grep -q '"online":true'; then
+            [[ $owner -ef /sys/bus/usb/drivers/$driver ]] || continue
+            snapshot=$("$binary" status --port "$port" --json) || continue
+            if [[ $snapshot == *'"online":true'* && $snapshot == *"\"transport\":\"$transport\""* ]]; then
                 unset 'remaining[$path]'
-                continue
-            fi
-            # Retry only a stuck claim, never interrupt a radio initializing
-            # under usbfs. All adapters share the same bounded retry window.
-            if (( tick >= 30 && tick < 100 )) && [[ ! -v retried[$port] ]] &&
-                [[ $owner -ef /sys/bus/usb/drivers/mt76x2u ]]; then
+            elif [[ $transport == wifi && $snapshot == *'"radio_blocked":true'* ]]; then
+                # The service waits for the owner to clear this particular
+                # block. A stopped service cannot recover on its own.
                 instance=$(systemd-escape --path --template=xax@.service "$path")
-                echo "Retrying Xbox adapter takeover on $port."
-                systemctl --no-block restart "$instance"
-                retried[$port]=1
+                systemctl is-active --quiet "$instance" || continue
+                echo "Xbox adapter $port is waiting for its radio to be enabled." >&2
+                "$binary" status --port "$port" >&2
+                unset 'remaining[$path]'
             fi
         done
         if (( ${#remaining[@]} && tick < 100 )); then sleep 0.1; fi
     done
     if (( ${#remaining[@]} )); then
         for path in "${!remaining[@]}"; do
-            echo "Xbox adapter ${path##*/} did not come online after takeover. Check the Xax service log." >&2
+            instance=$(systemd-escape --path --template=xax@.service "$path")
+            echo "Xbox adapter ${path##*/} did not come online. Check xax probe and journalctl -b -u '$instance'." >&2
         done
         return 1
     fi
@@ -72,40 +78,30 @@ recover_takeovers() {
 
 refresh_devices() {
     local action=$1 pid paths path wants instance
-    local -A adapters=() conflicts=()
-    while read -r pid _; do
-        [[ $pid == '#' ]] && continue
+    local -A adapters=()
+    # Release old USB claims before reprocessing the module-load rule.
+    if [[ $action == start ]]; then systemctl stop 'xax@*.service'; fi
+    # Also refresh integrated receivers when dropping an earlier direct USB
+    # configuration. Only the currently installed rules can request activation.
+    for pid in 02e6 02fe 02f9 091e; do
         paths=$(udevadm trigger --settle --verbose --action=change --subsystem-match=usb \
             --attr-match=idVendor=045e --attr-match="idProduct=$pid")
         [[ $action == start ]] || continue
-        # SYSTEMD_WANTS only activates a unit when its device first becomes active.
         while IFS= read -r path; do
             [[ -d $path ]] || continue
-            # Older Ubuntu releases lack udevadm info --property and --value.
+            same_adapter "$path" "$pid" || continue
             wants=$(udevadm info --query=property "$path" | sed -n 's/^SYSTEMD_WANTS=//p') || continue
             [[ " $wants " == *' xax@.service '* ]] || continue
             adapters[$path]=$pid
-            if [[ $path/${path##*/}:1.0/driver -ef /sys/bus/usb/drivers/mt76x2u ]]; then
-                conflicts[$path]=$pid
-            fi
         done <<< "$paths"
-    done < firmware.list
+    done
     [[ $action == start ]] || return 0
-
-    # A restart can either claim the interface or release it back to mt76x2u.
-    # Check both sides of that handoff and verify each affected port once.
-    systemctl try-restart 'xax@*.service'
     for path in "${!adapters[@]}"; do
         same_adapter "$path" "${adapters[$path]}" || continue
         instance=$(systemd-escape --path --template=xax@.service "$path")
         systemctl --no-block start "$instance"
-        if [[ $path/${path##*/}:1.0/driver -ef /sys/bus/usb/drivers/mt76x2u ]]; then
-            conflicts[$path]=${adapters[$path]}
-        fi
     done
-    if (( ${#conflicts[@]} )); then
-        recover_takeovers conflicts
-    fi
+    verify_sessions adapters
 }
 
 remove_installation() {
@@ -114,6 +110,18 @@ remove_installation() {
         rm -f -- "$rules"
         udevadm control --reload
         refresh_devices remove
+    fi
+    if [[ $mode == uninstall ]] && owns "$supplement"; then
+        systemctl stop 'xax-wifi@*.service'
+        local link
+        for link in /{etc,run}/systemd/system/multi-user.target.wants/xax-wifi@?*.service; do
+            [[ -L $link ]] || continue
+            if [[ $link == /run/* ]]; then
+                systemctl disable --runtime "${link##*/}"
+            else
+                systemctl disable "${link##*/}"
+            fi
+        done
     fi
     if owns "$unit"; then
         systemctl stop 'xax@*.service'
@@ -124,7 +132,7 @@ remove_installation() {
     systemctl daemon-reload
     rm -- "$receipt"
     rmdir --ignore-fail-on-non-empty "$state"
-    for dir in "$licenses" "${trust%/*}" "$firmware_dir"; do
+    for dir in "$licenses" "$firmware_dir"; do
         if [[ -d $dir ]]; then rmdir --ignore-fail-on-non-empty "$dir"; fi
     done
 }
@@ -135,16 +143,16 @@ case $mode in
     *) exit 2 ;;
 esac
 
-while read -r pid _ digest _; do
-    [[ $pid == '#' ]] && continue
-    dest="$firmware_dir/${pid}.bin"
-    # An administrator may have provisioned the pinned image before installation.
-    if [[ -f $dest ]] && ! owns "$dest" && sha256sum --check --status <<< "$digest  $dest"; then
-        continue
-    fi
-    files+=("$dest")
-done < firmware.list
-# Publish the activation rule after the binary, service and firmware.
+if [[ -f $stage/80-xax-adapter.conf ]]; then
+    files+=("$config/modprobe.d/80-xax-adapter.conf")
+    while read -r digest name; do
+        [[ -f $stage/usb-$name ]] || continue
+        sha256sum --check --status <<< "$digest  $stage/usb-$name" ||
+            { echo "Invalid staged USB image for $name" >&2; exit 1; }
+        files+=("$state/usb-$name")
+    done < usb.sha256
+fi
+# Publish activation only after the binary and policy.
 files+=("$rules")
 
 for dest in "${files[@]}"; do
@@ -154,6 +162,20 @@ for dest in "${files[@]}"; do
     fi
     if [[ -e $dest || -L $dest ]] && ! owns "$dest"; then
         echo "Installation would overwrite an unmanaged file at $dest" >&2
+        exit 1
+    fi
+done
+
+# Older direct sessions rebind mt76x2u on exit, while the incompatible
+# Xbox image is still resident. Stop before replacing files or units. A
+# physical disconnect is needed for a clean change to the stock driver.
+for path in /sys/bus/usb/devices/*-*; do
+    [[ -r $path/idProduct ]] || continue
+    pid=$(< "$path/idProduct")
+    [[ $pid == 02e6 || $pid == 02fe || $pid == 02f9 || $pid == 091e ]] || continue
+    same_adapter "$path" "$pid" || continue
+    if [[ ! -f $stage/usb-$pid.bin && $path/${path##*/}:1.0/driver -ef /sys/bus/usb/drivers/usbfs ]]; then
+        echo "Unplug Xbox adapter ${path##*/} before switching from direct USB to mt76x2u. Run the installer again, then reconnect it." >&2
         exit 1
     fi
 done
@@ -183,7 +205,14 @@ done
 pending=$(mktemp --tmpdir="$state" .installed-files-XXXXXXXX)
 printf '%s\n' "${files[@]}" > "$pending"
 while IFS= read -r path; do
-    if ! grep -Fqx -- "$path" "$pending"; then rm -f -- "$path"; fi
+    if grep -Fqx -- "$path" "$pending"; then continue; fi
+    # A previous installation may be the owner's only local copy. Keep
+    # managed images through an upgrade without selecting them for use.
+    case $path in
+        "$firmware_dir"/????.bin|"$state"/usb-????.bin)
+            if [[ -f $path ]]; then printf '%s\n' "$path" >> "$pending"; fi ;;
+        *) rm -f -- "$path" ;;
+    esac
 done < "$receipt"
 chmod 0644 "$pending"
 mv -fT -- "$pending" "$receipt"
@@ -192,4 +221,6 @@ pending=''
 systemctl daemon-reload
 udevadm control --reload
 refresh_devices start
+# The template stays dormant unless the administrator enabled an instance.
+systemctl try-restart 'xax-wifi@*.service'
 echo 'Xax installed. Dongles will start automatically when connected.'

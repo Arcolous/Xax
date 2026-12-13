@@ -237,6 +237,7 @@ fn summary_keeps_one_row_per_device_and_detail_fits_a_terminal() -> io::Result<(
 fn diagnostic_snapshot() -> Snapshot {
     let mut view = snapshot();
     view.channel = Some(36);
+    view.transport = Some(Transport::DirectUsb);
     view.usb = Some(usb::Stats {
         wlan_read_errors: 2,
         ..Default::default()
@@ -249,7 +250,6 @@ fn diagnostic_snapshot() -> Snapshot {
         signal_age_ms: Some(40),
         packet_age_ms: Some(30),
         report_age_ms: Some(50),
-        #[cfg(feature = "experimental-wifi")]
         wifi_polling: None,
     };
     view.devices[1].wireless = Some(Wireless {
@@ -259,7 +259,6 @@ fn diagnostic_snapshot() -> Snapshot {
         last_report_ms_ago: Some(10),
         report_interval_us: Some(8125),
         max_report_interval_us: Some(20450),
-        #[cfg(feature = "experimental-wifi")]
         wifi_polling: None,
         driver_delay: Some(DriverDelay {
             samples: 80,
@@ -398,10 +397,10 @@ fn full_radio_with_history_fits_one_status_reply() {
     assert!(bytes.len() <= socket::LIMIT, "{} bytes", bytes.len());
 }
 
-#[cfg(feature = "experimental-wifi")]
 #[test]
 fn native_wifi_is_explicit_and_keeps_usb_status_separate() -> io::Result<()> {
     let usb = serde_json::to_value(diagnostic_snapshot())?;
+    assert_eq!(usb["transport"], "direct_usb");
     assert!(usb["devices"][1]["wireless"].get("wifi_polling").is_none());
     for json in [true, false] {
         let mut options = parse("2 --port wifi:wlp96s0").unwrap();
@@ -411,6 +410,7 @@ fn native_wifi_is_explicit_and_keeps_usb_status_separate() -> io::Result<()> {
             assert_eq!(port, "wifi:wlp96s0");
             let mut view = diagnostic_snapshot();
             view.usb = None;
+            view.transport = Some(Transport::Wifi);
             let wireless = view.devices[1].wireless.as_mut().unwrap();
             wireless.wifi_polling = Some(WifiPolling {
                 window_ms: 10_000,
@@ -431,6 +431,7 @@ fn native_wifi_is_explicit_and_keeps_usb_status_separate() -> io::Result<()> {
             let view: Value = serde_json::from_slice(&out)?;
             let adapters = view["adapters"].as_array().unwrap();
             assert_eq!(adapters.len(), 1);
+            assert_eq!(adapters[0]["transport"], "wifi");
             assert!(adapters[0]["usb"].is_null());
             assert!(adapters[0]["product_id"].is_null());
             assert_eq!(adapters[0]["devices"][0]["slot"], 2);

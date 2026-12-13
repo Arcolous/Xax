@@ -55,16 +55,18 @@ check() {
     fi
 }
 echo 'ID=fedora' > os-release
-export absent='gcc openssl-devel bsdtar curl'
-check $'dnf install -y gcc openssl-devel bsdtar curl\nbuild' 42
+export absent='gcc openssl-devel mt7xxx-firmware curl'
+check $'dnf install -y gcc openssl-devel mt7xxx-firmware curl\nbuild' 42
 printf '#!/bin/sh\nexit 1\n' > bin/curl
 chmod +x bin/curl
 # A working curl command may come from curl-minimal.
 absent=curl check build 42
-failure=17 check 'dnf install -y gcc openssl-devel bsdtar' 17
-echo 'ID="ubuntu"' > os-release
-absent='libssl-dev libarchive-tools'
-check $'apt-get update\napt-get install -y --no-remove libssl-dev libarchive-tools\nbuild' 42 --reinstall
+failure=17 check 'dnf install -y gcc openssl-devel mt7xxx-firmware' 17
+printf 'ID="ubuntu"\nVERSION_ID="24.04"\n' > os-release
+absent='libssl-dev linux-firmware linux-firmware-mediatek'
+check $'apt-get update\napt-get install -y --no-remove libssl-dev linux-firmware\nbuild' 42 --reinstall
+printf 'ID="ubuntu"\nVERSION_ID="26.04"\n' > os-release
+check $'apt-get update\napt-get install -y --no-remove libssl-dev linux-firmware-mediatek\nbuild' 42
 failure=17 check 'apt-get update' 17
 check build 42 --skip-deps --reinstall
 absent='' check build 42

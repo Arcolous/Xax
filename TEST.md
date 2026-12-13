@@ -12,14 +12,25 @@ Start Xax and identify the adapter with `xax probe`. Have `evtest` and a game or
 
 | Case | Procedure | Pass criteria |
 | --- | --- | --- |
+| Computer Wi-Fi isolation | Leave the optional card service disabled. With Wi-Fi connected and Ethernet available, record the computer interface’s carrier change count. Plug in the dongle, run `xax probe` and unplug it. Include a receiver with a saved software block if available. | The computer’s connection, carrier count and radio block stay unchanged. A blocked receiver stays blocked. The dongle creates temporary interfaces only on its own radio when enabled. |
+| USB activation | Install with the original receiver connected to `mt76x2u`, then unplug and reconnect it. Check `xax status` after the driver binds. | The service survives binding and reports the correct transport. A blocked receiver reports its own switch and starts after that switch is enabled. No manual service restart is necessary. |
+| Original and slim adapter lights | Connect A, press the dongle button and run `xax pair --stop`. Connect B. Turn off A, then B. | The light goes solid, blinks while pairing is open, returns to solid on cancellation and goes out only after both controllers leave. |
+| Integrated receiver | Check `xax probe`, the kernel log and `/sys/bus/usb/drivers/mt76x2u/new_id` before and after starting the receiver. Pair with `xax pair --wait`. | A verified receiver binds to its own radio. Xax leaves no new USB match behind. Encrypted input works without external button or LED transfers. |
+| Saved-controller startup | With pairing closed, turn on A and then B. Repeat in reverse order across cold starts. Record all associations, timeouts, resets and time to first input per slot. | Each controller delivers encrypted input on its first association. Starting the second never interrupts the first. |
 | Startup and pairing | Plug in the adapter. Run `xax pair --wait` and press A’s pairing button. Leave the controls at rest. Repeat for B. | The pairing light blinks during discovery. Both commands succeed with the controls at rest. Each slot shows an encrypted connection, a distinct event device and at least one report in `xax status --json`. |
+| Card toggle | With a single saved profile, run `sudo xax wifi on INTERFACE` while the card is connected to a network. Check `xax wifi status`, then run `sudo xax wifi off`. | The warning explains persistence, priority and limitations. The service stays in standby without disrupting the connection. Disabling it leaves no enabled instance. |
+| Dongle preference | With a single saved profile and an idle card, run `sudo xax wifi on`. Insert two dongles, then remove one at a time. Check `xax status --port wifi:INTERFACE` and finish with `sudo xax wifi off`. | The card releases its temporary interfaces on insertion and resumes only after both leave. A fresh authenticated input report arrives after the switch. |
+| Explicit override | Use a distinct computer-card profile with `--wifi-only`, then plug and unplug a dongle. | The computer card stays selected. A second session cannot advertise the same identity. |
 | Input and rumble isolation | Open each gamepad in a separate `evtest` terminal. Hold a button on A while moving a stick on B, then release and swap roles. Send rumble to A and B in turn. | Each terminal shows its own controller’s actions, including the button release. Only the selected controller vibrates. |
 | Input latency under load | Run `xax status 1 --watch` and `xax status 2 --watch`. Move both sticks continuously until each slot shows 256 driver delay samples. Tap buttons rapidly on both pads and repeat with rumble active. | Both slots keep reporting and each press and release reaches the correct event device. Record p50, p95 and maximum driver delay for each slot with and without rumble. Compare repeated runs on the same hardware and workload. Exclude idle gaps from the comparison. |
 | Reconnect during play | Turn A off during rumble while continuing to play on B. Wake A and repeat with the roles reversed. | The other player keeps control throughout. The returning controller works without pairing again. Two gamepads remain active, with no stuck input or rumble. |
 | Interrupted reconnect | Keep playing on B. Wake A, briefly interrupt its power during identification or authentication, then wake it again. Watch `xax status --watch` and the service log. | A completes encrypted discovery and delivers fresh input without pairing again. B keeps its event device and continues reporting input. The adapter does not reset. |
 | Wireless diagnostics | Run `xax status 1 --watch` and `xax status 2 --watch` in separate terminals during play. Leave the sticks at rest, move them, then reconnect the first pad and check both slots again. | Report timing follows delivered input independently of activity. The returning controller shows the disconnect reason, one more reconnect and an input gap after input resumes. The second controller keeps its own history. The diagnostic commands leave both input devices alone. |
 | Driver and USB recovery | With both controllers paired, run the [warm restart test](#physical-warm-restart) with one controller awake. Then move the adapter to another USB port and wake both controllers. | The restart test passes. After the port change, both controllers reconnect and deliver independent input without pairing again. |
-| Suspend and resume | Record the host’s sleep mode and suspend with a paired controller connected. Press the Xbox button. If the host stays asleep, resume it manually and still check input. | Record wake and reconnect separately. Wake passes if the Xbox button wakes the host. Reconnect passes if fresh encrypted input arrives after resume without pairing again. Record the time to first input. |
+| Sleep preparation without system suspend | With an active controller, record the channel and run `sudo systemctl start xax-sleep.service`. Check the service log and turn the controller back on. | The controller powers off. Xax releases the sleep lock, restarts on the previous channel if allowed, and delivers fresh encrypted input. This test does not establish system wake. |
+| Continuous wake | Test each supported original and slim revision separately. Suspend the PC with the adapter plugged in. Wait at least 30 seconds, then turn on a paired controller. Check the USB device number and wake policy before and after. Repeat without unplugging and try a manual resume. | The service reports a wake signal for a paired controller and resumes encrypted input. Manual resume restores input without a wake request. The same USB device returns with its original wake policy. |
+| Native wake disabled | Install with `--no-native-wake` and run sleep preparation. | There is no driver detachment, RAM transfer or USB wake policy change. The session returns after resume. |
+| Suspend and resume | Record `xax probe`, the host’s sleep mode and the transport. Suspend with a paired controller connected. Press the Xbox button. If the host stays asleep, resume it manually and still check input. | Record wake and reconnect separately. Wake passes if the Xbox button wakes the host. Reconnect passes if fresh encrypted input arrives after resume without pairing again. Record the time to first input. |
 
 For controllers that report battery status, check the reading for each slot after reconnect. To check the individual trigger motors, follow the [foreground testing procedure](README.md#foreground-testing).
 
@@ -42,8 +53,172 @@ cargo fmt --check
 | Focus | Command | Requirements |
 | --- | --- | --- |
 | Virtual gamepad names, input isolation and Elite Series 2 split input | `cargo test --locked --bin xax -- --ignored linux_two_gamepads linux_elite_series_2_split_input` | Access to `/dev/uinput` and input event devices |
-| Installer, removal and SteamOS migration | `bash tests/installation.sh` | Bubblewrap with user namespaces, bsdtar and rsync |
+| Installer, removal and SteamOS migration | `bash tests/installation.sh` | Bubblewrap with user namespaces and rsync |
+| Computer Wi-Fi toggle, simulated hardware and systemd links | `bash tests/wifi-toggle.sh` | Bubblewrap with user namespaces and systemd utilities |
 | Headset playback, capture and mixing | `bash tests/headset-audio.sh` | PipeWire, pw-cat, pw-link, WirePlumber 0.5+ and dbus-daemon |
+
+### Wireless wake listener
+
+After building Xax, run `bash tests/wake-listener.sh --check` for offline checks. The script uses the cached Rust dependencies, a C compiler and Python 3. The installed service embeds the receiver image. The harness also links the same [listener](firmware/wake/listener.h) into a host test program. Checks cover the active beacon slot, saved addresses, invalid profiles, malformed frames, MT76 receive errors, USB permission changes, the five-millisecond idle threshold and cancellation of pending requests. The [continuous receive simulation](tests/wake-rx.c) advances three days of 100 TU beacons in both quiet and busy conditions, including clock wraps and counter saturation. It tests each of two saved controllers separately. It also checks manual resume, missing beacons and denied wake permission. A separate [USB register simulation](tests/wake-usb.c) checks control transfers, canceled requests, lost authorization, timing and the single resume pulse.
+
+To check an Xbox receiver on `mt76x2u` with its installed service running, close pairing and substitute its USB port from `xax status`. Run as your normal user. Controllers can stay connected.
+
+```sh
+bash tests/wake-listener.sh --inspect PORT
+```
+
+This uses sudo to read the dongle's MAC controls, beacon timer and first beacon slot. It compares them with the live AP and prepares the listener with the saved controller addresses. It leaves the service, radio and wake settings alone. A changing channel or a pairing window can invalidate the sample. No USB wake signal is sent.
+
+For a separate discovery test, record the USB port and channel from `xax status` with a saved controller connected. Turn off all controllers on that receiver and close pairing. Run the following as your normal user, substituting the recorded values.
+
+```sh
+bash tests/wake-listener.sh PORT CHANNEL
+```
+
+The script uses sudo to pause just that receiver's idle Xax service and run the test. It verifies the closed beacon in the dongle's memory before prompting you. Turn on one saved controller then and leave the others off. The test listens for up to 30 seconds without replying to probes. The controller cannot finish connecting until the service resumes. The script restarts the service on exit if the same receiver is still present.
+
+Move a stick after restart. The listener reports whether it matched a request. The script allows 30 seconds for the restarted service to find a controller during its channel scan, then 15 seconds from the first association for encrypted input. A retry cannot extend that second deadline. A match followed by a failed reconnect makes the script fail.
+
+The PC stays awake throughout. A match shows that the listener recognized a reconnect request. A timeout is inconclusive. Neither outcome tests USB signaling during sleep. See the [receiver tests](WIFI.md#receiver-tests).
+
+### Radio handoff
+
+**Requires an unplug.** Use a [supported original or slim adapter](WIFI.md#wireless-wake). Record the port and last working channel from `xax status`. Leave the adapter connected to the running service on `mt76x2u`, switch off the controllers and close pairing. Run as your normal user.
+
+```sh
+bash tests/wake-listener.sh --handoff PORT CHANNEL
+```
+
+The test stops the idle port's service, starts an Xbox AP with closed pairing through Linux and verifies the beacon in hardware. It then detaches that one USB interface and checks whether the same beacon, clock and transmit counter remain active for 350 ms. It requests that MAC transmission and reception stop even if measurement fails. The test never loads firmware. A stalled device might continue transmitting beacons until unplugged.
+
+Unplug the adapter when prompted, or if the test stalls for more than five seconds after announcing detachment. Plug it back in for normal use. If the test stops before detachment, the script restarts the service on the same device. A positive result shows that the dongle counted beacons after driver removal. It does not establish over-the-air reception, firmware replacement or suspend operation.
+
+For a separate check of the firmware reset, use the same setup and unplug instructions.
+
+```sh
+bash tests/wake-listener.sh --handoff-reset PORT CHANNEL
+```
+
+This repeats the handoff check. Only after disabling transmission and reception, confirming both are idle and checking the same closed beacon does the test send one vendor reset. It checks the firmware ready flag, radio clock and beacon memory again. A ready flag that stays set makes the result inconclusive. No firmware is uploaded, and the test never requests that transmission resume. An unresponsive receiver requires an unplug.
+
+To check the return path with only the stock driver, use the same initial conditions and run
+
+```sh
+bash tests/wake-listener.sh --handoff-rebind PORT CHANNEL
+```
+
+After the reset check, Xax releases its claim and asks Linux to reprobe that USB interface. The test verifies that `mt76x2u` recreated the wireless interface on the original USB device. **Unplug and reconnect if prompted, if detachment stalls for five seconds, or if the reprobe stalls for ten seconds.** Otherwise leave the adapter connected. Turn on one saved controller at the service restart prompt and move a stick. A pass requires encrypted input without a replug.
+
+### NDS32 cross-build
+
+The host driver and upload logic run in Rust. The receiver runs a freestanding C program with NDS32 startup and register access in assembly. Rust’s standard compiler does not target this processor. The USB and receive simulations compile the same C sources against simulated registers.
+
+Firmware developers can run an offline link check with a local little-endian NDS32 GCC and binutils. The tested [kernel.org cross-toolchain](https://www.kernel.org/pub/tools/crosstool/) is `nds32le-linux` GCC 12.2.0. With its executables on `PATH`, run the following command. To use a different location, set `CROSS_COMPILE` to the full path prefix ending in `nds32le-linux-`.
+
+```sh
+bash firmware/wake/build.sh
+```
+
+The script checks the ELF target, entry point, memory limits, unresolved symbols and relocations. It writes the ELF, instructions, constants, disassembly and stack usage to `target/wake/nds32/`. It downloads nothing and never opens a USB device. Run `bash tests/wake-listener.sh --ram-check` to rebuild, run the C self-test on the host and check the upload using a simulated receiver. This also runs the regular offline checks and compares the linked receive instructions and constants with the files in `firmware/wake/mt76x2/`. The comparison uses the toolchain and flags above. The live reception tests keep their 15-second limit. The installed service listens continuously while asleep.
+
+Both models use the same linked instructions. The slim loader transfers the first 64 bytes (the reset vectors) last. On the MT7612 revision Xax skips the ROM patch semaphore, matching the [Linux loader](https://codebrowser.dev/linux/linux/drivers/net/wireless/mediatek/mt76/mt76x2/usb_mcu.c.html#59). The offline tests check per-model USB descriptors, transfer order and the return path. They cannot establish that a physical adapter wakes the host.
+
+To regenerate the embedded image after a reviewed source change, run `bash firmware/wake/build.sh --rx` with the same toolchain. The two files to review and copy from `target/wake/nds32/rx/` to `firmware/wake/mt76x2/` are `ram.text` and `ram.constants`. Rerun `bash tests/wake-listener.sh --ram-check` to verify the copy. Normal builds use the embedded files directly.
+
+### Radio handoff to RAM
+
+**Start plugged in, with the installed service online and both pairing and controllers off.** This optional check combines the [radio handoff](#radio-handoff) and [cross-build](#nds32-cross-build) on the selected receiver. It interrupts the service and requires a physical unplug. With the toolchain available, run as your normal user.
+
+```sh
+bash tests/wake-listener.sh --handoff-ram PORT CHANNEL
+```
+
+Only after the reset check passes does Xax transfer its test program into volatile memory. The input contains the public closed beacon, a synthetic peer and a synthetic packet. The program compares the idle MAC, beacon controls and all 84 bytes of slot zero against the captured state. It reports the result and two clocks through a fixed USB request. The host requires two distinct tagged replies and checks that the radio clock advances with the USB frame counter. The program does not enable the radio or arm USB wake.
+
+Unplug at the prompt or if the test stalls for five seconds after announcing detachment. Reconnect for normal use. Neither a successful upload nor a blinking light alone counts as a pass.
+
+### Return from RAM
+
+**Experimental.** Start in the same state as the [RAM handoff](#radio-handoff-to-ram). With the cross-compiler available, run as your normal user.
+
+```sh
+bash tests/wake-listener.sh --handoff-return PORT CHANNEL
+```
+
+This mode omits saved controller addresses and cannot start radio reception or issue a USB wake signal. Xax checks the boot controls, idle MAC, closed beacon and clocks. The RAM program serves only the original receiver’s cached USB descriptors through the Linux reset and returns to the stock loader when Linux restores the configuration. A descriptor mismatch stops the test before reattachment. Success requires the same USB device and encrypted controller input after the service restarts.
+
+**Unplug the dongle for five seconds and reconnect it if prompted, if it stalls for five seconds after detachment, or if the Linux reprobe takes more than ten seconds.** On a successful return, leave it plugged in. Turn on one saved controller after the service restarts and move a stick.
+
+### Live controller reception in RAM
+
+**Experimental. The dongle can keep beaconing until unplugged if the program stalls.** Start with the selected adapter online, all controllers off and pairing closed. Keep the adapter within reach. With the [cross-toolchain](#nds32-cross-build) available, first run the offline check, then run the live test as your normal user.
+
+```sh
+bash tests/wake-listener.sh --ram-check
+bash tests/wake-listener.sh --handoff-rx PORT CHANNEL
+```
+
+This starts the same Linux AP and performs the [RAM handoff](#radio-handoff-to-ram) checks. The separate receive image gets the closed beacon and up to 16 saved addresses. No pairing keys are transferred. The host compares the band, power controls and receive filter across the reset and upload. Only after both clock checks pass does it ask the dongle to resume its closed beacon and listen for up to 15 seconds.
+
+At the listening prompt, turn on one saved controller normally. Leave both pairing buttons alone. The dongle listens for an association request without completing a connection. A match stops the test. A timeout, communication error or missing stop confirmation fails the check. The host reports aggregate counts and the last descriptor length. The PC and USB port remain awake.
+
+On timeout the test also reports frame types, damaged or fragmented frames, probes, association requests, and how many headers matched a saved sender or the receiver. Each of these counts stops at 255. Categories can overlap. The separate MAC counters cover CRC and PHY errors, duplicates and overflows. No packet bytes or addresses appear in this report.
+
+**Unplug at the prompt, after a five-second stall before listening, or after 20 seconds of listening without a result.** Reconnect the dongle for normal use. Check `xax status` after the installed service restarts. This test does not arm USB wake or change system power settings.
+
+### Original adapter RAM test
+
+**Experimental, interrupts controller service and requires a physical unplug.** The test is limited to an original `045e:02e6` with ASIC revision `76320044`. It runs a small standalone program from volatile memory. The program leaves the radio in reset and supports only a fixed USB status report. The normal service never loads it. Do not install its files as system firmware.
+
+With the same toolchain available, note the physical port from `xax probe`. Switch off the controllers and unplug the adapter. Run as your normal user with the port substituted below.
+
+```sh
+bash tests/wake-listener.sh --ram-test PORT
+```
+
+The script runs the offline checks and uses sudo for the hardware step. It temporarily suppresses automatic startup for the selected port and original model, and removes the unused `mt76x2u` module. It stops if another device is using that driver. Connect the original adapter on the same port when prompted.
+
+The host checks the chip revision, cold boot status, inactive radio and USB controller layout before transferring instructions and synthetic input. A successful upload alone does not prove execution. The receiver blinks and responds to status requests only after passing the listener self-test. The host requests two reports with distinct tags and checks that the USB frame counter advances. A button press turns the light solid without opening pairing. No button press is required.
+
+Unplug when prompted. Wait for the script to restore normal driver loading before reconnecting the adapter. The PC stays awake throughout.
+
+### USB port suspend and button wake
+
+This uses the same unplugged original adapter, toolchain and temporary driver isolation as the [RAM test](#original-adapter-ram-test). The PC stays awake. This mode adds device status, remote wake permission and a single button-triggered resume signal to the test program. It temporarily allows autosuspend on this dongle. It leaves `power/wakeup`, hub settings and the computer’s Wi-Fi alone.
+
+```sh
+bash tests/wake-listener.sh --usb-test PORT
+```
+
+Leave the button released for the first cycle. Linux suspends the port and the test wakes it from the host. The receiver must report both transitions and zero pulses. On the second cycle, press and release the dongle button once when prompted. The test checks for an independent return to `active` before sending any more USB requests. The receiver must report two suspends, two post-suspend status checks from Linux and exactly one pulse. The receiver can see just one resume interrupt when it initiates the second wake itself. A timeout fails even if host cleanup wakes the device. Unplug at the prompt and wait for restoration, including after a failure.
+
+During the second suspend, the physical button supplies a synthetic MT76 receive descriptor to the listener. The listener must match the saved sender and closed beacon and confirm that USB is still idle and authorized before allowing the signal. A pass establishes port wake only. Testing a saved controller and waking a sleeping PC require a running radio and separate checks.
+
+### USB port wake from a saved controller
+
+**Experimental.** This interrupts the receiver. The PC stays awake. Radio current during USB suspend has not been measured and may exceed the [USB suspend budget](https://compliance.usb.org/index.asp?UpdateFile=Electrical). Keep the adapter within reach. A stalled receiver could keep beaconing until unplugged.
+
+Use the [live reception setup](#live-controller-reception-in-ram) with the adapter online, controllers off and pairing closed. Run as your normal user.
+
+```sh
+bash tests/wake-listener.sh --handoff-wake PORT CHANNEL
+```
+
+The test checks the same closed beacon and clocks before temporarily allowing autosuspend on this dongle. It leaves the autosuspend delay, system wake policy, hubs and computer Wi-Fi alone. Only USB suspend starts the radio. **At “USB suspended” turn on one saved controller normally.** It will flash without connecting. The receiver listens for up to 15 seconds. It must stop the MAC and receive queue on a match before issuing one pulse. Linux must report the port active before the test sends any more USB requests. A host timeout cannot count as a wake.
+
+Leave the controller on. The test checks that Linux reclaimed the same adapter and that encrypted input returned after the service restarted. **Unplug for five seconds and reconnect if prompted, if detachment stalls for five seconds before the USB wait, if listening exceeds 20 seconds or if driver reclaim takes over ten seconds.** The PC stays awake throughout.
+
+### One system sleep cycle
+
+**Experimental.** Save your work and keep a normal PC wake control available. This test interrupts the receiver and networking during sleep. See the [standby power considerations](WIFI.md#wireless-wake). Use the same starting conditions and cross-compiler as the port test. The installed Xax sleep unit must be active in the sleep transaction.
+
+```sh
+bash tests/wake-listener.sh --handoff-sleep PORT CHANNEL
+```
+
+At the prompt, suspend the PC within 60 seconds. The script never requests system sleep. The receiver waits silently for Linux to authorize and suspend USB. Once the PC is fully asleep, turn on one saved controller immediately. If the PC stays asleep for 15 seconds, wake it normally. Leave the controller on, unlock and move a stick.
+
+The test temporarily enables only the selected receiver’s USB wake setting, then restores it on return. It checks for one completed system suspend, a saved association, a single wake pulse, Linux’s post-suspend status check, the original USB device and encrypted input. Record whether you needed another wake control. A pulse alone cannot identify what woke the PC. Unplug the receiver for five seconds and reconnect if prompted or if driver reclaim stalls for ten seconds.
 
 ### Physical warm restart
 
@@ -53,11 +228,17 @@ Pair one controller with this version of Xax under the test account. Stop the dr
 XAX_TEST_PORT=PORT cargo test --release --locked --test warm_restart -- --ignored --nocapture
 ```
 
-Move a stick during each of the five restart cycles. Each cycle passes when encrypted input returns after a warm reset and the adapter keeps its USB device number.
+Move a stick during each of the five restart cycles. Each cycle passes when the stock wireless session starts, encrypted input returns and the adapter keeps its USB device number. To exercise a direct USB installation, set `XAX_TEST_FIRMWARE` to a verified local image. That test additionally requires a firmware warm reset and rejects cold uploads.
+
+### Controller authentication
+
+Run `cargo test --locked --bin xax -- trust:: attestation:: security::` to check the [issuer pins](src/trust/README.md), credential validation and both encrypted handshakes. The tests generate their own signing keys and check that the production verifier rejects them.
+
+To verify an actual GIP v1 controller certificate, set `XAX_TEST_GIP_CERT` to the DER payload of the controller's certificate message and run `cargo test --locked production_accessory_credential -- --ignored`. Keep recordings and individual device credentials outside the source tree.
 
 ### Windows capture tests
 
-Set the variable for the recording to its uncompressed PCAPNG path and install the [verified trust bundle](README.md#firmware-and-offline-installation). Run `cargo test --release --locked FILTER -- --ignored` using the matching filter.
+Set the variable for the recording to its uncompressed PCAPNG path. Run `cargo test --release --locked FILTER -- --ignored` using the matching filter.
 
 | Recording | Variable | Filter |
 | --- | --- | --- |

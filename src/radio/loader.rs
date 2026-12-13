@@ -18,6 +18,9 @@ const ADDRESS: super::transport::Register = System(0x230);
 const COUNT: super::transport::Register = System(0x234);
 const SETTLE: Duration = Duration::from_millis(500);
 
+pub(super) mod ram;
+mod sample;
+
 pub fn firmware_parts(image: &[u8]) -> io::Result<(&[u8], &[u8])> {
     let Some((header, payload)) = image.split_first_chunk::<32>() else {
         return Err(io::Error::other("short firmware header"));
@@ -105,8 +108,7 @@ impl Image<'_> {
             // takeover from the vendor reset, even after USB recovery.
             if takeover {
                 println!("Replacing mt76x2u Wi-Fi firmware with Xbox firmware");
-                bus.0.control(0x40, 1, 1, 0, &mut [])?;
-                sleep(Duration::from_millis(5));
+                vendor_reset(bus)?;
                 cancelled(stop)?;
             }
             println!("MT76 firmware cold upload");
@@ -148,6 +150,14 @@ impl Image<'_> {
                 .inspect_err(|e| eprintln!("USB reset recovery failed: {e}"))?;
         }
     }
+}
+
+// The MCU reset used before a firmware transfer, distinct from a USB bus
+// reset and from starting the image already in instruction memory.
+pub(super) fn vendor_reset(bus: Port<'_>) -> io::Result<()> {
+    bus.0.control(0x40, 1, 1, 0, &mut [])?;
+    sleep(Duration::from_millis(5));
+    Ok(())
 }
 
 fn restart(bus: Port) -> io::Result<()> {

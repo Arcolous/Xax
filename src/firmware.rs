@@ -1,76 +1,85 @@
-use crate::{radio, usb::Adapter};
+//! Direct USB is opt-in. Verify a supplied local file before opening any
+//! device and keep the verified bytes through reconnects and suspend.
+use crate::{radio, trust};
 use std::{
-    fs, io,
-    process::{Command, Stdio},
+    fs::OpenOptions,
+    io::{self, Read},
+    os::unix::fs::OpenOptionsExt,
+    path::Path,
 };
 
-const CATALOG: &str = include_str!("../packaging/firmware.list");
+pub struct Image {
+    pid: &'static str,
+    bytes: Vec<u8>,
+}
 
-pub fn catalog_entry(pid: &str) -> Option<[&'static str; 3]> {
-    CATALOG
+pub fn product(digest: &str) -> Option<&'static str> {
+    include_str!("../packaging/usb.sha256")
         .lines()
-        .filter(|line| !line.starts_with('#'))
         .find_map(|line| {
-            let mut fields = line.split_ascii_whitespace();
-            if fields.next()? != pid {
-                return None;
-            }
-            Some([fields.next()?, fields.next()?, fields.next()?])
+            let (hash, file) = line.split_once("  ")?;
+            (hash == digest).then_some(file)?.strip_suffix(".bin")
         })
 }
 
-pub fn load(adapter: &Adapter, download: bool) -> io::Result<Vec<u8>> {
-    let path = adapter.firmware();
-    let [member, digest, url] = catalog_entry(&adapter.pid)
-        .ok_or_else(|| io::Error::other("missing adapter firmware catalog entry"))?;
-    let local = fs::read(&path).and_then(|bytes| {
-        if crate::trust::fingerprint(&bytes) != digest {
-            return Err(io::Error::new(
+impl Image {
+    pub fn read(file: &Path) -> io::Result<Self> {
+        let error = |e: io::Error| io::Error::new(e.kind(), format!("{}: {e}", file.display()));
+        const MAX_BYTES: u64 = 128 * 1024;
+        let input = OpenOptions::new()
+            .read(true)
+            .custom_flags(nix::libc::O_NONBLOCK)
+            .open(file)
+            .map_err(error)?;
+        let metadata = input.metadata().map_err(error)?;
+        if !metadata.is_file() || metadata.len() > MAX_BYTES {
+            return Err(io::Error::other(
+                "expected a local Xbox adapter firmware file",
+            ));
+        }
+        let mut bytes = Vec::with_capacity(metadata.len() as usize);
+        input
+            .take(MAX_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .map_err(error)?;
+        let pid = product(&trust::fingerprint(&bytes)).ok_or_else(|| {
+            io::Error::new(
                 io::ErrorKind::InvalidData,
-                "firmware checksum mismatch",
-            ));
+                "unrecognized USB firmware checksum",
+            )
+        })?;
+        radio::firmware_parts(&bytes)?;
+        Ok(Self { pid, bytes })
+    }
+
+    pub fn for_adapter(&self, pid: &str) -> io::Result<&[u8]> {
+        if self.pid != pid {
+            return Err(io::Error::other(format!(
+                "local firmware is for 045e:{}, adapter is 045e:{pid}",
+                self.pid
+            )));
         }
-        Ok(bytes)
-    });
-    let image = match local {
-        Ok(image) => image,
-        Err(error)
-            if download
-                && matches!(
-                    error.kind(),
-                    io::ErrorKind::NotFound | io::ErrorKind::InvalidData
-                ) =>
-        {
-            eprintln!(
-                "Fetching verified Microsoft firmware for adapter {}",
-                adapter.pid
-            );
-            let output = Command::new("bash")
-                .args([
-                    "-c",
-                    include_str!("../packaging/fetch-firmware.sh"),
-                    "xax-firmware",
-                    member,
-                    digest,
-                    url,
-                ])
-                .stderr(Stdio::inherit())
-                .output()?;
-            if !output.status.success() {
-                return Err(io::Error::other(format!(
-                    "firmware download for {} failed ({})",
-                    adapter.pid, output.status
-                )));
-            }
-            output.stdout
+        Ok(&self.bytes)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_exact_digest_and_model_are_accepted() {
+        for line in include_str!("../packaging/usb.sha256").lines() {
+            let (hash, file) = line.split_once("  ").unwrap();
+            assert_eq!(hash.len(), 64);
+            assert_eq!(product(hash), file.strip_suffix(".bin"));
+            assert_eq!(product(&hash[..63]), None);
         }
-        Err(error) => {
-            return Err(io::Error::new(
-                error.kind(),
-                format!("{}: {error}", path.display()),
-            ));
-        }
-    };
-    radio::firmware_parts(&image)?;
-    Ok(image)
+        let image = Image {
+            pid: "02fe",
+            bytes: vec![1],
+        };
+        assert_eq!(image.for_adapter("02fe").unwrap(), [1]);
+        assert!(image.for_adapter("02e6").is_err());
+    }
 }

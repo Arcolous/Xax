@@ -6,10 +6,7 @@ rust-version = "1.100.0"
 license = "GPL-3.0-only"
 description = "Linux userspace driver for the Xbox Wireless Adapter"
 
-exclude = ["/.xax-local", "/target", "/tests/fixtures", "/packaging/*.pem"]
-
-[features]
-experimental-wifi = []
+exclude = ["/.xax-local", "/target", "/tests/fixtures", "*.pem", "*.der", "*.crt", "*.cer", "*.sys"]
 
 [dependencies]
 evdev = "0.13.2"
@@ -22,3 +19,6 @@ serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.157"
 signal-hook = { version = "0.4.6", default-features = false }
 zeroize = "1.9.2"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(xax_wake_lab)", "cfg(xax_wake_ram)"] }

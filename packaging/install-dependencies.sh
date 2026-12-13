@@ -7,14 +7,21 @@ set -euo pipefail
 case ${ID:-} in
     fedora)
         packages=(gcc glibc-devel pkgconf-pkg-config openssl-devel ca-certificates
-                  bsdtar pipewire-utils util-linux-core systemd systemd-udev)
+                  mt7xxx-firmware pipewire-utils util-linux-core systemd systemd-udev)
         # Fedora's curl-minimal also supports the HTTPS downloads we use.
         command -v curl >/dev/null || packages+=(curl)
         installed() { rpm -q --quiet "$1"; }
         ;;
     ubuntu)
         packages=(build-essential pkg-config libssl-dev ca-certificates curl
-                  libarchive-tools pipewire-bin util-linux systemd udev)
+                  pipewire-bin util-linux systemd udev)
+        # Ubuntu split the MediaTek firmware into its own package in 26.04.
+        release=${VERSION_ID:-0}
+        if (( ${release%%.*} >= 26 )); then
+            packages+=(linux-firmware-mediatek)
+        else
+            packages+=(linux-firmware)
+        fi
         installed() {
             [[ $(dpkg-query -W -f='${db:Status-Status}' "$1" 2>/dev/null) == installed ]]
         }

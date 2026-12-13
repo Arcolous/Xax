@@ -1,4 +1,7 @@
-//! Linux usbfs transfers. The claim guard owns interface zero.
+//! Discover physical Xbox receivers independently of the active transport.
+mod integrated;
+mod receiver;
+pub use receiver::ReceiverControls;
 mod wlan;
 use nix::{
     errno::Errno,
@@ -12,6 +15,16 @@ use std::{
     path::{Path, PathBuf},
     sync::Mutex,
 };
+
+// The controller and its bond store both use the Xbox BSSID, not the
+// desktop's (possibly randomized) station address.
+pub fn xbox_address([a, b, c, d, e, f]: crate::wire::Mac) -> crate::wire::Mac {
+    if a == 0x62 {
+        [a, b, c, d, e, f]
+    } else {
+        [0x62, 0x45, 0xbd, d, e, f]
+    }
+}
 
 #[derive(Clone, Copy)]
 #[repr(u8)]
@@ -46,16 +59,30 @@ impl Adapter {
         }
     }
 
-    pub fn sysfs(&self) -> PathBuf {
-        Path::new("/sys/bus/usb/devices").join(&self.port)
+    fn open_verified(&self) -> io::Result<File> {
+        let mut file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&self.node)
+            .map_err(|e| {
+                io::Error::new(
+                    e.kind(),
+                    format!("open {} for USB transfers: {e}", self.node.display()),
+                )
+            })?;
+        let mut desc = [0; 18];
+        file.read_exact(&mut desc)?;
+        if desc[..2] != [18, 1]
+            || desc[8..10] != 0x045eu16.to_le_bytes()
+            || format!("{:04x}", u16::from_le_bytes([desc[10], desc[11]])) != self.pid
+        {
+            return Err(io::Error::other("USB descriptor changed during discovery"));
+        }
+        Ok(file)
     }
 
-    pub fn firmware(&self) -> PathBuf {
-        let local = PathBuf::from(format!("/var/lib/xax/{}.bin", self.pid));
-        if local.is_file() {
-            return local;
-        }
-        PathBuf::from(format!("/usr/lib/firmware/xax/{}.bin", self.pid))
+    pub fn sysfs(&self) -> PathBuf {
+        Path::new("/sys/bus/usb/devices").join(&self.port)
     }
 }
 pub fn adapters() -> io::Result<Vec<Adapter>> {
@@ -80,7 +107,7 @@ pub fn adapter_at(path: &Path) -> io::Result<Option<Adapter>> {
         return Ok(None);
     }
     let pid = read("idProduct")?;
-    if crate::firmware::catalog_entry(&pid).is_none() {
+    if !matches!(pid.as_str(), "02e6" | "02fe" | "02f9" | "091e") {
         return Ok(None);
     }
     let port = path.file_name().unwrap().to_string_lossy().into_owned();
@@ -177,6 +204,33 @@ nix::ioctl_readwrite!(interface_ioctl, b'U', 18, InterfaceIoctl);
 nix::ioctl_none!(reset_device, b'U', 20);
 nix::ioctl_read!(disconnect_claim, b'U', 27, DisconnectClaim);
 
+fn control(
+    file: BorrowedFd<'_>,
+    kind: u8,
+    request: u8,
+    value: u16,
+    index: u16,
+    data: &mut [u8],
+) -> io::Result<()> {
+    let length = u16::try_from(data.len()).map_err(io::Error::other)?;
+    let mut req = Control {
+        kind,
+        request,
+        value,
+        index,
+        length,
+        timeout: 1000,
+        data: data.as_mut_ptr().cast(),
+    };
+    // The synchronous kernel copy stays within the borrowed buffer.
+    let transferred = unsafe { control_transfer(file.as_raw_fd(), &mut req) };
+    let n = transferred.map_err(|e| transfer_error(file, e))?;
+    if n != i32::from(length) {
+        return Err(io::Error::other("short USB control transfer"));
+    }
+    Ok(())
+}
+
 // One claim can span a recovery reset. Only failed transfers, resets and
 // status requests touch the lock. Successful packet traffic never takes it.
 #[derive(Clone, Copy, Default, serde::Serialize, serde::Deserialize)]
@@ -214,26 +268,25 @@ pub struct Usb {
     restore: bool,
 }
 impl Usb {
+    // After verifying that the receiver has a stopped MAC and a
+    // responsive loader, request reprobe on the same usbfs descriptor.
+    pub(crate) fn rebind_after_reset(mut self) {
+        self.restore = true;
+    }
+
+    #[cfg(all(test, xax_wake_ram))]
+    pub fn allow_suspend(&self, allow: bool) -> io::Result<()> {
+        nix::ioctl_none!(forbid_suspend, b'U', 33);
+        nix::ioctl_none!(allow_suspend, b'U', 34);
+        let request = if allow { allow_suspend } else { forbid_suspend };
+        // SAFETY: Both usbfs ioctls take only this live device descriptor.
+        unsafe { request(self.file.as_raw_fd())? };
+        Ok(())
+    }
+
     pub fn open(a: &Adapter, takeover: bool) -> io::Result<Self> {
         let displaced = driver_to_detach(a.driver.as_deref(), takeover)?;
-        let mut file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(&a.node)
-            .map_err(|e| {
-                io::Error::new(
-                    e.kind(),
-                    format!("open {} for USB transfers: {e}", a.node.display()),
-                )
-            })?;
-        let mut desc = [0; 18];
-        file.read_exact(&mut desc)?;
-        if desc[..2] != [18, 1]
-            || desc[8..10] != 0x045eu16.to_le_bytes()
-            || format!("{:04x}", u16::from_le_bytes([desc[10], desc[11]])) != a.pid
-        {
-            return Err(io::Error::other("USB descriptor changed during discovery"));
-        }
+        let file = a.open_verified()?;
         // Allocate before displacing a bound driver. A mapping failure leaves
         // the interface exactly as we found it.
         let wlan = wlan::Receiver::new(file.as_fd())?;
@@ -257,7 +310,10 @@ impl Usb {
             file,
             counters: Counters::default(),
             wlan: Mutex::new(wlan),
-            restore: displaced.is_some(),
+            // The direct session replaces the mt76x2u firmware. Rebinding
+            // it on this warm chip can hang driver probe until unplug.
+            // Other displaced Xbox drivers can reuse the resident image.
+            restore: displaced.is_some_and(|name| name != "mt76x2u"),
         })
     }
 }
@@ -317,32 +373,12 @@ impl Transfers for Usb {
         index: u16,
         data: &mut [u8],
     ) -> io::Result<()> {
-        let length = u16::try_from(data.len()).map_err(io::Error::other)?;
-        let mut req = Control {
-            kind,
-            request,
-            value,
-            index,
-            length,
-            timeout: 1000,
-            data: data.as_mut_ptr().cast(),
-        };
-        // The synchronous kernel copy stays within the borrowed buffer.
-        let transferred = unsafe { control_transfer(self.file.as_raw_fd(), &mut req) };
-        let n = transferred.map_err(|e| transfer_error(self.file.as_fd(), e)).inspect_err(|e| {
+        control(self.file.as_fd(), kind, request, value, index, data).inspect_err(|e| {
             self.counters.0.lock().unwrap().control_errors += 1;
-            if disconnected(e) {
-                return;
+            if !disconnected(e) {
+                eprintln!("USB control {kind:#04x}/{request:#04x} value={value:#06x} index={index:#06x}: {e}");
             }
-            eprintln!(
-                "USB control {kind:#04x}/{request:#04x} value={value:#06x} index={index:#06x}: {e}"
-            )
-        })?;
-        if n != i32::from(length) {
-            self.counters.0.lock().unwrap().control_errors += 1;
-            return Err(io::Error::other("short USB control transfer"));
-        }
-        Ok(())
+        })
     }
     fn bulk(&self, ep: u8, data: &mut [u8], timeout: u32) -> io::Result<usize> {
         let mut req = Bulk {

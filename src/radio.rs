@@ -9,7 +9,17 @@ pub use loader::firmware_parts;
 use std::{io, sync::atomic::AtomicBool, time::Duration};
 use transport::{Destination, Port, Register::Radio as Reg};
 
+// Only the hardware tests need register dumps and interactive prompts.
+macro_rules! wake_trace {
+    ($($arg:tt)*) => {
+        if cfg!(xax_wake_lab) {
+            println!($($arg)*);
+        }
+    };
+}
+
 mod calibration;
+pub(crate) mod handoff;
 mod loader;
 mod transport;
 

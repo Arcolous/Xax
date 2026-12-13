@@ -216,20 +216,13 @@ impl Exchange {
     }
 
     pub fn receive(&mut self, bytes: &[u8]) -> io::Result<Reply> {
-        if matches!(self.phase, Phase::Certificate(_)) {
-            let (roots, issuers, key) = crate::trust::load()?.components();
-            self.receive_with_roots(bytes, roots, issuers, key)
-        } else {
-            self.receive_with_roots(bytes, &[], &[], &[])
-        }
+        self.receive_with_issuers(bytes, crate::trust::issuers()?)
     }
 
-    fn receive_with_roots(
+    fn receive_with_issuers(
         &mut self,
         bytes: &[u8],
-        roots: &[u8],
-        issuers: &[u8],
-        ipcs_issuer: &[u8],
+        issuers: &crate::trust::Issuers,
     ) -> io::Result<Reply> {
         let Incoming::Message {
             envelope,
@@ -268,7 +261,7 @@ impl Exchange {
         let reply = match &self.phase {
             Phase::PeerHello => {
                 let (measurement, limit) = match self.version {
-                    Version::V1 if body.len() == 80 => (None, 1024),
+                    Version::V1 if body.len() == 80 => (None, crate::trust::V1_CERTIFICATE_LIMIT),
                     Version::V2 => (Some(Measurement::hello(body)?), 768),
                     _ => return Err(Error::other("invalid device hello")),
                 };
@@ -277,22 +270,15 @@ impl Exchange {
                 Reply::Data(self.request(expected + 1, limit, Phase::Certificate(measurement)))
             }
             Phase::Certificate(Some(measurement)) => {
-                let cert = measurement.credential(body, ipcs_issuer)?;
+                let cert = measurement.verify_credential(body, &issuers.ipcs)?;
                 self.fingerprint = Some(cert.fingerprint());
                 self.transcript.update(record);
                 Reply::VerifiedCertificate(self.request(0x24, 128, Phase::DeviceKey(cert)))
             }
             Phase::Certificate(None) => {
-                if body.len() > 1024 {
-                    return Err(Error::other("oversized accessory certificate"));
-                }
-                let verified = crate::trust::verify(body, roots, issuers)?;
-                let key = verified.public_key()?;
+                let key = issuers.verify_v1(body)?;
                 self.fingerprint = Some(openssl::sha::sha256(&key.public_key_to_der()?));
                 let public = key.rsa()?;
-                if public.size() != 256 {
-                    return Err(Error::other("expected RSA-2048 accessory certificate"));
-                }
                 let mut premaster = Zeroizing::new([0; 48]);
                 rand_bytes(&mut *premaster)?;
                 let mut ciphertext = vec![0; public.size() as usize];
@@ -430,9 +416,7 @@ mod tests {
     }
 
     pub(super) fn connect_v1() -> io::Result<(LinkKey, LinkKey)> {
-        use crate::trust::tests::{dates, issue};
-        let ca = issue(10, None, true, false, dates())?;
-        let device = issue(11, Some(&ca), false, true, dates())?;
+        let (issuers, der, device) = crate::trust::tests::v1_device()?;
         let (mut auth, hello) = Exchange::begin()?;
         let mut transcript = hello[6..hello.len() - 8].to_vec();
         let mut random = hello[10..42].to_vec();
@@ -442,19 +426,17 @@ mod tests {
         let client = client_data(2, 1, &[7; 80]);
         transcript.extend(&client[6..]);
         auth.receive(&client)?;
-        let credential = client_data(3, 1, &device.cert.to_der()?);
+        let credential = client_data(3, 1, &der);
         transcript.extend(&credential[6..]);
-        let Reply::VerifiedCertificate(host) =
-            auth.receive_with_roots(&credential, &ca.cert.to_pem()?, &ca.cert.to_pem()?, &[])?
+        assert!(auth.receive(&credential).is_err());
+        assert!(auth.fingerprint.is_none());
+        let Reply::VerifiedCertificate(host) = auth.receive_with_issuers(&credential, &issuers)?
         else {
             panic!()
         };
         transcript.extend(&host[6..host.len() - 8]);
-        assert_eq!(
-            auth.fingerprint,
-            Some(sha256(&device.key.public_key_to_der()?))
-        );
-        let rsa = device.key.rsa()?;
+        assert_eq!(auth.fingerprint, Some(sha256(&device.public_key_to_der()?)));
+        let rsa = device.rsa()?;
         let mut clear = Zeroizing::new(vec![0; rsa.size() as usize]);
         let len = rsa.private_decrypt(&host[10..host.len() - 8], &mut clear, Padding::PKCS1)?;
         assert_eq!(len, 48);

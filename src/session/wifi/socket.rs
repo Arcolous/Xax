@@ -16,6 +16,7 @@ use std::{
 
 pub(super) struct Socket {
     fd: OwnedFd,
+    receiver: bool,
     pub interfaces: Interfaces,
 }
 
@@ -85,7 +86,7 @@ fn receive_filter(fd: &OwnedFd, mac: Mac) -> io::Result<()> {
 }
 
 impl Socket {
-    pub fn bind(interfaces: Interfaces, mac: Mac) -> io::Result<Self> {
+    pub fn bind(interfaces: Interfaces, mac: Mac, receiver: bool) -> io::Result<Self> {
         // Protocol zero receives nothing until the filter and bind are in place.
         let fd = socket::socket(
             AddressFamily::Packet,
@@ -124,7 +125,11 @@ impl Socket {
                 size_of_val(&addr) as _,
             )
         })?;
-        Ok(Self { fd, interfaces })
+        Ok(Self {
+            fd,
+            interfaces,
+            receiver,
+        })
     }
 
     pub fn read(&self, buf: &mut [u8], timeout: Duration) -> io::Result<Option<usize>> {
@@ -152,24 +157,37 @@ impl Socket {
     }
 }
 
+// Preserve sequence and ordering on both paths. During receiver setup use
+// the basic OFDM rate (12 half-Mbit units) for the short exchanges including
+// encrypted Identify. Keep the measured HT20 rate for play and other radios.
+fn radiotap(receiver: bool, setup: bool) -> &'static [u8] {
+    if receiver && setup {
+        &[0, 0, 12, 0, 4, 0x80, 0, 0, 12, 0, 0x30, 0]
+    } else {
+        &[0, 0, 13, 0, 0, 0x80, 8, 0, 0x30, 0, 7, 0, 6]
+    }
+}
+
 impl Air for Socket {
     fn beacon(&self, pairing: bool) -> io::Result<()> {
-        self.interfaces.beacon(pairing, false)
+        self.interfaces.pairing(pairing)
     }
 
-    fn transmit(&self, frame: &[u8]) -> io::Result<()> {
+    fn tune(&self, channel: u8, pairing: bool) -> io::Result<()> {
+        self.interfaces.tune(channel, pairing)
+    }
+
+    fn transmit(&self, frame: &[u8], setup: bool) -> io::Result<()> {
         if frame[0] & 0x0c == 0 {
             return self.interfaces.management(frame);
         }
-        // Keep sequence, order and normal acknowledgments. Request HT20
-        // MCS 6 with a long guard interval. Firmware may override the rate.
-        let rt = [0u8, 0, 13, 0, 0, 0x80, 8, 0, 0x30, 0, 7, 0, 6];
+        let rt = radiotap(self.receiver, setup);
         let mut packet = [0u8; 4096];
         if frame.len() > packet.len() - rt.len() {
             return Err(io::Error::other("oversized Xbox frame"));
         }
         let data = &mut packet[..rt.len() + frame.len()];
-        data[..rt.len()].copy_from_slice(&rt);
+        data[..rt.len()].copy_from_slice(rt);
         data[rt.len()..].copy_from_slice(frame);
         if socket::send(self.fd.as_raw_fd(), data, MsgFlags::empty())? != data.len() {
             return Err(io::Error::other("short Xbox Wi-Fi write"));
@@ -183,6 +201,17 @@ mod tests {
     use super::*;
     use crate::wire::{self, tests::AP};
     use std::os::unix::net::UnixDatagram;
+
+    #[test]
+    fn receiver_setup_selects_the_basic_rate_only_until_input_is_ready() {
+        let startup = radiotap(true, true);
+        assert_eq!(startup.len(), usize::from(startup[2]));
+        assert_eq!(&startup[4..], &[4, 0x80, 0, 0, 12, 0, 0x30, 0]);
+        let playing = radiotap(true, false);
+        assert_eq!(playing.len(), usize::from(playing[2]));
+        assert_eq!(playing, radiotap(false, true));
+        assert_eq!(playing, radiotap(false, false));
+    }
 
     #[test]
     #[ignore = "requires Linux Unix datagrams and SO_ATTACH_FILTER"]

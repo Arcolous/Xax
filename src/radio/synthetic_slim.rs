@@ -1,5 +1,6 @@
 //! Hardware-free USB tests for the slim adapter (045e:02fe).
 use super::*;
+use handoff::Receiver;
 use std::{
     collections::BTreeMap,
     sync::{Mutex, mpsc},
@@ -115,10 +116,74 @@ impl Transfers for Adapter {
     fn control(&self, kind: u8, req: u8, value: u16, reg: u16, data: &mut [u8]) -> io::Result<()> {
         let mut state = self.state.lock().unwrap();
         match (kind, req, value) {
+            (0x80, 6, _) => {
+                let offset = match (value, reg) {
+                    (0x100, 0) => 0,
+                    (0x200, 0) => 18,
+                    (0xf00, 0) => 92,
+                    (0x300, 0) => 104,
+                    (0x303, 0x409) => 108,
+                    _ => panic!("unexpected USB descriptor"),
+                };
+                let descriptors = &state.uploads[1].1[612..];
+                data.copy_from_slice(&descriptors[offset..offset + data.len()]);
+            }
+            (0xc0, 0x58, 0x190a | 0x62b5) => {
+                assert_eq!((reg, data.len(), state.starts), (0x4158, 16, 1));
+                assert!(matches!(
+                    state.uploads[1].1[228..232],
+                    [4 | 8 | 16 | 32 | 64, 0, 0, 0]
+                ));
+                let frame = if value == 0x190a { 110u32 } else { 160u32 };
+                let tsf = state.registers[&(6, 0x111c)].wrapping_add(frame * 1000);
+                data[..4].copy_from_slice(b"XAX\x02");
+                data[6..8].copy_from_slice(&value.to_le_bytes());
+                data[8..12].copy_from_slice(&frame.to_le_bytes());
+                data[12..].copy_from_slice(&tsf.to_le_bytes());
+            }
+            (0xc0, 0x5a, 0x524f) => {
+                assert_eq!((reg, data.len(), state.starts), (0x4158, 16, 1));
+                assert!(matches!(state.uploads[1].1[228], 32 | 64));
+                data.copy_from_slice(
+                    [0x06584158u32, 1, 0x6801, 0x100]
+                        .map(u32::to_le_bytes)
+                        .as_flattened(),
+                );
+            }
+            (0x40, 0x5a, 0x5253) => {
+                assert_eq!((reg, data.len(), state.starts), (0x4158, 0, 1));
+                assert!(matches!(state.uploads[1].1[228], 32 | 64));
+                assert_eq!(state.registers[&(6, 0x1004)], 0);
+                state.registers.insert((6, 0x730), 0);
+                state.registers.insert((0x46, 0x230), 0);
+            }
+            #[cfg(xax_wake_ram)]
+            (0xc0, 0x59, 1 | 2 | u16::MAX) => {
+                assert_eq!((reg, data.len(), state.starts), (0x4158, 16, 1));
+                assert_eq!(state.uploads[1].1[228..232], 8u32.to_le_bytes());
+                data[..4].copy_from_slice(b"XAX\x03");
+                data[6..8].copy_from_slice(&value.to_le_bytes());
+                if value == 1 {
+                    data[4] = 1;
+                } else {
+                    data[4] = 2;
+                    data[8..].copy_from_slice(&[2, 0, 1, 0, 3, 0, 70, 0]);
+                }
+            }
             (0x40, 6 | 0x46, 0) => {
                 let mut word = u32::from_le_bytes(data.try_into().unwrap());
                 if req == 6 {
                     state.mac_writes.push((reg, word));
+                }
+                if (req, reg, word) == (6, 0x800, 1) && state.registers.get(&(6, reg)) == Some(&5) {
+                    // Measured on a warm original receiver after upload.
+                    word = 5;
+                    state.registers.extend([
+                        ((6, 0x804), 0xf6154f0f),
+                        ((6, 0x80c), 0x03ff0233),
+                        ((6, 0x810), 0x1fff),
+                        ((6, 0x824), 0x60402c28),
+                    ]);
                 }
                 if (req, reg) == (6, 0x24) {
                     word &= !(1 << 30); // eFuse read completed
@@ -126,6 +191,13 @@ impl Transfers for Adapter {
                 state.registers.insert((req, reg), word);
             }
             (0xc0, 7 | 0x47, 0) => {
+                if req == 7 && reg == 0x7bc {
+                    assert_ne!(
+                        state.registers.get(&(6, 0)),
+                        Some(&0x76120044),
+                        "reading the semaphore takes the lock on MT7612"
+                    );
+                }
                 let mut word = *state.registers.get(&(req - 1, reg)).unwrap_or(&0);
                 if req == 7 && (0x28..0x38).contains(&reg) {
                     let window = (state.registers[&(6, 0x24)] >> 16) & 0x3f0;
@@ -152,6 +224,10 @@ impl Transfers for Adapter {
                     assert_eq!(state.usb_resets, 1);
                 }
                 state.firmware_resets += 1;
+                #[cfg(xax_wake_lab)]
+                if let Some(tsf) = state.registers.get_mut(&(6, 0x111c)) {
+                    *tsf = tsf.wrapping_add(5_000);
+                }
             }
             (0x40, 1, 0x12) => {
                 assert_eq!(reg, 0);
@@ -510,7 +586,7 @@ fn other_receivers_keep_contiguous_instructions_and_slim_rejects_short_vectors()
 }
 
 #[test]
-fn discovery_selects_slim_firmware() -> io::Result<()> {
+fn slim_supports_linux_wifi_and_has_a_distinct_direct_usb_pin() -> io::Result<()> {
     use std::{fs, path::Path};
     let path = std::env::temp_dir().join(format!("xax-slim-sysfs-{}", std::process::id()));
     fs::create_dir(&path)?;
@@ -525,15 +601,12 @@ fn discovery_selects_slim_firmware() -> io::Result<()> {
     let adapter = crate::usb::adapter_at(&path)?.unwrap();
     fs::remove_dir_all(path)?;
     assert_eq!(adapter.node, Path::new("/dev/bus/usb/003/012"));
+    assert!(adapter.supports_wifi());
     assert_eq!(
-        adapter.firmware(),
-        Path::new("/usr/lib/firmware/xax/02fe.bin")
-    );
-    let [member, digest, _] = crate::firmware::catalog_entry(&adapter.pid).unwrap();
-    assert_eq!(member, "FW_ACC_00U.bin");
-    assert_eq!(
-        digest,
-        "48084d9fa53b9bb04358f3bb127b7495dc8f7bb0b3ca1437bd24ef2b6eabdf66"
+        crate::firmware::product(
+            "48084d9fa53b9bb04358f3bb127b7495dc8f7bb0b3ca1437bd24ef2b6eabdf66"
+        ),
+        Some("02fe")
     );
     Ok(())
 }
@@ -998,3 +1071,472 @@ fn suspend_and_resume_with_and_without_wireless_wake() -> io::Result<()> {
 }
 
 mod contract;
+
+fn active_beacon() -> handoff::Beacon {
+    handoff::Beacon {
+        mac_ctrl: 12,
+        bypass: 0xff7f,
+        beacon_time: 0x1f0640,
+        slot: [0; 84],
+    }
+}
+
+#[cfg(xax_wake_lab)]
+#[test]
+fn wake_handoff_requires_a_live_beacon_and_stops_tx_even_on_failure() -> io::Result<()> {
+    let before = active_beacon();
+    for (mac, elapsed, count, change, ok) in [
+        (12, 350_000, 3, false, true),
+        (12, 350_000, 0, false, false),
+        (12, 0, 3, false, false),
+        (12, 350_000, 3, true, false),
+        (0, 0, 0, false, false),
+        (u32::MAX, 0, 0, false, false),
+    ] {
+        let (usb, traffic) = adapter();
+        let tsf = u32::MAX - 100;
+        usb.state.lock().unwrap().registers.extend([
+            ((6, 0x1004), mac),
+            ((6, 0x108c), before.bypass),
+            ((6, 0x1114), before.beacon_time),
+            ((6, 0x111c), tsf),
+        ]);
+        let result = handoff::observe(&usb, &before, || {
+            let mut state = usb.state.lock().unwrap();
+            state
+                .registers
+                .insert((6, 0x111c), tsf.wrapping_add(elapsed));
+            state.registers.insert((6, 0x170c), count << 16);
+            state.registers.insert((6, 0xc000), change.into());
+        });
+        assert_eq!(result.is_ok(), ok);
+        let state = usb.state.lock().unwrap();
+        if mac == 12 {
+            assert_eq!(state.mac_writes, [(0x1004, 0)]);
+        } else {
+            assert!(state.mac_writes.is_empty());
+        }
+        assert!(state.uploads.is_empty() && traffic.writes.try_recv().is_err());
+        assert_eq!(
+            (state.starts, state.usb_resets, state.firmware_resets),
+            (0, 0, 0)
+        );
+    }
+    Ok(())
+}
+
+#[cfg(xax_wake_lab)]
+#[test]
+fn wake_handoff_reset_only_when_idle_and_never_restarts_the_radio() {
+    let before = active_beacon();
+    let start = u32::MAX - 100;
+    // Change one register either before the reset or during its settling
+    // interval. Only the unchanged silent radio with a cleared ready bit passes.
+    for (reg, value, after, ok) in [
+        (0, 0, false, false),
+        (0x730, 0, false, false),
+        (0x1004, 12, false, false),
+        (0xc000, 1, false, false),
+        (0x730, 0, true, true),
+        (0x730, 3, true, false),
+        (0x111c, start.wrapping_add(5_000), true, false),
+        (0x1114, 0x640, true, false),
+        (0xc050, 1, true, false),
+        (0x1004, 12, true, false),
+    ] {
+        let (usb, traffic) = adapter();
+        {
+            let mut state = usb.state.lock().unwrap();
+            state.registers.extend([
+                ((6, 0), 0x76320044),
+                ((6, 0x730), 3),
+                ((6, 0x108c), before.bypass),
+                ((6, 0x1114), before.beacon_time),
+                ((6, 0x111c), start),
+            ]);
+            if !after {
+                state.registers.insert((6, reg), value);
+            }
+        }
+        let result = handoff::check_reset(
+            Port(&usb),
+            Receiver::Original,
+            &before,
+            || Ok(()),
+            || {
+                let mut state = usb.state.lock().unwrap();
+                assert!(after);
+                state.registers.insert((6, 0x730), 0);
+                state
+                    .registers
+                    .insert((6, 0x111c), start.wrapping_add(55_000));
+                state.registers.insert((6, reg), value);
+            },
+        );
+        assert_eq!(result.is_ok(), ok, "register {reg:#06x}, {result:?}");
+        let state = usb.state.lock().unwrap();
+        assert_eq!(state.firmware_resets, usize::from(after));
+        assert_eq!((state.starts, state.usb_resets), (0, 0));
+        assert!(state.uploads.is_empty() && traffic.writes.try_recv().is_err());
+        if after && reg == 0x1004 {
+            assert_eq!(state.mac_writes, [(0x1004, 0)]);
+        } else {
+            assert!(state.mac_writes.is_empty());
+        }
+    }
+}
+
+fn quiet_adapter() -> (Adapter, HostTraffic, handoff::Beacon) {
+    let (usb, traffic) = adapter();
+    let mut before = active_beacon();
+    before.slot[..8].copy_from_slice(&[8, 0, 0, 0x20, 2, 0xff, 62, 0]);
+    before.slot[20..76].copy_from_slice(&wire::beacon_frame(ADAPTER, 36, false));
+    before.slot[76..82].copy_from_slice(&[5, 4, 0, 1, 0, 0]);
+    {
+        let mut state = usb.state.lock().unwrap();
+        state.registers.extend([
+            ((6, 0), 0x76320044),
+            ((6, 0x730), 0x801140fa),
+            ((6, 0x1004), 0),
+            ((6, 0x108c), before.bypass),
+            ((6, 0x1114), before.beacon_time),
+            ((6, 0x111c), u32::MAX - 50_000),
+            ((0x46, 0x2800), 0x08000003),
+            ((0x46, 0x2100), 0x60820040),
+        ]);
+        state.registers.extend([
+            ((6, 0x404), 0x1efebcff),
+            ((6, 0x800), 5),
+            ((6, 0x804), 0x00154f0f),
+            ((6, 0x808), 0x200),
+            ((6, 0x80c), 0x03ff0223),
+            ((6, 0x810), 0),
+            ((6, 0x824), 0x60401c18),
+            ((6, 0x9c4), 0x40000045),
+            ((6, 0x132c), 2),
+            ((6, 0x9b4), 2),
+            ((0x46, 0x4404), 0x64f1),
+            ((0x46, 0x4418), 0x3b7),
+        ]);
+        for (i, word) in before.slot.as_chunks::<4>().0.iter().enumerate() {
+            state
+                .registers
+                .insert((6, 0xc000 + i as u16 * 4), u32::from_le_bytes(*word));
+        }
+    }
+    (usb, traffic, before)
+}
+
+#[test]
+fn wake_handoff_continuous_upload_and_return_preserve_each_receiver() -> io::Result<()> {
+    use super::loader::ram::{self, descriptors, rx::Plan};
+    for (pid, revision, product, lock) in [
+        ("02e6", 0x76320044, 0xe6, true),
+        ("02fe", 0x76320044, 0xfe, true),
+        ("02fe", 0x76120044, 0xfe, false),
+    ] {
+        let receiver = Receiver::detect(pid, revision)?;
+        let (usb, traffic, before) = quiet_adapter();
+        let bus = Port(&usb);
+        usb.state.lock().unwrap().registers.extend([
+            ((6, 0), revision),
+            ((6, 0x708), if lock { 0x1001 } else { 1 }),
+            ((6, 0x7bc), 0),
+        ]);
+        let mut plan = Plan::capture(
+            bus,
+            receiver,
+            &before,
+            &[PEER],
+            handoff::ImageMode::Continuous,
+        )?;
+        let layout = descriptors::test_layout(product);
+        plan.usb = Some(descriptors::Descriptors::from_cached(
+            pid, &layout, "123456",
+        )?);
+        handoff::release_patch_lock(bus, receiver)?;
+        ram::verify_handoff(bus, receiver, &before, Some(&plan))?;
+        ram::prepare_rebind(bus)?;
+        plan.usb.as_ref().unwrap().verify(bus)?;
+        let mut state = usb.state.lock().unwrap();
+        assert_eq!(state.starts, 1);
+        assert_eq!(state.mac_writes.contains(&(0x7bc, 1)), lock);
+        assert_eq!(state.uploads.len(), if pid == "02fe" { 3 } else { 2 });
+        let code = ram::rx::CODE;
+        if pid == "02fe" {
+            assert_eq!(state.uploads[0].0, 0x80040);
+            assert_eq!(state.uploads[0].1, &code[64..]);
+            assert_eq!(state.uploads[2].0, 0x80000);
+            assert_eq!(state.uploads[2].1, &code[..64]);
+        } else {
+            assert_eq!(state.uploads[0].0, 0x80000);
+            assert_eq!(state.uploads[0].1, code);
+        }
+        assert_eq!(state.uploads[1].0, 0x110800);
+        let data = &mut state.uploads[1].1;
+        assert_eq!(data.len(), 736);
+        assert_eq!(data[228], 64);
+        assert_eq!(&data[516..522], &PEER);
+        assert_eq!(&data[612..716], &layout);
+        assert!(traffic.writes.try_recv().is_err());
+        data[612 + 10] ^= 1;
+        drop(state);
+        assert!(plan.usb.unwrap().verify(bus).is_err());
+    }
+    Ok(())
+}
+
+#[cfg(xax_wake_ram)]
+#[test]
+fn wake_ram_upload_live_rx_requires_unchanged_linux_controls() -> io::Result<()> {
+    use super::loader::ram::{self, rx::Plan};
+    use handoff::ImageMode::*;
+    for (change, kind) in [
+        Some(0x404),
+        Some(0x808),
+        Some(0x810),
+        Some(0x1008),
+        Some(0x1010),
+        Some(0x1314),
+        Some(0x132c),
+        Some(0x2004),
+        None,
+    ]
+    .into_iter()
+    .map(|reg| (reg, Receive))
+    .chain([
+        (None, PortWake),
+        (None, SystemWake),
+        (None, Continuous),
+        (None, Return),
+    ]) {
+        let (usb, traffic, before) = quiet_adapter();
+        let bus = Port(&usb);
+        assert!(Plan::capture(bus, Receiver::Original, &before, &[], Receive).is_err());
+        assert!(Plan::capture(bus, Receiver::Original, &before, &[PEER; 17], Receive).is_err());
+        let plan = Plan::capture(bus, Receiver::Original, &before, &[PEER], kind)?;
+        if let Some(reg) = change {
+            let value = if reg == 0x808 { u32::MAX } else { 7 };
+            usb.state.lock().unwrap().registers.insert((6, reg), value);
+            if matches!(reg, 0x404 | 0x808 | 0x810) {
+                assert!(Plan::capture(bus, Receiver::Original, &before, &[PEER], Receive).is_err());
+            }
+            if reg == 0x810 {
+                // The firmware transfer itself restores the upload value.
+                continue;
+            }
+            assert!(ram::verify_handoff(bus, Receiver::Original, &before, Some(&plan)).is_err());
+            assert_eq!(usb.state.lock().unwrap().starts, 0);
+            continue;
+        }
+        ram::verify_handoff(bus, Receiver::Original, &before, Some(&plan))?;
+        match kind {
+            Receive => ram::rx::listen(bus, &AtomicBool::new(false))?,
+            Return => ram::prepare_rebind(bus)?,
+            PortWake | SystemWake | Continuous => (),
+        }
+        let state = usb.state.lock().unwrap();
+        assert_eq!(state.uploads.len(), 2);
+        assert_eq!(state.uploads[0].1, ram::rx::CODE);
+        let data = &state.uploads[1].1;
+        assert_eq!(
+            data[228],
+            match kind {
+                Receive => 8,
+                PortWake | SystemWake => 16,
+                Return => 32,
+                Continuous => 64,
+            }
+        );
+        if kind == Return {
+            assert!(data[512..].iter().all(|&b| b == 0));
+            continue;
+        }
+        assert_eq!(data.len(), 612);
+        assert_eq!(&data[512..516], &1u32.to_le_bytes());
+        assert_eq!(&data[516..522], &PEER);
+        assert!(data[522..].iter().all(|&b| b == 0));
+        assert!(traffic.writes.try_recv().is_err());
+    }
+    Ok(())
+}
+
+#[cfg(xax_wake_ram)]
+#[test]
+fn wake_ram_upload_preserves_the_quiet_linux_beacon() -> io::Result<()> {
+    use super::loader::ram;
+    let (usb, traffic, before) = quiet_adapter();
+    let bus = Port(&usb);
+    // Neither cold path can take over here. The handoff path also rejects
+    // an active MAC, running MCU, changed beacon or a pairing window.
+    assert!(ram::start(bus, ram::Mode::Listener).is_err());
+    assert!(
+        ram::start(
+            bus,
+            ram::Mode::Button {
+                self_powered: false
+            }
+        )
+        .is_err()
+    );
+    for (reg, value) in [(0x730, 0x801140fb), (0x1004, 12), (0xc050, 1)] {
+        let original = usb
+            .state
+            .lock()
+            .unwrap()
+            .registers
+            .insert((6, reg), value)
+            .unwrap();
+        assert!(ram::handoff_image(bus, Receiver::Original, &before, None).is_err());
+        usb.state
+            .lock()
+            .unwrap()
+            .registers
+            .insert((6, reg), original);
+    }
+    let mut open = before;
+    open.slot[20 + 46] = 1;
+    assert!(ram::handoff_image(bus, Receiver::Original, &open, None).is_err());
+    assert!(usb.state.lock().unwrap().uploads.is_empty());
+    ram::verify_handoff(bus, Receiver::Original, &before, None)?;
+    let state = usb.state.lock().unwrap();
+    assert_eq!(
+        (state.starts, state.usb_resets, state.firmware_resets),
+        (1, 0, 0)
+    );
+    assert_eq!(state.uploads.len(), 2);
+    assert_eq!(state.uploads[1].1[12..96], before.slot);
+    assert!(
+        state
+            .mac_writes
+            .iter()
+            .all(|&(k, _)| matches!(k, 0x800 | 0x9a0 | 0x9a4 | 0x9a8 | 0x9c4 | 0xa6c))
+    );
+    assert!(traffic.writes.try_recv().is_err());
+    Ok(())
+}
+
+#[cfg(xax_wake_ram)]
+#[test]
+fn wake_ram_upload_is_cold_and_bounded() -> io::Result<()> {
+    use super::loader::ram;
+    let (usb, host) = adapter();
+    let bus = Port(&usb);
+    for (chip, status, mac, timer) in [
+        (0, 0, 3, 0),
+        (0x76320044, 1, 3, 0),
+        (0x76320044, 0, 0, 0),
+        (0x76320044, 0, 12, 0),
+        (0x76320044, 0, 3, 1 << 20),
+    ] {
+        let mut state = usb.state.lock().unwrap();
+        state.registers.extend([
+            ((6, 0), chip),
+            ((0x46, 0x230), status),
+            ((6, 0x1004), mac),
+            ((6, 0x1114), timer),
+            ((0x46, 0x2800), 0x08000003),
+            ((0x46, 0x2100), 0x60820040),
+        ]);
+        drop(state);
+        assert!(ram::start(bus, ram::Mode::Listener).is_err());
+    }
+    {
+        let mut state = usb.state.lock().unwrap();
+        assert!(state.uploads.is_empty() && state.mac_writes.is_empty());
+        state.registers.insert((6, 0x1114), 0x640);
+    }
+    for (link, ep0) in [(0, 64), (3, 64), (0x0100_0001, 64), (0x0100_0003, 8)] {
+        usb.state
+            .lock()
+            .unwrap()
+            .registers
+            .extend([((0x46, 0x2800), link), ((0x46, 0x2100), ep0)]);
+        assert!(ram::start(bus, ram::Mode::Listener).is_err());
+    }
+    {
+        let mut state = usb.state.lock().unwrap();
+        assert!(state.uploads.is_empty() && state.mac_writes.is_empty());
+        state.registers.insert((0x46, 0x2100), 64);
+    }
+    let mode = ram::Mode::Button {
+        self_powered: false,
+    };
+    for (power, mask) in [(0, 0x3b7), (0x64f5, 0x3b7), (0x64f1, u32::MAX)] {
+        usb.state
+            .lock()
+            .unwrap()
+            .registers
+            .extend([((0x46, 0x4404), power), ((0x46, 0x4418), mask)]);
+        assert!(ram::start(bus, mode).is_err());
+    }
+    {
+        let mut state = usb.state.lock().unwrap();
+        assert!(state.uploads.is_empty() && state.mac_writes.is_empty());
+        state.registers.insert((0x46, 0x4418), 0x3b7);
+    }
+    ram::start(bus, mode)?;
+    {
+        let state = usb.state.lock().unwrap();
+        assert_eq!(
+            (state.starts, state.usb_resets, state.firmware_resets),
+            (1, 0, 0)
+        );
+        assert_eq!(state.uploads.len(), 2);
+        let [(code, text), (data, values)] = &state.uploads[..] else {
+            unreachable!()
+        };
+        assert_eq!((*code, *data), (0x80000, 0x110800));
+        assert!(text.len() <= 4096 && values.len() <= 1024);
+        assert_eq!(values[..4], 12u32.to_le_bytes());
+        assert_eq!(values[228..232], 1u32.to_le_bytes());
+        assert!(
+            state
+                .mac_writes
+                .iter()
+                .all(|&(k, _)| matches!(k, 0x800 | 0x9a0 | 0x9a4 | 0x9a8 | 0x9c4 | 0xa6c))
+        );
+        assert!(host.writes.try_recv().is_err());
+    }
+    Ok(())
+}
+
+#[test]
+fn wake_handoff_releases_patch_lock_only_in_stopped_loader() {
+    for receiver in [Receiver::Original, Receiver::Slim7632, Receiver::Slim7612] {
+        let locked = receiver != Receiver::Slim7612;
+        for (reg, value, ok) in [
+            (0x7bc, 1, true),
+            (0x7bc, 0, true),
+            (0x7bc, u32::MAX, !locked),
+            (0, 0, false),
+            (0, Receiver::Slim7612.revision(), !locked),
+            (0, Receiver::Slim7632.revision(), locked),
+            (0x708, 1, !locked),
+            (0x708, 0x1000, false),
+            (0x708, u32::MAX, false),
+            (0x730, 1, false),
+            (0x1004, 12, false),
+            (0x1200, 1, false),
+        ] {
+            let (usb, _) = adapter();
+            usb.state.lock().unwrap().registers.extend([
+                ((6, 0), receiver.revision()),
+                ((6, 0x708), 0x1001),
+                ((6, 0x730), 0x801140fa),
+                ((6, reg), value),
+            ]);
+            assert_eq!(
+                handoff::release_patch_lock(Port(&usb), receiver).is_ok(),
+                ok,
+                "{receiver:?} {reg:#x}={value:#x}"
+            );
+            let state = usb.state.lock().unwrap();
+            if ok && locked {
+                assert_eq!(state.mac_writes, [(0x7bc, 1)]);
+            } else {
+                assert!(state.mac_writes.is_empty());
+            }
+        }
+    }
+}

@@ -30,7 +30,7 @@ pub(super) enum Kind<'a> {
     Data(&'a [u8; 26], &'a mut [u8]),
 }
 
-fn radiotap(rt: &[u8]) -> Option<(u8, Option<i8>)> {
+pub(super) fn radiotap(rt: &[u8]) -> Option<(u8, Option<i8>)> {
     let bits = u32::from_le_bytes(rt.get(4..8)?.try_into().ok()?);
     let mut end = 8;
     while rt[end - 1] & 128 != 0 {

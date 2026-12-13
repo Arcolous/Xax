@@ -100,7 +100,7 @@ fn status_shows_help_and_validates_slot_filters() {
 }
 
 #[test]
-fn native_wifi_is_opt_in() {
+fn wireless_commands_are_available_in_the_standard_build() {
     let run = |args: &[&str]| {
         Command::new(env!("CARGO_BIN_EXE_xax"))
             .args(args)
@@ -109,26 +109,38 @@ fn native_wifi_is_opt_in() {
     };
     let help = run(&["--help"]);
     let wifi = run(&["wifi", "--help"]);
-    let enabled = cfg!(feature = "experimental-wifi");
-    assert_eq!(
-        String::from_utf8_lossy(&help.stdout).contains("xax wifi"),
-        enabled
-    );
-    assert_eq!(wifi.status.success(), enabled);
-    if !enabled {
-        assert_eq!(wifi.status.code(), Some(2));
-        return;
+    assert_eq!(run(&[]).stdout, help.stdout);
+    for command in ["xax pair --wait", "xax status --watch", "xax wifi"] {
+        assert!(String::from_utf8_lossy(&help.stdout).contains(command));
     }
+    assert!(wifi.status.success());
     assert!(String::from_utf8_lossy(&wifi.stdout).contains("--share"));
     assert!(String::from_utf8_lossy(&wifi.stdout).contains("--saved"));
     assert!(String::from_utf8_lossy(&wifi.stdout).contains("--pause-nm"));
+    assert!(String::from_utf8_lossy(&wifi.stdout).contains("--wifi-only"));
+    for field in [
+        "wifi on",
+        "wifi off",
+        "across",
+        "Dongles take priority",
+        "unblocked",
+    ] {
+        assert!(String::from_utf8_lossy(&wifi.stdout).contains(field));
+    }
     for args in [
+        &["wifi", "on", "--share"][..],
+        &["wifi", "on", "../wlan0"],
+        &["wifi", "on", "wlan0", "--share"],
+        &["wifi", "off", "all"],
+        &["wifi", "status", "--now"],
         &["wifi", "run", "../lo"][..],
         &["wifi", "probe", "wlan0", "--channel", "52"],
         &["wifi", "run", "wlan0", "--share", "--channel", "36"],
         &["wifi", "run", "wlan0", "--channel", "1", "--share"],
         &["wifi", "run", "wlan0", "--share", "--pause-nm"],
         &["wifi", "run", "wlan0", "--pause-nm", "--share", "--saved"],
+        &["wifi", "probe", "wlan0", "--wifi-only"],
+        &["wifi", "run", "wlan0", "--wifi-only", "--wifi-only"],
         &["wifi", "probe", "wlan0", "--pause-nm"],
         &["wifi", "test-radio", "wlan0", "--pause-nm"],
         &["wifi", "run", "wlan0", "--pause-nm", "--pause-nm"],
@@ -154,4 +166,33 @@ fn native_wifi_is_opt_in() {
         "--saved",
     ]);
     assert!(String::from_utf8_lossy(&idle.stderr).contains("no Wi-Fi radio"));
+}
+
+#[test]
+fn usb_firmware_and_takeover_require_explicit_local_configuration() {
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_xax"))
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    for args in [
+        &["run", "--takeover"][..],
+        &["run", "1-1", "--takeover"],
+        &["run", "--wifi-only"],
+        &["run", "--usb-firmware"],
+        &["run", "--usb-firmware", "--takeover"],
+        &["test-triggers", "1-1", "--takeover"],
+    ] {
+        assert_eq!(run(args).status.code(), Some(2), "{args:?}");
+    }
+    for file in [
+        "https://example.invalid/xbox.bin",
+        "/dev/null",
+        "Cargo.toml",
+    ] {
+        let out = run(&["run", "--usb-firmware", file, "--takeover"]);
+        assert_eq!(out.status.code(), Some(1));
+        assert!(out.stdout.is_empty(), "must validate before watching USB");
+    }
 }

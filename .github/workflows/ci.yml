@@ -37,8 +37,8 @@ jobs:
       - name: Test debug and optimized builds
         run: |
           cargo test --locked
-          cargo test --locked --features experimental-wifi
-          cargo test --locked --features experimental-wifi linux_wifi_filter -- --ignored
+          bash tests/wake-listener.sh --check
+          cargo test --locked linux_wifi_filter -- --ignored
           cargo test --locked linux_status -- --ignored
           cargo test --release --locked
           cargo build --release --locked
@@ -73,8 +73,7 @@ jobs:
           cargo fmt --manifest-path fuzz/Cargo.toml --check
           cargo check --locked --manifest-path fuzz/Cargo.toml
           cargo clippy --locked --all-targets -- -D warnings
-          cargo clippy --locked --all-targets --all-features -- -D warnings
-          shellcheck -S warning -x -P SCRIPTDIR install.sh uninstall.sh packaging/{build-*,deploy,fetch-*,install-*}.sh tests/*.sh
+          shellcheck -S warning -x -P SCRIPTDIR install.sh uninstall.sh firmware/wake/build.sh packaging/{build-*,deploy,install-*}.sh tests/*.sh
           grep -Fx 'license = "GPL-3.0-only"' Cargo.toml
           grep -F '[GPL-3.0-only](LICENSE)' README.md
           grep -F 'Version 3, 29 June 2007' LICENSE
@@ -97,11 +96,12 @@ jobs:
       - name: Test installers and SteamOS migrations in a disposable filesystem
         run: |
           sudo apt-get update
-          sudo apt-get install -y bubblewrap libarchive-tools rsync
+          sudo apt-get install -y bubblewrap rsync libssl-dev pkg-config
           sudo mkdir -p /usr/lib/firmware
           bash tests/dependencies.sh
           bash tests/toolchain.sh
           bash tests/installation.sh
+          bash tests/wifi-toggle.sh
 
   fedora:
     runs-on: ubuntu-24.04

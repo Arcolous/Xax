@@ -77,10 +77,10 @@ pub(crate) fn prepare_v2(
     cert[192..256].copy_from_slice(&signed);
     let issued = client_data(0x23, 2, &cert);
     transcript.extend_from_slice(&issued[6..]);
-    let issuer_pem = PKey::from_ec_key(issuer)?.public_key_to_pem()?;
-    let Reply::VerifiedCertificate(next) =
-        host.receive_with_roots(&issued, &[], &[], &issuer_pem)?
-    else {
+    let issuers = crate::trust::tests::v2_issuer(&public(&issuer)?)?;
+    assert!(host.receive(&issued).is_err());
+    assert!(host.fingerprint.is_none());
+    let Reply::VerifiedCertificate(next) = host.receive_with_issuers(&issued, &issuers)? else {
         panic!("credential did not verify");
     };
     assert_eq!(host.fingerprint, Some(sha256(&public(identity)?)));

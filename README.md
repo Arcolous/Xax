@@ -2,7 +2,7 @@
   <img src="assets/xax.svg" alt="Xax" width="312">
 </h1>
 
-`Xax` is a Linux userspace driver for Xbox Wireless Controllers and compatible accessories. It supports both the original Xbox Wireless USB adapter and the smaller v2 adapter.
+`Xax` is a Linux userspace driver for Xbox Wireless Controllers and compatible accessories. The original and slim Xbox USB adapters use the Linux `mt76x2u` driver and the distribution’s MediaTek firmware by default. It supports both the original Xbox Wireless USB adapter and the smaller v2 adapter.
 
 ## Features
 
@@ -12,12 +12,14 @@ Available features depend on the device. See the [hardware checklist](#hardware-
 - **LEDs** — Adapter pairing and connection lights, controller startup indicators and adjustable lighting on compatible flight sticks.
 - **Battery** — Four estimated charge levels and charging status on devices that report them.
 - **Audio** — Microphone capture, playback and mixer controls for compatible headsets through PipeWire. Physical headset testing is pending.
-- **Power management** — Xax inhibits automatic sleep during controller use. It arms wireless wake before systemd suspend and restarts the radio after resume.
+- **Power management** — Xax inhibits automatic sleep during controller use. Paired controllers can wake the PC from suspend on supported [Xbox adapters](WIFI.md#wireless-wake).
 - **Share button** — Use the physical Share button on supported controllers.
 
-[Experimental native Wi-Fi](WIFI.md) is an opt-in build for testing direct controller connections without the USB adapter. Use a dedicated radio. [Sharing a radio with internet traffic](WIFI.md#observed-sharing-failures) caused a persistent loss of Wi-Fi reception on a MediaTek MT7922.
+- **Connect using Wifi (Experimental)** - Use your computer's built in wifi card to connect your xbox controllers, off by default, when turned on will still prefer any connect dongles [How to enable](#Choose-a-radio).
 
 ## Install
+
+For a first install or a switch from direct USB, unplug the Xbox dongle, run `./install.sh` here and reconnect it when installation finishes. A cold replug clears a previous direct USB image and applies the desktop rules from the first USB event. Subsequent stock-driver updates can run with the dongle plugged in.
 
 To install the [latest stable release](https://github.com/Arcolous/Xax/releases/latest), open a terminal and run these commands as your regular user.
 
@@ -59,14 +61,14 @@ Xax should survive normal SteamOS updates. If you installed an earlier version, 
 
 ## Hardware checklist
 
-Checked models have been tested on physical hardware, including earlier driver versions. See the [hardware test specification](TEST.md#hardware-test-specification) for procedures and pass criteria.
+Checked models have been tested on physical hardware, including earlier driver versions. See [hardware results](WIFI.md#hardware-results) and the [test procedures](TEST.md#hardware-test-specification).
 
 ### Wireless adapters
 
 - [x] Original Xbox Wireless Adapter (`045e:02e6`)
 - [ ] Xbox Wireless Adapter v2 (slim, model 1790, `045e:02fe`) — implemented and tested with simulated USB transfers and a Windows capture. Physical verification is pending.
-- [ ] Integrated Xbox Wireless receiver (`045e:02f9`)
-- [ ] Integrated Xbox Wireless receiver (`045e:091e`)
+- [ ] Integrated Xbox Wireless receiver (`045e:02f9`) — experimental Linux driver binding
+- [ ] Integrated Xbox Wireless receiver (`045e:091e`) — experimental Linux driver binding
 
 ### Controllers and gamepads
 
@@ -105,30 +107,48 @@ Run the commands for your distribution from the Xax directory. `--skip-deps` ski
 
 ```sh
 sudo dnf install gcc glibc-devel pkgconf-pkg-config openssl-devel ca-certificates \
-    bsdtar pipewire-utils util-linux-core systemd systemd-udev
+    mt7xxx-firmware pipewire-utils util-linux-core systemd systemd-udev
 command -v curl >/dev/null || sudo dnf install curl
 ./install.sh --skip-deps
 ```
 
 **Ubuntu**
 
-If Universe is disabled, run `sudo add-apt-repository universe` for `libarchive-tools`.
+On Ubuntu 26.04 and later, install `linux-firmware-mediatek`. On earlier releases the receiver files are part of `linux-firmware`.
 
 ```sh
 sudo apt update
 sudo apt install build-essential pkg-config libssl-dev ca-certificates curl \
-    libarchive-tools pipewire-bin util-linux systemd udev
+    pipewire-bin util-linux systemd udev
 ./install.sh --skip-deps
 ```
 
-On other distributions, install a C toolchain, `pkg-config`, OpenSSL development headers, CA certificates, `curl`, `bsdtar`, `flock`, systemd (including `libsystemd.so.0`) and udev. Install `pw-cat` for headset audio. Then run `./install.sh`.
+On other distributions, install a C toolchain, `pkg-config`, OpenSSL development headers, CA certificates, `curl`, `flock`, systemd (including `libsystemd.so.0`) and udev. Install `pw-cat` for headset audio. Then run `./install.sh`.
+
+### Choose a radio
+
+| Goal | Command |
+| --- | --- |
+| Use the receiver’s own radio | `./install.sh` |
+| Disable native wake for this install | `./install.sh --no-native-wake` |
+| Show Wi-Fi options and the current setting | `xax wifi` |
+| Use an idle Wi-Fi card when no dongle is connected | `sudo xax wifi on` |
+| Choose a specific card if several are available | `sudo xax wifi on INTERFACE` |
+| Check the saved choice and service state | `xax wifi status` |
+| Stop and disable the computer-card service | `sudo xax wifi off` |
+| Keep a card with its own profile selected for a foreground session | `sudo xax wifi run INTERFACE --wifi-only` |
+| Use direct USB for one explicitly selected receiver model | `./install.sh --usb-firmware /path/to/02e6.bin` |
+
+The [optional Wi-Fi service](WIFI.md#dongle-priority) is off by default. Enable it after pairing your controllers with a dongle. Xax prefers the dongle whenever it’s plugged in. When you unplug the last dongle, Xax can use an idle Wi-Fi card to reconnect your controllers. The setting persists across reboots.
+
+Replace `INTERFACE` with your Wi-Fi card’s name. Stop the service before starting a manual session on that card. [Sharing your internet connection with controllers](WIFI.md#observed-sharing-failures) can interrupt Wi-Fi access even after Xax exits.
 
 ### Pairing and service management
 
-Plug in the adapter. Xax starts a service for each adapter and stops it when you unplug it.
+Plug in the adapter. Xax starts a service for each supported adapter and stops it when you unplug it. Use `xax probe` to check the bound driver and any radio block. Leave the dongle’s station disconnected and down. With NetworkManager, Xax’s udev rule marks the Xbox adapter unmanaged. If you changed drivers, unplug and reinsert the dongle to start from a cold radio.
 
-1. Run `xax pair` or press the adapter’s pairing button. The light blinks for up to 60 seconds.
-2. Hold the controller’s pairing button until the light stays on. Repeat both steps for each new controller.
+1. Run `xax pair` or press the adapter’s pairing button. The original dongle blinks while the 60-second pairing window is open. Use `xax status --watch` on any model.
+2. Turn on the controller and hold its pairing button until the Xbox light flashes rapidly. A steady light indicates a connection. Repeat both steps for each new controller.
 3. To reconnect a paired controller, press the Xbox button.
 
 Use `xax pair --wait` to keep the command open until the controller connects. It prints the device name and slot once setup is complete. For gamepads, Xax waits for the first valid main input report to reach Linux. A resting report counts, so you can leave the controls untouched. It exits with an error if pairing times out, fails or is cancelled. Only one command can wait per adapter. A second waiter replaces the first.
@@ -145,7 +165,7 @@ With multiple adapters, append `--port PORT` to these commands, for example `xax
 
 | Task | Command |
 | --- | --- |
-| Check adapters and firmware | `xax probe` |
+| Check receiver ports, drivers and wireless interfaces | `xax probe` |
 | List connected devices, event numbers, batteries and accessory control IDs | `xax status` |
 | List saved names, device IDs and current slots | `xax paired` |
 | Show naming commands and an example | `xax rename --help` |
@@ -157,7 +177,7 @@ With multiple adapters, append `--port PORT` to these commands, for example `xax
 
 ### Live device status
 
-Run `xax status` as your regular user. It reads the running driver's state without claiming the USB adapter. Each adapter shows its USB port, pairing countdown, connected count and wireless slots. Devices still authenticating appear separately from the connected count. Accessories appear under their parent device. Each controller and accessory shows its own vendor and product ID (`VID:PID`) beside its name when available.
+Run `xax status` as your regular user. It reads the running driver's state without claiming the USB adapter. Each adapter shows its USB port, active transport (`wifi` or `direct_usb` in JSON), pairing countdown, connected count and wireless slots. Devices still authenticating appear separately from the connected count. Accessories appear under their parent device. Each controller and accessory shows its own vendor and product ID (`VID:PID`) beside its name when available.
 
 | Command | Output |
 | --- | --- |
@@ -173,29 +193,43 @@ A gamepad shows `Starting` (`starting` in JSON) while Xax waits for its first ma
 
 Each connection starts with fresh signal and input readings. Unavailable values appear as `null` in JSON.
 
+- **Hz wake** measures the controller’s polling and data frames during use. **Hz input** measures input reports delivered to Linux, which can slow down when controls are at rest. Check PC wake support separately with `xax probe`.
 - **Last input** (`last_activity_seconds_ago`) counts seconds since the controller last registered activity. Held buttons and stick or trigger movement above the idle thresholds count. Resting reports and radio traffic leave the timer alone.
 - **Report gap** measures time between successful primary input reports. A controller that sends fewer reports at rest can show long gaps while idle.
-- **Driver delay** (`wireless.driver_delay`) measures the time from the USB reader returning a packet to Xax delivering the primary report to Linux. It includes time waiting in Xax’s queue. The median (p50), 95th percentile (p95) and maximum cover the last 256 reports per controller, or all reports so far if fewer. The display and JSON use microseconds. Wireless travel time and game rendering are outside this measurement.
+- **Driver delay** (`wireless.driver_delay`) measures the time from the USB reader or wireless socket returning a packet to Xax delivering the primary report to Linux. It includes time waiting in Xax’s queue. The median (p50), 95th percentile (p95) and maximum cover the last 256 reports per controller, or all reports so far if fewer. The display and JSON use microseconds. Wireless travel time and game rendering are outside this measurement.
 - **Profile** (`profile`) shows the most recent valid Elite Series 2 slot. Zero means Default and 1–3 are custom profiles. The original Elite does not report a slot.
 - **Signal** (`signal_dbm`) shows the strongest receive chain from the last valid radio sample for this device. Values closer to zero indicate a stronger signal. This is an approximate RSSI reading without factory receive calibration.
 
-If an adapter has no reachable status socket, JSON reports `online: false` and an `error` instead of live fields. Check that the service or foreground process is running the updated binary. No matching adapter returns `{"adapters":[]}`.
+If an adapter has no reachable status socket, JSON reports `online: false` and an `error` instead of live fields. A confirmed hardware or software radio block also sets `radio_blocked: true`. No matching adapter returns `{"adapters":[]}`.
 
 
 ### Firmware and offline installation
 
-The installer verifies Microsoft’s [firmware](packaging/firmware.list) and [accessory trust bundle](packaging/fetch-trust.sh) against pinned SHA-256 hashes. Rerun `./install.sh` to repair missing or damaged files.
+The stock backend needs the kernel’s `mt76x2u` module and its MediaTek `mt7662.bin` and `mt7662_rom_patch.bin` files. Use your distribution’s Linux firmware packages.
 
-For offline installation outside SteamOS, install the dependencies, cache Rust and the Cargo crates, and place all four firmware images in `/usr/lib/firmware/xax/` by product ID (for example, `02fe.bin`). Prepare the trust bundle in the checkout while online, then run `./install.sh --skip-deps` offline.
+The installed rules mark the dongle’s interfaces as unmanaged and identify its radio switch separately for NetworkManager. Xax leaves all kernel radio blocks intact. If the receiver is blocked, run `xax probe` with it connected. For a software block, use only the numeric command it prints for that receiver. The number can change after a replug. The receiver service waits for the block to clear.
+
+The [integrated receiver check](WIFI.md#receiver-isolation) verifies the USB layout and chipset before asking Linux to bind an unclaimed device. Use software pairing on integrated receivers. A failed check leaves the device alone.
+
+Direct USB remains an explicit option for receivers without equivalent Linux support. Supply a local image for each selected model.
 
 ```sh
-mkdir -p .xax-local
-bash packaging/fetch-trust.sh > .xax-local/trust.tmp && mv .xax-local/trust.tmp .xax-local/xax-trust.pem
+./install.sh --usb-firmware /path/to/02e6.bin --usb-firmware /path/to/091e.bin
 ```
+
+Xax identifies the model by the [pinned SHA-256 digest](packaging/usb.sha256). Only the selected models use direct USB. Unplug those receivers before running `./install.sh` without these options to return to the stock driver. An ordinary update retains previously managed images without activating them. A clean reinstall or uninstall removes the previous managed files. Keep your own copy of any image you need.
+
+Xax authenticates controllers offline using [pinned public keys](src/trust/README.md). You don't need to import a certificate or download anything from Microsoft. Xax leaves the system trust store unchanged. Build tools, Cargo dependencies and distribution packages may still need network access.
+
+For an offline installation outside SteamOS, install the dependencies and cache Rust and the Cargo crates first. Then run `CARGO_NET_OFFLINE=true ./install.sh --skip-deps` from the checkout.
 
 ## Sleep during play
 
-Controller input blocks automatic sleep on desktops that honor systemd-logind’s idle lock. Xax releases the lock after 60 seconds of inactivity or when the last active controller disconnects. Manual suspend still works.
+Xax prevents automatic sleep while you’re using a controller on desktops that honor systemd’s idle lock. It releases the lock after 60 seconds of inactivity or when the last active controller disconnects. You can still suspend manually.
+
+[Controller wake](WIFI.md#wireless-wake) is on by default for compatible original and slim Xbox Wireless Adapters. Leave the adapter in a powered USB port that supports wake. Press the Xbox button on a paired controller to wake the PC from suspend. The light may flash briefly while the controller reconnects.
+
+Continuous listening uses standby power. To disable it, install with `./install.sh --no-native-wake` or use `xax run PORT --no-native-wake` for a manual session. The slim adapter still needs physical wake testing. Integrated receivers do not use the wake listener.
 
 During play, look for **Xax** and **idle** in `systemd-inhibit --list`. For wake issues, check `journalctl -b -u xax-sleep.service -u 'xax@*.service'`.
 
@@ -210,7 +244,7 @@ sudo systemctl stop 'xax@*.service'
 sudo ./target/release/xax run
 ```
 
-Use `run PORT` to select a USB port from `probe`. Add `--takeover` if a kernel driver owns the adapter. Check input with `evtest` or a game. Press Ctrl-C to stop Xax, then replug the adapter to restart the installed service.
+Use `run PORT` to select a USB port from `probe`. For direct USB use `run PORT --usb-firmware FILE`. Only this mode accepts `--takeover` to detach a bound driver. The same flags apply to `test-triggers PORT`. Check input with `evtest` or a game. Press Ctrl-C to stop Xax, then replug the adapter to restart the installed service.
 
 To test trigger rumble with the service stopped, run `sudo ./target/release/xax test-triggers PORT` and tap A when ready. The left trigger should pulse, then the right, with both grips quiet.
 

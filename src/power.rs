@@ -142,10 +142,14 @@ pub fn wait_for_adapters() -> io::Result<()> {
     Ok(())
 }
 
-fn wake_enabled(device: &Path) -> io::Result<bool> {
+pub fn wake_policy(device: &Path) -> io::Result<Option<bool>> {
     match fs::read_to_string(device.join("power/wakeup")) {
-        Ok(policy) => Ok(policy.trim() == "enabled"),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Ok(policy) => Ok(match policy.trim() {
+            "enabled" => Some(true),
+            "disabled" => Some(false),
+            _ => None,
+        }),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e),
     }
 }
@@ -159,10 +163,10 @@ pub fn await_resume(
     marker: &Path,
     stop: &AtomicBool,
 ) -> io::Result<bool> {
-    let wake = wake_enabled(device).unwrap_or_else(|e| {
+    let wake = wake_policy(device).unwrap_or_else(|e| {
         eprintln!("Cannot read USB wake policy on {}: {e}", device.display());
-        false
-    });
+        None
+    }) == Some(true);
     match radio.suspend(wake) {
         Ok(()) => println!(
             "Adapter {} ready for suspend (wireless wake {})",
@@ -249,11 +253,15 @@ mod tests {
         fs::create_dir(&root)?;
         let marker = root.join("sleep");
         let stop = AtomicBool::new(false);
-        assert!(!wake_enabled(&root)?);
+        assert_eq!(wake_policy(&root)?, None);
         fs::create_dir(root.join("power"))?;
-        for (value, expected) in [("enabled\n", true), ("disabled\n", false), ("\n", false)] {
+        for (value, expected) in [
+            ("enabled\n", Some(true)),
+            ("disabled\n", Some(false)),
+            ("\n", None),
+        ] {
             fs::write(root.join("power/wakeup"), value)?;
-            assert_eq!(wake_enabled(&root)?, expected);
+            assert_eq!(wake_policy(&root)?, expected);
         }
 
         let active = active_lock(&root, &marker, &stop)?.unwrap();

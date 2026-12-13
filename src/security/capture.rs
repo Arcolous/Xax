@@ -17,10 +17,10 @@ const ONE_S_ATTESTATION: &str = "de7fd88087db0a2a72835ab71cd322c04274830a9e5ddba
 const ELITE_ATTESTATION: &str = "2b4927fa5e6af8f10850a592a761f3fc3757adfee986e479d0ff669589bd6f43";
 
 #[test]
-#[ignore = "requires local handshake excerpts and the pinned trust bundle"]
+#[ignore = "requires local handshake excerpts"]
 fn recorded_v2_controllers_verify_with_the_pinned_issuer() -> io::Result<()> {
     use crate::attestation::Measurement;
-    let (_, _, issuer) = crate::trust::load()?.components();
+    let issuer = &crate::trust::issuers()?.ipcs;
     let one = fs::read(".xax-local/fixtures/gip-v2/one-s-attestation.bin")?;
     let elite = fs::read(".xax-local/fixtures/gip-v2/elite-2-attestation.bin")?;
     assert_eq!(fingerprint(&one), ONE_S_ATTESTATION);
@@ -31,7 +31,7 @@ fn recorded_v2_controllers_verify_with_the_pinned_issuer() -> io::Result<()> {
         let (signed_record, device_key) = body.split_first_chunk::<256>().unwrap();
         let mut certificate = [0; 768];
         certificate[..256].copy_from_slice(signed_record);
-        let credential = Measurement::hello(hello)?.credential(&certificate, issuer)?;
+        let credential = Measurement::hello(hello)?.verify_credential(&certificate, issuer)?;
         credential.authenticate_key(nonce, device_key)?;
         assert!(
             credential

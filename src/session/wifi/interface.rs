@@ -2,6 +2,8 @@
 //! monitor alongside it for Xbox management subtypes and QoS frames.
 //! The original managed interface is only queried unless --pause-nm is explicit.
 mod health;
+#[cfg(all(test, xax_wake_lab))]
+mod wake_lab;
 
 use super::netlink::{self, Attributes, Nl80211, attributes, get, number};
 use crate::wire::{self, Mac};
@@ -10,11 +12,12 @@ use std::{
     path::Path,
     process::Command,
     sync::{
+        Arc, Mutex,
         atomic::{AtomicBool, Ordering},
         mpsc,
     },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 const GET_WIPHY: u8 = 1;
@@ -23,6 +26,7 @@ const SET_INTERFACE: u8 = 6;
 const NEW_INTERFACE: u8 = 7;
 const SET_BEACON: u8 = 14;
 const START_AP: u8 = 15;
+const STOP_AP: u8 = 16;
 const SET_BSS: u8 = 25;
 const FRAME: u8 = 59;
 
@@ -43,6 +47,7 @@ const FREQ: u16 = 38;
 const FRAME_DATA: u16 = 51;
 const SSID: u16 = 52;
 const PRIVACY: u16 = 70;
+const WOWLAN_TRIGGERS_SUPPORTED: u16 = 118;
 const COMBINATIONS: u16 = 120;
 const SOFTWARE: u16 = 121;
 const HIDDEN_SSID: u16 = 126;
@@ -58,6 +63,7 @@ const MONITOR: u32 = 6;
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub(super) enum Mode {
     Dedicated(u8),
+    Receiver { ifindex: u32, resume: Option<u8> },
     Share,
 }
 
@@ -116,8 +122,16 @@ fn sharing_supported(phy: &[u8]) -> bool {
     })
 }
 
-fn check_channel(mode: Mode, current: Option<u32>) -> io::Result<u8> {
+fn check_channel(mode: Mode, current: Option<u32>, available: &[u8]) -> io::Result<u8> {
     match (mode, current) {
+        (Mode::Receiver { resume, .. }, None) => available
+            .iter()
+            .copied()
+            .min_by_key(|&ch| (Some(ch) != resume, ch < 36, ch))
+            .ok_or_else(|| io::Error::other("no permitted Xbox channel on this adapter")),
+        (Mode::Receiver { .. }, Some(_)) => Err(io::Error::other(
+            "Xbox adapter is being used for Wi-Fi. Leave the station disconnected",
+        )),
         (Mode::Dedicated(ch), None) if CHANNELS.contains(&ch) => Ok(ch),
         (Mode::Dedicated(_), None) => Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -139,6 +153,41 @@ fn check_channel(mode: Mode, current: Option<u32>) -> io::Result<u8> {
                 ))
             }),
     }
+}
+
+fn receiver_address(permanent: &str) -> io::Result<Mac> {
+    let mut parts = permanent.split(':');
+    let mut factory = [0; 6];
+    for byte in &mut factory {
+        let part = parts
+            .next()
+            .filter(|s| s.len() == 2 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+            .ok_or_else(invalid)?;
+        *byte = u8::from_str_radix(part, 16).map_err(|_| invalid())?;
+    }
+    if parts.next().is_some() || factory == [0; 6] || factory[0] & 1 != 0 {
+        return Err(invalid());
+    }
+    Ok(crate::usb::xbox_address(factory))
+}
+
+fn check_address(mode: Mode, station: &[u8], mac: Mac, path: &Path) -> io::Result<()> {
+    if get(station, MAC) != Some(&mac) {
+        return Ok(());
+    }
+    // The original receiver can already expose its Xbox BSSID as the
+    // factory address. mac80211 only permits sharing it with a down station.
+    if matches!(mode, Mode::Receiver { .. }) {
+        let flags = fs::read_to_string(path.join("flags"))?;
+        let flags = u32::from_str_radix(flags.trim().trim_start_matches("0x"), 16)
+            .map_err(|_| invalid())?;
+        if flags & nix::libc::IFF_UP as u32 == 0 {
+            return Ok(());
+        }
+    }
+    Err(io::Error::other(
+        "Wi-Fi address conflict. The Xbox adapter's station must be down",
+    ))
 }
 
 pub(super) fn valid_name(name: &str) -> bool {
@@ -167,6 +216,35 @@ fn query(nl: &Nl80211, index: u32) -> io::Result<Vec<u8>> {
     Ok(data)
 }
 
+fn hardware(nl: &Nl80211, phy: u32) -> io::Result<Vec<u8>> {
+    let mut attrs = Attributes::default();
+    attrs.number(WIPHY, phy);
+    attrs.put(SPLIT_WIPHY_DUMP, &[]);
+    let data = nl.dump(GET_WIPHY, &attrs)?;
+    if number(&data, WIPHY) != Some(phy)
+        || attributes(&data).any(|(key, value)| key == WIPHY && value != phy.to_ne_bytes())
+    {
+        return Err(invalid());
+    }
+    Ok(data)
+}
+
+// WoWLAN packet patterns match decapsulated data, not the management
+// frames sent by a disconnected controller. "Any" is not Xbox-specific.
+fn wake_support(data: &[u8]) -> &'static str {
+    if get(data, WOWLAN_TRIGGERS_SUPPORTED).is_some_and(|v| attributes(v).next().is_some()) {
+        "available (no Xbox trigger)"
+    } else {
+        "unsupported"
+    }
+}
+
+pub(crate) fn receiver_wake(ifindex: u32) -> io::Result<&'static str> {
+    let nl = Nl80211::open()?;
+    let phy = number(&query(&nl, ifindex)?, WIPHY).ok_or_else(invalid)?;
+    Ok(wake_support(&hardware(&nl, phy)?))
+}
+
 pub(super) fn index(path: &Path) -> io::Result<u32> {
     fs::read_to_string(path.join("ifindex"))?
         .trim()
@@ -174,27 +252,54 @@ pub(super) fn index(path: &Path) -> io::Result<u32> {
         .map_err(|_| invalid())
 }
 
-fn active_frequency(data: &[u8], path: &Path) -> io::Result<Option<u32>> {
-    if number(data, IFTYPE) != Some(STATION) {
-        return Err(io::Error::other("select a managed Wi-Fi interface"));
-    }
+fn carrier(path: &Path) -> io::Result<bool> {
     // Linux returns EINVAL when reading carrier on a closed interface.
     let connected = match fs::read_to_string(path.join("carrier")) {
         Err(e)
             if e.raw_os_error() == Some(nix::libc::EINVAL)
                 && fs::read_to_string(path.join("operstate"))?.trim() == "down" =>
         {
-            "0".to_owned()
+            return Ok(false);
         }
         other => other?,
     };
+    match connected.trim() {
+        "0" => Ok(false),
+        "1" => Ok(true),
+        _ => Err(invalid()),
+    }
+}
+
+// Only the explicit supplement checks this. Never bring down the station
+// or clear a radio block to make room for controllers.
+pub(super) fn idle(path: &Path) -> io::Result<bool> {
+    if carrier(path)? {
+        return Ok(false);
+    }
+    for entry in fs::read_dir(path.join("phy80211"))? {
+        let entry = entry?;
+        if entry.file_name().as_encoded_bytes().starts_with(b"rfkill")
+            && (fs::read_to_string(entry.path().join("soft"))?.trim() != "0"
+                || fs::read_to_string(entry.path().join("hard"))?.trim() != "0")
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+fn active_frequency(data: &[u8], path: &Path) -> io::Result<Option<u32>> {
+    if number(data, IFTYPE) != Some(STATION) {
+        return Err(io::Error::other("select a managed Wi-Fi interface"));
+    }
+    let connected = carrier(path)?;
     let mhz = number(data, FREQ);
-    if connected.trim() == "1" && mhz.is_none() {
+    if connected && mhz.is_none() {
         return Err(io::Error::other(
             "cannot determine connected Wi-Fi frequency",
         ));
     }
-    if connected.trim() != "1" && mhz.is_some() {
+    if !connected && mhz.is_some() {
         return Err(io::Error::other(
             "Wi-Fi channel is changing. Retry after the connection settles",
         ));
@@ -234,20 +339,54 @@ fn claim_ap(name: &str, idx: u32) -> io::Result<()> {
     }
 }
 
+// Validate the explicit interface even while waiting for a dongle. Never
+// start a second session on an Xbox station passed as the computer card.
+pub(super) fn computer(name: &str, mode: Mode) -> io::Result<()> {
+    if let Mode::Dedicated(_) = mode {
+        check_channel(mode, None, &CHANNELS)?;
+    }
+    let radio = Path::new("/sys/class/net").join(name).join("phy80211");
+    let device = radio
+        .join("device")
+        .canonicalize()
+        .map_err(|_| io::Error::other(format!("{name} has no Wi-Fi radio")))?;
+    if let Some(parent) = device.parent()
+        && parent.join("idVendor").try_exists()?
+        && crate::usb::adapter_at(parent)?.is_some()
+    {
+        return Err(io::Error::other(
+            "select a computer Wi-Fi card, use xax run for Xbox adapters",
+        ));
+    }
+    Ok(())
+}
+
+// A computer card must never retune a user's network. The receiver starts
+// and finishes on its preferred channel and sweeps only permitted channels.
+fn scan_order(mode: Mode, channel: u8, mut available: Vec<u8>) -> Vec<u8> {
+    if matches!(mode, Mode::Receiver { .. }) {
+        let start = available.iter().position(|&c| c == channel).unwrap();
+        available.rotate_left(start);
+        available
+    } else {
+        vec![channel]
+    }
+}
+
 pub(super) struct Plan {
     nl: Nl80211,
     phy: u32,
     parent: u32,
     pub mac: Mac,
-    pub channel: u8,
-    shared: bool,
-    saved: bool,
+    pub scan: Vec<u8>,
+    mode: Mode,
 }
 
 impl Plan {
     pub fn inspect(name: &str, mode: Mode) -> io::Result<Self> {
-        if let Mode::Dedicated(_) = mode {
-            check_channel(mode, None)?;
+        let receiver = matches!(mode, Mode::Receiver { .. });
+        if !receiver {
+            computer(name, mode)?;
         }
         let path = Path::new("/sys/class/net").join(name);
         let parent =
@@ -259,10 +398,13 @@ impl Plan {
             .parse()
             .map_err(|_| invalid())?;
         let driver = fs::read_link(radio.join("device/driver"))?;
-        println!(
-            "{name} · phy{phy} · {}",
-            driver.file_name().unwrap_or_default().to_string_lossy()
-        );
+        if let Mode::Receiver { ifindex, .. } = mode
+            && (parent != ifindex || !driver.ends_with("mt76x2u"))
+        {
+            return Err(io::Error::other(
+                "Xbox adapter interface changed during discovery",
+            ));
+        }
         let nl = Nl80211::open()
             .map_err(|e| io::Error::new(e.kind(), format!("nl80211 unavailable: {e}")))?;
         let station = query(&nl, parent)?;
@@ -270,15 +412,7 @@ impl Plan {
             return Err(invalid());
         }
         let current = active_frequency(&station, &path)?;
-        let mut attrs = Attributes::default();
-        attrs.number(WIPHY, phy);
-        attrs.put(SPLIT_WIPHY_DUMP, &[]);
-        let hardware = nl.dump(GET_WIPHY, &attrs)?;
-        if number(&hardware, WIPHY) != Some(phy)
-            || attributes(&hardware).any(|(key, value)| key == WIPHY && value != phy.to_ne_bytes())
-        {
-            return Err(invalid());
-        }
+        let hardware = hardware(&nl, phy)?;
         let supported = get(&hardware, SUPPORTED).ok_or_else(invalid)?;
         let software = get(&hardware, SOFTWARE).unwrap_or_default();
         let ap = get(supported, AP as u16).is_some();
@@ -289,15 +423,21 @@ impl Plan {
             .filter(|&c| allowed(&hardware, c))
             .collect();
         let sharing = sharing_supported(&hardware);
-        println!(
-            "AP {ap} · monitor {monitor} · concurrent station {sharing} · available Xbox channels {channels:?}"
-        );
+        if !receiver || cfg!(xax_wake_lab) {
+            println!(
+                "{name} · phy{phy} · {}",
+                driver.file_name().unwrap_or_default().to_string_lossy()
+            );
+            println!(
+                "AP {ap} · monitor {monitor} · concurrent station {sharing} · available Xbox channels {channels:?}"
+            );
+        }
         if !ap || !monitor {
             return Err(io::Error::other(
                 "both AP and monitor interfaces are required",
             ));
         }
-        let channel = check_channel(mode, current)?;
+        let channel = check_channel(mode, current, &channels)?;
         if mode == Mode::Share && !sharing {
             return Err(io::Error::other(
                 "radio does not advertise AP and monitor alongside a station",
@@ -308,10 +448,11 @@ impl Plan {
                 "channel {channel} unavailable for initiating Xbox Wireless on this radio"
             )));
         }
-        // Do not compete with a second managed connection or an existing AP.
-        for other in fs::read_dir("/sys/class/net")? {
+        // Check only siblings on the selected hardware. A receiver session
+        // has no reason to enumerate the computer's other network devices.
+        for other in fs::read_dir(radio.join("device/net"))? {
             let p = other?.path();
-            if p != path
+            if p.file_name() != path.file_name()
                 && fs::read_to_string(p.join("phy80211/index"))
                     .is_ok_and(|v| v.trim().parse::<u32>() == Ok(phy))
                 && fs::read_to_string(p.join("operstate"))?.trim() != "down"
@@ -323,19 +464,20 @@ impl Plan {
         }
         // Stable per physical radio even if the desktop randomizes the station address.
         let permanent = fs::read_to_string(radio.join("macaddress"))?;
-        let digest = openssl::sha::sha256(permanent.trim().as_bytes());
-        let mac = [0x62, 0x45, 0xbd, digest[0], digest[1], digest[2]];
-        if get(&station, MAC) == Some(&mac) {
-            return Err(io::Error::other("Wi-Fi address conflict"));
-        }
+        let mac = if matches!(mode, Mode::Receiver { .. }) {
+            receiver_address(permanent.trim())?
+        } else {
+            let digest = openssl::sha::sha256(permanent.trim().as_bytes());
+            [0x62, 0x45, 0xbd, digest[0], digest[1], digest[2]]
+        };
+        check_address(mode, &station, mac, &path)?;
         Ok(Self {
             nl,
             phy,
             parent,
             mac,
-            channel,
-            shared: mode == Mode::Share,
-            saved: false,
+            scan: scan_order(mode, channel, channels),
+            mode,
         })
     }
 
@@ -344,7 +486,6 @@ impl Plan {
             return Err(io::Error::other("Wi-Fi address conflict"));
         }
         self.mac = mac;
-        self.saved = true;
         Ok(())
     }
 
@@ -372,7 +513,9 @@ impl Plan {
         {
             return Err(invalid());
         }
-        if role == AP {
+        // The Xbox-only udev rule keeps every interface on the USB radio
+        // unmanaged. A dongle session must never run nmcli.
+        if role == AP && !matches!(self.mode, Mode::Receiver { .. }) {
             claim_ap(name, idx)?;
             if number(&query(&self.nl, idx)?, IFTYPE) != Some(AP) {
                 let mut attrs = Attributes::default();
@@ -405,32 +548,18 @@ impl Plan {
             .map_err(|e| io::Error::other(format!("cannot add companion monitor: {e}")))?;
         let channels = Channels {
             parent: self.parent,
-            shared_monitor: self.shared.then_some(monitor_name),
-            saved: self.saved,
+            shared_monitor: (self.mode == Mode::Share).then_some(monitor_name),
             ap,
             mac: self.mac,
-            channel: self.channel,
+            channel: Arc::new(Mutex::new(self.scan[0])),
         };
-        channels.check_parent(&self.nl)?;
+        channels.check_parent(&self.nl, self.scan[0])?;
         let interfaces = Interfaces {
             nl: self.nl,
             channels,
             monitor,
         };
-        interfaces.beacon(false, true).map_err(|e| {
-            io::Error::other(format!(
-                "radio rejected Xbox beacon or concurrent channel: {e}"
-            ))
-        })?;
-        // Some firmware chooses the first basic rate even when a frame
-        // requests OFDM. The Xbox adapter uses 6 Mb/s on both bands.
-        let mut rates = Attributes::default();
-        rates.number(IFINDEX, ap);
-        rates.put(BASIC_RATES, &[12]);
-        interfaces
-            .nl
-            .apply(SET_BSS, &rates)
-            .map_err(|e| io::Error::other(format!("setting Xbox basic rate: {e}")))?;
+        interfaces.start_ap(self.scan[0], false)?;
         interfaces.check()?;
         Ok(interfaces)
     }
@@ -447,22 +576,16 @@ pub(super) struct Channels {
     parent: u32,
     // Only shared sessions watch for loss of reception on both interfaces.
     shared_monitor: Option<String>,
-    saved: bool,
     ap: u32,
     mac: Mac,
-    channel: u8,
+    // Serialize AP restarts with the off-thread health check only.
+    channel: Arc<Mutex<u8>>,
 }
 
 impl Channels {
-    fn check_parent(&self, nl: &Nl80211) -> io::Result<()> {
-        if self.saved {
-            super::saved::require_unplugged()?;
-        }
+    fn check_parent(&self, nl: &Nl80211, channel: u8) -> io::Result<()> {
         let parent = query(nl, self.parent)?;
-        let expected = self
-            .shared_monitor
-            .as_ref()
-            .map(|_| frequency(self.channel));
+        let expected = self.shared_monitor.as_ref().map(|_| frequency(channel));
         if number(&parent, IFTYPE) != Some(STATION) || number(&parent, FREQ) != expected {
             return Err(io::Error::other(
                 "Wi-Fi connection changed. Stopping Xbox Wi-Fi instead of retuning the network",
@@ -472,12 +595,13 @@ impl Channels {
     }
 
     fn check(&self, nl: &Nl80211) -> io::Result<()> {
-        self.check_parent(nl)?;
+        let channel = self.channel.lock().unwrap();
+        self.check_parent(nl, *channel)?;
         let info = query(nl, self.ap)?;
         let mhz = number(&info, FREQ);
         let role = number(&info, IFTYPE);
         let same_address = get(&info, MAC) == Some(&self.mac);
-        if mhz != Some(frequency(self.channel)) || role != Some(AP) || !same_address {
+        if mhz != Some(frequency(*channel)) || role != Some(AP) || !same_address {
             return Err(io::Error::other(format!(
                 "temporary Xbox AP changed or stopped (frequency {mhz:?}, type {role:?}, address unchanged {same_address})"
             )));
@@ -487,35 +611,81 @@ impl Channels {
 
     // A slow network driver must never block input delivery while we check
     // for roaming or interface changes. A separate netlink socket is read-only.
-    pub fn guard(self, stop: &AtomicBool, run: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
+    pub fn guard(
+        self,
+        mut role: super::Role<'_>,
+        run: impl FnOnce(&Guard) -> io::Result<()>,
+    ) -> io::Result<()> {
+        let guard = Guard::default();
         let nl = Nl80211::open()?;
         thread::scope(|scope| {
             let (done, rx) = mpsc::channel::<()>();
+            let guard = &guard;
             let watcher = scope.spawn(move || {
-                let mut health = self.shared_monitor.as_deref().and_then(health::Watch::new);
-                while let Err(mpsc::RecvTimeoutError::Timeout) =
-                    rx.recv_timeout(Duration::from_secs(1))
-                {
-                    if let Err(e) = self.check(&nl) {
-                        stop.store(true, Ordering::Relaxed);
-                        return Err(e);
-                    }
-                    if let Some(watch) = &mut health
-                        && watch.stalled(self.parent)
-                    {
-                        stop.store(true, Ordering::Relaxed);
-                        return Err(io::Error::other(
-                            "Shared Wi-Fi stopped receiving on both the station and controller monitor. Stopping Xbox Wi-Fi. Check Wi-Fi connectivity before retrying",
-                        ));
-                    }
-                }
-                Ok(())
+                let result = self.watch(&nl, &mut role, &rx, guard);
+                guard.end.store(true, Ordering::Relaxed);
+                result
             });
-            let result = run();
+            let result = run(guard);
             drop(done);
             watcher.join().unwrap().and(result)
         })
     }
+
+    fn watch(
+        &self,
+        nl: &Nl80211,
+        role: &mut super::Role<'_>,
+        rx: &mpsc::Receiver<()>,
+        guard: &Guard,
+    ) -> io::Result<()> {
+        use super::Role;
+        let mut health = self.shared_monitor.as_deref().and_then(health::Watch::new);
+        let mut check_at = Instant::now() + Duration::from_secs(1);
+        loop {
+            let interval = match role {
+                Role::Receiver(Some(_), _) => Duration::from_millis(40),
+                Role::Supplement => Duration::from_millis(250),
+                Role::Receiver(None, _) | Role::Fixed => Duration::from_secs(1),
+            };
+            if !matches!(
+                rx.recv_timeout(interval),
+                Err(mpsc::RecvTimeoutError::Timeout)
+            ) {
+                return Ok(());
+            }
+            match role {
+                Role::Receiver(Some(controls), _) => {
+                    if controls.poll()? {
+                        guard.button.store(true, Ordering::Relaxed);
+                    }
+                }
+                Role::Supplement if crate::watch::dongle_present(&crate::usb::adapters()?) => {
+                    println!("Xbox receiver connected. Releasing the computer Wi-Fi card.");
+                    return Ok(());
+                }
+                _ => {}
+            }
+            if Instant::now() < check_at {
+                continue;
+            }
+            self.check(nl)?;
+            if let Some(watch) = &mut health
+                && watch.stalled(self.parent)
+            {
+                return Err(io::Error::other(
+                    "Shared Wi-Fi stopped receiving on both the station and controller monitor. Stopping Xbox Wi-Fi. Check Wi-Fi connectivity before retrying",
+                ));
+            }
+            check_at = Instant::now() + Duration::from_secs(1);
+        }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Guard {
+    pub end: AtomicBool,
+    pub button: AtomicBool,
 }
 
 impl Interfaces {
@@ -545,17 +715,48 @@ impl Interfaces {
             .map_err(|e| io::Error::other(format!("Xbox management reply rejected: {e}")))
     }
 
-    pub fn beacon(&self, pairing: bool, start: bool) -> io::Result<()> {
+    pub fn tune(&self, next: u8, pairing: bool) -> io::Result<()> {
+        let mut channel = self.channels.channel.lock().unwrap();
+        self.channels.check_parent(&self.nl, *channel)?;
+        let mut attrs = Attributes::default();
+        attrs.number(IFINDEX, self.channels.ap);
+        self.nl.apply(STOP_AP, &attrs)?;
+        self.start_ap(next, pairing)?;
+        *channel = next;
+        Ok(())
+    }
+
+    fn start_ap(&self, channel: u8, pairing: bool) -> io::Result<()> {
+        self.beacon(channel, pairing, true).map_err(|e| {
+            io::Error::other(format!(
+                "radio rejected Xbox beacon on channel {channel}: {e}"
+            ))
+        })?;
+        // The receiver uses 6 Mb/s as the basic rate on both bands.
+        let mut rates = Attributes::default();
+        rates.number(IFINDEX, self.channels.ap);
+        rates.put(BASIC_RATES, &[12]);
+        self.nl
+            .apply(SET_BSS, &rates)
+            .map_err(|e| io::Error::other(format!("setting Xbox basic rate: {e}")))
+    }
+
+    pub fn pairing(&self, enabled: bool) -> io::Result<()> {
+        let channel = *self.channels.channel.lock().unwrap();
+        self.beacon(channel, enabled, false)
+    }
+
+    fn beacon(&self, channel: u8, pairing: bool, start: bool) -> io::Result<()> {
         let mut attrs = Attributes::default();
         attrs.number(IFINDEX, self.channels.ap);
         attrs.put(
             BEACON_HEAD,
-            &wire::beacon_frame(self.channels.mac, self.channels.channel, pairing),
+            &wire::beacon_frame(self.channels.mac, channel, pairing),
         );
         if start {
             attrs.number(BEACON_INTERVAL, 100);
             attrs.number(DTIM_PERIOD, 1);
-            attrs.number(FREQ, frequency(self.channels.channel));
+            attrs.number(FREQ, frequency(channel));
             attrs.number(WIDTH, 1); // 20 MHz
             attrs.put(SSID, b"Xax");
             attrs.number(HIDDEN_SSID, 1);
@@ -571,22 +772,121 @@ mod tests {
     use super::*;
 
     #[test]
+    fn only_a_receiver_scans_permitted_channels() {
+        let allowed = vec![1, 11, 36, 44, 161];
+        assert_eq!(
+            scan_order(
+                Mode::Receiver {
+                    ifindex: 9,
+                    resume: None
+                },
+                36,
+                allowed.clone()
+            ),
+            [36, 44, 161, 1, 11]
+        );
+        assert_eq!(scan_order(Mode::Share, 44, allowed.clone()), [44]);
+        assert_eq!(scan_order(Mode::Dedicated(11), 11, allowed), [11]);
+    }
+
+    #[test]
+    fn only_an_inactive_receiver_can_reuse_its_station_address() -> io::Result<()> {
+        let dir = std::env::temp_dir().join(format!("xax-flags-{}", std::process::id()));
+        fs::create_dir(&dir)?;
+        let receiver = Mode::Receiver {
+            ifindex: 7,
+            resume: None,
+        };
+        let mac = [0x62, 0x45, 0xb4, 1, 2, 3];
+        let mut station = Attributes::default();
+        station.put(MAC, &mac);
+        let check = |mode| check_address(mode, station.bytes(), mac, &dir);
+        assert!(check(receiver).is_err());
+        fs::write(dir.join("flags"), "0x1002\n")?;
+        assert!(check(Mode::Share).is_err());
+        assert!(check(Mode::Dedicated(36)).is_err());
+        check(receiver)?;
+        fs::write(dir.join("flags"), "0x1003\n")?;
+        assert!(check(receiver).is_err());
+        fs::remove_dir_all(dir)
+    }
+
+    #[test]
+    fn adapter_uses_the_factory_identity_and_only_an_idle_permitted_channel() {
+        // Same EEPROM as the simulated physical USB receiver.
+        for address in [
+            "6c:5d:3a:01:e7:81",
+            "60:45:bd:01:e7:81",
+            "62:45:bd:01:e7:81",
+        ] {
+            assert_eq!(
+                receiver_address(address).unwrap(),
+                [0x62, 0x45, 0xbd, 1, 0xe7, 0x81]
+            );
+        }
+        for address in [
+            "",
+            "01:45:bd:01:e7:81",
+            "00:00:00:00:00:00",
+            "6c:5d:3a:1:e7:81",
+            "6c:5d:3a:01:e7:81:ff",
+        ] {
+            assert!(receiver_address(address).is_err());
+        }
+        let mode = Mode::Receiver {
+            ifindex: 7,
+            resume: None,
+        };
+        assert_eq!(check_channel(mode, None, &CHANNELS).unwrap(), 36);
+        assert_eq!(check_channel(mode, None, &[1, 149]).unwrap(), 149);
+        assert_eq!(check_channel(mode, None, &[6]).unwrap(), 6);
+        assert!(check_channel(mode, None, &[]).is_err());
+        assert!(check_channel(mode, Some(5180), &CHANNELS).is_err());
+        let resumed = Mode::Receiver {
+            ifindex: 8,
+            resume: Some(44),
+        };
+        assert_eq!(check_channel(resumed, None, &CHANNELS).unwrap(), 44);
+        assert_eq!(check_channel(resumed, None, &[1, 36, 48]).unwrap(), 36);
+        assert!(check_channel(resumed, Some(5220), &CHANNELS).is_err());
+    }
+
+    #[test]
+    fn generic_wake_capabilities_are_not_controller_triggers() {
+        let mut data = Attributes::default();
+        data.put(WOWLAN_TRIGGERS_SUPPORTED, &[]);
+        assert_eq!(wake_support(&[]), wake_support(data.bytes()));
+        let mut generic = Attributes::default();
+        generic.put(1, &[]); // NL80211_WOWLAN_TRIG_ANY
+        generic.put(4, &[0; 16]); // NL80211_WOWLAN_TRIG_PKT_PATTERN
+        let mut data = Attributes::default();
+        data.put(WOWLAN_TRIGGERS_SUPPORTED | 0x8000, generic.bytes());
+        assert!(wake_support(data.bytes()).contains("no Xbox trigger"));
+    }
+
+    #[test]
     fn shared_channel_never_retunes_wifi() {
         for ch in CHANNELS {
-            assert_eq!(check_channel(Mode::Share, Some(frequency(ch))).unwrap(), ch);
-            assert!(check_channel(Mode::Dedicated(ch), Some(frequency(ch))).is_err());
+            assert_eq!(
+                check_channel(Mode::Share, Some(frequency(ch)), &CHANNELS).unwrap(),
+                ch
+            );
+            assert!(check_channel(Mode::Dedicated(ch), Some(frequency(ch)), &CHANNELS).is_err());
         }
         for freq in [None, Some(5260), Some(2417)] {
-            assert!(check_channel(Mode::Share, freq).is_err());
+            assert!(check_channel(Mode::Share, freq, &CHANNELS).is_err());
         }
-        let error = check_channel(Mode::Share, Some(6135)).unwrap_err();
+        let error = check_channel(Mode::Share, Some(6135), &CHANNELS).unwrap_err();
         assert!(
             error
                 .to_string()
                 .contains("6 GHz connection was left unchanged")
         );
-        assert_eq!(check_channel(Mode::Dedicated(36), None).unwrap(), 36);
-        assert!(check_channel(Mode::Dedicated(52), None).is_err());
+        assert_eq!(
+            check_channel(Mode::Dedicated(36), None, &CHANNELS).unwrap(),
+            36
+        );
+        assert!(check_channel(Mode::Dedicated(52), None, &CHANNELS).is_err());
     }
 
     #[test]

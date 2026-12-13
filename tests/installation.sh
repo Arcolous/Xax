@@ -5,20 +5,16 @@ repo=$(cd -- "$(dirname -- "$0")/.." && pwd)
 bwrap --unshare-user --uid 0 --gid 0 --unshare-pid --die-with-parent \
     --ro-bind / / --dev /dev --proc /proc --tmpfs /run --tmpfs /tmp \
     --tmpfs /sys --tmpfs /usr/local --tmpfs /usr/lib/firmware --tmpfs /var/lib \
-    --tmpfs /etc \
+    --tmpfs /etc --tmpfs /usr/lib/udev/rules.d \
     --ro-bind "$repo" /tmp/src --chdir /tmp -- bash -euo pipefail <<'TEST'
 mkdir -p checkout/bin /sys/devices/hub/{2-1,2-2} /usr/local/bin
 cd checkout
 cp /tmp/src/{install.sh,uninstall.sh,Cargo.toml,LICENSE} .
 cp -r /tmp/src/packaging .
 echo ID=fedora > /etc/os-release
-mkdir -p .xax-local
-printf 'test trust bundle\n' > .xax-local/xax-trust.pem
-read -r pin _ < <(sha256sum .xax-local/xax-trust.pem)
-grep -Eq '^readonly digest=[0-9a-f]{64}$' packaging/fetch-trust.sh
-sed -i "s/^readonly digest=.*/readonly digest=$pin/" packaging/fetch-trust.sh
 trust=/usr/local/share/xax/xax-trust.pem
 licenses=/usr/local/share/licenses/xax
+real_udev=$(command -v udevadm || true)
 export PATH="$PWD/bin:$PATH"
 # Never call a real package manager in the disposable system.
 for tool in apt-get dnf; do
@@ -44,13 +40,7 @@ EOF
 cat > bin/systemctl <<'EOF'
 #!/bin/sh
 echo "$*" >> /tmp/systemctl-log
-if [ "$1" = try-restart ] && [ -e /tmp/fast-claim ]; then
-    ln -sfn /sys/bus/usb/drivers/usbfs /sys/devices/hub/2-1/2-1:1.0/driver
-fi
-if [ "$1 $2" = "--no-block restart" ] && [ -e /tmp/recover ]; then
-    test "$3" = "$(cat /tmp/recover)" || exit 1
-    ln -sfn /sys/bus/usb/drivers/usbfs /sys/devices/hub/2-2/2-2:1.0/driver
-fi
+if [ "$1" = is-active ] && [ -f /tmp/inactive ]; then exit 3; fi
 EOF
 cat > bin/rmmod <<'EOF'
 #!/bin/sh
@@ -73,14 +63,20 @@ fi
 EOF
 cat > bin/curl <<'EOF'
 #!/bin/bash
-cp fixture.tar "${@: -2:1}"
+echo "$*" >> /tmp/network-log
+exit 99
 EOF
 chmod +x bin/*
 
-printf 'firmware from the catalog\n' > member.bin
-tar cf fixture.tar member.bin
-read -r digest _ < <(sha256sum member.bin)
-printf '%s member.bin %s https://example.invalid/cab\n' 02e6 "$digest" 02fe "$digest" > packaging/firmware.list
+printf 'local original image\n' > member.bin
+printf 'local slim image\n' > slim.bin
+printf 'local integrated image\n' > integrated.bin
+for pair in member:02e6 slim:02fe integrated:091e; do
+    read -r digest _ < <(sha256sum "${pair%:*}.bin")
+    printf '%s  %s.bin\n' "$digest" "${pair#*:}"
+done > packaging/usb.sha256
+state=/var/lib/xax
+alias_file=/usr/local/lib/modprobe.d/80-xax-adapter.conf
 shared=/usr/lib/firmware/other-driver.bin
 managed=/usr/lib/firmware/xax/02fe.bin
 rule=/usr/local/lib/udev/rules.d/80-xax.rules
@@ -93,25 +89,35 @@ printf '#!/bin/sh\necho one\n' > build-input
 export CARGO_BUILD_TARGET=other-linux
 mkdir -p target/release
 printf '#!/bin/sh\necho stale\n' > target/release/xax
-./install.sh
+./install.sh --no-native-wake > /tmp/opt-out.log
+grep -Fxq 'ExecStart=/usr/local/bin/xax serve %f --no-native-wake' "$unit"
+./install.sh > /tmp/default.log
+cmp /tmp/opt-out.log /tmp/default.log
+cmp packaging/xax@.service "$unit"
 [[ $(/usr/local/bin/xax) == one ]]
 [[ ! -e /tmp/module-log ]]
-cmp .xax-local/xax-trust.pem "$trust"
+[[ ! -e $trust ]]
 cmp LICENSE "$licenses/LICENSE"
+# Simulate the old installer's managed external certificate file.
+mkdir -p "${trust%/*}"
 echo damaged > "$trust"
+echo "$trust" >> "$state/installed-files"
 echo damaged > "$licenses/LICENSE"
-cmp member.bin "$managed"
+[[ ! -e $managed && ! -e $alias_file && ! -e /tmp/network-log ]]
+[[ ! -f $state/usb-02e6.bin ]]
 cmp member.bin /usr/lib/firmware/xax/02e6.bin
 if grep -q '^--no-block start ' /tmp/systemctl-log; then exit 1; fi
 
-# A broken cache plus a bad trust download must leave the running install alone.
-mv .xax-local/xax-trust.pem good-trust
+# An incomplete release must leave the old install alone.
+: > /tmp/systemctl-log
+mv LICENSE saved-license
 if ./install.sh --reinstall; then exit 1; fi
-[[ $(/usr/local/bin/xax) == one && -f $rule ]]
+[[ $(/usr/local/bin/xax) == one && -f $rule && -f $trust ]]
 if grep -Fxq 'stop xax@*.service' /tmp/systemctl-log; then exit 1; fi
-mv good-trust .xax-local/xax-trust.pem
+mv saved-license LICENSE
+[[ ! -e /tmp/network-log ]]
 
-# An update repairs firmware and trust material and starts both present devices.
+# Migrate an old managed alias and image. A local image must not opt in.
 touch /tmp/plugged
 slim=/sys/devices/hub/2-2/2-2:1.0
 original=/sys/devices/hub/2-1/2-1:1.0
@@ -120,27 +126,44 @@ echo 02e6 > "${original%/*}/idProduct"
 echo 045e > "${slim%/*}/idVendor"
 echo 02fe > "${slim%/*}/idProduct"
 driver=/sys/bus/usb/drivers/mt76x2u
-refcnt=/sys/module/mt76x2u/refcnt
-mkdir -p "$driver" "${refcnt%/*}"
-echo 0 > "$refcnt"
+mkdir -p "$driver" "$original" "$slim" /sys/bus/usb/drivers/usbfs
+ln -s "$driver" "$original/driver"
+ln -s "$driver" "$slim/driver"
+mkdir -p /sys/bus/usb/devices
+ln -s "${original%/*}" /sys/bus/usb/devices/2-1
+ln -s "${slim%/*}" /sys/bus/usb/devices/2-2
+mkdir -p "${alias_file%/*}"
+echo obsolete > "$alias_file"
+cp slim.bin "$managed"
+printf '%s\n' "$alias_file" "$managed" >> "$state/installed-files"
 cat > build-input <<'EOF'
 #!/bin/sh
 if [ "$1" = status ]; then
+    if [ -f /tmp/blocked ] && [ "$3" = 2-1 ]; then
+        if [ "$4" = --json ]; then
+            echo '{"adapters":[{"online":false,"radio_blocked":true,"error":"software blocked"}]}'
+        else
+            echo 'wlan42 is software blocked. To enable this receiver, run sudo rfkill unblock 90'
+        fi
+        exit 0
+    fi
     test "$2" = --port && test "$4" = --json || exit 1
     echo "$3" >> /tmp/status-ports
     if [ -f /tmp/offline ]; then
         echo '{"adapters":[{"online":false}]}'
     else
-        echo '{"adapters":[{"online":true}]}'
+        transport=wifi
+        if [ -f /tmp/direct ] && [ "$3" = 2-1 ]; then transport=direct_usb; fi
+        printf '{"adapters":[{"online":true,"transport":"%s"}]}\n' "$transport"
     fi
 else
     echo two
 fi
 EOF
-for file in packaging/{xax@.service,80-xax.rules,80-xax-adapter.conf}; do
+for file in packaging/{xax@.service,80-xax.rules}; do
     echo '# second release' >> "$file"
 done
-echo damaged > "$managed"
+
 obsolete=/usr/local/lib/modprobe.d/old-xax-test.conf
 touch "$obsolete"
 echo "$obsolete" >> /var/lib/xax/installed-files
@@ -148,111 +171,184 @@ echo "$obsolete" >> /var/lib/xax/installed-files
 [[ $(/usr/local/bin/xax) == two ]]
 [[ ! -e /tmp/module-log ]]
 [[ ! -e $obsolete ]]
-cmp .xax-local/xax-trust.pem "$trust"
+[[ ! -e $trust ]]
 cmp LICENSE "$licenses/LICENSE"
-mv .xax-local/xax-trust.pem saved-trust
-cmp packaging/80-xax-adapter.conf /usr/local/lib/modprobe.d/80-xax-adapter.conf
+[[ ! -e $alias_file ]]
 cmp packaging/80-xax.rules "$rule"
+# A USB bind follows add. Losing the current systemd tag at that point
+# immediately stops the service through BindsTo, even on a present device.
+check_activation() (
+    [[ -n $real_udev ]] || return 0
+    export SYSTEMD_DEVICE_VERIFY_SYSFS=0
+    dev=/sys/devices/activation/1-2
+    mkdir -p "$dev"
+    ln -sfn /sys/bus/usb "$dev/subsystem"
+    echo DEVTYPE=usb_device > "$dev/uevent"
+    for model in 045e:02e6 045e:02fe 045e:091e 045e:02f9 0e8d:02e6; do
+        echo "${model%:*}" > "$dev/idVendor"
+        echo "${model#*:}" > "$dev/idProduct"
+        for action in add change bind unbind; do
+            properties=$("$real_udev" test --action="$action" "$dev" 2>/tmp/udev-log)
+            if [[ " $* " == *" $model "* ]]; then
+                grep -Eq '^[[:space:]]*SYSTEMD_WANTS=xax@\.service$' <<< "$properties" &&
+                    grep -Eq '^[[:space:]]*CURRENT_TAGS=.*:systemd:' <<< "$properties" ||
+                    { echo "Lost Xax activation on $model $action" >&2; echo "$properties" >&2; exit 1; }
+            elif grep -q 'xax@.service' <<< "$properties"; then exit 1; fi
+        done
+    done
+)
+check_activation 045e:02e6 045e:02fe 045e:02f9 045e:091e
+# Exercise the actual udev rules on a synthetic, blocked USB radio. Neither
+# the kernel block nor an unrelated radio's Wi-Fi classification may change.
+if [[ -n $real_udev ]]; then
+    (
+        export SYSTEMD_DEVICE_VERIFY_SYSFS=0
+        dev=/sys/devices/test-usb/1-1
+        phy=$dev/1-1:1.0/ieee80211/phy9
+        switch=$phy/rfkill99
+        ap=$dev/1-1:1.0/net/xax9ap
+        mkdir -p "$switch" "$ap" /sys/class/{ieee80211,rfkill,net}
+        touch "$dev/uevent" "$dev/1-1:1.0/uevent" "$phy/uevent"
+        ln -s /sys/bus/usb "$dev/subsystem"
+        ln -s /sys/bus/usb "$dev/1-1:1.0/subsystem"
+        ln -s /sys/class/ieee80211 "$phy/subsystem"
+        ln -s /sys/class/rfkill "$switch/subsystem"
+        ln -s /sys/class/net "$ap/subsystem"
+        printf 'INTERFACE=xax9ap\nIFINDEX=99\n' > "$ap/uevent"
+        echo wlan > "$switch/type"
+        echo 1 > "$switch/soft"
+        printf 'RFKILL_NAME=phy9\nRFKILL_TYPE=wlan\nRFKILL_STATE=0\n' > "$switch/uevent"
+        for radio in 045e:02e6:xbox-wireless 045e:02fe:xbox-wireless 045e:02f9:xbox-wireless 045e:091e:xbox-wireless 045e:1234:wlan 0e8d:02e6:wlan; do
+            IFS=: read -r vendor product expected <<< "$radio"
+            echo "$vendor" > "$dev/idVendor"
+            echo "$product" > "$dev/idProduct"
+            for action in add change; do
+                properties=$("$real_udev" test --action="$action" "$switch" 2>/tmp/udev-log)
+                grep -Eq "^[[:space:]]*RFKILL_TYPE=$expected$" <<< "$properties"
+                grep -Eq '^[[:space:]]*RFKILL_STATE=0$' <<< "$properties"
+                [[ $(< "$switch/soft") == 1 ]]
+                properties=$("$real_udev" test --action="$action" "$ap" 2>/tmp/udev-log)
+                if [[ $expected == xbox-wireless ]]; then
+                    grep -Eq '^[[:space:]]*NM_UNMANAGED=1$' <<< "$properties"
+                elif grep -q 'NM_UNMANAGED=' <<< "$properties"; then exit 1; fi
+            done
+        done
+    )
+fi
 cmp packaging/xax@.service "$unit"
+supplement=${unit%/*}/xax-wifi@.service
+cmp packaging/xax-wifi@.service "$supplement"
+if grep -Eq '^(enable|start) xax-wifi@' /tmp/systemctl-log; then exit 1; fi
 sleep_unit=${unit%/*}/xax-sleep.service
 sleep_wants=${unit%/*}/sleep.target.d/80-xax-sleep.conf
 cmp packaging/xax-sleep.service "$sleep_unit"
 cmp packaging/80-xax-sleep.conf "$sleep_wants"
-cmp member.bin "$managed"
-grep -Fxq 'try-restart xax@*.service' /tmp/systemctl-log
+cmp slim.bin "$managed"
+grep -Fxq 'stop xax@*.service' /tmp/systemctl-log
 for device in /sys/devices/hub/*; do
     instance=$(systemd-escape --path --template=xax@.service "$device")
     grep -Fxq -- "--no-block start $instance" /tmp/systemctl-log
 done
 
-# A real Wi-Fi interface can share the module with both Xbox adapters.
-# Leave it alone even when the kernel module reference count reads zero.
+# Never unload the shared kernel module, change another card, or detach a
+# dongle from the kernel just because a local file is present.
 wifi=/sys/devices/hub/2-3/2-3:1.0
-mkdir -p "$wifi" "$original" "$slim" /sys/bus/usb/drivers/usbfs
+mkdir -p "$wifi"
 ln -s "$driver" "$wifi/driver"
-ln -s "$wifi" "$driver/2-3:1.0"
-echo 'usb:v0E8Dp7612d0100' > "$wifi/modalias"
 touch "$driver/unbind"
-ln -s "$driver" "$original/driver"
-cat > bin/sleep <<'EOF'
-#!/bin/sh
-test "$1" = 0.1 || exit 1
-ln -sfn /sys/bus/usb/drivers/usbfs /sys/devices/hub/2-1/2-1:1.0/driver
-EOF
+[[ $(sort /tmp/status-ports) == $'2-1\n2-2' ]]
+printf '#!/bin/sh\ntest "$1" = 0.1\n' > bin/sleep
 chmod +x bin/sleep
-./install.sh 2>/tmp/takeover-log
-[[ $original/driver -ef /sys/bus/usb/drivers/usbfs && ! -s /tmp/takeover-log ]]
 
-[[ $(cat /tmp/status-ports) == 2-1 ]]
-if grep -q '^--no-block restart ' /tmp/systemctl-log; then exit 1; fi
-
-# A fast handoff during the initial restart must still verify readiness.
-ln -sfn "$driver" "$original/driver"
-touch /tmp/fast-claim
-: > /tmp/status-ports
-./install.sh
-[[ $(cat /tmp/status-ports) == 2-1 ]]
-rm /tmp/fast-claim
-
-# Only the stuck adapter should be restarted. Require a live status reply.
-ln -s "$driver" "$slim/driver"
-printf '#!/bin/sh\necho wait >> /tmp/waits\n' > bin/sleep
-systemd-escape --path --template=xax@.service "${slim%/*}" > /tmp/recover
-./install.sh
-[[ $slim/driver -ef /sys/bus/usb/drivers/usbfs ]]
-[[ $(tail -1 /tmp/status-ports) == 2-2 ]]
-[[ $(grep -c '^--no-block restart ' /tmp/systemctl-log) == 1 ]]
-
-# A usbfs claim alone is not a working radio. Do not report success.
-ln -sfn "$driver" "$slim/driver"
+# A bound module alone is insufficient. Both sessions must be reachable.
 touch /tmp/offline
-if ./install.sh >/tmp/install-log 2>/tmp/takeover-log; then exit 1; fi
-grep -q 'Xbox adapter 2-2 did not come online' /tmp/takeover-log
+if ./install.sh >/tmp/install-log 2>/tmp/start-log; then exit 1; fi
+grep -q 'Xbox adapter 2-2 did not come online' /tmp/start-log
+grep -q 'Xbox adapter 2-1 did not come online' /tmp/start-log
 if grep -q 'Xax installed' /tmp/install-log; then exit 1; fi
-rm /tmp/offline /tmp/recover
+rm /tmp/offline
 
-# Both persistent failures must be reported, with one retry per adapter.
+# A service waiting for this receiver's switch is installed but offline.
+# The same block must never hide a stopped service or a failed second adapter.
+touch /tmp/blocked
+./install.sh >/tmp/install-log 2>/tmp/start-log
+grep -q 'rfkill unblock 90' /tmp/start-log
+grep -q 'Xax installed' /tmp/install-log
+if grep -qi replug /tmp/start-log; then exit 1; fi
+touch /tmp/inactive /tmp/offline
+if ./install.sh >/tmp/install-log 2>/tmp/start-log; then exit 1; fi
+grep -q 'Xbox adapter 2-1 did not come online' /tmp/start-log
+grep -q 'Xbox adapter 2-2 did not come online' /tmp/start-log
+rm /tmp/blocked /tmp/inactive /tmp/offline
+
+# A stale response from another backend cannot satisfy readiness.
+touch /tmp/direct
+if ./install.sh >/tmp/install-log 2>/tmp/start-log; then exit 1; fi
+grep -q 'Xbox adapter 2-1 did not come online' /tmp/start-log
+[[ $(wc -l < /tmp/start-log) == 1 ]]
+
+# Direct USB is per product, selected by digest, and can be repeated.
+ln -sfn /sys/bus/usb/drivers/usbfs "$original/driver"
+./install.sh --usb-firmware member.bin --usb-firmware integrated.bin
+cmp member.bin "$state/usb-02e6.bin"
+cmp integrated.bin "$state/usb-091e.bin"
+[[ ! -e $state/usb-02fe.bin ]]
+grep -Fxq 'ExecStart=/usr/local/bin/xax serve %f --direct-usb 02e6 091e' "$unit"
+grep -Fxq 'alias usb:v045Ep02E6* off' "$alias_file"
+grep -Fxq 'alias usb:v045Ep091E* off' "$alias_file"
+[[ $(wc -l < "$alias_file") == 2 ]]
+grep -Fq 'ATTR{idProduct}=="091e"' "$rule"
+check_activation 045e:02e6 045e:02fe 045e:02f9 045e:091e
+if [[ -n $real_udev ]] && "$real_udev" --help | grep -q verify; then "$real_udev" verify "$rule"; fi
+: > /tmp/systemctl-log
+echo invalid > bad.bin
+if ./install.sh --reinstall --usb-firmware bad.bin; then exit 1; fi
+if ./install.sh --usb-firmware member.bin --usb-firmware member.bin; then exit 1; fi
+if ./install.sh --usb-firmware; then exit 1; fi
+if ./install.sh --usb-firmware https://example.invalid/binary; then exit 1; fi
+[[ ! -s /tmp/systemctl-log && ! -e /tmp/network-log ]]
+cmp member.bin "$state/usb-02e6.bin"
+
+# Switching away from a running direct image needs a cold replug. Never
+# stop the old binary with a live dongle or leave a half-migrated unit.
+for option in '' --reinstall; do
+    if ./install.sh ${option:+"$option"} >/tmp/install-log 2>/tmp/start-log; then exit 1; fi
+    grep -q 'Unplug Xbox adapter 2-1' /tmp/start-log
+    grep -Fq -- '--direct-usb 02e6 091e' "$unit"
+    if grep -q '^stop ' /tmp/systemctl-log; then exit 1; fi
+done
+
+# A port reused by a Wi-Fi card during startup must be skipped.
+rm /tmp/direct
 ln -sfn "$driver" "$original/driver"
-ln -sfn "$driver" "$slim/driver"
-: > /tmp/waits
-if ./install.sh 2>/tmp/takeover-log; then exit 1; fi
-[[ $(wc -l < /tmp/waits) == 100 && $(wc -l < /tmp/takeover-log) == 2 ]]
-[[ $(grep -c '^--no-block restart ' /tmp/systemctl-log) == 4 ]]
-
-# A port reused by a Wi-Fi adapter during the grace period must be skipped.
+rm "$slim/driver"
 printf '#!/bin/sh\necho 0e8d > /sys/devices/hub/2-2/idVendor\n' > bin/sleep
-rm "$original/driver"
 ./install.sh
-[[ $(grep -c '^--no-block restart ' /tmp/systemctl-log) == 4 ]]
-# The same stale udev result must not start a service on the next install.
+[[ ! -e $alias_file ]]
+cmp member.bin "$state/usb-02e6.bin"
+cmp packaging/xax@.service "$unit"
+cmp packaging/80-xax.rules "$rule"
 slim_unit=$(systemd-escape --path --template=xax@.service "${slim%/*}")
 starts=$(grep -Fxc -- "--no-block start $slim_unit" /tmp/systemctl-log)
 ./install.sh
 [[ $(grep -Fxc -- "--no-block start $slim_unit" /tmp/systemctl-log) == "$starts" ]]
 echo 045e > "${slim%/*}/idVendor"
-rm bin/sleep "$slim/driver"
+ln -s "$driver" "$slim/driver"
+rm bin/sleep
 wifi_unit=$(systemd-escape --path --template=xax@.service "${wifi%/*}")
 if grep -Fq "$wifi_unit" /tmp/systemctl-log; then exit 1; fi
-
-# A bad replacement must fail before a clean reinstall takes down the driver.
-mkdir corrupt
-echo 'bad download' > corrupt/member.bin
-tar cf fixture.tar -C corrupt member.bin
-echo 'damaged cache' > "$managed"
-if ./install.sh --reinstall; then exit 1; fi
-[[ $(/usr/local/bin/xax) == two && -f $rule ]]
-if grep -Fxq 'stop xax@*.service' /tmp/systemctl-log; then exit 1; fi
-tar cf fixture.tar member.bin
 ./install.sh --reinstall
-grep -Fxq 'stop xax@*.service' /tmp/systemctl-log
-cmp member.bin "$managed"
-[[ $(/usr/local/bin/xax) == two ]]
-
-cmp saved-trust "$trust"
+[[ $(/usr/local/bin/xax) == two && ! -e $managed && ! -e $state/usb-02e6.bin ]]
+[[ ! -e $trust ]]
+mkdir -p /{etc,run}/systemd/system/multi-user.target.wants
+ln -s "$supplement" /etc/systemd/system/multi-user.target.wants/xax-wifi@wlan7.service
+ln -s "$supplement" /run/systemd/system/multi-user.target.wants/xax-wifi@wlan8.service
 ./uninstall.sh
+grep -Fxq 'disable xax-wifi@wlan7.service' /tmp/systemctl-log
+grep -Fxq 'disable --runtime xax-wifi@wlan8.service' /tmp/systemctl-log
+[[ ! -e $supplement ]]
 ./uninstall.sh
 [[ ! -e $trust && ! -e $licenses ]]
-mv saved-trust .xax-local/xax-trust.pem
 [[ ! -e $sleep_unit && ! -e $sleep_wants ]]
 [[ ! -e /usr/local/bin/xax && ! -e $unit && ! -e $rule && ! -e $managed ]]
 [[ ! -e /usr/local/lib/modprobe.d/80-xax-adapter.conf && ! -e /var/lib/xax ]]
@@ -265,7 +361,11 @@ keep=/etc/atomic-update.conf.d/xax.conf
 [[ ! -e $keep ]]
 # SteamOS must leave /usr alone and run both units from root-owned storage.
 echo ID=steamos > /etc/os-release
-mkdir src
+mkdir -p src firmware/wake
+cp -r /tmp/src/firmware/wake/mt76x2 firmware/wake/
+cp -r /tmp/src/src/trust src/
+# Local verification inputs must never enter the build archive.
+touch src/trust/local.{pem,der,sys}
 touch Cargo.lock
 cat > bin/podman <<'EOF'
 #!/bin/bash
@@ -285,10 +385,11 @@ mv "$keep" /etc/atomic-update.conf.d/other.conf
 ./install.sh
 deck=/var/lib/xax
 [[ $("$deck/xax") == two && $(cat /usr/local/bin/xax) == unrelated ]]
-cmp member.bin "$deck/02fe.bin"
-cmp .xax-local/xax-trust.pem "$deck/xax-trust.pem"
+[[ ! -e $deck/02fe.bin ]]
+[[ ! -e $deck/xax-trust.pem ]]
 cmp packaging/80-xax.rules /etc/udev/rules.d/80-xax.rules
-cmp packaging/80-xax-adapter.conf /etc/modprobe.d/80-xax-adapter.conf
+[[ ! -e /etc/modprobe.d/80-xax-adapter.conf ]]
+grep -Fxq 'ExecStart=/var/lib/xax/xax wifi run %I --saved' /etc/systemd/system/xax-wifi@.service
 grep -Fxq 'ExecStart=/var/lib/xax/xax serve %f' /etc/systemd/system/xax@.service
 grep -Fxq 'ExecStart=-/var/lib/xax/xax prepare-sleep' /etc/systemd/system/xax-sleep.service
 if grep -q '^/usr/' "$deck/installed-files"; then exit 1; fi
@@ -309,21 +410,24 @@ for to in /tmp/update1 /tmp/update2; do
 done
 # Upgrade a pre-keep-list installation after a partial /etc migration.
 sed -i '\|^/etc/atomic-update.conf.d/xax.conf$|d' "$deck/installed-files"
-rm "$keep" /etc/udev/rules.d/80-xax.rules /etc/modprobe.d/80-xax-adapter.conf
+rm "$keep" /etc/udev/rules.d/80-xax.rules
 ./install.sh
 cmp packaging/xax.conf "$keep"
 cmp packaging/80-xax.rules /etc/udev/rules.d/80-xax.rules
-cmp packaging/80-xax-adapter.conf /etc/modprobe.d/80-xax-adapter.conf
-# Reuse the installed trust and firmware even when downloads are unavailable.
-mv .xax-local/xax-trust.pem saved-trust
-mv fixture.tar saved.tar
+[[ ! -e /etc/modprobe.d/80-xax-adapter.conf ]]
+# Only Rust sources, manifests, the RAM program and USB checksums ship with the build.
+grep -Fxq firmware/wake/mt76x2/ram.text /tmp/build-inputs
+grep -Fxq firmware/wake/mt76x2/ram.constants /tmp/build-inputs
+grep -Fxq src/trust/pins.rs /tmp/build-inputs
+if grep -Eq '\.(bin|pem|der|crt|cer|sys)$' /tmp/build-inputs; then exit 1; fi
+grep -qx packaging/usb.sha256 /tmp/build-inputs
 ./install.sh --reinstall
-cmp saved-trust "$deck/xax-trust.pem"
+[[ ! -e $deck/xax-trust.pem ]]
 cmp packaging/xax.conf "$keep"
 ./uninstall.sh
 [[ ! -e $keep && $(cat /etc/atomic-update.conf.d/other.conf) == unrelated ]]
 [[ ! -e $deck && ! -e /etc/udev/rules.d/80-xax.rules && ! -e /etc/systemd/system/xax@.service ]]
 [[ ! -e /etc/modprobe.d/80-xax-adapter.conf && ! -e /etc/systemd/system/xax-sleep.service ]]
-[[ ! -e /tmp/module-log && ! -s $driver/unbind && $wifi/driver -ef $driver ]]
+[[ ! -e /tmp/network-log && ! -e /tmp/module-log && ! -s $driver/unbind && $wifi/driver -ef $driver ]]
 echo 'Installation lifecycle passed.'
 TEST

@@ -56,27 +56,24 @@ const USAGE: &str = "Xax — Linux Xbox Wireless Adapter driver
   xax rumble on|off
   xax rumble SLOT|DEVICE_ID on|off [--port PORT]
   xax status [SLOT] [--port PORT] [--watch] [--json]
-  xax run [PORT] [--takeover]
-  xax serve SYSFS_DEVICE
+  xax run [PORT] [--no-native-wake | --usb-firmware FILE [--takeover]]
+  xax wifi [status | on [INTERFACE] | off]
+  xax wifi probe|test-radio|run INTERFACE [OPTIONS]
+  xax serve SYSFS_DEVICE [--no-native-wake] [--direct-usb PID...]
   xax control PID.SLOT.INDEX leds|led|mixer|force|power [ARGS...]
-  xax test-triggers PORT
+  xax test-triggers PORT [--usb-firmware FILE [--takeover]]
 
-probe lists supported USB IDs and firmware without claiming a device.
+Getting started
+  Plug in your Xbox Wireless Adapter. The installed service starts automatically.
+  Turn on a paired controller, or run xax pair --wait and hold the controller’s
+  pairing button until the Xbox light flashes rapidly.
 
-pair --wait reports the device and slot once connected. Use --stop to cancel.
-rename sets or clears a nickname shown in paired, status and desktop batteries.
-identify flashes the Xbox light and pulses the grips where available.
-test-rumble pulses each grip and trigger in turn.
-rumble saves the global switch or a paired device’s preference.
-status shows live devices. Select a slot for wireless and USB diagnostics.
-Use --watch for updates or --json for scripts.
-
-run waits for an adapter and reconnects after unplug until Ctrl-C.
-
-Omit PORT to follow the adapter across ports. Use --takeover to detach
-the current kernel driver from the adapter.
-
-serve runs one adapter session with takeover for the systemd device service.";
+Common tasks
+  xax status --watch   Follow connections and battery levels
+  xax paired           List saved controllers and their slot numbers
+  xax identify 1       Find the controller in slot 1 by its light or rumble
+  xax probe            Find adapter ports to use with --port
+  xax wifi             See how to use your computer’s Wi-Fi card";
 
 fn set_nonblocking(file: &impl std::os::fd::AsFd) -> io::Result<()> {
     use nix::fcntl::{FcntlArg, OFlag, fcntl};
@@ -110,13 +107,34 @@ fn probe() -> io::Result<()> {
             a.node.display(),
             a.driver.as_deref().unwrap_or("unbound")
         );
-        match firmware::load(&a, false) {
-            Ok(image) => println!(
-                "  Firmware {} ({} bytes, SHA-256 and section lengths verified)",
-                a.firmware().display(),
-                image.len()
-            ),
-            Err(e) => println!("  Firmware unavailable: {e}"),
+        let policy = match power::wake_policy(&a.sysfs()) {
+            Ok(Some(true)) => "enabled",
+            Ok(Some(false)) => "disabled",
+            Ok(None) => "unavailable",
+            Err(_) => "unknown",
+        };
+        println!("  USB wake policy {policy}");
+        if a.driver.as_deref() == Some("usbfs") {
+            println!("  USB interface claimed by userspace");
+        } else if a.integrated() && a.driver.is_none() {
+            println!("  Integrated receiver awaiting driver setup");
+        } else {
+            match a.station() {
+                Ok((name, ifindex)) => {
+                    println!("  Linux Wi-Fi interface {name}");
+                    let wake = if radio::handoff::supported(&a) {
+                        "supported"
+                    } else {
+                        "unsupported"
+                    };
+                    println!("  Native controller wake {wake}");
+                    match session::wifi::receiver_wake(ifindex) {
+                        Ok(state) => println!("  Driver WoWLAN {state}"),
+                        Err(e) => println!("  Driver WoWLAN unknown ({e})"),
+                    }
+                }
+                Err(e) => println!("  Wi-Fi unavailable: {e}"),
+            }
         }
     }
     Ok(())
@@ -132,19 +150,98 @@ fn find(port: &str) -> io::Result<usb::Adapter> {
             )
         })
 }
-fn run(port: Option<&str>, takeover: bool) -> io::Result<()> {
-    let stop = stop_signals()?;
-    watch::run(port, &stop, |adapter| {
-        serve(adapter, takeover, false, &stop)
-    });
-    Ok(())
+enum Backend {
+    Wifi {
+        native_wake: bool,
+    },
+    Direct {
+        image: firmware::Image,
+        takeover: bool,
+    },
 }
-fn serve_device(path: &str) -> io::Result<()> {
-    let stop = stop_signals()?;
-    let adapter = usb::adapter_at(&std::fs::canonicalize(path)?)?
-        .ok_or_else(|| io::Error::other(format!("{path} is not a supported Xbox adapter")))?;
-    serve(adapter, true, false, &stop)
+
+impl Backend {
+    fn parse(args: &[String]) -> io::Result<Self> {
+        match args {
+            [] => Ok(Self::Wifi { native_wake: true }),
+            [flag] if flag == "--no-native-wake" => Ok(Self::Wifi { native_wake: false }),
+            [flag, file, rest @ ..]
+                if flag == "--usb-firmware"
+                    && !file.is_empty()
+                    && !file.starts_with('-')
+                    && (rest.is_empty() || matches!(rest, [o] if o == "--takeover")) =>
+            {
+                Ok(Self::Direct {
+                    image: firmware::Image::read(Path::new(file))?,
+                    takeover: !rest.is_empty(),
+                })
+            }
+            _ => Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "expected --usb-firmware FILE [--takeover] for direct USB",
+            )),
+        }
+    }
+
+    // The systemd unit lists only the product IDs explicitly provisioned
+    // at installation. A leftover file cannot select a transport.
+    fn installed(pid: &str, args: &[String]) -> io::Result<Self> {
+        let (native_wake, args) = match args {
+            [flag, rest @ ..] if flag == "--no-native-wake" => (false, rest),
+            _ => (true, args),
+        };
+        match args {
+            [] => Ok(Self::Wifi { native_wake }),
+            [flag, ids @ ..]
+                if flag == "--direct-usb"
+                    && !ids.is_empty()
+                    && ids
+                        .iter()
+                        .all(|s| matches!(s.as_str(), "02e6" | "02fe" | "02f9" | "091e")) =>
+            {
+                if !ids.iter().any(|s| s == pid) {
+                    return Ok(Self::Wifi { native_wake });
+                }
+                let file = format!("/var/lib/xax/usb-{pid}.bin");
+                Ok(Self::Direct {
+                    image: firmware::Image::read(Path::new(&file))?,
+                    takeover: true,
+                })
+            }
+            _ => Err(io::Error::new(io::ErrorKind::InvalidInput, USAGE)),
+        }
+    }
 }
+
+fn run(args: &[String]) -> io::Result<()> {
+    let (port, opts) = match args {
+        [port, opts @ ..] if !port.starts_with('-') && !port.is_empty() => {
+            (Some(port.as_str()), opts)
+        }
+        _ => (None, args),
+    };
+    let backend = Backend::parse(opts)?;
+    let stop = stop_signals()?;
+    watch::run(watch::Target::Usb(port), &stop, |adapter| {
+        serve(adapter, &backend, false, &stop)
+    })
+}
+
+fn serve_device(path: &str, args: &[String]) -> io::Result<()> {
+    let stop = stop_signals()?;
+    let path = std::fs::canonicalize(path)?;
+    let adapter = usb::adapter_at(&path)?
+        .filter(|a| a.sysfs().canonicalize().is_ok_and(|real| real == path))
+        .ok_or_else(|| {
+            io::Error::other(format!(
+                "{} is not a supported Xbox adapter",
+                path.display()
+            ))
+        })?;
+    let backend = Backend::installed(&adapter.pid, args)?;
+    serve(adapter, &backend, false, &stop)
+}
+
 fn stop_signals() -> io::Result<Arc<AtomicBool>> {
     let stop = Arc::new(AtomicBool::new(false));
     for sig in [SIGINT, SIGTERM] {
@@ -167,6 +264,9 @@ fn run_claimed<'a>(
     loop {
         let mut radio =
             radio::Radio::init(device, &adapter.pid, previous_driver.take(), image, stop)?;
+        let _reservation = control_socket::reserve(radio.mac).inspect_err(|_| {
+            let _ = radio.shutdown();
+        })?;
         let bonds = bonds::Bonds::open(radio.mac)?;
         match session::run(
             device,
@@ -205,25 +305,62 @@ fn run_claimed<'a>(
     }
 }
 
-fn serve(
-    mut adapter: usb::Adapter,
-    takeover: bool,
-    test_triggers: bool,
-    stop: &AtomicBool,
-) -> io::Result<()> {
-    let image = firmware::load(&adapter, true)?;
-    trust::load()?;
+fn check_inputs() -> io::Result<()> {
+    trust::issuers()?;
     OpenOptions::new()
         .read(true)
         .write(true)
         .open("/dev/uinput")
         .map_err(|e| io::Error::new(e.kind(), format!("open /dev/uinput: {e}")))?;
+    Ok(())
+}
+
+fn serve(
+    mut adapter: usb::Adapter,
+    backend: &Backend,
+    test_triggers: bool,
+    stop: &AtomicBool,
+) -> io::Result<()> {
+    let direct = match backend {
+        Backend::Direct { image, takeover } => Some((image.for_adapter(&adapter.pid)?, *takeover)),
+        Backend::Wifi { .. } => None,
+    };
+    check_inputs()?;
     let marker = Path::new(power::SLEEP);
     let mut cold_retry = test_triggers;
+    let mut resume_channel = None;
     loop {
         let sysfs = adapter.sysfs();
         let Some(active) = power::active_lock(&sysfs, marker, stop)? else {
             return Ok(());
+        };
+        let Some((image, takeover)) = direct else {
+            // Resolve only after the sleep barrier. The driver and phy can
+            // change over resume, but never follow a replacement device here.
+            let current = adapter.wifi_device()?;
+            // systemd-rfkill may restore a saved block between the station
+            // check and bringing up the monitor. Re-enter the same port's
+            // wait loop only when that block is actually present.
+            let wake = (matches!(backend, Backend::Wifi { native_wake: true })
+                && !test_triggers
+                && radio::handoff::supported(&current))
+            .then_some(&active);
+            match session::wifi::receiver(&current, test_triggers, stop, resume_channel, wake) {
+                Ok(channel) => resume_channel = channel,
+                Err(_) if current.radio_block().is_some() => {}
+                Err(e) => return Err(e),
+            }
+            if marker.is_dir() {
+                println!(
+                    "Adapter {} ready for suspend (Xbox wireless wake not armed)",
+                    current.port
+                );
+            }
+            drop(active);
+            if stop.load(Ordering::Relaxed) {
+                return Ok(());
+            }
+            continue;
         };
         let device = usb::Usb::open(&adapter, takeover)?;
         println!(
@@ -232,7 +369,7 @@ fn serve(
             adapter.port,
             adapter.pid
         );
-        match run_claimed(&device, &adapter, &image, stop, test_triggers, || {
+        match run_claimed(&device, &adapter, image, stop, test_triggers, || {
             marker.is_dir()
         }) {
             Ok(None) => return Ok(()),
@@ -355,7 +492,6 @@ Global off mutes all adapters without changing device preferences."
                 && session::DeviceTarget::parse(id).is_some() => {}
         _ => return Err(invalid()),
     }
-    #[cfg(feature = "experimental-wifi")]
     if let Some(port) = port.filter(|p| session::wifi::port(p)) {
         return control_socket::command(control_socket::adapter(port)?, &request.join(" "));
     }
@@ -376,6 +512,9 @@ Global off mutes all adapters without changing device preferences."
     control_socket::command(control_socket::adapter(&adapter.port)?, &request.join(" ")).map_err(
         |e| {
             if e.kind() == io::ErrorKind::ConnectionRefused {
+                if let Some(blocked) = adapter.radio_block() {
+                    return blocked;
+                }
                 io::Error::other(format!(
                     "no adapter controls on {}. Check that the updated Xax driver is running",
                     adapter.port
@@ -399,8 +538,6 @@ fn main() -> ExitCode {
     let result = match args.as_slice() {
         args if args.is_empty() || matches!(args, [s] if matches!(s.as_str(), "-h" | "--help")) => {
             println!("{USAGE}");
-            #[cfg(feature = "experimental-wifi")]
-            println!("\nExperimental native Wi-Fi support · xax wifi --help");
             Ok(())
         }
         [s, id, args @ ..] if s == "control" && !args.is_empty() => control_socket::accessory(id)
@@ -427,23 +564,14 @@ fn main() -> ExitCode {
             };
             options.run()
         }
-        #[cfg(feature = "experimental-wifi")]
         [s, args @ ..] if s == "wifi" => session::wifi::command(args),
         [s] if s == "probe" => probe(),
         [s] if s == "prepare-sleep" => power::wait_for_adapters(),
-        [s, path] if s == "serve" => serve_device(path),
-        [s] if s == "run" => run(None, false),
-        [s, opt] if s == "run" && opt == "--takeover" => run(None, true),
-        [s, port] if s == "run" && !port.is_empty() && !port.starts_with('-') => {
-            run(Some(port), false)
-        }
-        [s, port, opt]
-            if s == "run" && !port.is_empty() && !port.starts_with('-') && opt == "--takeover" =>
-        {
-            run(Some(port), true)
-        }
-        [s, port] if s == "test-triggers" => {
-            stop_signals().and_then(|stop| serve(find(port)?, false, true, &stop))
+        [s, path, opts @ ..] if s == "serve" => serve_device(path, opts),
+        [s, opts @ ..] if s == "run" => run(opts),
+        [s, port, opts @ ..] if s == "test-triggers" && !port.starts_with('-') => {
+            Backend::parse(opts)
+                .and_then(|backend| serve(find(port)?, &backend, true, stop_signals()?.as_ref()))
         }
         _ => {
             eprintln!("{USAGE}");
@@ -460,5 +588,48 @@ fn main() -> ExitCode {
             eprintln!("xax: {e}");
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn local_files_never_select_a_transport_by_presence() {
+        assert!(matches!(
+            Backend::parse(&[]),
+            Ok(Backend::Wifi { native_wake: true })
+        ));
+        for pid in ["02e6", "02fe", "02f9", "091e"] {
+            assert!(matches!(
+                Backend::installed(pid, &[]),
+                Ok(Backend::Wifi { native_wake: true })
+            ));
+        }
+        let other = ["--direct-usb".into(), "02fe".into(), "091e".into()];
+        assert!(matches!(
+            Backend::installed("02e6", &other),
+            Ok(Backend::Wifi { native_wake: true })
+        ));
+        for result in [
+            Backend::parse(&["--no-native-wake".into()]),
+            Backend::installed("02e6", &["--no-native-wake".into()]),
+            Backend::installed("02fe", &["--no-native-wake".into()]),
+            Backend::installed(
+                "02e6",
+                &[
+                    "--no-native-wake".into(),
+                    "--direct-usb".into(),
+                    "02fe".into(),
+                ],
+            ),
+        ] {
+            assert!(matches!(result, Ok(Backend::Wifi { native_wake: false })));
+        }
+        for bad in ["", "02e6.bin", "02e6/../02fe", "ffff"] {
+            assert!(Backend::installed("02e6", &["--direct-usb".into(), bad.into()]).is_err());
+        }
+        assert!(Backend::installed("02e6", &["--direct-usb".into()]).is_err());
     }
 }

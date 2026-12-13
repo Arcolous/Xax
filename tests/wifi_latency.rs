@@ -1,6 +1,5 @@
 //! Acceptance test for externally timed, physical button-to-evdev presses.
 //! Each column is a separate run on the same controller and host. See WIFI.md.
-#![cfg(feature = "experimental-wifi")]
 
 const HEADER: &str = "trial,wifi_us,dongle_us,bluetooth_us";
 const BLOCK: usize = 200;

@@ -24,7 +24,6 @@ pub(super) struct Reception {
     packets: u64,
     reports: Reports,
     delays: VecDeque<u64>,
-    #[cfg(feature = "experimental-wifi")]
     wifi: Option<Box<super::wifi::polling::Meter>>,
     // Store only the latest valid sample in each second of the association.
     signal: VecDeque<(Instant, i8)>,
@@ -38,7 +37,6 @@ impl Default for Reception {
             packets: 0,
             reports: Reports::default(),
             delays: VecDeque::with_capacity(DELAY_SAMPLES),
-            #[cfg(feature = "experimental-wifi")]
             wifi: None,
             signal: VecDeque::with_capacity(8),
         }
@@ -46,14 +44,12 @@ impl Default for Reception {
 }
 
 impl Reception {
-    #[cfg(feature = "experimental-wifi")]
     pub fn sample_wifi(&mut self, now: Instant) {
         self.wifi
             .get_or_insert_default()
             .sample(now, self.reports.count);
     }
 
-    #[cfg(feature = "experimental-wifi")]
     pub fn wake(&mut self, at: Instant) {
         if let Some(meter) = &mut self.wifi {
             meter.wake(at);
@@ -61,7 +57,6 @@ impl Reception {
     }
 
     pub fn received(&mut self, associated: Instant, now: Instant, dbm: Option<i8>) {
-        #[cfg(feature = "experimental-wifi")]
         self.wake(now);
         // The two USB readers can enqueue packets in a different order from
         // their timestamps. Time this report from its own read, but keep the
@@ -134,7 +129,6 @@ struct Loss {
     signal: Option<(Instant, i8)>,
     packet: Option<Instant>,
     report: Option<Instant>,
-    #[cfg(feature = "experimental-wifi")]
     wifi_polling: Option<status::WifiPolling>,
 }
 
@@ -178,7 +172,6 @@ impl History {
                     signal_age_ms: loss.signal.map(|(at, _)| ms(loss.at, at)),
                     packet_age_ms: loss.packet.map(|at| ms(loss.at, at)),
                     report_age_ms: loss.report.map(|at| ms(loss.at, at)),
-                    #[cfg(feature = "experimental-wifi")]
                     wifi_polling: loss.wifi_polling,
                 })
                 .collect(),
@@ -221,7 +214,6 @@ impl Client {
             report_interval_us: reports.interval,
             max_report_interval_us: reports.longest,
             driver_delay: self.rx_stats.driver_delay(),
-            #[cfg(feature = "experimental-wifi")]
             wifi_polling: self
                 .rx_stats
                 .wifi
@@ -279,7 +271,6 @@ impl Archive {
             report,
             signal: client.rx_stats.signal.back().copied(),
             packet: client.rx_stats.last,
-            #[cfg(feature = "experimental-wifi")]
             wifi_polling: client
                 .rx_stats
                 .wifi

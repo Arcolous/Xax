@@ -44,12 +44,13 @@ impl Drop for Driver {
 }
 fn cycle(port: &str, timeout: Duration) -> io::Result<Duration> {
     let start = Instant::now();
-    let mut driver = Driver(
-        Command::new(env!("CARGO_BIN_EXE_xax"))
-            .args(["run", port])
-            .stdout(Stdio::piped())
-            .spawn()?,
-    );
+    let mut command = Command::new(env!("CARGO_BIN_EXE_xax"));
+    command.args(["run", port]);
+    let image = env::var_os("XAX_TEST_FIRMWARE");
+    if let Some(path) = &image {
+        command.arg("--usb-firmware").arg(path);
+    }
+    let mut driver = Driver(command.stdout(Stdio::piped()).spawn()?);
     let output = driver.0.stdout.take().unwrap();
     let (sender, receiver) = mpsc::channel();
     thread::spawn(move || {
@@ -67,7 +68,9 @@ fn cycle(port: &str, timeout: Duration) -> io::Result<Duration> {
             if line == "MT76 firmware cold upload" {
                 let _ = sender.send(Err(io::Error::other("adapter required a cold upload")));
             }
-            if line == "MT76 firmware warm reset" {
+            if (image.is_some() && line == "MT76 firmware warm reset")
+                || (image.is_none() && line.starts_with("Xbox Wireless over Linux Wi-Fi on "))
+            {
                 warm = true;
             }
             let Some((device, event)) = line.rsplit_once(": ") else {
@@ -106,7 +109,7 @@ fn cycle(port: &str, timeout: Duration) -> io::Result<Duration> {
                         Ok(())
                     } else {
                         Err(io::Error::other(
-                            "missing warm reset, metadata or encryption before primary input",
+                            "missing expected backend startup, metadata or encryption before primary input",
                         ))
                     };
                     let _ = sender.send(result);

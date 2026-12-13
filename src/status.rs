@@ -90,8 +90,17 @@ pub enum PairingFeedback {
     Failed,
 }
 
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Transport {
+    Wifi,
+    DirectUsb,
+}
+
 #[derive(Serialize, Deserialize)]
 pub struct Snapshot {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub transport: Option<Transport>,
     #[serde(default = "rumble_on")]
     pub global_rumble: bool,
     pub connected: usize,
@@ -116,6 +125,8 @@ struct Adapter {
     name: &'static str,
     product_id: Option<String>,
     online: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    radio_blocked: bool,
     error: Option<String>,
     #[serde(flatten)]
     snapshot: Option<Snapshot>,
@@ -171,8 +182,15 @@ impl Options {
         let mut report = Report {
             adapters: Vec::with_capacity(adapters.len()),
         };
-        let mut include = |port: String, name, product_id| {
-            let mut reply = read(&port);
+        let mut include = |port: &str, adapter: Option<&usb::Adapter>| {
+            let mut reply = read(port);
+            let mut radio_blocked = false;
+            if reply.is_err()
+                && let Some(blocked) = adapter.and_then(usb::Adapter::radio_block)
+            {
+                radio_blocked = true;
+                reply = Err(blocked);
+            }
             if let Ok(snapshot) = &mut reply
                 && let Some(slot) = self.slot
             {
@@ -180,10 +198,14 @@ impl Options {
                 snapshot.offline.retain(|d| d.slot == slot);
             }
             report.adapters.push(Adapter {
-                name,
-                port,
-                product_id,
+                name: adapter.map_or(
+                    "Xbox Wireless over Wi-Fi (experimental)",
+                    usb::Adapter::name,
+                ),
+                port: port.to_owned(),
+                product_id: adapter.map(|a| a.pid.clone()),
                 online: reply.is_ok(),
+                radio_blocked,
                 error: reply.as_ref().err().map(|e| match e.kind() {
                     io::ErrorKind::ConnectionRefused => {
                         "No status socket. Check that the updated Xax driver is running.".into()
@@ -193,18 +215,12 @@ impl Options {
                 snapshot: reply.ok(),
             });
         };
-        #[cfg(feature = "experimental-wifi")]
         if let Some(port) = self.port.as_ref().filter(|p| crate::session::wifi::port(p)) {
-            include(
-                port.clone(),
-                "Xbox Wireless over Wi-Fi (experimental)",
-                None,
-            );
+            include(port, None);
         }
         for a in adapters {
             if self.port.as_ref().is_none_or(|port| port == &a.port) {
-                let name = a.name();
-                include(a.port, name, Some(a.pid));
+                include(&a.port, Some(&a));
             }
         }
         if self.json {
@@ -231,7 +247,6 @@ impl Options {
     }
 
     fn adapters(&self) -> io::Result<Vec<usb::Adapter>> {
-        #[cfg(feature = "experimental-wifi")]
         if self.port.as_deref().is_some_and(crate::session::wifi::port) {
             return Ok(Vec::new());
         }

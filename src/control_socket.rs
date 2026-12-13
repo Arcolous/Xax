@@ -8,13 +8,37 @@ use std::{
     net::Shutdown,
     os::{
         linux::net::SocketAddrExt,
-        unix::net::{SocketAddr, UnixListener, UnixStream},
+        unix::net::{SocketAddr, UnixDatagram, UnixListener, UnixStream},
     },
     time::{Duration, Instant},
 };
 
 pub fn id(slot: u8, index: u8) -> String {
     format!("{}.{slot}.{index}", std::process::id())
+}
+
+// Serialize the BSSID across USB, native Wi-Fi and read-only saved sessions.
+// This socket is released by the kernel even on a forced service stop.
+pub fn reserve(mac: crate::wire::Mac) -> io::Result<UnixDatagram> {
+    let name = format!("xax.radio.{}", crate::hex(&mac));
+    let address = SocketAddr::from_abstract_name(name)?;
+    // Either systemd service can see a hotplug before the outgoing session
+    // releases the saved identity. Allow its watcher time to close the AP.
+    let deadline = Instant::now() + Duration::from_secs(1);
+    loop {
+        match UnixDatagram::bind_addr(&address) {
+            Ok(socket) => return Ok(socket),
+            Err(e) if e.kind() == io::ErrorKind::AddrInUse && Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            Err(e) => {
+                return Err(io::Error::new(
+                    e.kind(),
+                    format!("cannot reserve the controller profile: {e}"),
+                ));
+            }
+        }
+    }
 }
 
 pub fn adapter(port: &str) -> io::Result<SocketAddr> {
@@ -67,7 +91,6 @@ pub fn command(address: SocketAddr, request: &str) -> io::Result<()> {
     s.write_all(request.as_bytes())?;
     s.shutdown(Shutdown::Write)?;
     if waiting {
-        #[cfg(feature = "experimental-wifi")]
         let suffix = address
             .as_abstract_name()
             .and_then(|s| s.strip_prefix(b"xax.adapter."))
@@ -75,8 +98,6 @@ pub fn command(address: SocketAddr, request: &str) -> io::Result<()> {
             .filter(|p| crate::session::wifi::port(p))
             .map(|p| format!(" --port {p}"))
             .unwrap_or_default();
-        #[cfg(not(feature = "experimental-wifi"))]
-        let suffix = "";
         eprintln!("Hold the device's pairing button. Run xax pair --stop{suffix} to cancel.");
     }
     let mut reply = String::new();
@@ -159,6 +180,27 @@ impl Server {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires Linux abstract Unix sockets"]
+    fn linux_status_radio_identity_has_one_owner_until_release() -> io::Result<()> {
+        let [a, b, c, d] = std::process::id().to_le_bytes();
+        let address = [0x62, 0x45, a, b, c, d];
+        let lock = reserve(address)?;
+        assert_eq!(
+            reserve(address).unwrap_err().kind(),
+            io::ErrorKind::AddrInUse
+        );
+        let other = reserve([0x62, 0x46, a, b, c, d])?;
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            drop(lock);
+        });
+        let again = reserve(address)?;
+        release.join().unwrap();
+        drop((other, again));
+        Ok(())
+    }
 
     #[test]
     fn root_driver_accepts_only_its_owner_and_active_local_account() {
