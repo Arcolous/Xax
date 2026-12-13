@@ -20,5 +20,8 @@ serde_json = "1.0.157"
 signal-hook = { version = "0.4.6", default-features = false }
 zeroize = "1.9.2"
 
+[dev-dependencies]
+zbus = { version = "6.6.0", default-features = false, features = ["default-rt", "service"] }
+
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ["cfg(xax_wake_lab)", "cfg(xax_wake_ram)"] }

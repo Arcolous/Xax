@@ -8,6 +8,7 @@ use openssl::{
     ec::EcKey,
     nid::Nid,
     pkey::{Id, PKey, Public},
+    pkey_ctx::PkeyCtx,
     rsa::Rsa,
     sha::{Sha256, sha1},
     stack::Stack,
@@ -21,6 +22,15 @@ use std::{
 const PIN_DIGEST: &str = "613784cfca822f6f7663433e58c436c49f9c6db8cdd338548e6c8291ebac5465";
 const ACCESSORY_EKU: &str = "1.3.6.1.4.1.311.120.3.1";
 pub const V1_CERTIFICATE_LIMIT: u16 = 1024;
+
+// Existing bond files contain only Microsoft-verified credentials.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Issuer {
+    #[default]
+    Microsoft,
+    Unknown,
+}
 
 pub fn fingerprint(bytes: &[u8]) -> String {
     crate::hex(&openssl::sha::sha256(bytes))
@@ -86,15 +96,17 @@ impl Issuers {
         })
     }
 
-    pub fn verify_v1(&self, der: &[u8]) -> io::Result<PKey<Public>> {
+    pub fn v1_key(&self, der: &[u8]) -> io::Result<(PKey<Public>, Issuer)> {
         if der.len() > usize::from(V1_CERTIFICATE_LIMIT) {
             return Err(Error::other("oversized accessory certificate"));
         }
         let leaf = X509::from_der(der)?;
-        // X509_verify checks only the signature. Enforce the end-entity
-        // constraints and validity interval before accepting the device key.
+        // Both paths require a well-formed device certificate. A missing
+        // usage extension differs from one that forbids key encipherment.
         let now = Asn1Time::days_from_now(0)?;
+        let expired = !leaf.not_after().compare(&now)?.is_gt();
         let flags = unsafe { openssl_sys::X509_get_extension_flags(leaf.as_ptr()) };
+        let usage = leaf.key_usage();
         const REJECT: u32 = openssl_sys::EXFLAG_CA
             | openssl_sys::EXFLAG_INVALID
             | openssl_sys::EXFLAG_INVALID_POLICY
@@ -103,18 +115,26 @@ impl Issuers {
         if leaf.to_der()? != der
             || flags & REJECT != 0
             || leaf.not_before().compare(&now)?.is_gt()
-            || !leaf.not_after().compare(&now)?.is_gt()
-            || !has_accessory_purpose(&leaf)?
-            || leaf.key_usage().is_none_or(|u| {
+            || !leaf.not_before().compare(leaf.not_after())?.is_lt()
+            || usage.is_some_and(|u| {
                 !u.contains(X509KeyUsage::KEY_ENCIPHERMENT)
                     || u.contains(X509KeyUsage::KEY_CERT_SIGN)
             })
         {
             return Err(Error::other("invalid RSA accessory end-entity certificate"));
         }
+        let key = leaf.public_key()?;
+        if key.id() != Id::RSA || key.bits() != 2048 {
+            return Err(Error::other("expected RSA-2048 accessory certificate"));
+        }
         for issuer in &self.rsa {
             if !leaf.issuer_name().try_cmp(&issuer.name)?.is_eq() {
                 continue;
+            }
+            // A matching name commits us to the full pinned policy. Failure
+            // of any check here must never lead to a first-use prompt.
+            if expired || usage.is_none() || !permits_accessory(&leaf, Issuer::Microsoft)? {
+                return Err(Error::other("invalid RSA accessory end-entity certificate"));
             }
             // A key pin can check the optional key ID (RFC 5280 §4.2.1.2).
             // Never ignore a reference to a specific issuer certificate.
@@ -129,35 +149,53 @@ impl Issuers {
             if !leaf.verify(&issuer.key)? {
                 return Err(Error::other("invalid accessory certificate signature"));
             }
-            let key = leaf.public_key()?;
-            if key.id() != Id::RSA || key.bits() != 2048 {
-                return Err(Error::other("expected RSA-2048 accessory certificate"));
-            }
-            return Ok(key);
+            return Ok((key, Issuer::Microsoft));
         }
-        Err(Error::other("unknown Xbox accessory issuer"))
+        if !permits_accessory(&leaf, Issuer::Unknown)? {
+            return Err(Error::other("incompatible accessory certificate purpose"));
+        }
+        // Check the supplied modulus and exponent before encrypting a secret
+        // to a key with no trusted issuer. Finished still proves possession.
+        let ctx = PkeyCtx::new(&key)?;
+        // SAFETY: ctx owns a live OpenSSL context for the public key above.
+        if unsafe { openssl_sys::EVP_PKEY_public_check(ctx.as_ptr()) } != 1 {
+            return Err(Error::other("invalid accessory RSA public key"));
+        }
+        if expired {
+            eprintln!("[warning] GIP v1 device certificate from an unknown issuer has expired");
+        }
+        Ok((key, Issuer::Unknown))
     }
 }
 
-fn has_accessory_purpose(cert: &X509Ref) -> io::Result<bool> {
+fn permits_accessory(cert: &X509Ref, issuer: Issuer) -> io::Result<bool> {
     // X509_get_ext_d2i allocates a STACK_OF(ASN1_OBJECT) for extendedKeyUsage.
     // The owning Stack frees both it and its elements.
+    let mut critical = 0;
     let ptr = unsafe {
         openssl_sys::X509_get_ext_d2i(
             cert.as_ptr(),
             Nid::EXT_KEY_USAGE.as_raw(),
-            std::ptr::null_mut(),
+            &mut critical,
             std::ptr::null_mut(),
         )
     };
     if ptr.is_null() {
-        return Ok(false);
+        // Only -1 means absent. Duplicate and undecodable extensions fail.
+        return Ok(issuer == Issuer::Unknown && critical == -1);
     }
     let purposes = unsafe { Stack::<Asn1Object>::from_ptr(ptr.cast()) };
     let expected = Asn1Object::from_str(ACCESSORY_EKU)?;
-    Ok(purposes
-        .iter()
-        .any(|oid| unsafe { openssl_sys::OBJ_cmp(oid.as_ptr(), expected.as_ptr()) } == 0))
+    // Inspect individual OIDs so an empty list or a restriction such as
+    // TLS-only cannot be mistaken for an unfamiliar vendor purpose.
+    Ok(purposes.iter().any(|oid| {
+        (issuer == Issuer::Unknown
+            && matches!(
+                oid.nid().as_raw(),
+                openssl_sys::NID_undef | openssl_sys::NID_anyExtendedKeyUsage
+            ))
+            || unsafe { openssl_sys::OBJ_cmp(oid.as_ptr(), expected.as_ptr()) } == 0
+    }))
 }
 
 #[cfg(test)]

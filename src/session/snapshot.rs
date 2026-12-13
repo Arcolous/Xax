@@ -55,13 +55,28 @@ impl Clients {
                     Link::Open { .. } if authenticating => State::Authenticating,
                     Link::Open { .. } => State::Identifying,
                     Link::KeyInstalled { .. } => State::Encrypting,
+                    Link::Encrypted if client.enrolling.is_some() && client.approval.is_some() => {
+                        State::AwaitingApproval
+                    }
                     Link::Encrypted if primary.is_some_and(|ep| ep.start_request.is_some()) => {
                         State::Starting
                     }
                     Link::Encrypted if client.connected() => State::Connected,
                     Link::Encrypted => State::Identifying,
                 };
+                let issuer = if client.link == Link::Encrypted {
+                    client
+                        .enrolling
+                        .or_else(|| bonds.credential(client.mac))
+                        .map(|b| b.issuer)
+                } else {
+                    None
+                };
                 Device {
+                    issuer,
+                    approval: client.approval.as_ref().map(|p| p.info.clone()),
+                    chatpad_enabled: (issuer == Some(crate::trust::Issuer::Unknown))
+                        .then_some(client.chatpad == Some(true)),
                     rumble_enabled: state == State::Connected && bonds.rumble_enabled(client.mac),
                     slot,
                     nickname: bonds

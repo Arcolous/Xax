@@ -51,8 +51,16 @@ fn connect() -> io::Result<(LinkKey, LinkKey)> {
 // Leave Device Finished for the caller so a session can process the proof
 // through the normal GIP receive path and authorize the resulting credential.
 pub(crate) fn prepare_v2(
+    host: Exchange,
+    identity: &EcKey<Private>,
+) -> io::Result<(Exchange, Vec<u8>, LinkKey)> {
+    prepare_with_issuer(host, identity, crate::trust::Issuer::Microsoft)
+}
+
+pub(crate) fn prepare_with_issuer(
     mut host: Exchange,
     identity: &EcKey<Private>,
+    trust: crate::trust::Issuer,
 ) -> io::Result<(Exchange, Vec<u8>, LinkKey)> {
     request(&data(host.receive(ACK)?), 2, 80);
     let mut upgrade = client_data(2, 2, &[0; 80]);
@@ -62,7 +70,12 @@ pub(crate) fn prepare_v2(
     let mut transcript = host_hello[6..host_hello.len() - 8].to_vec();
 
     request(&data(host.receive(ACK)?), 0x22, 172);
-    let mut boot = hello(0x44, 2);
+    // The unassigned issuer supplies no component list or Microsoft boot
+    // digest. Its device key must still sign the exact bytes sent in Hello.
+    let mut boot = match trust {
+        crate::trust::Issuer::Microsoft => hello(0x44, 2),
+        crate::trust::Issuer::Unknown => [0; 172],
+    };
     rand_bytes(&mut boot[..32])?;
     let device_hello = client_data(0x22, 2, &boot);
     transcript.extend_from_slice(&device_hello[6..]);
@@ -72,17 +85,28 @@ pub(crate) fn prepare_v2(
     let issuer = EcKey::generate(&group)?;
     let mut cert = [0; 768];
     cert[..8].copy_from_slice(b"IPCS\x01\x01\x01\x01");
+    if trust == crate::trust::Issuer::Unknown {
+        cert[7] = 0;
+    }
     cert[12..76].copy_from_slice(&public(identity)?);
     let signed = signature(&issuer, &sha256(&cert[..192]))?;
     cert[192..256].copy_from_slice(&signed);
     let issued = client_data(0x23, 2, &cert);
     transcript.extend_from_slice(&issued[6..]);
-    let issuers = crate::trust::tests::v2_issuer(&public(&issuer)?)?;
-    assert!(host.receive(&issued).is_err());
-    assert!(host.fingerprint.is_none());
-    let Reply::VerifiedCertificate(next) = host.receive_with_issuers(&issued, &issuers)? else {
-        panic!("credential did not verify");
+    let next = match trust {
+        crate::trust::Issuer::Microsoft => {
+            let issuers = crate::trust::tests::v2_issuer(&public(&issuer)?)?;
+            assert!(host.receive(&issued).is_err());
+            assert!(host.fingerprint.is_none());
+            let Reply::VerifiedCertificate(next) = host.receive_with_issuers(&issued, &issuers)?
+            else {
+                panic!("credential did not verify");
+            };
+            next
+        }
+        crate::trust::Issuer::Unknown => data(host.receive(&issued)?),
     };
+    assert_eq!(host.issuer, trust);
     assert_eq!(host.fingerprint, Some(sha256(&public(identity)?)));
     request(&next, 0x24, 128);
 
@@ -94,6 +118,11 @@ pub(crate) fn prepare_v2(
         &sha256(&[&boot[44..76], &challenge].concat()),
     )?);
     let signed_key = client_data(0x24, 2, &device_key);
+    if trust == crate::trust::Issuer::Unknown {
+        let mut forged = signed_key.clone();
+        *forged.last_mut().unwrap() ^= 1;
+        assert!(host.receive(&forged).is_err());
+    }
     transcript.extend_from_slice(&signed_key[6..]);
     let Reply::VerifiedDeviceKey(host_key) = host.receive(&signed_key)? else {
         panic!("device key did not verify");
@@ -128,6 +157,9 @@ pub(crate) fn prepare_v2(
         b"Device Finished",
         &sha256(&transcript),
     )?);
+    let mut forged = finish;
+    forged[0] ^= 1;
+    assert!(host.receive(&client_data(0x27, 2, &forged)).is_err());
     let finish = client_data(0x27, 2, &finish);
     let device_key = prf(
         &*master,

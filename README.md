@@ -107,7 +107,7 @@ Run the commands for your distribution from the Xax directory. `--skip-deps` ski
 
 ```sh
 sudo dnf install gcc glibc-devel pkgconf-pkg-config openssl-devel ca-certificates \
-    mt7xxx-firmware pipewire-utils util-linux-core systemd systemd-udev
+    mt7xxx-firmware pipewire-utils libnotify util-linux-core systemd systemd-udev
 command -v curl >/dev/null || sudo dnf install curl
 ./install.sh --skip-deps
 ```
@@ -119,11 +119,11 @@ On Ubuntu 26.04 and later, install `linux-firmware-mediatek`. On earlier release
 ```sh
 sudo apt update
 sudo apt install build-essential pkg-config libssl-dev ca-certificates curl \
-    pipewire-bin util-linux systemd udev
+    pipewire-bin libnotify-bin util-linux systemd udev
 ./install.sh --skip-deps
 ```
 
-On other distributions, install a C toolchain, `pkg-config`, OpenSSL development headers, CA certificates, `curl`, `flock`, systemd (including `libsystemd.so.0`) and udev. Install `pw-cat` for headset audio. Then run `./install.sh`.
+On other distributions, install a C toolchain, `pkg-config`, OpenSSL development headers, CA certificates, `curl`, `flock`, systemd (including `libsystemd.so.0`) and udev. Install `pw-cat` for headset audio and `notify-send` with `--action` support for desktop approvals. Then run `./install.sh`.
 
 ### Choose a radio
 
@@ -148,7 +148,7 @@ Replace `INTERFACE` with your Wi-Fi card’s name. Stop the service before start
 Plug in the adapter. Xax starts a service for each supported adapter and stops it when you unplug it. Use `xax probe` to check the bound driver and any radio block. Leave the dongle’s station disconnected and down. With NetworkManager, Xax’s udev rule marks the Xbox adapter unmanaged. If you changed drivers, unplug and reinsert the dongle to start from a cold radio.
 
 1. Run `xax pair` or press the adapter’s pairing button. The original dongle blinks while the 60-second pairing window is open. Use `xax status --watch` on any model.
-2. Turn on the controller and hold its pairing button until the Xbox light flashes rapidly. A steady light indicates a connection. Repeat both steps for each new controller.
+2. Turn on the controller and hold its pairing button until the Xbox light flashes rapidly. Check for an [approval request](#uncertified-devices) if the device has an unfamiliar issuer. Repeat both steps for each new controller.
 3. To reconnect a paired controller, press the Xbox button.
 
 Use `xax pair --wait` to keep the command open until the controller connects. It prints the device name and slot once setup is complete. For gamepads, Xax waits for the first valid main input report to reach Linux. A resting report counts, so you can leave the controls untouched. It exits with an error if pairing times out, fails or is cancelled. Only one command can wait per adapter. A second waiter replaces the first.
@@ -219,7 +219,7 @@ Direct USB remains an explicit option for receivers without equivalent Linux sup
 
 Xax identifies the model by the [pinned SHA-256 digest](packaging/usb.sha256). Only the selected models use direct USB. Unplug those receivers before running `./install.sh` without these options to return to the stock driver. An ordinary update retains previously managed images without activating them. A clean reinstall or uninstall removes the previous managed files. Keep your own copy of any image you need.
 
-Xax authenticates controllers offline using [pinned public keys](src/trust/README.md). You don't need to import a certificate or download anything from Microsoft. Xax leaves the system trust store unchanged. Build tools, Cargo dependencies and distribution packages may still need network access.
+Xax authenticates controllers offline using [pinned issuer keys and individually approved device keys](src/trust/README.md). You don't need to import or download certificates. Xax leaves the system trust store unchanged. Build tools, Cargo dependencies and distribution packages may still need network access.
 
 For an offline installation outside SteamOS, install the dependencies and cache Rust and the Cargo crates first. Then run `CARGO_NET_OFFLINE=true ./install.sh --skip-deps` from the checkout.
 

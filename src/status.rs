@@ -59,12 +59,58 @@ pub enum State {
     Identifying,
     Authenticating,
     Encrypting,
+    AwaitingApproval,
     Starting,
     Connected,
 }
 
+pub(crate) const UNCERTIFIED_DEVICE: &str = "Uncertified device";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Permission {
+    Device,
+    Chatpad,
+}
+
+impl Permission {
+    pub fn advice(self) -> &'static str {
+        match self {
+            Self::Device => "Approve only if you started pairing and trust this device.",
+            Self::Chatpad => "Allowing Chatpad lets this device type and send keyboard shortcuts.",
+        }
+    }
+
+    pub fn warning(self) -> String {
+        format!("{UNCERTIFIED_DEVICE}. {}", self.advice())
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Approval {
+    pub kind: Permission,
+    pub request: String,
+}
+
+impl Approval {
+    pub fn instructions(&self, suffix: &str) -> String {
+        format!(
+            "{} Run xax approve {}{suffix} or xax deny {}{suffix}.",
+            self.kind.warning(),
+            self.request,
+            self.request
+        )
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 pub struct Device {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub issuer: Option<crate::trust::Issuer>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub approval: Option<Approval>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub chatpad_enabled: Option<bool>,
     #[serde(default = "rumble_on")]
     pub rumble_enabled: bool,
     pub slot: u8,
@@ -84,6 +130,8 @@ pub struct Device {
 #[serde(tag = "state", rename_all = "snake_case")]
 pub enum PairingFeedback {
     Verifying,
+    AwaitingApproval,
+    Denied,
     Paired { slot: u8, name: String },
     TimedOut,
     Cancelled,

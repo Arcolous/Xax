@@ -4,7 +4,7 @@ use nix::{
     unistd::Uid,
 };
 use std::{
-    io::{self, Read, Write},
+    io::{self, BufRead, BufReader, Read, Write},
     net::Shutdown,
     os::{
         linux::net::SocketAddrExt,
@@ -101,8 +101,21 @@ pub fn command(address: SocketAddr, request: &str) -> io::Result<()> {
         eprintln!("Hold the device's pairing button. Run xax pair --stop{suffix} to cancel.");
     }
     let mut reply = String::new();
-    s.take(128 * 1024).read_to_string(&mut reply)?;
-    if reply.len() == 128 * 1024 {
+    let mut reader = BufReader::new(s.take(128 * 1024));
+    if waiting {
+        // Pairing can require a decision while this command is still waiting.
+        // Print progress as it arrives, preserving the final OK/ERR response.
+        loop {
+            reader.read_line(&mut reply)?;
+            let Some(info) = reply.strip_prefix("INFO ") else {
+                break;
+            };
+            eprint!("{info}");
+            reply.clear();
+        }
+    }
+    reader.read_to_string(&mut reply)?;
+    if reader.get_ref().limit() == 0 {
         return Err(io::Error::other("control reply too large"));
     }
     let text = reply.strip_prefix("OK ").ok_or_else(|| {

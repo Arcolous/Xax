@@ -37,6 +37,14 @@ fn adapter_errors_show_only_the_requested_command_before_usb_lookup() {
         &["rumble", "1", "off", "--port"],
         &["unpair"],
         &["paired", "1"],
+        &["approve"],
+        &["approve", "1"],
+        &["approve", "fffffffffffffffg"],
+        &["deny", "010101010101"],
+        &["deny", "0101010101010101", "--port"],
+        &["chatpad", "on"],
+        &["chatpad", "17", "off"],
+        &["chatpad", "2", "allow"],
         &["pair", "--stop", "--port"],
         &["pair", "--wait", "--stop"],
         &["pair", "--wait", "--port"],
@@ -110,7 +118,14 @@ fn wireless_commands_are_available_in_the_standard_build() {
     let help = run(&["--help"]);
     let wifi = run(&["wifi", "--help"]);
     assert_eq!(run(&[]).stdout, help.stdout);
-    for command in ["xax pair --wait", "xax status --watch", "xax wifi"] {
+    for command in [
+        "xax pair --wait",
+        "xax status --watch",
+        "xax wifi",
+        "xax approve REQUEST",
+        "xax deny REQUEST",
+        "xax chatpad SLOT|DEVICE_ID on|off",
+    ] {
         assert!(String::from_utf8_lossy(&help.stdout).contains(command));
     }
     assert!(wifi.status.success());

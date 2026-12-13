@@ -1,4 +1,5 @@
 //! One event loop owns the radio and all wireless client IDs (WCIDs).
+mod approval;
 mod channels;
 mod check;
 mod diagnostics;
@@ -15,7 +16,7 @@ use crate::{
     metadata,
     radio::{Radio, Wireless},
     security::{Exchange, LinkKey, Reply},
-    status::PairingFeedback,
+    status::{PairingFeedback, UNCERTIFIED_DEVICE},
     trigger_test::TriggerTest,
     usb::{InputEndpoint, Transfers},
     wire::{self, Event, Mac},
@@ -271,6 +272,10 @@ struct Client {
     mac: Mac,
     endpoints: BTreeMap<u8, Endpoint>,
     counters: Option<[u64; 16]>,
+    // A first-use key may only finish protected discovery until approved.
+    enrolling: Option<Bond>,
+    approval: Option<approval::Prompt>,
+    chatpad: Option<bool>,
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Retirement {
@@ -332,9 +337,14 @@ struct Endpoint {
     hid: Option<crate::hid::Hid>,
     recent: VecDeque<[u8; 32]>,
     protected: bool,
+    defer_activation: bool,
+    held: Option<(metadata::Profile, Vec<u8>)>,
+    is_chatpad: bool,
     config: Option<(metadata::Profile, RequestTimer)>,
     #[cfg(test)]
     record_input: bool,
+    #[cfg(test)]
+    recorded_hid: Option<std::os::unix::net::UnixDatagram>,
     pad: Option<Pad>,
     returning: Option<Box<PausedPad>>,
     reserved_until: Option<Instant>,
@@ -407,6 +417,9 @@ impl Client {
             link,
             endpoints: BTreeMap::new(),
             counters: None,
+            enrolling: None,
+            approval: None,
+            chatpad: Some(true),
         }
     }
 
@@ -416,6 +429,7 @@ impl Client {
 
     fn connected(&self) -> bool {
         self.link == Link::Encrypted
+            && self.enrolling.is_none()
             && !self.awaiting_metadata()
             && self
                 .endpoints
@@ -485,6 +499,14 @@ impl Client {
             data = rest;
             if frame.valid_flags() {
                 let index = frame.endpoint();
+                if self.enrolling.is_some()
+                    && (index != 0
+                        || frame.flags & SYSTEM == 0
+                        || frame.command != 4
+                        || !self.awaiting_metadata())
+                {
+                    continue;
+                }
                 if self.awaiting_metadata()
                     && (index != 0 || frame.flags & SYSTEM == 0 || !matches!(frame.command, 3 | 4))
                 {
@@ -516,8 +538,18 @@ impl Client {
                     None
                 };
                 let endpoint = self.endpoints.entry(index).or_default();
+                if endpoint.held.is_some()
+                    && (frame.flags & SYSTEM == 0 || !matches!(frame.command, 2 | 3))
+                {
+                    continue;
+                }
                 let previous = endpoint.identity;
                 endpoint.protected = self.link == Link::Encrypted;
+                endpoint.defer_activation = if index == 0 {
+                    self.enrolling.is_some()
+                } else {
+                    self.chatpad != Some(true)
+                };
                 endpoint
                     .receive(
                         &route,
@@ -562,7 +594,7 @@ impl Client {
         }
         for (&index, endpoint) in &mut self.endpoints {
             let now = Instant::now();
-            if self.link == Link::Encrypted {
+            if self.link == Link::Encrypted && self.enrolling.is_none() && endpoint.held.is_none() {
                 endpoint
                     .battery
                     .service(self.mac, id, index, &endpoint.name, now);
@@ -717,6 +749,7 @@ impl Endpoint {
                             return Ok(());
                         };
                         let bond = Bond {
+                            issuer: auth.issuer,
                             version: auth.version(),
                             fingerprint,
                             vendor: identity.vendor(),
@@ -820,6 +853,25 @@ impl Endpoint {
                     data.len(),
                     device_name::class(profile.layout)
                 );
+                self.is_chatpad = profile.layout == metadata::Layout::Chatpad;
+                if self.is_chatpad
+                    && !profile.hid_range.is_some_and(|(start, end)| {
+                        crate::hid::Hid::supports_chatpad(&data[start..end])
+                    })
+                {
+                    self.fail(
+                        route,
+                        test,
+                        Retirement::RejectedMetadata("unsupported Chatpad descriptor"),
+                    );
+                    return Ok(());
+                }
+                if self.defer_activation && (index == 0 || self.is_chatpad) {
+                    // Do not START the endpoint or publish uinput, UHID, audio
+                    // or controls while the user is considering this request.
+                    self.held = Some((profile, data.into_owned()));
+                    return Ok(());
+                }
                 self.battery.identify(identity);
                 self.activate(route, identity, profile, &data)?;
             }
@@ -997,6 +1049,13 @@ impl Endpoint {
             audio.attach(route.address(), &self.name, Instant::now());
         }
         if profile.layout == metadata::Layout::Chatpad {
+            #[cfg(test)]
+            if self.record_input {
+                let (hid, reader) = crate::hid::Hid::test_pair()?;
+                self.hid = Some(hid);
+                self.recorded_hid = Some(reader);
+                return Ok(());
+            }
             match crate::hid::Hid::create(
                 &self.name,
                 identity,
@@ -1744,6 +1803,7 @@ struct Session<'a, R> {
     archive: diagnostics::Archive,
     pair: Pairing,
     bonds: Bonds,
+    read_only: bool,
     trigger_test: TriggerTest,
     #[cfg(test)]
     last_disconnect: Option<String>,
@@ -1768,6 +1828,7 @@ impl<'a, R: Wireless> Session<'a, R> {
             last_disconnect: None,
             pair: Pairing::new(now),
             bonds,
+            read_only: false,
         }
     }
     fn poll_timeout(&self, now: Instant) -> Duration {
@@ -1848,8 +1909,8 @@ impl<'a, R: Wireless> Session<'a, R> {
     }
 
     fn disconnect_unpaired(&mut self, mac: Mac, reason: &'static str) -> io::Result<()> {
-        if !self.bonds.paired().contains_key(&mac)
-            && let Some((&slot, client)) = self.clients.0.iter_mut().find(|(_, c)| c.mac == mac)
+        if let Some((&slot, client)) = self.clients.0.iter_mut().find(|(_, c)| c.mac == mac)
+            && (client.enrolling.is_some() || !self.bonds.paired().contains_key(&mac))
         {
             client.stop_outputs(slot, self.r);
             self.r.disassociate(mac)?;
@@ -1876,11 +1937,22 @@ impl<'a, R: Wireless> Session<'a, R> {
                 )),
             );
         }
+        self.report_approval();
         Ok(())
     }
 
     fn adapter_command(&mut self, request: &str, now: Instant, peer: impl Write) -> io::Result<()> {
         let result = match request {
+            _ if self.read_only
+                && !matches!(
+                    request.split_once(' '),
+                    Some(("approve" | "deny" | "chatpad", _))
+                ) =>
+            {
+                Err(io::Error::other(
+                    "saved Wi-Fi profiles only accept Chatpad decisions for this connection",
+                ))
+            }
             "pair" => {
                 self.start_pairing(now)?;
                 Ok("Pairing open. Hold the device's pairing button. Use xax status --watch for progress or xax pair --stop to cancel.".into())
@@ -1897,6 +1969,11 @@ impl<'a, R: Wireless> Session<'a, R> {
             }
             "paired" => {
                 let mut devices = Vec::new();
+                for (&slot, client) in &self.clients.0 {
+                    if let Some(prompt) = &client.approval {
+                        devices.push(format!("Slot {slot}  {}", prompt.info.instructions("")));
+                    }
+                }
                 for (mac, device) in self.bonds.paired() {
                     let bond = device.bond;
                     let mut model = device_name::hello(bond.vendor, bond.product, true);
@@ -1914,8 +1991,18 @@ impl<'a, R: Wireless> Session<'a, R> {
                     };
                     let name = device_name::display(&model, device.nickname.as_deref(), usize::MAX);
                     let rumble = if device.rumble_disabled { "off" } else { "on" };
+                    let trust = if bond.issuer == crate::trust::Issuer::Unknown {
+                        let chatpad = if device.chatpad == Some(true) {
+                            "on"
+                        } else {
+                            "off"
+                        };
+                        format!("  ·  {UNCERTIFIED_DEVICE}  ·  Chatpad {chatpad}")
+                    } else {
+                        String::new()
+                    };
                     devices.push(format!(
-                        "{}  {state:8}  {name}  ·  Rumble {rumble}",
+                        "{}  {state:8}  {name}  ·  Rumble {rumble}{trust}",
                         crate::hex(mac)
                     ));
                 }
@@ -1930,6 +2017,16 @@ impl<'a, R: Wireless> Session<'a, R> {
                 self.bonds
                     .set_global_rumble(enabled)
                     .map(|()| format!("Global {request}."))
+            }
+            _ if let Some((action @ ("approve" | "deny"), code)) = request.split_once(' ') => {
+                self.decide(code, action == "approve", now)
+            }
+            _ if let Some((target, state @ ("on" | "off"))) = request
+                .strip_prefix("chatpad ")
+                .and_then(|s| s.split_once(' '))
+                && let Some(mac) = self.saved_target(target) =>
+            {
+                self.set_chatpad(mac, state == "on")
             }
             _ if let Some(target) = request.strip_prefix("identify ") => {
                 self.controller_check(target, true, now)
@@ -1987,6 +2084,7 @@ impl<'a, R: Wireless> Session<'a, R> {
             }
             _ if request.starts_with("unpair ")
                 || request.starts_with("rename ")
+                || request.starts_with("chatpad ")
                 || request.starts_with("rumble ") =>
             {
                 Err(io::Error::other(
@@ -2026,7 +2124,7 @@ impl<'a, R: Wireless> Session<'a, R> {
         {
             // A global mute may have changed since the last periodic check.
             self.bonds.refresh_global_rumble();
-            if request == "pair --wait" {
+            if request == "pair --wait" && !self.read_only {
                 self.wait_for_pairing(now, peer)?;
             } else {
                 self.adapter_command(&request, now, peer)?;
@@ -2035,13 +2133,14 @@ impl<'a, R: Wireless> Session<'a, R> {
         if let Some(server) = status {
             server.poll(now, || self.snapshot(now));
         }
+        self.poll_approvals(now);
         Ok(())
     }
 
     fn handle(&mut self, event: Option<Event<'_>>, received: Instant) -> io::Result<()> {
         let now = Instant::now();
         match event {
-            Some(Event::Button) => self.start_pairing(received)?,
+            Some(Event::Button) if !self.read_only => self.start_pairing(received)?,
             // The request must belong to this window and still be valid at dispatch.
             Some(Event::Pair(mac)) if self.pair.accepts(received) && now < self.pair.until => {
                 if !self.r.pair(mac)? {
@@ -2128,7 +2227,18 @@ impl<'a, R: Wireless> Session<'a, R> {
                     client.endpoints.get_mut(&0).and_then(|ep| ep.key.take())
                 {
                     let previous = self.bonds.credential(mac);
-                    let authorized = self.bonds.authorize(mac, bond, Instant::now());
+                    let at = Instant::now();
+                    let authorized = if self.pair.candidate == Some(mac)
+                        && self.bonds.needs_approval(mac, bond, at)
+                    {
+                        // Finish the time-sensitive encrypted handshake. This
+                        // candidate has no permission to activate any endpoint.
+                        client.enrolling = Some(bond);
+                        client.chatpad = None;
+                        Ok(true)
+                    } else {
+                        self.bonds.authorize(mac, bond, at)
+                    };
                     // A replacement credential must never inherit an input device,
                     // even if the directory sync failed after the file was replaced.
                     if previous != self.bonds.credential(mac) {
@@ -2161,6 +2271,9 @@ impl<'a, R: Wireless> Session<'a, R> {
 
                     client.link = Link::key_installed(sequence, Instant::now());
                 }
+                if secure && (client.enrolling.is_some() || client.chatpad.is_none()) {
+                    self.check_approval(id, now)?;
+                }
             }
             Some(Event::Encrypt(id, mac)) => {
                 if let Some(client) = self.clients.matched(id, mac, received)
@@ -2172,7 +2285,16 @@ impl<'a, R: Wireless> Session<'a, R> {
                     let first = matches!(client.link, Link::KeyInstalled { .. });
                     client.link = Link::Encrypted;
                     if first {
-                        let returning = self.reconnects.take(mac);
+                        let returning = if client.enrolling.is_some() {
+                            None
+                        } else {
+                            if let Some(saved) = self.bonds.paired().get(&mac)
+                                && saved.bond.issuer == crate::trust::Issuer::Unknown
+                            {
+                                client.chatpad = saved.chatpad;
+                            }
+                            self.reconnects.take(mac)
+                        };
                         println!("{}: enabled wireless encryption", client.label(id));
                         if let Some(ep) = client.endpoints.get_mut(&0) {
                             let pause = ep.audio.is_none();
@@ -2190,7 +2312,9 @@ impl<'a, R: Wireless> Session<'a, R> {
                                 record_input: ep.record_input,
                                 ..Endpoint::default()
                             };
-                            ep.set_nickname(self.bonds.nickname(mac));
+                            if client.enrolling.is_none() {
+                                ep.set_nickname(self.bonds.nickname(mac));
+                            }
                             let route = Route {
                                 id,
                                 index: 0,
@@ -2253,7 +2377,8 @@ impl<'a, R: Wireless> Session<'a, R> {
                 self.pair.activity(Instant::now());
             }
             let mac = client.mac;
-            let rejected = matches!(client.retirement(), Some(Retirement::RejectedMetadata(_)));
+            let rejected = matches!(client.retirement(), Some(Retirement::RejectedMetadata(_)))
+                || client.approval.is_some() && client.enrolling.is_some();
             if self.bonds.paired().contains_key(&mac) {
                 self.archive
                     .store(id, client, self.r.channel(), reason, now);
@@ -3900,6 +4025,7 @@ mod tests {
     #[test]
     fn original_controller_reconnect_advances_transmit_pn_after_driver_restart() -> io::Result<()> {
         let bond = Bond {
+            issuer: crate::trust::Issuer::Microsoft,
             vendor: 0x045e,
             product: 0x02d1,
             version: 1,
@@ -3960,6 +4086,7 @@ mod tests {
                     .get_mut(&0)
                     .unwrap();
                 let bond = Bond {
+                    issuer: crate::trust::Issuer::Microsoft,
                     version,
                     fingerprint,
                     vendor: 0x045e,
@@ -3984,7 +4111,7 @@ mod tests {
         })
     }
 
-    fn command(s: &mut Session<Radio>, request: &str) -> io::Result<String> {
+    pub(super) fn command(s: &mut Session<Radio>, request: &str) -> io::Result<String> {
         let mut reply = Vec::new();
         s.adapter_command(request, Instant::now(), &mut reply)?;
         Ok(String::from_utf8(reply).unwrap())
@@ -4189,6 +4316,7 @@ mod tests {
             assert!(s.pair.opened_at.is_none());
             s.event(&pkt(0, &[]))?;
             let bond = Bond {
+                issuer: crate::trust::Issuer::Microsoft,
                 version: 2,
                 vendor: 0x045e,
                 product: 0x02ea,
@@ -4320,7 +4448,7 @@ mod tests {
         bytes
     }
 
-    fn controller_packets(ap: Mac) -> impl Fn(u16, &[u8]) -> Vec<u8> {
+    pub(super) fn controller_packets(ap: Mac) -> impl Fn(u16, &[u8]) -> Vec<u8> {
         move |kind, body| controller_packet(ap, 1, kind, body)
     }
 
@@ -5134,6 +5262,7 @@ mod tests {
             let now = Instant::now();
             let mut s = Session::new(radio, false, now, Bonds::load(&dir, ap)?);
             let bond = Bond {
+                issuer: crate::trust::Issuer::Microsoft,
                 version: 2,
                 vendor: 0x045e,
                 product: 0x02ea,

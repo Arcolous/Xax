@@ -61,8 +61,10 @@ printf '#!/bin/sh\nexit 1\n' > bin/curl
 chmod +x bin/curl
 # A working curl command may come from curl-minimal.
 absent=curl check build 42
+absent=libnotify check $'dnf install -y libnotify\nbuild' 42
 failure=17 check 'dnf install -y gcc openssl-devel mt7xxx-firmware' 17
 printf 'ID="ubuntu"\nVERSION_ID="24.04"\n' > os-release
+absent=libnotify-bin check $'apt-get update\napt-get install -y --no-remove libnotify-bin\nbuild' 42
 absent='libssl-dev linux-firmware linux-firmware-mediatek'
 check $'apt-get update\napt-get install -y --no-remove libssl-dev linux-firmware\nbuild' 42 --reinstall
 printf 'ID="ubuntu"\nVERSION_ID="26.04"\n' > os-release

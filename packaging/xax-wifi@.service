@@ -16,7 +16,9 @@ ProtectSystem=strict
 StateDirectory=xax-bonds
 StateDirectoryMode=0700
 LimitCORE=0
-ProtectHome=yes
+# The unprivileged notification helper needs the active user's bus in /run/user.
+ProtectHome=read-only
+InaccessiblePaths=-/home -/root
 PrivateTmp=yes
 
 [Install]

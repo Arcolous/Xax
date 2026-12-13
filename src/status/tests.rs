@@ -71,6 +71,45 @@ fn snapshot() -> Snapshot {
 }
 
 #[test]
+fn approval_instructions_include_the_right_port_and_permission() -> io::Result<()> {
+    let mut view = snapshot();
+    let device = &mut view.devices[0];
+    device.state = State::AwaitingApproval;
+    device.issuer = Some(crate::trust::Issuer::Unknown);
+    device.chatpad_enabled = Some(false);
+    device.approval = Some(Approval {
+        kind: Permission::Device,
+        request: "0123456789abcdef".into(),
+    });
+    let json = serde_json::to_value(&view)?;
+    assert_eq!(json["devices"][0]["approval"]["kind"], "device");
+    assert_eq!(json["devices"][0]["issuer"], "unknown");
+    assert_eq!(json["devices"][0]["chatpad_enabled"], false);
+    let render = |view: &Snapshot| -> io::Result<String> {
+        let mut out = vec![];
+        Options::default().write(&mut out, false, vec![adapter("1-3")], |_| {
+            Ok(serde_json::from_value(serde_json::to_value(view)?)?)
+        })?;
+        Ok(String::from_utf8(out).unwrap())
+    };
+    let text = render(&view)?;
+    for field in [
+        "Uncertified device",
+        "started pairing",
+        "xax approve 0123456789abcdef --port 1-3",
+        "xax deny 0123456789abcdef --port 1-3",
+    ] {
+        assert!(text.contains(field), "{text}");
+    }
+    view.devices[0].state = State::Connected;
+    view.devices[0].approval.as_mut().unwrap().kind = Permission::Chatpad;
+    let text = render(&view)?;
+    assert!(text.contains("Uncertified device · Chatpad off"));
+    assert!(text.contains("keyboard shortcuts"));
+    Ok(())
+}
+
+#[test]
 fn reads_snapshots_from_drivers_before_rumble_settings() {
     let mut old = serde_json::to_value(snapshot()).unwrap();
     old.as_object_mut().unwrap().remove("global_rumble");

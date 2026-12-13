@@ -1,6 +1,6 @@
 //! Each pairing window authorizes one new credential. A radio address only
 //! selects a candidate record, never sufficient proof of a reconnect.
-use crate::wire::Mac;
+use crate::{trust::Issuer, wire::Mac};
 use nix::unistd::Uid;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -14,6 +14,8 @@ use std::{
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Bond {
+    #[serde(default)]
+    pub issuer: Issuer,
     pub version: u8,
     pub fingerprint: [u8; 32],
     pub vendor: u16,
@@ -28,6 +30,9 @@ pub struct SavedDevice {
     pub nickname: Option<String>,
     #[serde(default)]
     pub rumble_disabled: bool,
+    // None on a user-approved key means off, ask on first Chatpad detection.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chatpad: Option<bool>,
 }
 
 pub fn validate_name(name: &str) -> io::Result<()> {
@@ -222,20 +227,38 @@ impl Bonds {
     }
 
     pub fn authorize(&mut self, mac: Mac, bond: Bond, now: Instant) -> io::Result<bool> {
-        if let Some(previous) = self.records.get(&mac) {
-            if previous.bond == bond {
-                if self.invited(mac, now) {
-                    self.pending = None;
-                }
-                return Ok(true);
+        if self.credential(mac) == Some(bond) {
+            if self.invited(mac, now) {
+                self.pending = None;
             }
-            if bond.version < previous.bond.version {
-                return Ok(false);
-            }
+            return Ok(true);
         }
-        if !self.invited(mac, now) {
+        if bond.issuer != Issuer::Microsoft || !self.can_enroll(mac, bond, now) {
             return Ok(false);
         }
+        self.save_new(mac, bond)?;
+        Ok(true)
+    }
+
+    fn can_enroll(&self, mac: Mac, bond: Bond, now: Instant) -> bool {
+        self.invited(mac, now)
+            && self
+                .credential(mac)
+                .is_none_or(|old| old != bond && bond.version >= old.version)
+    }
+
+    pub fn needs_approval(&self, mac: Mac, bond: Bond, now: Instant) -> bool {
+        bond.issuer == Issuer::Unknown && self.can_enroll(mac, bond, now)
+    }
+
+    pub fn approve(&mut self, mac: Mac, bond: Bond, now: Instant) -> io::Result<()> {
+        if !self.needs_approval(mac, bond, now) {
+            return Err(io::Error::other("device approval expired"));
+        }
+        self.save_new(mac, bond)
+    }
+
+    fn save_new(&mut self, mac: Mac, bond: Bond) -> io::Result<()> {
         let mut updated = self.records.clone();
         updated.insert(
             mac,
@@ -243,10 +266,10 @@ impl Bonds {
                 bond,
                 nickname: None,
                 rumble_disabled: false,
+                chatpad: None,
             },
         );
-        self.commit(updated, Some(mac))?;
-        Ok(true)
+        self.commit(updated, Some(mac))
     }
 
     pub fn nickname(&self, mac: Mac) -> Option<&str> {
@@ -280,6 +303,18 @@ impl Bonds {
 
     pub fn set_rumble(&mut self, mac: Mac, enabled: bool) -> io::Result<()> {
         self.update_device(mac, |device| device.rumble_disabled = !enabled)
+    }
+
+    pub fn set_chatpad(&mut self, mac: Mac, enabled: bool) -> io::Result<()> {
+        if !self
+            .credential(mac)
+            .is_some_and(|b| b.issuer == Issuer::Unknown)
+        {
+            return Err(io::Error::other(
+                "Chatpad permission applies only to user-approved devices",
+            ));
+        }
+        self.update_device(mac, |device| device.chatpad = Some(enabled))
     }
 
     pub fn rumble_enabled(&self, mac: Mac) -> bool {
@@ -321,6 +356,7 @@ impl Bonds {
     #[cfg(test)]
     pub fn fixture(peers: impl IntoIterator<Item = Mac>) -> Self {
         let bond = Bond {
+            issuer: crate::trust::Issuer::Microsoft,
             version: 2,
             fingerprint: [1; 32],
             vendor: 0x045e,
@@ -330,6 +366,7 @@ impl Bonds {
             bond,
             nickname: None,
             rumble_disabled: false,
+            chatpad: None,
         };
         Self {
             file: PathBuf::new(),
@@ -344,6 +381,42 @@ impl Bonds {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn old_pairings_keep_microsoft_trust_and_cannot_be_used_as_local_keys() -> io::Result<()> {
+        let mac = [2; 6];
+        let mut bonds = Bonds::fixture([mac]);
+        let mut legacy = serde_json::to_value(&bonds.paired()[&mac])?;
+        legacy.as_object_mut().unwrap().remove("issuer");
+        let saved: SavedDevice = serde_json::from_value(legacy)?;
+        assert_eq!(saved.bond.issuer, Issuer::Microsoft);
+        assert!(saved.chatpad.is_none());
+        let now = Instant::now();
+        assert!(bonds.authorize(mac, saved.bond, now)?);
+        let local = Bond {
+            issuer: Issuer::Unknown,
+            ..saved.bond
+        };
+        assert!(!bonds.authorize(mac, local, now)?);
+        assert!(!bonds.needs_approval(mac, local, now));
+        assert!(bonds.approve(mac, local, now).is_err());
+        assert!(bonds.set_chatpad(mac, true).is_err());
+        bonds.invite(mac, now);
+        assert!(!bonds.needs_approval(
+            mac,
+            Bond {
+                version: 1,
+                ..local
+            },
+            now
+        ));
+        assert!(
+            bonds
+                .approve(mac, local, now + Duration::from_secs(60))
+                .is_err()
+        );
+        Ok(())
+    }
 
     #[test]
     fn unreadable_rumble_marker_preserves_last_setting_until_recovery() -> io::Result<()> {
@@ -425,6 +498,7 @@ mod tests {
         ));
         let mac = [2; 6];
         let bond = Bond {
+            issuer: crate::trust::Issuer::Microsoft,
             version: 2,
             fingerprint: [7; 32],
             vendor: 0x045e,

@@ -180,7 +180,16 @@ fn drain(s: &mut Session<Wifi<Recording>>, slot: u8) -> io::Result<()> {
 
 #[test]
 fn enrollment_and_saved_reconnect_verify_finished_and_require_fresh_keys() -> io::Result<()> {
-    use crate::security::synthetic::prepare_v2;
+    enrollment(crate::trust::Issuer::Microsoft)
+}
+
+#[test]
+fn first_use_requires_consent_and_encryption_then_recognizes_the_same_key() -> io::Result<()> {
+    enrollment(crate::trust::Issuer::Unknown)
+}
+
+fn enrollment(issuer: crate::trust::Issuer) -> io::Result<()> {
+    use crate::security::synthetic::prepare_with_issuer;
     use openssl::{
         ec::{EcGroup, EcKey},
         nid::Nid,
@@ -226,10 +235,12 @@ fn enrollment_and_saved_reconnect_verify_finished_and_require_fresh_keys() -> io
             .get_mut(&0)
             .unwrap();
         ep.record_input = true;
-        let (exchange, finish, key) = prepare_v2(ep.security.take().unwrap(), &identity)?;
+        let (exchange, finish, key) =
+            prepare_with_issuer(ep.security.take().unwrap(), &identity, issuer)?;
         ep.security = Some(exchange);
         let proof = gip::packet(6, SYSTEM, 10, &finish);
         s.wifi_packet(&mut packet(FIRST, 0x1188, &proof), Instant::now())?;
+        assert!(s.clients.0[&1].approval.is_none());
         poll(&mut s, FIRST)?;
         let complete = s.r.io.frames.borrow().last().unwrap().clone();
         assert_eq!(&complete[..2], [0x88, 2]);
@@ -240,6 +251,15 @@ fn enrollment_and_saved_reconnect_verify_finished_and_require_fresh_keys() -> io
             Instant::now(),
         )?;
         drain(&mut s, 1)?;
+        assert!(s.clients.0[&1].approval.is_none());
+        if issuer == crate::trust::Issuer::Unknown && !reconnect {
+            assert!(s.bonds.paired().is_empty());
+            let mut tampered = protected(FIRST, &key, 1, &identify);
+            *tampered.last_mut().unwrap() ^= 1;
+            s.wifi_packet(&mut tampered, Instant::now())?;
+            s.wifi_packet(&mut packet(FIRST, 0x1188, &identify), Instant::now())?;
+            assert!(s.clients.0[&1].approval.is_none());
+        }
         if let Some(mut stale) = previous.take() {
             s.wifi_packet(&mut stale, Instant::now())?;
             assert!(s.clients.0[&1].awaiting_metadata());
@@ -249,7 +269,31 @@ fn enrollment_and_saved_reconnect_verify_finished_and_require_fresh_keys() -> io
         drain(&mut s, 1)?;
         assert_eq!(s.snapshot(Instant::now()).connected, 0);
         let input = gip::packet(0x20, 0, 4, &[0; 14]);
-        s.wifi_packet(&mut protected(FIRST, &key, 2, &input), Instant::now())?;
+        if issuer == crate::trust::Issuer::Unknown && !reconnect {
+            let snapshot = s.snapshot(Instant::now());
+            let device = &snapshot.devices[0];
+            assert!(device.encrypted);
+            assert_eq!(device.state, status::State::AwaitingApproval);
+            let prompt = device.approval.as_ref().unwrap();
+            assert_eq!(prompt.kind, status::Permission::Device);
+            let code = &prompt.request;
+            s.wifi_packet(&mut protected(FIRST, &key, 2, &input), Instant::now())?;
+            assert!(s.clients.0[&1].endpoints[&0].pad.is_none());
+            assert!(s.bonds.paired().is_empty());
+            assert!(s.decide("bad", true, Instant::now()).is_err());
+            let mut response = Vec::new();
+            s.adapter_command(&format!("approve {code}"), Instant::now(), &mut response)?;
+            assert!(response.starts_with(b"OK "));
+            assert!(s.decide(code, true, Instant::now()).is_err());
+            assert!(s.bonds.paired()[&FIRST].chatpad.is_none());
+            drain(&mut s, 1)?;
+            // The input discarded while awaiting approval cannot be replayed.
+            s.wifi_packet(&mut protected(FIRST, &key, 2, &input), Instant::now())?;
+            assert!(!s.clients.0[&1].input_ready());
+        }
+        assert_eq!(s.bonds.paired()[&FIRST].bond.issuer, issuer);
+        assert!(s.clients.0[&1].approval.is_none());
+        s.wifi_packet(&mut protected(FIRST, &key, 3, &input), Instant::now())?;
         let view = s.snapshot(Instant::now());
         assert_eq!(view.connected, 1);
         assert_eq!(view.devices[0].authentication, Some(2));

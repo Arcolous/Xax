@@ -241,7 +241,13 @@ Move a stick during each of the five restart cycles. Each cycle passes when the 
 
 ### Controller authentication
 
-Run `cargo test --locked --bin xax -- trust:: attestation:: security::` to check the [issuer pins](src/trust/README.md), credential validation and both encrypted handshakes. The tests generate their own signing keys and check that the production verifier rejects them.
+Run `cargo test --locked --bin xax -- trust:: attestation:: security:: session::approval first_use bonds::` to check the [issuer pins and first-use rules](src/trust/README.md), credential validation, encrypted handshakes and approvals. The simulated GIP v1 peer with an unknown issuer omits both usage extensions. Its GIP v2 counterpart uses issuer ID zero and no boot components. Tests also cover certificate expiration, altered boot digests, invalid signatures, failed proofs, key changes, rejected and expired requests, replayed input and Chatpad revocation. The simulated Chatpad writes to an in-memory test socket.
+
+Run `cargo test --locked linux_status -- --ignored` on a host with Linux Unix sockets to check live pairing progress.
+
+Run `cargo test --locked --test notifications -- --ignored` as a regular user with `dbus-daemon` and an action-capable `/usr/bin/notify-send`. The [Rust notification test](tests/notifications.rs) uses a private session bus and simulated devices. It checks the **Uncertified device** warning, dismissal, denial, approval and separate Chatpad consent without displaying notifications on your desktop.
+
+For a hardware check, run `xax pair --wait` with a controller from an unknown issuer. Confirm that the request appears only after encrypted discovery and no input device appears before approval. Deny it, pair again and approve. Reconnect without pairing and check that input resumes without another prompt. Attach a Chatpad, deny keyboard access and verify the gamepad still works. Enable and revoke keyboard input with `xax chatpad SLOT on` and `xax chatpad SLOT off`. Unpair and check that the next enrollment asks again.
 
 To verify an actual GIP v1 controller certificate, set `XAX_TEST_GIP_CERT` to the DER payload of the controller's certificate message and run `cargo test --locked production_accessory_credential -- --ignored`. Keep recordings and individual device credentials outside the source tree.
 

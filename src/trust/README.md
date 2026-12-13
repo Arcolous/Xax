@@ -2,9 +2,22 @@
 
 Xax uses the public keys in [pins.rs](pins.rs) for both Xbox receivers and supplemental Wi-Fi. No issuer certificate, Windows driver or system trust store is needed. Controllers still send their own credentials. A successful signature check alone cannot establish a session. The controller must also prove possession of its device key, and a reconnect must match its saved bond.
 
+## Trust on first use
+
+Only an explicit pairing invitation can enroll a new device. For an unfamiliar issuer, Xax completes the encrypted handshake and validates protected primary metadata, then waits for a [user decision](../../README.md#uncertified-devices). Xax trusts only the approved device key. The issuer gains no authority to enroll other devices.
+
+Both protocols require a well-formed credential, a valid device key and a valid Finished proof. A device that claims a pinned Microsoft issuer must pass every check for that issuer. A failed check ends the exchange without offering approval.
+
+For **unknown issuers only**, the following exceptions apply.
+
+- **GIP v1** accepts an RSA-2048 device certificate without Microsoft's accessory purpose or a key usage extension. An explicit key usage must allow key encipherment and exclude certificate signing. Xax rejects incompatible purposes such as a TLS-only certificate. Expiration produces a driver log warning. Certificates with a future start date or an invalid date range still fail.
+- **GIP v2** treats IPCS issuer ID zero as unknown. The device may omit boot components or report a digest that differs from Microsoft's calculation. The fixed-size Hello can hold at most three components. Xax always verifies the device's signature over the reported digest, fresh session public key and host challenge.
+
+The bond records the issuer classification, key fingerprint, protocol version and vendor/product identifiers. Only a matching bond may reconnect outside pairing. A new bond resets device preferences, including Chatpad permission. Existing records without an issuer field came from the Microsoft-only verifier. Public status uses random request IDs and omits key fingerprints and radio addresses.
+
 ## GIP v1
 
-The five RSA-2048 moduli and shared exponent 65537 identify Xbox Accessories Class Prod CA 001–005 in order. The class and subclass numbers let Xax match each signed issuer name to its key. Xax checks the controller certificate's signature, dates, key usage, accessory purpose and extension constraints. Issuer pins stay valid until a code change replaces or removes them. The expiry dates of the former CA certificates no longer govern pairing.
+The five RSA-2048 moduli and shared exponent 65537 identify Xbox Accessories Class Prod CA 001–005 in order. The class and subclass numbers let Xax match each signed issuer name to its key. For these issuers, Xax checks the controller certificate's signature, dates, key usage, accessory purpose and extension constraints. Issuer pins stay valid until a code change replaces or removes them. The expiry dates of the former CA certificates no longer govern pairing.
 
 The RSA parameters come from Xax's previous local trust bundle. Its five issuer certificates were originally sourced from Microsoft `devauthe.sys` build `2FB8C01A15000` (SHA-256 `d6530f4b70fdfb0505696aadafb2c0686de6029186373505547509d48f0d24d9`). Their signatures were checked against the Poseidon Accessory Authentication PCA 2013 and Microsoft IEB Services RSA Root 2013 chain.
 

@@ -49,6 +49,9 @@ const USAGE: &str = "Xax — Linux Xbox Wireless Adapter driver
   xax probe
   xax paired [--port PORT]
   xax pair [--wait|--stop] [--port PORT]
+  xax approve REQUEST [--port PORT]
+  xax deny REQUEST [--port PORT]
+  xax chatpad SLOT|DEVICE_ID on|off [--port PORT]
   xax unpair SLOT|DEVICE_ID [--port PORT]
   xax rename SLOT|DEVICE_ID NAME|--clear [--port PORT]
   xax identify SLOT|DEVICE_ID [--port PORT]
@@ -420,6 +423,15 @@ fn serve(
 
 fn adapter_command(args: &[String]) -> io::Result<()> {
     let usage = match args[0].as_str() {
+        "approve" => {
+            "Usage: xax approve REQUEST [--port PORT]\n\nUse the one-time request from xax status. Approving a Chatpad allows typing."
+        }
+        "deny" => {
+            "Usage: xax deny REQUEST [--port PORT]\n\nUse the one-time request from xax status."
+        }
+        "chatpad" => {
+            "Usage: xax chatpad SLOT|DEVICE_ID on|off [--port PORT]\n\nAllow or block keyboard input on a user-approved device."
+        }
         "rename" => {
             r#"Usage: xax rename SLOT|DEVICE_ID NAME [--port PORT]
        xax rename SLOT|DEVICE_ID --clear [--port PORT]
@@ -458,6 +470,10 @@ Global off mutes all adapters without changing device preferences."
         _ => (args, None),
     };
     match request {
+        [cmd, code]
+            if matches!(cmd.as_str(), "approve" | "deny")
+                && code.len() == 16
+                && code.bytes().all(|c| c.is_ascii_hexdigit()) => {}
         [cmd] if matches!(cmd.as_str(), "pair" | "paired") => {}
         [cmd, option] if cmd == "pair" && matches!(option.as_str(), "--wait" | "--stop") => {}
         [cmd, state]
@@ -482,7 +498,7 @@ Global off mutes all adapters without changing device preferences."
             )));
         }
         [cmd, id, state]
-            if cmd == "rumble"
+            if matches!(cmd.as_str(), "rumble" | "chatpad")
                 && session::DeviceTarget::parse(id).is_some()
                 && matches!(state.as_str(), "on" | "off") => {}
         [cmd, id, name]
@@ -551,7 +567,16 @@ fn main() -> ExitCode {
         [s, ..]
             if matches!(
                 s.as_str(),
-                "pair" | "paired" | "rename" | "unpair" | "rumble" | "identify" | "test-rumble"
+                "pair"
+                    | "paired"
+                    | "rename"
+                    | "unpair"
+                    | "rumble"
+                    | "identify"
+                    | "test-rumble"
+                    | "approve"
+                    | "deny"
+                    | "chatpad"
             ) =>
         {
             adapter_command(&args)

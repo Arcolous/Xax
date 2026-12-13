@@ -88,6 +88,10 @@ fn chatpad_report(mut report: &[u8]) -> bool {
 
 pub struct Hid(File);
 impl Hid {
+    pub fn supports_chatpad(descriptor: &[u8]) -> bool {
+        descriptor.get(9..).is_some_and(chatpad_report)
+    }
+
     #[cfg(test)]
     pub fn test_pair() -> io::Result<(Self, std::os::unix::net::UnixDatagram)> {
         use std::os::{fd::OwnedFd, unix::net::UnixDatagram};
@@ -103,7 +107,7 @@ impl Hid {
         address: &str,
         descriptor: &[u8],
     ) -> io::Result<Self> {
-        if !descriptor.get(9..).is_some_and(chatpad_report) {
+        if !Self::supports_chatpad(descriptor) {
             return Err(Error::new(
                 ErrorKind::InvalidData,
                 "unsupported Chatpad report descriptor",

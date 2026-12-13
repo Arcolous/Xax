@@ -286,14 +286,12 @@ fn run(
     stop: &AtomicBool,
     role: Role<'_>,
 ) -> io::Result<Option<u8>> {
-    // In saved mode the adapter control socket must never accept pair,
-    // unpair, rename or setting changes for the original USB profile.
-    let mut control = if start == Start::Saved {
+    // Saved mode accepts only connection-local Chatpad decisions. The
+    // adapter's original pairing profile must remain read-only.
+    if start == Start::Saved {
         plan.use_saved(saved::select(&Bonds::state_dir()?, plan.mac)?)?;
-        None
-    } else {
-        Some(control_socket::Server::new(control_socket::adapter(port)?)?)
-    };
+    }
+    let mut control = control_socket::Server::new(control_socket::adapter(port)?)?;
     // Drop the AP, monitor and identity before a potentially slow station
     // restore. A dongle can take over without waiting on NetworkManager.
     let _paused;
@@ -328,6 +326,7 @@ fn run(
     }
     let now = Instant::now();
     let mut session = Session::new(&mut radio, start == Start::Triggers, now, bonds);
+    session.read_only = start == Start::Saved;
     if let Some(first) = reconnect {
         session.pair.reconnect_scan(now, first);
     }
@@ -349,7 +348,7 @@ fn run(
     };
     session.resume_gamepads(mac);
     let result = channels.guard(role, saved, |guard| {
-        let result = session.listen(stop, guard, control.as_mut(), &mut status);
+        let result = session.listen(stop, guard, Some(&mut control), &mut status);
         // The last report can arrive just before shutdown or a handoff.
         session.confirm_channel(guard);
         result

@@ -44,7 +44,11 @@ fn verify(key: &EcKey<Public>, digest: &[u8; 32], signature: &[u8]) -> io::Resul
     Ok(())
 }
 
-pub struct Measurement([u8; 32]);
+pub struct Measurement {
+    reported: [u8; 32],
+    matches_components: bool,
+}
+
 impl Measurement {
     pub fn hello(body: &[u8]) -> io::Result<Self> {
         let body: &[u8; 172] = body
@@ -52,41 +56,58 @@ impl Measurement {
             .map_err(|_| Error::other("invalid GIP v2 device hello length"))?;
         let flags = u32::from_be_bytes(body[36..40].try_into().unwrap());
         let count = usize::from(body[40]);
-        if !(1..=3).contains(&count) {
-            return Err(Error::other("invalid GIP v2 boot measurement count"));
-        }
+        let components = body[76..]
+            .as_chunks::<32>()
+            .0
+            .get(..count)
+            .ok_or_else(|| Error::other("invalid GIP v2 boot measurement count"))?;
         let iv = [if flags & 0x20 != 0 { 0xff } else { 0 }; 32];
         let mut config = [0; 32];
         config[..4].copy_from_slice(&flags.to_le_bytes());
         let mut measurement = hash_pair(&iv, &config);
-        for component in body[76..].as_chunks::<32>().0.iter().take(count) {
+        for component in components {
             measurement = hash_pair(&measurement, component);
         }
-        if measurement[..] != body[44..76] {
-            return Err(Error::other("GIP v2 measured boot digest mismatch"));
-        }
-        Ok(Self(measurement))
+        // Hello precedes the credential. Preserve the exact digest the
+        // device must sign and decide whether to require a match later.
+        let reported = body[44..76].try_into().unwrap();
+        Ok(Self {
+            reported,
+            matches_components: !components.is_empty() && measurement == reported,
+        })
     }
 
-    pub fn verify_credential(&self, body: &[u8], issuer: &EcKey<Public>) -> io::Result<Credential> {
+    pub fn credential(&self, body: &[u8], issuer: &EcKey<Public>) -> io::Result<Credential> {
         let body: &[u8; 768] = body
             .try_into()
             .map_err(|_| Error::other("invalid IPCS credential length"))?;
-        if &body[..4] != b"IPCS" || body[7] != 1 {
-            return Err(Error::other("unknown IPCS credential or issuing authority"));
+        if &body[..4] != b"IPCS" {
+            return Err(Error::other("invalid IPCS credential"));
         }
         // The issuer signs the 192-byte record. The remaining bytes after the
         // P1363 signature have no role in selecting an issuer or device key.
-        verify(issuer, &sha256(&body[..192]), &body[192..256])?;
+        // Issuer 1 must pass both pinned checks. Other IDs, including zero,
+        // still require the device signature and Finished proof.
+        let issuer = if body[7] == 1 {
+            if !self.matches_components {
+                return Err(Error::other("GIP v2 measured boot digest mismatch"));
+            }
+            verify(issuer, &sha256(&body[..192]), &body[192..256])?;
+            crate::trust::Issuer::Microsoft
+        } else {
+            crate::trust::Issuer::Unknown
+        };
         Ok(Credential {
+            issuer,
             device_key: point(&body[12..76])?,
             fingerprint: sha256(&body[12..76]),
-            measurement: self.0,
+            measurement: self.reported,
         })
     }
 }
 
 pub struct Credential {
+    pub issuer: crate::trust::Issuer,
     device_key: EcKey<Public>,
     fingerprint: [u8; 32],
     measurement: [u8; 32],
@@ -167,51 +188,96 @@ pub(crate) mod tests {
         Ok(bytes)
     }
 
+    fn signed_credential(device: &EcKey<Private>) -> io::Result<([u8; 768], EcKey<Public>)> {
+        let issuer = EcKey::generate(device.group())?;
+        let mut cert = [0; 768];
+        cert[..8].copy_from_slice(b"IPCS\x01\x01\x01\x01");
+        cert[12..76].copy_from_slice(&public(device)?);
+        let sig = signature(&issuer, &sha256(&cert[..192]))?;
+        cert[192..256].copy_from_slice(&sig);
+        Ok((cert, point(&public(&issuer)?)?))
+    }
+
     #[test]
-    fn measured_boot_checks_count_flags_and_component_order() {
+    fn pinned_issuer_checks_boot_count_flags_and_component_order() -> io::Result<()> {
+        let curve = EcGroup::from_curve_name(Nid::X9_62_PRIME256V1)?;
+        let (cert, issuer) = signed_credential(&EcKey::generate(&curve)?)?;
         for flags in [0x44, 0x0102_0320] {
             for count in 1..=3 {
                 let mut body = hello(flags, count);
-                assert!(Measurement::hello(&body).is_ok());
+                Measurement::hello(&body)?.credential(&cert, &issuer)?;
                 body[76 + 32 * (count as usize - 1)] ^= 1;
-                assert!(Measurement::hello(&body).is_err());
+                assert!(
+                    Measurement::hello(&body)?
+                        .credential(&cert, &issuer)
+                        .is_err()
+                );
             }
         }
-        let mut body = hello(0x44, 2);
+        let mut body = hello(0x44, 0);
+        assert!(
+            Measurement::hello(&body)?
+                .credential(&cert, &issuer)
+                .is_err()
+        );
         assert!(Measurement::hello(&body[1..]).is_err());
-        for count in [0, 4, 255] {
+        for count in [4, 255] {
             body[40] = count;
             assert!(Measurement::hello(&body).is_err());
         }
+        Ok(())
+    }
+
+    #[test]
+    fn unknown_issuer_still_binds_the_reported_boot_digest_to_the_device_key() -> io::Result<()> {
+        let curve = EcGroup::from_curve_name(Nid::X9_62_PRIME256V1)?;
+        let device = EcKey::generate(&curve)?;
+        let (mut cert, issuer) = signed_credential(&device)?;
+        let nonce = [0x55; 32];
+        let mut signed_key = public(&EcKey::generate(&curve)?)?;
+        let challenge = sha256(&[&signed_key[..], &nonce].concat());
+        let mut boot = hello(0x44, 2);
+        boot[44..76].fill(0xab);
+        let digest = sha256(&[&boot[44..76], &challenge].concat());
+        signed_key.extend(signature(&device, &digest)?);
+        let measurement = Measurement::hello(&boot)?;
+        boot[44] ^= 1;
+        let altered = Measurement::hello(&boot)?;
+        for id in [0, 2] {
+            cert[7] = id;
+            let credential = measurement.credential(&cert, &issuer)?;
+            assert_eq!(credential.issuer, crate::trust::Issuer::Unknown);
+            credential.authenticate_key(&nonce, &signed_key)?;
+            assert!(
+                altered
+                    .credential(&cert, &issuer)?
+                    .authenticate_key(&nonce, &signed_key)
+                    .is_err()
+            );
+            assert!(credential.authenticate_key(&[0; 32], &signed_key).is_err());
+        }
+        cert[12..76].fill(0);
+        assert!(measurement.credential(&cert, &issuer).is_err());
+        Ok(())
     }
 
     #[test]
     fn issuer_and_device_signatures_bind_the_measurement_nonce_and_key() -> io::Result<()> {
         let curve = EcGroup::from_curve_name(Nid::X9_62_PRIME256V1)?;
-        let issuer = EcKey::generate(&curve)?;
         let device = EcKey::generate(&curve)?;
         let ephemeral = EcKey::generate(&curve)?;
-        let mut cert = [0; 768];
-        cert[..8].copy_from_slice(b"IPCS\x01\x01\x01\x01");
-        cert[12..76].copy_from_slice(&public(&device)?);
-        let sig = signature(&issuer, &sha256(&cert[..192]))?;
-        cert[192..256].copy_from_slice(&sig);
-        let issuer = point(&public(&issuer)?)?;
+        let (cert, issuer) = signed_credential(&device)?;
         let boot = hello(0x44, 2);
         let measurement = Measurement::hello(&boot)?;
         let wrong_issuer = &crate::trust::issuers()?.ipcs;
-        assert!(measurement.verify_credential(&cert, wrong_issuer).is_err());
-        assert!(
-            measurement
-                .verify_credential(&cert[..767], &issuer)
-                .is_err()
-        );
-        for index in [0, 7, 12, 191, 192, 255] {
+        assert!(measurement.credential(&cert, wrong_issuer).is_err());
+        assert!(measurement.credential(&cert[..767], &issuer).is_err());
+        for index in [0, 6, 12, 191, 192, 255] {
             let mut altered = cert;
             altered[index] ^= 1;
-            assert!(measurement.verify_credential(&altered, &issuer).is_err());
+            assert!(measurement.credential(&altered, &issuer).is_err());
         }
-        let credential = measurement.verify_credential(&cert, &issuer)?;
+        let credential = measurement.credential(&cert, &issuer)?;
         let nonce = [0x55; 32];
         let mut signed_key = public(&ephemeral)?;
         let challenge = sha256(&[&signed_key[..], &nonce].concat());
@@ -228,7 +294,7 @@ pub(crate) mod tests {
                 .authenticate_key(&nonce, &signed_key[..127])
                 .is_err()
         );
-        let other_boot = Measurement::hello(&hello(0x20, 2))?.verify_credential(&cert, &issuer)?;
+        let other_boot = Measurement::hello(&hello(0x20, 2))?.credential(&cert, &issuer)?;
         assert!(other_boot.authenticate_key(&nonce, &signed_key).is_err());
         signed_key[127] ^= 1;
         assert!(credential.authenticate_key(&nonce, &signed_key).is_err());

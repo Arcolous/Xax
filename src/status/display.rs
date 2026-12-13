@@ -1,4 +1,4 @@
-use super::{Adapter, Battery, Endpoint, History, PairingFeedback, Wireless};
+use super::{Adapter, Battery, Endpoint, History, PairingFeedback, UNCERTIFIED_DEVICE, Wireless};
 use std::fmt;
 use std::io::{self, Write};
 
@@ -6,6 +6,8 @@ impl fmt::Display for PairingFeedback {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Verifying => write!(f, "Verifying device…"),
+            Self::AwaitingApproval => write!(f, "Pairing needs your approval."),
+            Self::Denied => write!(f, "Pairing denied."),
             Self::Paired { slot, name } => write!(f, "Paired {name} in slot {slot}."),
             Self::TimedOut => write!(f, "Pairing timed out."),
             Self::Cancelled => write!(f, "Pairing cancelled."),
@@ -156,6 +158,16 @@ impl Adapter {
                 }
             }
             d.endpoint.display(out, detail, d.rumble_enabled)?;
+            if let Some(enabled) = d.chatpad_enabled {
+                let state = if enabled { "on" } else { "off" };
+                writeln!(out, "      {UNCERTIFIED_DEVICE} · Chatpad {state}")?;
+            }
+            if let Some(approval) = &d.approval {
+                let request = &approval.request;
+                writeln!(out, "      {}", approval.kind.advice())?;
+                writeln!(out, "      xax approve {request} --port {}", self.port)?;
+                writeln!(out, "      xax deny {request} --port {}", self.port)?;
+            }
             if detail && let Some(wireless) = &d.wireless {
                 wireless.display(out)?;
             }

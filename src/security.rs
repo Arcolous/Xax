@@ -1,6 +1,7 @@
 //! Accessory authentication messages follow Microsoft DevAuthE's HostGetRequest
 //! and HostSetResponse and the Windows USB exchanges documented in TEST.md.
 use crate::attestation::{self, Credential, Measurement};
+use crate::trust::Issuer;
 use openssl::{
     hash::MessageDigest, memcmp, pkey::PKey, rand::rand_bytes, rsa::Padding, sha::Sha256,
     sign::Signer,
@@ -118,6 +119,7 @@ pub struct Exchange {
     transcript: Sha256,
     secret: Zeroizing<[u8; 48]>,
     pub(crate) fingerprint: Option<[u8; 32]>,
+    pub(crate) issuer: Issuer,
 }
 
 impl Exchange {
@@ -147,6 +149,7 @@ impl Exchange {
             transcript: Sha256::new(),
             secret: Zeroizing::new([0; 48]),
             fingerprint: None,
+            issuer: Issuer::Unknown,
         };
         let hello = session.restart()?;
         Ok((session, hello))
@@ -281,16 +284,22 @@ impl Exchange {
                 };
                 self.random[32..].copy_from_slice(&body[..32]);
                 self.transcript.update(record);
-                Reply::Data(self.request(expected + 1, limit, Phase::Certificate(measurement)))
+                return Ok(Reply::Data(self.request(
+                    expected + 1,
+                    limit,
+                    Phase::Certificate(measurement),
+                )));
             }
             Phase::Certificate(Some(measurement)) => {
-                let cert = measurement.verify_credential(body, &issuers.ipcs)?;
+                let cert = measurement.credential(body, &issuers.ipcs)?;
+                self.issuer = cert.issuer;
                 self.fingerprint = Some(cert.fingerprint());
                 self.transcript.update(record);
-                Reply::VerifiedCertificate(self.request(0x24, 128, Phase::DeviceKey(cert)))
+                self.request(0x24, 128, Phase::DeviceKey(cert))
             }
             Phase::Certificate(None) => {
-                let key = issuers.verify_v1(body)?;
+                let (key, issuer) = issuers.v1_key(body)?;
+                self.issuer = issuer;
                 self.fingerprint = Some(openssl::sha::sha256(&key.public_key_to_der()?));
                 let public = key.rsa()?;
                 let mut premaster = Zeroizing::new([0; 48]);
@@ -299,22 +308,25 @@ impl Exchange {
                 let used = public.public_encrypt(&*premaster, &mut ciphertext, Padding::PKCS1)?;
                 self.transcript.update(record);
                 self.secret = prf(&*premaster, b"Master Secret", &self.random)?;
-                Reply::VerifiedCertificate(self.send(
-                    self.version.host_key(),
-                    &ciphertext[..used],
-                    Phase::KeyAck,
-                ))
+                self.send(self.version.host_key(), &ciphertext[..used], Phase::KeyAck)
             }
             Phase::DeviceKey(cert) => {
                 let key = cert.authenticate_key(self.random.first_chunk().unwrap(), body)?;
                 let (public, agreement) = attestation::agreement(&key)?;
                 self.transcript.update(record);
                 self.secret = prf(&*agreement, b"Master Secret", &self.random)?;
-                Reply::VerifiedDeviceKey(self.send(self.version.host_key(), &public, Phase::KeyAck))
+                return Ok(Reply::VerifiedDeviceKey(self.send(
+                    self.version.host_key(),
+                    &public,
+                    Phase::KeyAck,
+                )));
             }
             _ => unreachable!("response already handled"),
         };
-        Ok(reply)
+        Ok(match self.issuer {
+            Issuer::Microsoft => Reply::VerifiedCertificate(reply),
+            Issuer::Unknown => Reply::Data(reply),
+        })
     }
 }
 #[cfg(test)]
@@ -360,7 +372,14 @@ mod tests {
         };
         assert_eq!(&hello[6..10], &[0x21, 2, 0, 36]);
         exchange.receive(&[0, 0xc1, 0, 1, 0, 0])?;
-        assert!(exchange.receive(&client_data(0x22, 2, &[0; 172])).is_err());
+        assert!(exchange.receive(&client_data(0x22, 2, &[0; 171])).is_err());
+        // The issuer is not known until the IPCS response. A zero component
+        // count can request that response but cannot pass pinned verification.
+        let Reply::Data(request) = exchange.receive(&client_data(0x22, 2, &[0; 172]))? else {
+            panic!()
+        };
+        assert_eq!(&request[..6], &[0, 0x42, 0, 0x23, 3, 4]);
+        assert!(exchange.fingerprint.is_none());
         Ok(())
     }
 
@@ -430,7 +449,18 @@ mod tests {
     }
 
     pub(super) fn connect_v1() -> io::Result<(LinkKey, LinkKey)> {
-        let (issuers, der, device) = crate::trust::tests::v1_device()?;
+        connect_v1_with(Issuer::Microsoft)
+    }
+
+    #[test]
+    fn unfamiliar_rsa_issuer_still_requires_transcript_proof() -> io::Result<()> {
+        let (host, device) = connect_v1_with(Issuer::Unknown)?;
+        assert!(*host == *device);
+        Ok(())
+    }
+
+    fn connect_v1_with(issuer: Issuer) -> io::Result<(LinkKey, LinkKey)> {
+        let (issuers, der, device) = crate::trust::tests::v1_device(issuer)?;
         let (mut auth, hello) = Exchange::begin()?;
         let mut transcript = hello[6..hello.len() - 8].to_vec();
         let mut random = hello[10..42].to_vec();
@@ -442,12 +472,22 @@ mod tests {
         auth.receive(&client)?;
         let credential = client_data(3, 1, &der);
         transcript.extend(&credential[6..]);
-        assert!(auth.receive(&credential).is_err());
-        assert!(auth.fingerprint.is_none());
-        let Reply::VerifiedCertificate(host) = auth.receive_with_issuers(&credential, &issuers)?
-        else {
-            panic!()
+        let host = if issuer == Issuer::Unknown {
+            let Reply::Data(host) = auth.receive(&credential)? else {
+                panic!()
+            };
+            host
+        } else {
+            assert!(auth.receive(&credential).is_err());
+            assert!(auth.fingerprint.is_none());
+            let Reply::VerifiedCertificate(host) =
+                auth.receive_with_issuers(&credential, &issuers)?
+            else {
+                panic!()
+            };
+            host
         };
+        assert_eq!(auth.issuer, issuer);
         transcript.extend(&host[6..host.len() - 8]);
         assert_eq!(auth.fingerprint, Some(sha256(&device.public_key_to_der()?)));
         let rsa = device.rsa()?;

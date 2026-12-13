@@ -161,7 +161,7 @@ sudo ./target/release/xax wifi run INTERFACE --saved
 
 Power on a controller normally and move a stick. Wait for `first input report delivered` before turning on a second controller. Leave the pairing buttons alone. This mode presents the unplugged adapter's radio address on the temporary AP. It checks the existing device identity through the usual controller authentication process. The saved profile contains identity fingerprints and device preferences. Xax negotiates a fresh link key on each connection.
 
-The profile is read-only. Pairing and adapter commands are disabled, and status remains available. Xax refuses to choose between multiple nonempty profiles, excludes this radio's native profile, and checks for USB receivers both at startup and during use. Plug the adapter back in to give it priority. A controller associated with the AP still needs to complete authentication, encryption and input delivery.
+The profile is read-only. Pairing and changes to saved settings are disabled. A [Chatpad decision](README.md#uncertified-devices) for a user-approved controller applies only to this connection. Use the notification or the commands shown by `xax status --port wifi:INTERFACE`. To save a permanent choice, use the original adapter. Xax refuses to choose between multiple nonempty profiles, excludes this radio's native profile, and checks for USB receivers both at startup and during use. Plug the adapter back in to give it priority. A controller associated with the AP still needs to complete authentication, encryption and input delivery.
 
 ### Reduce background scans on an idle radio
 

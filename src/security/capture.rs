@@ -31,7 +31,8 @@ fn recorded_v2_controllers_verify_with_the_pinned_issuer() -> io::Result<()> {
         let (signed_record, device_key) = body.split_first_chunk::<256>().unwrap();
         let mut certificate = [0; 768];
         certificate[..256].copy_from_slice(signed_record);
-        let credential = Measurement::hello(hello)?.verify_credential(&certificate, issuer)?;
+        let credential = Measurement::hello(hello)?.credential(&certificate, issuer)?;
+        assert_eq!(credential.issuer, crate::trust::Issuer::Microsoft);
         credential.authenticate_key(nonce, device_key)?;
         assert!(
             credential
