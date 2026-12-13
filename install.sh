@@ -39,8 +39,16 @@ trap 'rm -rf -- "$stage"' EXIT
 direct=()
 for image in "${images[@]}"; do
     cp -- "$image" "$stage/image"
-    read -r digest _ < <(sha256sum "$stage/image")
-    name=$(awk -v digest="$digest" '$1 == digest {print $2}' packaging/usb.sha256)
+    read -r digest _ < <(sha256sum < "$stage/image")
+    name=
+    while read -r checksum file; do
+        [[ $checksum == "$digest" ]] || continue
+        if [[ -n $name ]]; then
+            echo "Ambiguous USB firmware checksum in packaging/usb.sha256: $digest" >&2
+            exit 1
+        fi
+        name=$file
+    done < packaging/usb.sha256
     if [[ ! $name =~ ^[0-9a-f]{4}\.bin$ || -e $stage/usb-$name ]]; then
         echo "Unrecognized or duplicate USB firmware: $image" >&2
         exit 1

@@ -4,10 +4,8 @@ set -euo pipefail
 port_pattern='^[0-9]+-[0-9]+(\.[0-9]+)*$'
 channels='^(1|6|11|36|40|44|48|149|153|157|161|165)$'
 handoff='^--handoff(-(reset|rebind|ram|rx|wake|sleep|return))?$'
-if (( $# == 1 )) && [[ $1 == --check ]]; then
-    mode=check
-elif (( $# == 1 )) && [[ $1 == --ram-check ]]; then
-    mode=ram-check
+if (( $# == 1 )) && [[ $1 == --check || $1 == --ram-check ]]; then
+    mode=${1#--}
 elif (( EUID != 0 && $# == 2 )) && [[ ( $1 == --ram-test || $1 == --usb-test ) && $2 =~ $port_pattern ]]; then
     mode=${1#--}
     port=$2
@@ -120,8 +118,9 @@ if [[ $mode == handoff-sleep ]]; then
     fi
     echo "One manual sleep cycle. Only this dongle's wake setting will be temporarily enabled."
 fi
+. packaging/layout.sh
 sudo -v
-/usr/local/bin/xax status --port "$port" --json | python3 -c '
+"$binary" status --port "$port" --json | python3 -c '
 import json, sys
 a, = json.load(sys.stdin)["adapters"]
 if not (a["port"] == sys.argv[1] and a["online"] and a["transport"] == "wifi"
@@ -163,9 +162,9 @@ elif [[ $mode == handoff* ]]; then
     exit 0
 fi
 echo "Waiting for the controller to reconnect. Move a stick once its light is solid."
-python3 - "$port" "$device/devnum" "$node" <<'PY'
+python3 - "$binary" "$port" "$device/devnum" "$node" <<'PY'
 import json, pathlib, subprocess, sys, time
-port, path, node = sys.argv[1:]
+binary, port, path, node = sys.argv[1:]
 # A closed startup scan can visit twelve channels for two seconds each.
 # Start the setup timer once, even if the device subsequently reconnects.
 started = time.monotonic()
@@ -175,7 +174,7 @@ while time.monotonic() < deadline:
     if pathlib.Path(path).read_text().strip() != node:
         sys.exit("Receiver changed while checking input.")
     report = subprocess.check_output(
-        ["/usr/local/bin/xax", "status", "--port", port, "--json"], timeout=2)
+        [binary, "status", "--port", port, "--json"], timeout=2)
     adapter, = json.loads(report)["adapters"]
     now = time.monotonic()
     if now >= deadline:

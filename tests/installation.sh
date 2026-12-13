@@ -20,6 +20,9 @@ export PATH="$PWD/bin:$PATH"
 for tool in apt-get dnf; do
     printf '#!/bin/sh\nexit 99\n' > "bin/$tool"
 done
+# Ubuntu's awk symlink goes through /etc/alternatives, hidden by the empty
+# /etc above. Exercise the same constraint on hosts with a standalone awk.
+printf '#!/bin/sh\necho "Installer unexpectedly called awk" >&2\nexit 127\n' > bin/awk
 printf '#!/bin/sh\necho installed\n' > bin/dpkg-query
 printf '#!/bin/sh\nexit 0\n' > bin/rpm
 cat > bin/rustc <<'EOF'
@@ -113,7 +116,8 @@ if grep -q '^--no-block start ' /tmp/systemctl-log; then exit 1; fi
 # An incomplete release must leave the old install alone.
 : > /tmp/systemctl-log
 mv LICENSE saved-license
-if ./install.sh --reinstall; then exit 1; fi
+if ./install.sh --reinstall 2>/tmp/missing-license.log; then exit 1; fi
+grep -Fq 'LICENSE' /tmp/missing-license.log
 [[ $(/usr/local/bin/xax) == one && -f $rule && -f $trust ]]
 if grep -Fxq 'stop xax@*.service' /tmp/systemctl-log; then exit 1; fi
 mv saved-license LICENSE
@@ -275,6 +279,7 @@ touch /tmp/offline
 if ./install.sh >/tmp/install-log 2>/tmp/start-log; then exit 1; fi
 grep -q 'Xbox adapter 2-2 did not come online' /tmp/start-log
 grep -q 'Xbox adapter 2-1 did not come online' /tmp/start-log
+grep -Fq 'Check /usr/local/bin/xax probe' /tmp/start-log
 if grep -q 'Xax installed' /tmp/install-log; then exit 1; fi
 rm /tmp/offline
 
@@ -314,6 +319,10 @@ if [[ -n $real_udev ]] && "$real_udev" --help | grep -q verify; then "$real_udev
 echo invalid > bad.bin
 if ./install.sh --reinstall --usb-firmware bad.bin; then exit 1; fi
 if ./install.sh --usb-firmware member.bin --usb-firmware member.bin; then exit 1; fi
+cp packaging/usb.sha256 saved-checksums
+sed -n 's/02e6\.bin$/02f9.bin/p' saved-checksums >> packaging/usb.sha256
+if ./install.sh --usb-firmware member.bin; then exit 1; fi
+mv saved-checksums packaging/usb.sha256
 if ./install.sh --usb-firmware; then exit 1; fi
 if ./install.sh --usb-firmware https://example.invalid/binary; then exit 1; fi
 [[ ! -s /tmp/systemctl-log && ! -e /tmp/network-log ]]
@@ -370,7 +379,7 @@ if ./install.sh; then exit 1; fi
 [[ $(cat /usr/local/bin/xax) == unrelated && ! -e $unit && ! -e /var/lib/xax ]]
 keep=/etc/atomic-update.conf.d/xax.conf
 [[ ! -e $keep ]]
-# SteamOS must leave /usr alone and run both units from root-owned storage.
+# SteamOS must leave /usr alone and run all units from root-owned storage.
 echo ID=steamos > /etc/os-release
 mkdir -p src firmware/wake
 cp -r /tmp/src/firmware/wake/mt76x2 firmware/wake/
@@ -396,6 +405,7 @@ mv "$keep" /etc/atomic-update.conf.d/other.conf
 ./install.sh
 deck=/var/lib/xax
 [[ $("$deck/xax") == two && $(cat /usr/local/bin/xax) == unrelated ]]
+cmp LICENSE "$deck/LICENSE"
 [[ ! -e $deck/02fe.bin ]]
 [[ ! -e $deck/xax-trust.pem ]]
 cmp packaging/80-xax.rules /etc/udev/rules.d/80-xax.rules
@@ -405,6 +415,11 @@ grep -Fxq 'ExecStart=/var/lib/xax/xax hold-gamepads' /etc/systemd/system/xax-gam
 grep -Fxq '/etc/systemd/system/xax-gamepads.service' "$keep"
 grep -Fxq 'ExecStart=/var/lib/xax/xax serve %f' /etc/systemd/system/xax@.service
 grep -Fxq 'ExecStart=-/var/lib/xax/xax prepare-sleep' /etc/systemd/system/xax-sleep.service
+# Include the optional per-model alias in both simulated system updates.
+./install.sh --usb-firmware integrated.bin
+cmp integrated.bin "$deck/usb-091e.bin"
+grep -Fxq 'alias usb:v045Ep091E* off' /etc/modprobe.d/80-xax-adapter.conf
+grep -Fxq 'ExecStart=/var/lib/xax/xax serve %f --direct-usb 091e' /etc/systemd/system/xax@.service
 if grep -q '^/usr/' "$deck/installed-files"; then exit 1; fi
 # Model two successive SteamOS /etc migrations using holo-sync-var's filters.
 # Omit Valve's built-in list so Xax must retain every one of its own files.

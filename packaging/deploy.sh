@@ -71,7 +71,7 @@ verify_sessions() {
     if (( ${#remaining[@]} )); then
         for path in "${!remaining[@]}"; do
             instance=$(systemd-escape --path --template=xax@.service "$path")
-            echo "Xbox adapter ${path##*/} did not come online. Check xax probe and journalctl -b -u '$instance'." >&2
+            echo "Xbox adapter ${path##*/} did not come online. Check $binary probe and journalctl -b -u '$instance'." >&2
         done
         return 1
     fi
