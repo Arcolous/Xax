@@ -169,8 +169,11 @@ pub trait Wireless {
     fn next_channel(&mut self, pairing: bool) -> io::Result<()>;
     fn restore_preferred_channel(&mut self) -> io::Result<()>;
     fn pairing(&self, enabled: bool) -> io::Result<()>;
-    fn pair(&mut self, peer: Mac) -> io::Result<()>;
-    fn associate(&mut self, id: u8, peer: Mac) -> io::Result<()>;
+    // For handshake replies, false means the transmit queue was busy.
+    // Leave the current step intact for the controller's next request.
+    fn pair(&mut self, peer: Mac) -> io::Result<bool>;
+    fn associate(&mut self, id: u8, peer: Mac) -> io::Result<bool>;
+    fn enable_encryption(&self, id: u8, peer: Mac) -> io::Result<bool>;
     fn disassociate(&self, peer: Mac) -> io::Result<()>;
     fn remove(&mut self, id: u8) -> io::Result<()>;
     // Native USB radio firmware monitors link activity itself.
@@ -178,7 +181,6 @@ pub trait Wireless {
         Ok(())
     }
     fn install_key(&mut self, id: u8, key: &[u8; 16], pn: u64) -> io::Result<()>;
-    fn enable_encryption(&self, id: u8, peer: Mac) -> io::Result<()>;
     fn gip(&self, id: u8, peer: Mac, secure: bool, data: &[u8]) -> io::Result<()>;
 }
 
@@ -211,16 +213,18 @@ impl Wireless for Radio<'_> {
         Reg(0x1114).put(self.bus, 0x1f0640)
     }
 
-    fn pair(&mut self, peer: Mac) -> io::Result<()> {
-        self.management(peer, 0x70, &wire::PAIR_RESPONSE)
+    fn pair(&mut self, peer: Mac) -> io::Result<bool> {
+        self.management(peer, 0x70, &wire::PAIR_RESPONSE)?;
+        Ok(true)
     }
 
-    fn associate(&mut self, id: u8, peer: Mac) -> io::Result<()> {
+    fn associate(&mut self, id: u8, peer: Mac) -> io::Result<bool> {
         let station = Station::new(id)?;
         station.write(self.bus, 0x1800, 8, &peer)?;
         self.bus
             .words(Destination::Adapter, [1, station.0.into(), 8000])?;
-        self.management(peer, 0x10, &wire::ASSOC_RESPONSE)
+        self.management(peer, 0x10, &wire::ASSOC_RESPONSE)?;
+        Ok(true)
     }
 
     fn disassociate(&self, peer: Mac) -> io::Result<()> {
@@ -249,9 +253,10 @@ impl Wireless for Radio<'_> {
         station.write(self.bus, 0xa800, 4, &9u32.to_le_bytes())
     }
 
-    fn enable_encryption(&self, id: u8, peer: Mac) -> io::Result<()> {
+    fn enable_encryption(&self, id: u8, peer: Mac) -> io::Result<bool> {
         let frame = wire::frame(0x70, self.mac, peer, &wire::ENCRYPT_CONFIRM);
-        Station::new(id)?.transmit(self.bus, frame, &[])
+        Station::new(id)?.transmit(self.bus, frame, &[])?;
+        Ok(true)
     }
 
     fn gip(&self, id: u8, peer: Mac, secure: bool, data: &[u8]) -> io::Result<()> {

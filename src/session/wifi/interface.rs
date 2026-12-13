@@ -671,7 +671,10 @@ impl Channels {
             }
             self.check(nl)?;
             if let Some(watch) = &mut health
-                && watch.stalled(self.parent)
+                && watch.stalled(
+                    self.parent,
+                    guard.controller_timeout.swap(false, Ordering::Relaxed),
+                )
             {
                 return Err(io::Error::other(
                     "Shared Wi-Fi stopped receiving on both the station and controller monitor. Stopping Xbox Wi-Fi. Check Wi-Fi connectivity before retrying",
@@ -686,6 +689,7 @@ impl Channels {
 pub(super) struct Guard {
     pub end: AtomicBool,
     pub button: AtomicBool,
+    pub controller_timeout: AtomicBool,
 }
 
 impl Interfaces {
@@ -709,10 +713,7 @@ impl Interfaces {
         attrs.number(IFINDEX, self.channels.ap);
         attrs.put(FRAME_DATA, frame);
         attrs.put(TX_NO_CCK_RATE, &[]);
-        self.nl
-            .query(FRAME, &attrs)
-            .map(drop)
-            .map_err(|e| io::Error::other(format!("Xbox management reply rejected: {e}")))
+        self.nl.query(FRAME, &attrs).map(drop)
     }
 
     pub fn tune(&self, next: u8, pairing: bool) -> io::Result<()> {

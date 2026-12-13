@@ -224,7 +224,6 @@ impl Transfers for Adapter {
                     assert_eq!(state.usb_resets, 1);
                 }
                 state.firmware_resets += 1;
-                #[cfg(xax_wake_lab)]
                 if let Some(tsf) = state.registers.get_mut(&(6, 0x111c)) {
                     *tsf = tsf.wrapping_add(5_000);
                 }
@@ -1125,7 +1124,6 @@ fn wake_handoff_requires_a_live_beacon_and_stops_tx_even_on_failure() -> io::Res
     Ok(())
 }
 
-#[cfg(xax_wake_lab)]
 #[test]
 fn wake_handoff_reset_only_when_idle_and_never_restarts_the_radio() {
     let before = active_beacon();
@@ -1158,21 +1156,15 @@ fn wake_handoff_reset_only_when_idle_and_never_restarts_the_radio() {
                 state.registers.insert((6, reg), value);
             }
         }
-        let result = handoff::check_reset(
-            Port(&usb),
-            Receiver::Original,
-            &before,
-            || Ok(()),
-            || {
-                let mut state = usb.state.lock().unwrap();
-                assert!(after);
-                state.registers.insert((6, 0x730), 0);
-                state
-                    .registers
-                    .insert((6, 0x111c), start.wrapping_add(55_000));
-                state.registers.insert((6, reg), value);
-            },
-        );
+        let result = handoff::check_reset(Port(&usb), Receiver::Original, &before, || {
+            let mut state = usb.state.lock().unwrap();
+            assert!(after);
+            state.registers.insert((6, 0x730), 0);
+            state
+                .registers
+                .insert((6, 0x111c), start.wrapping_add(55_000));
+            state.registers.insert((6, reg), value);
+        });
         assert_eq!(result.is_ok(), ok, "register {reg:#06x}, {result:?}");
         let state = usb.state.lock().unwrap();
         assert_eq!(state.firmware_resets, usize::from(after));
@@ -1225,6 +1217,89 @@ fn quiet_adapter() -> (Adapter, HostTraffic, handoff::Beacon) {
         }
     }
     (usb, traffic, before)
+}
+
+#[test]
+fn wake_handoff_recovers_only_a_verified_stock_loader() -> io::Result<()> {
+    use handoff::{ImageMode, Receiver::*};
+    #[derive(PartialEq)]
+    enum Stage {
+        Capture,
+        BeforeReset,
+        AfterReset,
+        Ready,
+    }
+    use Stage::*;
+    for (receiver, abort, corrupt) in [
+        (Original, Capture, None),
+        (Slim7632, BeforeReset, None),
+        (Slim7612, AfterReset, None),
+        (Original, Capture, Some(0xc000)),    // stale beacon
+        (Original, AfterReset, Some(0x730)),  // MCU still running
+        (Slim7632, BeforeReset, Some(0x708)), // no ROM patch
+        (Slim7612, Ready, None),
+    ] {
+        let (usb, traffic, before) = quiet_adapter();
+        let bus = Port(&usb);
+        {
+            let mut state = usb.state.lock().unwrap();
+            state.registers.extend([
+                ((6, 0), receiver.revision()),
+                ((6, 0x730), 1),
+                ((6, 0x708), 0x1001),
+                ((0x46, 0x200), 1),
+                ((0x46, 0x204), 0x6801),
+                ((0x46, 0x20c), 0x100),
+            ]);
+            if abort == Capture {
+                state.registers.insert((6, 0x804), 0);
+            }
+            if let Some(reg @ (0xc000 | 0x708)) = corrupt {
+                state.registers.insert((6, reg), 0);
+            }
+        }
+        let plan =
+            loader::ram::rx::Plan::capture(bus, receiver, &before, &[PEER], ImageMode::Continuous);
+        let prepared = handoff::prepare_image(
+            bus,
+            receiver,
+            &before,
+            plan,
+            || {
+                let after = usb.state.lock().unwrap().firmware_resets != 0;
+                if matches!((&abort, after), (AfterReset, true) | (BeforeReset, false)) {
+                    return Err(io::ErrorKind::Interrupted.into());
+                }
+                Ok(())
+            },
+            || {
+                let mut state = usb.state.lock().unwrap();
+                state
+                    .registers
+                    .insert((6, 0x730), u32::from(corrupt == Some(0x730)));
+                let tsf = state.registers.get_mut(&(6, 0x111c)).unwrap();
+                *tsf = tsf.wrapping_add(50_000);
+            },
+        );
+        if corrupt.is_some() {
+            assert!(prepared.is_err());
+        } else {
+            let plan = prepared?.plan;
+            assert_eq!(plan.is_ok(), abort == Ready);
+            if let Err(e) = plan {
+                assert_eq!(e.kind() == io::ErrorKind::Interrupted, abort != Capture);
+            }
+        }
+        let state = usb.state.lock().unwrap();
+        assert_eq!(state.firmware_resets, usize::from(corrupt != Some(0xc000)));
+        assert_eq!(
+            state.mac_writes.contains(&(0x7bc, 1)),
+            corrupt.is_none() && receiver != Slim7612
+        );
+        assert_eq!((state.starts, state.usb_resets), (0, 0));
+        assert!(state.uploads.is_empty() && traffic.writes.try_recv().is_err());
+    }
+    Ok(())
 }
 
 #[test]

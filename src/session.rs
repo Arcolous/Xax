@@ -1928,7 +1928,9 @@ impl<'a, R: Wireless> Session<'a, R> {
             Some(Event::Button) => self.start_pairing(received)?,
             // The request must belong to this window and still be valid at dispatch.
             Some(Event::Pair(mac)) if self.pair.accepts(received) && now < self.pair.until => {
-                self.r.pair(mac)?;
+                if !self.r.pair(mac)? {
+                    return Ok(());
+                }
                 self.pair.verify(mac, self.bonds.invite(mac, now));
                 println!("Wireless device pairing request answered");
                 self.set_pairing(false)?;
@@ -1942,8 +1944,10 @@ impl<'a, R: Wireless> Session<'a, R> {
                     }) {
                         return Ok(());
                     }
+                    if !self.r.associate(id, mac)? {
+                        return Ok(());
+                    }
                     self.pair.activity(now);
-                    self.r.associate(id, mac)?;
                     self.clients
                         .0
                         .entry(id)
@@ -2038,7 +2042,9 @@ impl<'a, R: Wireless> Session<'a, R> {
                 if let Some(client) = self.clients.matched(id, mac, received)
                     && client.link.accepts_confirmation(now)
                 {
-                    self.r.enable_encryption(id, mac)?;
+                    if !self.r.enable_encryption(id, mac)? {
+                        return Ok(());
+                    }
                     let first = matches!(client.link, Link::KeyInstalled { .. });
                     client.link = Link::Encrypted;
                     if first {

@@ -23,7 +23,9 @@ Xax enables continuous wake from suspend by default on compatible original and s
 
 Run `xax probe` to check the USB layout and driver. Xax verifies the chip revision before detaching the driver for sleep. An unknown layout or revision leaves Linux in control. The USB wake policy can be disabled while the PC is awake. Xax temporarily enables [USB remote wake](https://docs.kernel.org/driver-api/usb/power-management.html) on the adapter during suspend and restores the previous setting on resume. Driver WoWLAN support is separate. Xax leaves the USB hubs and the computer’s Wi-Fi settings alone.
 
-Before suspend, Xax [checks the receiver](src/radio/handoff.rs), its USB layout and its closed pairing window. It loads a [listener](firmware/wake/listener.c) into the dongle’s RAM and keeps the existing channel and beacon. A reconnect request with a saved controller address and matching receiver address can trigger one [USB wake signal](firmware/wake/usb.c). After resume, Linux retakes the adapter and Xax authenticates the controller before accepting input. A wake request alone cannot unlock the desktop.
+Before suspend, Xax closes pairing, cancels unfinished invitations and [checks the receiver](src/radio/handoff.rs) for a closed beacon. Saved controllers stay paired. It loads a [listener](firmware/wake/listener.c) into the dongle’s RAM and keeps the existing channel and beacon. A reconnect request with a saved controller address and matching receiver address can trigger one [USB wake signal](firmware/wake/usb.c). After resume, Linux retakes the adapter and Xax authenticates the controller before accepting input. A wake request alone cannot unlock the desktop.
+
+If wake setup stops before upload, Xax can return the original loader to Linux after verifying the idle radio, reset and USB identity. If Xax cannot verify the device or the upload is incomplete, unplug and reconnect the receiver.
 
 Continuous listening can increase standby power use. The adapter’s current draw has not been measured against the [USB suspend limit](https://compliance.usb.org/index.asp?UpdateFile=Electrical). To disable the listener, install with `./install.sh --no-native-wake`. Reinstall without the flag to re-enable it.
 
@@ -99,13 +101,13 @@ On channel 36, a capture of the original adapter and the same controller showed 
 
 Xax queues commands separately for each controller and assigns one sequence across empty and data replies. A replay test checks the first 65 sequence numbers and the Identify payload. The computer card requests HT20 MCS 6 with a long guard interval. The receiver requests the 6 Mb/s basic rate during startup, then HT20 MCS 6 for play. The driver may choose a different rate. The time when Linux reports an acknowledgment does not establish when the frame went over the air.
 
-The adapter used traffic ID 0. The successful MT7922 test used traffic ID 6 for commands, kept empty replies at 0 and bypassed software queueing on Xax's monitor socket. These changes were tested together. The managed station retains its normal queues. A busy transmit queue can still drop a response.
+The adapter used traffic ID 0. The successful MT7922 test used traffic ID 6 for commands, kept empty replies at 0 and bypassed software queueing on Xax's monitor socket. These changes were tested together. The managed station retains its normal queues. If Linux is temporarily unable to accept a management reply, Xax waits for the controller to repeat the request. The failed submission leaves other players connected and does not use a pairing attempt.
 
 The queue holds up to 16 outgoing frames per controller. If it overflows, Xax retires only that connection. An unanswered Identify can use one extra wake window. A matching cleartext delivery acknowledgment or a primary metadata response cancels the queued retry. Battery and input reports leave the retry intact. Each protected copy gets a distinct CCMP packet number. Duplicate polls cannot advance the queue. Xax filters duplicate setup frames and processes input immediately after authentication and replay checks. A temporarily busy socket defers the pending command to the next poll while still delivering input.
 
-A security fragment acknowledgment can carry the next fragment back in the same receive window. If a delayed first metadata fragment arrives after the retry timer fires, Xax discards superseded discovery commands before sending its acknowledgment. These timing cases have regression tests. Repeated cold starts with two physical controllers are still needed to measure first-attempt reliability.
+Xax can acknowledge a metadata or authentication fragment in the same wake window, even if another message precedes it. During the second metadata exchange after encryption, a new request replaces an unsent discovery sequence. A late first fragment cancels that sequence. If the transmit queue stays busy, only the latest cumulative acknowledgment for each transfer remains pending.
 
-When the queue is empty, Xax can acknowledge a metadata or authentication fragment during the same wake. This includes the second metadata exchange after encryption. If the controller misses a poll, identical pending authentication messages share one queue entry. A late acknowledgment must pass GIP validation before it can retire an unsent retry.
+Identical pending authentication messages share one queue entry. A valid security acknowledgment can advance the sender and deliver the next fragment in the same window. Repeated cold starts with two physical controllers are still needed to measure first-attempt reliability.
 
 On `045e:02d1`, a 14-byte primary gamepad report after START can trigger the usual authentication exchange if the active status was lost. Xax discards the report. It still requires credential verification, encryption and protected metadata before enabling input.
 
@@ -164,7 +166,7 @@ In another terminal, use the same binary and specify its Wi-Fi port explicitly. 
 ./target/release/xax pair --stop --port wifi:INTERFACE
 ```
 
-The normal controller authentication and bond checks still apply. If all three pairing replies have explicit delivery failures, Xax allows two seconds for a late association before reporting failure. Missing driver feedback alone does not trigger this timeout. If the controller never associates, the exchange stopped before authentication. Record the driver, kernel, channel, controller model, and last successful stage. Stop testing if the existing connection is affected. The optional computer card releases its temporary interfaces for suspend. Only the supported original dongle runs the [native wake listener](#wireless-wake).
+The normal controller authentication and bond checks still apply. If all three pairing replies have explicit delivery failures, Xax allows two seconds for a late association before reporting failure. Missing driver feedback alone does not trigger this timeout. If the controller never associates, the exchange stopped before authentication. Record the driver, kernel, channel, controller model, and last successful stage. Stop testing if the existing connection is affected. The optional computer card releases its temporary interfaces for suspend. Compatible original and slim dongles can run the [native wake listener](#wireless-wake).
 
 ## Internet on the same radio
 
@@ -193,7 +195,12 @@ These results demonstrate a shared receive stall. They do not establish which ha
 
 ### Checking the link
 
-The shared-mode guard samples receive counters once per second outside the input loop. It looks for eight consecutive checks with no new station packets, monitor packets or beacons. Xax stops if at least three new transmit failures occurred in that window, or if previously advancing beacon counts froze while the station sent at least three packets. When the radio omits beacon counts and reports no failures, similar outgoing traffic triggers a warning only. A missing station sample clears the observation window. Xax never resets the card or changes network settings to recover it. The guard cannot guarantee internet access or repair a stalled driver.
+The shared-mode guard samples receive counters once per second outside the input loop. After eight consecutive checks with no new station packets, monitor packets or beacons, Xax stops sharing if either condition holds.
+
+- The station recorded at least three new transmit failures.
+- The station sent at least three packets and either its previously advancing beacon counter froze or its last connected controller timed out during the same gap.
+
+Outgoing traffic alone triggers a warning. New reception or a missing station sample clears the observation window. Xax leaves the card and network settings alone. Stopping the Xbox session cannot guarantee that a stalled Wi-Fi driver will recover.
 
 Test the Wi-Fi route before starting Xax, during continuous stick movement, and again after stopping. For example, this explicit check sends a small HTTPS request through the Wi-Fi interface even when Ethernet is the default route. Xax itself never sends these requests.
 

@@ -44,11 +44,12 @@ struct Progress {
     baseline: Option<Sample>,
     silent: u8,
     saw_beacons: bool,
+    controller_timeout: bool,
     suspect: bool,
 }
 
 impl Progress {
-    fn stalled(&mut self, sample: Option<Sample>) -> bool {
+    fn stalled(&mut self, sample: Option<Sample>, timed_out: bool) -> bool {
         let Some(now) = sample else {
             // Missing optional telemetry is never a reason to stop sharing.
             *self = Self::default();
@@ -77,12 +78,13 @@ impl Progress {
         {
             self.baseline = Some(now);
             self.silent = 0;
+            self.controller_timeout = false;
             self.suspect = false;
             return false;
         }
-        // Eight consecutive one-second checks. A quiet network or a powered
-        // off pad alone is insufficient. Some radios filter beacons, so
-        // require actual transmission failures there.
+        // A controller normally times out two seconds into a receive gap.
+        // Keep that evidence only while both receive paths stay silent.
+        self.controller_timeout |= timed_out;
         self.silent += 1;
         if self.silent < 8 {
             return false;
@@ -93,11 +95,12 @@ impl Progress {
         let failures =
             matches!((start.failed, now.failed), (Some(a), Some(b)) if b.saturating_sub(a) >= 3);
         let sending = now.tx - start.tx >= 3;
-        // Some drivers omit beacon counts and can keep reporting zero
-        // failures even when reception has stopped. Warn once per gap,
-        // but leave the session available for a controller to return.
-        self.suspect |= sending && !self.saw_beacons && !failures;
-        failures || (self.saw_beacons && sending)
+        let lost = std::mem::take(&mut self.controller_timeout);
+        // Without independent evidence, outgoing traffic alone warrants
+        // one warning per gap. Some cards filter beacons while idle.
+        let stalled = failures || (sending && (self.saw_beacons || lost));
+        self.suspect |= sending && !stalled;
+        stalled
     }
 }
 
@@ -132,9 +135,9 @@ impl Watch {
         Sample::parse(&data, parent, monitor)
     }
 
-    pub fn stalled(&mut self, parent: u32) -> bool {
+    pub fn stalled(&mut self, parent: u32, timed_out: bool) -> bool {
         let warned = self.progress.suspect;
-        let stalled = self.progress.stalled(self.sample(parent));
+        let stalled = self.progress.stalled(self.sample(parent), timed_out);
         if self.progress.suspect && !warned {
             eprintln!(
                 "No new packets received on the Wi-Fi station or controller monitor for at least 8 seconds despite outgoing traffic. Check Wi-Fi connectivity."
@@ -158,11 +161,14 @@ mod tests {
 
     fn healthy() -> Progress {
         let mut state = Progress::default();
-        assert!(!state.stalled(Some(Sample {
-            beacons: Some(1190),
-            ..LIVE
-        })));
-        assert!(!state.stalled(Some(LIVE)));
+        assert!(!state.stalled(
+            Some(Sample {
+                beacons: Some(1190),
+                ..LIVE
+            }),
+            false
+        ));
+        assert!(!state.stalled(Some(LIVE), false));
         state
     }
 
@@ -171,9 +177,9 @@ mod tests {
         let mut state = healthy();
         let stuck = Sample { tx: 339, ..LIVE };
         for _ in 0..7 {
-            assert!(!state.stalled(Some(stuck)));
+            assert!(!state.stalled(Some(stuck), false));
         }
-        assert!(state.stalled(Some(stuck)));
+        assert!(state.stalled(Some(stuck), false));
     }
 
     #[test]
@@ -194,9 +200,9 @@ mod tests {
         ] {
             let mut state = healthy();
             for _ in 0..7 {
-                assert!(!state.stalled(Some(Sample { tx: 300, ..LIVE })));
+                assert!(!state.stalled(Some(Sample { tx: 300, ..LIVE }), false));
             }
-            assert!(!state.stalled(Some(Sample { tx: 301, ..resume })));
+            assert!(!state.stalled(Some(Sample { tx: 301, ..resume }), false));
         }
     }
 
@@ -204,7 +210,7 @@ mod tests {
     fn idle_filtered_beacons_and_counter_resets_do_not_stop_play() {
         let mut state = healthy();
         for _ in 0..12 {
-            assert!(!state.stalled(Some(LIVE)));
+            assert!(!state.stalled(Some(LIVE), false));
         }
         for reset in [
             None,
@@ -215,13 +221,16 @@ mod tests {
                 ..LIVE
             }),
         ] {
-            assert!(!state.stalled(reset));
+            assert!(!state.stalled(reset, false));
             for tx in 0..20 {
-                assert!(!state.stalled(Some(Sample {
-                    tx,
-                    beacons: None,
-                    ..LIVE
-                })));
+                assert!(!state.stalled(
+                    Some(Sample {
+                        tx,
+                        beacons: None,
+                        ..LIVE
+                    }),
+                    false
+                ));
             }
         }
     }
@@ -236,7 +245,7 @@ mod tests {
                 beacons: None,
                 ..LIVE
             };
-            assert_eq!(state.stalled(Some(sample)), n == 8);
+            assert_eq!(state.stalled(Some(sample), false), n == 8);
         }
     }
 
@@ -247,24 +256,74 @@ mod tests {
             beacons: None,
             ..LIVE
         };
-        for n in 0..=16 {
+        for n in 0u32..=16 {
             sample.tx = LIVE.tx + n;
-            assert!(!state.stalled(Some(sample)));
+            assert!(!state.stalled(Some(sample), false));
             assert_eq!(state.suspect, n >= 8);
         }
         sample.monitor += 1;
-        assert!(!state.stalled(Some(sample)));
+        assert!(!state.stalled(Some(sample), false));
         assert!(!state.suspect);
+    }
+
+    #[test]
+    fn loss_of_controller_and_station_reception_with_no_beacon_counter() {
+        let mut state = Progress::default();
+        let mut sample = Sample {
+            beacons: None,
+            ..LIVE
+        };
+        for n in 0..=8 {
+            sample.tx = LIVE.tx + 58 * n / 8;
+            assert_eq!(state.stalled(Some(sample), n == 2), n == 8);
+        }
+    }
+
+    #[test]
+    fn controller_timeouts_only_count_during_the_same_receive_gap() {
+        let sample = Sample {
+            beacons: None,
+            ..LIVE
+        };
+        for reset in [
+            None,
+            Some(Sample {
+                monitor: LIVE.monitor + 1,
+                ..sample
+            }),
+            Some(Sample {
+                rx: LIVE.rx + 1,
+                ..sample
+            }),
+        ] {
+            let mut state = Progress::default();
+            assert!(!state.stalled(Some(sample), false));
+            assert!(!state.stalled(Some(sample), true));
+            assert!(!state.stalled(reset, false));
+            let mut now = reset.unwrap_or(sample);
+            for _ in 0..10 {
+                now.tx += 2;
+                assert!(!state.stalled(Some(now), false));
+            }
+        }
+        let mut state = Progress::default();
+        for n in 0u32..=16 {
+            let tx = LIVE.tx + n.saturating_sub(8);
+            assert!(!state.stalled(Some(Sample { tx, ..sample }), n == 2));
+        }
     }
 
     #[test]
     fn occasional_traffic_over_a_long_idle_does_not_accumulate() {
         let mut state = healthy();
         for n in 1..=80 {
-            assert!(!state.stalled(Some(Sample {
-                tx: LIVE.tx + n / 4,
-                ..LIVE
-            })));
+            assert!(!state.stalled(
+                Some(Sample {
+                    tx: LIVE.tx + n / 4,
+                    ..LIVE
+                }),
+                false
+            ));
             assert!(!state.suspect);
         }
     }

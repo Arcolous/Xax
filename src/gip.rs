@@ -60,6 +60,19 @@ impl<'a> Frame<'a> {
     pub fn valid_flags(self) -> bool {
         self.flags & 8 == 0 && (self.flags & INITIAL == 0 || self.tlo.is_some())
     }
+
+    // Reassembly can acknowledge a fragment even without an explicit request.
+    pub fn may_need_ack(self) -> bool {
+        self.flags & ACME != 0 || self.tlo.is_some()
+    }
+
+    pub fn starts_message(self) -> bool {
+        self.tlo.is_none_or(|total| {
+            self.flags & INITIAL != 0
+                && (1..=usize::from(u16::MAX)).contains(&total)
+                && self.payload.len() <= total
+        })
+    }
 }
 
 pub type Ack = [u8; 13];
@@ -137,7 +150,7 @@ impl Receiver {
         };
         let first = frame.flags & INITIAL != 0;
         if first {
-            if tlo == 0 || tlo > u16::MAX as usize || frame.payload.len() > tlo {
+            if !frame.starts_message() {
                 return result;
             }
             // Repeated first fragments must not rewind the contiguous offset.

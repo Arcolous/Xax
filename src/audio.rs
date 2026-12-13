@@ -287,7 +287,7 @@ mod tests {
     fn one_way_audio_and_desktop_disconnect() -> io::Result<()> {
         use nix::{
             fcntl::{FcntlArg, OFlag, fcntl},
-            unistd::pipe,
+            unistd::pipe2,
         };
         use std::{
             fs::File,
@@ -298,7 +298,9 @@ mod tests {
         let mut mic = Audio::new(&[5, 0], (0, 0), now).unwrap();
         mic.tick(now)?;
         mic.control(&[2, 5, 0], now);
-        let (r, w) = pipe()?;
+        // Other tests spawn helpers in parallel. An inherited writer
+        // would hide EOF from the nonblocking playback reader.
+        let (r, w) = pipe2(OFlag::O_CLOEXEC)?;
         crate::set_nonblocking(&w)?;
         crate::set_nonblocking(&r)?;
         mic.attach_test_pipes(Some(w.into()), None, now);
@@ -315,7 +317,7 @@ mod tests {
         let mut speaker = Audio::new(&[0, 5], (0, 0), now).unwrap();
         speaker.tick(now)?;
         speaker.control(&[2, 0, 5], now);
-        let (r, w) = pipe()?;
+        let (r, w) = pipe2(OFlag::O_CLOEXEC)?;
         crate::set_nonblocking(&r)?;
         let mut writer = File::from(w);
         let flags = fcntl(&r, FcntlArg::F_GETFL)?;

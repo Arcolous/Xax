@@ -228,7 +228,6 @@ pub(super) fn check_reset(
     bus: Port<'_>,
     receiver: Receiver,
     before: &Beacon,
-    check_active: impl Fn() -> io::Result<()>,
     wait: impl FnOnce(),
 ) -> io::Result<()> {
     if Reg(0).get(bus)? != receiver.revision() || before.mac_ctrl & 15 != 12 {
@@ -239,7 +238,6 @@ pub(super) fn check_reset(
     if quiet_sample(bus, before, "Before reset")? & 1 == 0 {
         return Err(io::Error::other("stock firmware was not ready"));
     }
-    check_active()?;
     let tsf = Reg(0x111c);
     let start = tsf.get(bus)?;
     wake_trace!("Sending one MCU reset with TX and RX off.");
@@ -462,6 +460,51 @@ pub(crate) fn sleep(
         stop,
         active,
     )
+    .inspect_err(|_| {
+        if let Ok(Some(current)) = crate::usb::adapter_at(&adapter.sysfs())
+            && current.node == adapter.node
+            && current.driver.is_none()
+        {
+            eprintln!(
+                "Linux could not reclaim the receiver on {}. Unplug and reconnect it.",
+                adapter.port
+            );
+        }
+    })
+}
+
+// Returning the stock loader to Linux requires one verified reset even
+// when sleep was canceled. Only an intact, idle receiver may take this
+// path. Once an upload starts the stock return path no longer applies.
+pub(super) struct StockLoader<'a> {
+    pub(super) plan: io::Result<ram::rx::Plan<'a>>,
+}
+
+pub(super) fn prepare_image<'a>(
+    bus: Port<'_>,
+    receiver: Receiver,
+    before: &Beacon,
+    plan: io::Result<ram::rx::Plan<'a>>,
+    check_active: impl Fn() -> io::Result<()>,
+    wait: impl FnOnce(),
+) -> io::Result<StockLoader<'a>> {
+    let checked = |plan| check_active().map(|()| plan);
+    let plan = plan.and_then(checked);
+    if let Err(e) = &plan {
+        eprintln!(
+            "Wake preparation failed ({e}). Checking the stock receiver for return to Linux."
+        );
+        boot_state(bus, "Before reset")?;
+    }
+    check_reset(bus, receiver, before, wait)?;
+    let plan = plan.and_then(checked);
+    if plan.as_ref().is_ok_and(|plan| !plan.kind.wake_controls()) {
+        // The receive-only lab stage deliberately leaves the driver detached.
+        return Ok(StockLoader { plan });
+    }
+    boot_state(bus, "Stock loader")?;
+    release_patch_lock(bus, receiver)?;
+    Ok(StockLoader { plan })
 }
 
 pub(crate) fn run(
@@ -499,33 +542,19 @@ pub(crate) fn run(
         adapter.port
     );
     let usb = crate::usb::Usb::open(adapter, true)?;
-    observe(&usb, before, || thread::sleep(Duration::from_millis(350)))?;
-    #[cfg(xax_wake_lab)]
-    if matches!(stage, Stage::Detach) {
-        return Ok(());
-    }
     let bus = Port(&usb);
-    #[cfg(xax_wake_lab)]
-    if matches!(stage, Stage::Rebind) {
-        boot_state(bus, "Before reset")?;
-    }
-    let live = stage
-        .image()
-        .map(|kind| ram::rx::Plan::capture(bus, receiver, before, peers, kind))
-        .transpose()?;
-    check_reset(bus, receiver, before, check_active, || {
-        thread::sleep(Duration::from_millis(50))
-    })?;
-    #[cfg(xax_wake_lab)]
-    if matches!(stage, Stage::Reset) {
-        return Ok(());
-    }
-    let result = if let Some(mut plan) = live {
-        check_active()?;
+    let observed = observe(&usb, before, || thread::sleep(Duration::from_millis(350)));
+    let wait = || thread::sleep(Duration::from_millis(50));
+    let result = if let Some(kind) = stage.image() {
+        let plan =
+            observed.and_then(|()| ram::rx::Plan::capture(bus, receiver, before, peers, kind));
+        let loader = prepare_image(bus, receiver, before, plan, check_active, wait)?;
+        let mut plan = match loader.plan {
+            Ok(plan) => plan,
+            Err(e) => return rebind(usb, adapter, receiver).and(Err(e)),
+        };
         if plan.kind.wake_controls() {
             plan.usb = Some(descriptors);
-            boot_state(bus, "Stock loader")?;
-            release_patch_lock(bus, receiver)?;
         }
         ram::verify_handoff(bus, receiver, before, Some(&plan))?;
         let outcome = match plan.kind {
@@ -551,6 +580,21 @@ pub(crate) fn run(
             .verify(bus)?;
         outcome
     } else {
+        observed?;
+        #[cfg(xax_wake_lab)]
+        if matches!(stage, Stage::Detach) {
+            return Ok(());
+        }
+        #[cfg(xax_wake_lab)]
+        if matches!(stage, Stage::Rebind) {
+            boot_state(bus, "Before reset")?;
+        }
+        check_active()?;
+        check_reset(bus, receiver, before, wait)?;
+        #[cfg(xax_wake_lab)]
+        if matches!(stage, Stage::Reset) {
+            return Ok(());
+        }
         #[cfg(xax_wake_ram)]
         if matches!(stage, Stage::Ram) {
             check_active()?;
@@ -560,6 +604,15 @@ pub(crate) fn run(
         release_patch_lock(bus, receiver)?;
         Ok(())
     };
+    rebind(usb, adapter, receiver).and(result)
+}
+
+fn rebind(
+    usb: crate::usb::Usb,
+    adapter: &crate::usb::Adapter,
+    receiver: Receiver,
+) -> io::Result<()> {
+    let bus = Port(&usb);
     verify_descriptor(bus, adapter, receiver)?;
     wake_trace!("Asking Linux to reclaim this Xbox adapter. Unplug if stalled for ten seconds.");
     usb.rebind_after_reset();
@@ -567,7 +620,7 @@ pub(crate) fn run(
     // and the new station's radio. A physical replug invalidates the test.
     let (name, index) = adapter.station()?;
     wake_trace!("Linux reclaimed the same receiver on {name} (interface {index}).");
-    result
+    Ok(())
 }
 
 #[test]

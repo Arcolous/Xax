@@ -382,6 +382,11 @@ trait Air {
     fn transmit(&self, frame: &[u8], setup: bool) -> io::Result<()>;
 }
 
+fn tx_busy(error: &io::Error) -> bool {
+    use nix::libc::{EAGAIN, EBUSY, ENOBUFS};
+    matches!(error.raw_os_error(), Some(EAGAIN | EBUSY | ENOBUFS))
+}
+
 struct Peer {
     mac: Mac,
     last_seen: Instant,
@@ -402,16 +407,32 @@ struct Command {
     kind: CommandKind,
 }
 
-// Keep just enough information to retire an obsolete metadata request
-// without inspecting or reordering already sealed commands.
+// Retire obsolete setup traffic without inspecting or reordering sealed commands.
 #[derive(PartialEq)]
 enum CommandKind {
     Discovery,
     IdentifyRetry(u8),
+    SetupAck { command: u8, sequence: u8 },
     Other,
 }
 
 impl Command {
+    // A queued Identify retry marks an unfinished discovery round. Never
+    // discard a standalone Start or other output after discovery.
+    fn retire_discovery(pending: &mut VecDeque<Self>) {
+        if pending
+            .iter()
+            .any(|c| matches!(c.kind, CommandKind::IdentifyRetry(_)))
+        {
+            pending.retain(|c| {
+                !matches!(
+                    c.kind,
+                    CommandKind::Discovery | CommandKind::IdentifyRetry(_)
+                )
+            });
+        }
+    }
+
     fn security_fragment(&self) -> Option<&[u8]> {
         let data = self.frame.get(26..)?;
         (self.frame[1] & 0x40 == 0
@@ -433,6 +454,43 @@ const COMMAND_TID: u8 = 6;
 const EMPTY_INTERVAL: Duration = Duration::from_millis(62);
 
 impl Peer {
+    // A single wake can carry several GIP messages. Let reassembly produce
+    // the cumulative ACK before choosing a response, including for fragments
+    // that implicitly need an ACK at the start or end of a transfer.
+    fn setup_window(&mut self, mut data: &[u8]) -> bool {
+        let pending = self.pending.get_mut();
+        let mut defer = false;
+        while let Some((frame, rest)) = crate::gip::Frame::decode(data) {
+            data = rest;
+            if !frame.valid_flags() || frame.endpoint() != 0 || frame.flags & SYSTEM == 0 {
+                continue;
+            }
+            if frame.command == 4 && frame.starts_message() && !frame.payload.is_empty() {
+                Command::retire_discovery(pending);
+            }
+            if (frame.command == 4 || (frame.command == 6 && self.key.is_none()))
+                && frame.may_need_ack()
+                && pending
+                    .front()
+                    .is_none_or(|c| matches!(c.kind, CommandKind::SetupAck { .. }))
+            {
+                defer = true;
+            }
+            // A security ACK can advance the sender in this same window.
+            if self.key.is_none()
+                && frame.command == 1
+                && frame.flags == SYSTEM
+                && matches!(frame.payload, [0, 6, ..] if frame.payload.len() == 9)
+                && pending
+                    .front()
+                    .is_none_or(|c| c.security_fragment().is_some())
+            {
+                defer = true;
+            }
+        }
+        defer
+    }
+
     // A delayed completion for another request must not cancel the next
     // command. Only plain Identify has a recognizable TX status here.
     fn acknowledge_identify(&mut self, sequence: u16, request: u8) {
@@ -481,12 +539,7 @@ impl Peer {
             // The nonblocking socket can reject a submission under load.
             // Keep the command for the next poll. An empty response expires
             // with this window. Neither should interrupt fresh input.
-            Err(e)
-                if matches!(
-                    e.raw_os_error(),
-                    Some(nix::libc::EAGAIN | nix::libc::ENOBUFS)
-                ) =>
-            {
+            Err(e) if tx_busy(&e) => {
                 if let Some(cmd) = command {
                     self.pending.get_mut().push_front(cmd);
                 }
@@ -536,9 +589,20 @@ impl<T: Air> Wifi<T> {
         }
     }
 
-    fn send(&self, peer: Mac, kind: u16, body: &[u8]) -> io::Result<()> {
-        self.io
+    // A management response is specific to this request and channel.
+    // Never queue a stale reply or stall other players waiting to retry.
+    fn send(&self, peer: Mac, kind: u16, body: &[u8]) -> io::Result<bool> {
+        match self
+            .io
             .transmit(&wire::frame(kind, self.mac, peer, body), false)
+        {
+            Ok(()) => Ok(true),
+            Err(e) if tx_busy(&e) => Ok(false),
+            Err(e) => {
+                eprintln!("Xbox management reply rejected: {e}");
+                Err(e)
+            }
+        }
     }
 }
 
@@ -546,6 +610,11 @@ impl<T: Air> Session<'_, Wifi<T>> {
     // The stock radio has no firmware queue for sleeping pads. Supersede
     // outstanding work and deliver shutdown in each pad's own wake windows.
     fn prepare_sleep(&mut self) -> io::Result<()> {
+        // The wake listener can take over only a closed beacon. Cancel
+        // pairing before draining outputs so no invitation survives sleep.
+        if self.pair.opened_at.is_some() || self.pair.candidate.is_some() {
+            self.end_pairing(status::PairingFeedback::Cancelled)?;
+        }
         for peer in self.r.peers.values_mut() {
             peer.pending.get_mut().clear();
             peer.stalled.set(false);
@@ -691,12 +760,15 @@ impl<T: Air> Wireless for Wifi<T> {
     fn pairing(&self, enabled: bool) -> io::Result<()> {
         self.io.beacon(enabled)
     }
-    fn pair(&mut self, peer: Mac) -> io::Result<()> {
-        self.delivery.sent += 1;
-        self.send(peer, 0x70, &wire::PAIR_RESPONSE)
+    fn pair(&mut self, peer: Mac) -> io::Result<bool> {
+        let sent = self.send(peer, 0x70, &wire::PAIR_RESPONSE)?;
+        self.delivery.sent += u8::from(sent);
+        Ok(sent)
     }
-    fn associate(&mut self, id: u8, peer: Mac) -> io::Result<()> {
-        self.send(peer, 0x10, &wire::ASSOC_RESPONSE)?;
+    fn associate(&mut self, id: u8, peer: Mac) -> io::Result<bool> {
+        if !self.send(peer, 0x10, &wire::ASSOC_RESPONSE)? {
+            return Ok(false);
+        }
         let mut null = wire::frame(0x02c8, self.mac, peer, &[0, 0]);
         null[2] = 100;
         self.peers.insert(
@@ -716,10 +788,11 @@ impl<T: Air> Wireless for Wifi<T> {
                 key: None,
             },
         );
-        Ok(())
+        Ok(true)
     }
     fn disassociate(&self, peer: Mac) -> io::Result<()> {
-        self.send(peer, 0xa0, &[1, 0])
+        // Always finish local teardown even if the peer cannot be notified.
+        self.send(peer, 0xa0, &[1, 0]).map(drop)
     }
     fn remove(&mut self, id: u8) -> io::Result<()> {
         self.peers.remove(&id);
@@ -728,35 +801,7 @@ impl<T: Air> Wireless for Wifi<T> {
     fn received(&mut self, id: u8, at: Instant, data: &[u8]) -> io::Result<()> {
         // Session has already checked the link state and replay counter.
         if let Some(peer) = self.peers.get_mut(&id) {
-            let pending = peer.pending.get_mut();
-            // A delayed first fragment can cross the metadata retry timer.
-            // Retire its queued Pause/Start/Identify sequence as well as
-            // duplicate requests before using this wake for the ACK.
-            if !pending.is_empty()
-                && peer.next_empty.is_none()
-                && has_metadata(data)
-                && pending
-                    .iter()
-                    .any(|c| matches!(c.kind, CommandKind::IdentifyRetry(_)))
-            {
-                pending.retain(|c| c.kind == CommandKind::Other);
-            }
-            // If a setup message requests a GIP ACK, let Session generate
-            // it in this same wake. Sending a null now can leave that ACK
-            // queued longer than the sender's 100 ms retry interval.
-            let needs_ack = pending.is_empty()
-                && matches!(data, [cmd, flags, _, _, ..]
-                    if (*cmd == 4 || (*cmd == 6 && peer.key.is_none()))
-                    && flags & 0x3f == SYSTEM | 0x10);
-            // A security ACK opens the window for the next fragment.
-            // Let GIP advance the sender before choosing between that
-            // fragment, a queued retry, and an empty reply.
-            let security_ack = peer.key.is_none()
-                && matches!(data, [1, SYSTEM, _, 9, 0, 6, ..])
-                && pending
-                    .front()
-                    .is_none_or(|c| c.security_fragment().is_some());
-            if needs_ack || security_ack {
+            if (peer.next_empty.is_none() || data.first() == Some(&4)) && peer.setup_window(data) {
                 self.ack_window = Some(id);
             } else {
                 peer.respond(&self.io, at)?;
@@ -775,7 +820,7 @@ impl<T: Air> Wireless for Wifi<T> {
         station.key = Some(ccmp::Key::new(key, pn)?);
         Ok(())
     }
-    fn enable_encryption(&self, id: u8, peer: Mac) -> io::Result<()> {
+    fn enable_encryption(&self, id: u8, peer: Mac) -> io::Result<bool> {
         let Some(station) = self
             .peers
             .get(&id)
@@ -783,13 +828,16 @@ impl<T: Air> Wireless for Wifi<T> {
         else {
             return Err(io::Error::other("missing Wi-Fi link key"));
         };
+        if !self.send(peer, 0x70, &wire::ENCRYPT_CONFIRM)? {
+            return Ok(false);
+        }
         // The pad has accepted Security Complete. Retire its cleartext
         // retries but keep protected traffic on a duplicate confirmation.
         station
             .pending
             .borrow_mut()
             .retain(|cmd| cmd.frame[1] & 0x40 != 0);
-        self.send(peer, 0x70, &wire::ENCRYPT_CONFIRM)
+        Ok(true)
     }
     fn gip(&self, id: u8, peer: Mac, secure: bool, data: &[u8]) -> io::Result<()> {
         let station = self
@@ -825,7 +873,7 @@ impl<T: Air> Wireless for Wifi<T> {
         // misses several wake windows, the original can still be queued.
         // Keep its place, and allow normal retries once it has left the queue.
         if !secure
-            && matches!(data, [6, ..] | [1, SYSTEM, _, 9, 0, 4 | 6, ..])
+            && matches!(data, [6, ..])
             && pending
                 .iter()
                 .any(|cmd| cmd.frame[1] & 0x40 == 0 && cmd.frame.get(26..) == Some(data))
@@ -833,6 +881,25 @@ impl<T: Air> Wireless for Wifi<T> {
             return Ok(());
         }
         let identify = matches!(data, [4, SYSTEM, _, 0]);
+        let kind = match *data {
+            [1, SYSTEM, sequence, 9, 0, command @ (4 | 6), SYSTEM, ..] => {
+                // Never replay an older offset after send pressure. Append
+                // the replacement in packet-number order, with a fresh nonce.
+                let ack = CommandKind::SetupAck { command, sequence };
+                pending.retain(|c| c.kind != ack);
+                ack
+            }
+            [5, SYSTEM, _, 1, state @ (0 | 1)] if secure => {
+                // Each protected metadata retry starts with Pause. Replace
+                // any unfinished round before queuing Pause/Start/Identify.
+                if state == 1 && station.next_empty.is_none() {
+                    Command::retire_discovery(&mut pending);
+                }
+                CommandKind::Discovery
+            }
+            _ if identify => CommandKind::Discovery,
+            _ => CommandKind::Other,
+        };
         if pending.len() + 1 + usize::from(identify) > MAX_PENDING {
             // A missing peer must never block the others or cause the
             // whole session to exit. Retire just its link on the next tick.
@@ -844,15 +911,7 @@ impl<T: Air> Wireless for Wifi<T> {
             // cancels the second copy without reclaiming its number.
             let frame = encode()?;
             let retry = identify.then(encode).transpose()?;
-            let discovery = identify || (secure && matches!(data, [5, SYSTEM, _, 1, 0 | 1]));
-            pending.push_back(Command {
-                frame,
-                kind: if discovery {
-                    CommandKind::Discovery
-                } else {
-                    CommandKind::Other
-                },
-            });
+            pending.push_back(Command { frame, kind });
             if let Some(frame) = retry {
                 pending.push_back(Command {
                     frame,
@@ -862,23 +921,6 @@ impl<T: Air> Wireless for Wifi<T> {
         }
         Ok(())
     }
-}
-
-fn has_metadata(mut data: &[u8]) -> bool {
-    // GIP can carry more than one message in the same radio frame.
-    while let Some((frame, rest)) = crate::gip::Frame::decode(data) {
-        if frame.command == 4
-            && frame.valid_flags()
-            && frame.endpoint() == 0
-            && frame.flags & SYSTEM != 0
-            && frame.flags & 0xc0 != 0x80 // no continuation without the first fragment
-            && !frame.payload.is_empty()
-        {
-            return true;
-        }
-        data = rest;
-    }
-    false
 }
 
 impl<T: Air> Session<'_, Wifi<T>> {
@@ -996,7 +1038,9 @@ impl<T: Air> Session<'_, Wifi<T>> {
         Ok(())
     }
 
-    fn expire_wifi(&mut self, now: Instant) -> io::Result<()> {
+    // Signal a loss of established input to the shared-radio guard only
+    // when reception times out. Failed setup and local teardown are unrelated.
+    fn expire_wifi(&mut self, now: Instant) -> io::Result<bool> {
         if let Some(at) = self.r.delivery.failed_at
             && now.saturating_duration_since(at) >= Duration::from_secs(2)
         {
@@ -1010,6 +1054,8 @@ impl<T: Air> Session<'_, Wifi<T>> {
         }
         // Idle pads still exchange QoS polls. Only fresh authenticated data
         // or a poll can extend the lifetime of an encrypted link.
+        let mut timed_out = false;
+        let mut still_connected = false;
         for slot in 1..=super::MAX_SLOTS {
             let (Some(peer), Some(client)) =
                 (self.r.peers.get_mut(&slot), self.clients.0.get_mut(&slot))
@@ -1021,13 +1067,15 @@ impl<T: Air> Session<'_, Wifi<T>> {
             } else if client.link == super::Link::Encrypted
                 && now.saturating_duration_since(peer.last_seen) >= Duration::from_secs(2)
             {
+                timed_out |= client.connected() && client.retirement().is_none();
                 self.link_lost(slot, "Wi-Fi controller stopped responding")?;
             } else if client.connected() {
+                still_connected = true;
                 peer.next_empty.get_or_insert(now);
                 client.rx_stats.sample_wifi(now);
             }
         }
-        Ok(())
+        Ok(timed_out && !still_connected)
     }
 }
 
@@ -1067,7 +1115,9 @@ impl Session<'_, Wifi<socket::Socket>> {
                     return Ok(());
                 }
                 self.update_power(&mut inhibitor, now);
-                self.expire_wifi(now)?;
+                if self.expire_wifi(now)? {
+                    guard.controller_timeout.store(true, Ordering::Relaxed);
+                }
                 next_power = now + power::POLL;
             }
             // No read thread, userspace queue, or batch timer on the input path.
