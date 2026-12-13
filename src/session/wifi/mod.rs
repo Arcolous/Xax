@@ -309,6 +309,12 @@ fn run(
             "the saved adapter profile has no paired controllers",
         ));
     }
+    let saved = (matches!(role, Role::Receiver(..)) && start == Start::Normal)
+        .then(|| saved::Channel::load(&bonds));
+    let reconnect = saved.as_ref().filter(|_| !bonds.paired().is_empty());
+    if let Some(hint) = reconnect {
+        plan.mode.prefer_saved(&mut plan.scan, hint.last);
+    }
     let mut status = status::Server::bind(port)?;
     let mac = plan.mac;
     let channel = plan.scan[0];
@@ -320,7 +326,11 @@ fn run(
     if let Role::Receiver(Some(controls), _) = &role {
         radio.indicator = Some(controls.indicator());
     }
-    let mut session = Session::new(&mut radio, start == Start::Triggers, Instant::now(), bonds);
+    let now = Instant::now();
+    let mut session = Session::new(&mut radio, start == Start::Triggers, now, bonds);
+    if reconnect.is_some() {
+        session.pair.reconnect_scan(now);
+    }
     println!(
         "Xbox Wireless over Linux Wi-Fi on {port} ({name}), channel {channel} · {} paired device(s)",
         session.bonds.paired().len()
@@ -338,8 +348,11 @@ fn run(
         _ => None,
     };
     session.resume_gamepads(mac);
-    let result = channels.guard(role, |guard| {
-        session.listen(stop, guard, control.as_mut(), &mut status)
+    let result = channels.guard(role, saved, |guard| {
+        let result = session.listen(stop, guard, control.as_mut(), &mut status);
+        // The last report can arrive just before shutdown or a handoff.
+        session.confirm_channel(guard);
+        result
     });
     if let Some(peer) = session.pair.waiter.take() {
         control_socket::reply(
@@ -348,7 +361,7 @@ fn run(
         );
     }
     // Only a completed sleep preparation with an authenticated controller
-    // can supply a channel hint. Never remember a pairing scan position.
+    // can override the saved channel on resume.
     let sleeping = session.r.stopping;
     let resume = (sleeping && session.clients.0.values().any(|c| c.connected()))
         .then(|| session.r.channel());
@@ -625,6 +638,27 @@ impl<T: Air> Wifi<T> {
 }
 
 impl<T: Air> Session<'_, Wifi<T>> {
+    fn confirm_channel(&mut self, guard: &interface::Guard) {
+        let Some(confirmed) = &guard.confirmed_channel else {
+            return;
+        };
+        let channel = self.r.channel();
+        if confirmed.load(Ordering::Relaxed) != channel
+            && self.clients.0.values().any(|client| {
+                client.connected() && client.endpoints.get(&0).is_some_and(|ep| ep.input_seen)
+            })
+        {
+            // End the startup search once protected discovery has completed.
+            // A manual pairing window still belongs to the user.
+            if self.pair.opened_at.is_none() {
+                self.pair.next_scan = None;
+            }
+            self.r.scan[..=self.r.selected].rotate_right(1);
+            self.r.selected = 0;
+            confirmed.store(channel, Ordering::Relaxed);
+        }
+    }
+
     // The stock radio has no firmware queue for sleeping pads. Supersede
     // outstanding work and deliver shutdown in each pad's own wake windows.
     fn prepare_sleep(&mut self) -> io::Result<()> {
@@ -1137,6 +1171,7 @@ impl Session<'_, Wifi<socket::Socket>> {
                 if self.expire_wifi(now)? {
                     guard.controller_timeout.store(true, Ordering::Relaxed);
                 }
+                self.confirm_channel(guard);
                 next_power = now + power::POLL;
             }
             // No read thread, userspace queue, or batch timer on the input path.

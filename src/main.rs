@@ -329,6 +329,7 @@ fn serve(
     let marker = Path::new(power::SLEEP);
     let mut cold_retry = test_triggers;
     let mut resume_channel = None;
+    let mut startup = !test_triggers;
     loop {
         let sysfs = adapter.sysfs();
         let Some(active) = power::active_lock(&sysfs, marker, stop)? else {
@@ -337,7 +338,12 @@ fn serve(
         let Some((image, takeover)) = direct else {
             // Resolve only after the sleep barrier. The driver and phy can
             // change over resume, but never follow a replacement device here.
-            let current = adapter.wifi_device()?;
+            let current = if startup {
+                startup = false;
+                adapter.recover_driver()?
+            } else {
+                adapter.wifi_device()?
+            };
             // systemd-rfkill may restore a saved block between the station
             // check and bringing up the monitor. Re-enter the same port's
             // wait loop only when that block is actually present.
@@ -587,7 +593,12 @@ fn main() -> ExitCode {
         }
         Err(e) => {
             eprintln!("xax: {e}");
-            ExitCode::FAILURE
+            if usb::needs_replug(&e) {
+                // EX_UNAVAILABLE. xax@.service waits for a new USB enumeration.
+                ExitCode::from(69)
+            } else {
+                ExitCode::FAILURE
+            }
         }
     }
 }

@@ -1,7 +1,9 @@
 //! Discover physical Xbox receivers independently of the active transport.
 mod integrated;
 mod receiver;
-pub use receiver::ReceiverControls;
+#[cfg(test)]
+pub use receiver::Replug;
+pub use receiver::{ReceiverControls, needs_replug};
 mod wlan;
 use nix::{
     errno::Errno,
@@ -268,9 +270,9 @@ pub struct Usb {
     restore: bool,
 }
 impl Usb {
-    // After verifying that the receiver has a stopped MAC and a
-    // responsive loader, request reprobe on the same usbfs descriptor.
-    pub(crate) fn rebind_after_reset(mut self) {
+    // Request reprobe on the same usbfs descriptor after verifying the
+    // receiver is safe to return to Linux.
+    pub(crate) fn rebind(mut self) {
         self.restore = true;
     }
 

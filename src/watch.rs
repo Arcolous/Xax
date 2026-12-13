@@ -42,7 +42,7 @@ pub fn run(
 struct Failure {
     message: String,
     delay: Duration,
-    retry_at: Instant,
+    retry_at: Option<Instant>,
 }
 
 fn supervise(
@@ -112,9 +112,10 @@ fn supervise(
                 return Ok(());
             }
             if matches!(target, Target::Usb(Some(p)) if p != a.port)
-                || failures
-                    .get(&a.node)
-                    .is_some_and(|f| Instant::now() < f.retry_at)
+                || failures.get(&a.node).is_some_and(|f| match f.retry_at {
+                    Some(at) => Instant::now() < at,
+                    None => a.driver.is_none(),
+                })
             {
                 continue;
             }
@@ -131,7 +132,10 @@ fn supervise(
                     let delay = previous.map_or(Duration::from_secs(2), |f| {
                         (f.delay * 2).min(Duration::from_secs(30))
                     });
-                    if previous.is_none_or(|f| f.message != message) {
+                    let replug = usb::needs_replug(&e);
+                    if replug {
+                        eprintln!("Adapter on {location}: {message}");
+                    } else if previous.is_none_or(|f| f.message != message) {
                         eprintln!("Adapter on {location}: {message}; will retry");
                     }
                     failures.insert(
@@ -139,7 +143,7 @@ fn supervise(
                         Failure {
                             message,
                             delay,
-                            retry_at: Instant::now() + delay,
+                            retry_at: (!replug).then(|| Instant::now() + delay),
                         },
                     );
                 }
@@ -314,6 +318,38 @@ mod tests {
         )
         .unwrap();
         assert_eq!(ports, ["5-3", "5-4", "5-4"]);
+    }
+
+    #[test]
+    fn failed_warm_reprobe_waits_for_replug_or_external_bind_without_blocking_other_ports() {
+        let stop = AtomicBool::new(false);
+        let mut bound = adapter("5-3", 12);
+        bound.driver = Some("mt76x2u".into());
+        let mut scans = [
+            vec![adapter("5-3", 12)],
+            vec![adapter("5-3", 12), adapter("5-4", 13)],
+            vec![bound],
+            vec![adapter("5-3", 14)],
+        ]
+        .into_iter();
+        let mut seen = Vec::new();
+        supervise(
+            Target::Usb(None),
+            &stop,
+            || Ok(scans.next().unwrap()),
+            |a| {
+                seen.push((a.node, a.driver));
+                if seen.len() == 4 {
+                    stop.store(true, Ordering::Relaxed);
+                }
+                Err(io::Error::other(usb::Replug))
+            },
+            || {},
+        )
+        .unwrap();
+        assert_eq!(seen[1].0, adapter("5-4", 13).node);
+        assert_eq!(seen[2].1.as_deref(), Some("mt76x2u"));
+        assert_eq!(seen[3].0, adapter("5-3", 14).node);
     }
 
     #[test]

@@ -13,7 +13,7 @@ use std::{
     process::Command,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU8, Ordering},
         mpsc,
     },
     thread,
@@ -66,8 +66,9 @@ pub(super) enum Mode {
     Share,
 }
 
-// Only channels used by the Xbox radio, in MHz. Never request DFS or 6 GHz.
-const CHANNELS: [u8; 12] = [1, 6, 11, 36, 40, 44, 48, 149, 153, 157, 161, 165];
+// Try both bands early instead of crossing nine 5 GHz channels before
+// advertising on 2.4 GHz. The kernel still filters every channel.
+const CHANNELS: [u8; 12] = [36, 1, 40, 6, 44, 11, 48, 149, 153, 157, 161, 165];
 
 fn frequency(channel: u8) -> u32 {
     let base = if channel <= 11 { 2407 } else { 5000 };
@@ -364,11 +365,29 @@ pub(super) fn computer(name: &str, mode: Mode) -> io::Result<()> {
 // and finishes on its preferred channel and sweeps only permitted channels.
 fn scan_order(mode: Mode, channel: u8, mut available: Vec<u8>) -> Vec<u8> {
     if matches!(mode, Mode::Receiver { .. }) {
-        let start = available.iter().position(|&c| c == channel).unwrap();
-        available.rotate_left(start);
+        prefer_channel(&mut available, channel);
         available
     } else {
         vec![channel]
+    }
+}
+
+fn prefer_channel(scan: &mut [u8], channel: u8) {
+    if let Some(index) = scan.iter().position(|&c| c == channel) {
+        scan[..=index].rotate_right(1);
+    }
+}
+
+impl Mode {
+    // Inspection already put any permitted resume channel first. A saved
+    // hint cannot displace it or add a channel to the approved list.
+    pub fn prefer_saved(self, scan: &mut [u8], saved: Option<u8>) {
+        if let Self::Receiver { resume, .. } = self
+            && resume != Some(scan[0])
+            && let Some(ch) = saved
+        {
+            prefer_channel(scan, ch);
+        }
     }
 }
 
@@ -378,7 +397,7 @@ pub(super) struct Plan {
     parent: u32,
     pub mac: Mac,
     pub scan: Vec<u8>,
-    mode: Mode,
+    pub mode: Mode,
 }
 
 impl Plan {
@@ -417,10 +436,13 @@ impl Plan {
         let ap = get(supported, AP as u16).is_some();
         let monitor =
             get(supported, MONITOR as u16).is_some() || get(software, MONITOR as u16).is_some();
-        let channels: Vec<_> = CHANNELS
+        let mut channels: Vec<_> = CHANNELS
             .into_iter()
             .filter(|&c| allowed(&hardware, c))
             .collect();
+        if !receiver {
+            channels.sort_unstable();
+        }
         let sharing = sharing_supported(&hardware);
         if !receiver || cfg!(xax_wake_lab) {
             println!(
@@ -613,15 +635,19 @@ impl Channels {
     pub fn guard(
         self,
         mut role: super::Role<'_>,
+        saved: Option<super::saved::Channel>,
         run: impl FnOnce(&Guard) -> io::Result<()>,
     ) -> io::Result<()> {
-        let guard = Guard::default();
+        let guard = Guard {
+            confirmed_channel: saved.as_ref().map(|_| AtomicU8::new(0)),
+            ..Guard::default()
+        };
         let nl = Nl80211::open()?;
         thread::scope(|scope| {
             let (done, rx) = mpsc::channel::<()>();
             let guard = &guard;
             let watcher = scope.spawn(move || {
-                let result = self.watch(&nl, &mut role, &rx, guard);
+                let result = self.watch(&nl, &mut role, &rx, guard, saved);
                 guard.end.store(true, Ordering::Relaxed);
                 result
             });
@@ -637,8 +663,10 @@ impl Channels {
         role: &mut super::Role<'_>,
         rx: &mpsc::Receiver<()>,
         guard: &Guard,
+        saved: Option<super::saved::Channel>,
     ) -> io::Result<()> {
         use super::Role;
+        let mut channel = saved.zip(guard.confirmed_channel.as_ref());
         let mut health = self.shared_monitor.as_deref().and_then(health::Watch::new);
         let mut check_at = Instant::now() + Duration::from_secs(1);
         loop {
@@ -647,10 +675,11 @@ impl Channels {
                 Role::Supplement => Duration::from_millis(250),
                 Role::Receiver(None, _) | Role::Fixed => Duration::from_secs(1),
             };
-            if !matches!(
-                rx.recv_timeout(interval),
-                Err(mpsc::RecvTimeoutError::Timeout)
-            ) {
+            let event = rx.recv_timeout(interval);
+            if let Some((hint, confirmed)) = &mut channel {
+                hint.remember(confirmed.load(Ordering::Relaxed));
+            }
+            if !matches!(event, Err(mpsc::RecvTimeoutError::Timeout)) {
                 return Ok(());
             }
             match role {
@@ -689,6 +718,7 @@ pub(super) struct Guard {
     pub end: AtomicBool,
     pub button: AtomicBool,
     pub controller_timeout: AtomicBool,
+    pub confirmed_channel: Option<AtomicU8>,
 }
 
 impl Interfaces {
@@ -773,7 +803,10 @@ mod tests {
 
     #[test]
     fn only_a_receiver_scans_permitted_channels() {
-        let allowed = vec![1, 11, 36, 44, 161];
+        let allowed = CHANNELS
+            .into_iter()
+            .filter(|c| [1, 11, 36, 44, 161].contains(c))
+            .collect::<Vec<_>>();
         assert_eq!(
             scan_order(
                 Mode::Receiver {
@@ -783,10 +816,35 @@ mod tests {
                 36,
                 allowed.clone()
             ),
-            [36, 44, 161, 1, 11]
+            [36, 1, 44, 11, 161]
         );
         assert_eq!(scan_order(Mode::Share, 44, allowed.clone()), [44]);
         assert_eq!(scan_order(Mode::Dedicated(11), 11, allowed), [11]);
+    }
+
+    #[test]
+    fn receiver_prefers_resume_then_saved_then_the_first_permitted_channel() {
+        for (resume, saved, expected) in [
+            (Some(44), Some(1), 44),
+            (Some(52), Some(1), 1),
+            (None, Some(165), 165),
+            (None, Some(36), 36),
+            (None, Some(52), 36),
+            (None, None, 36),
+        ] {
+            let mode = Mode::Receiver { ifindex: 7, resume };
+            let first = check_channel(mode, None, &CHANNELS).unwrap();
+            let mut scan = scan_order(mode, first, CHANNELS.to_vec());
+            mode.prefer_saved(&mut scan, saved);
+            assert_eq!(scan[0], expected);
+            assert!(CHANNELS.iter().all(|c| scan.contains(c)));
+            assert_eq!(scan.len(), CHANNELS.len());
+        }
+        for mode in [Mode::Share, Mode::Dedicated(44)] {
+            let mut scan = scan_order(mode, 44, CHANNELS.to_vec());
+            mode.prefer_saved(&mut scan, Some(1));
+            assert_eq!(scan, [44]);
+        }
     }
 
     #[test]

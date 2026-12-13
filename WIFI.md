@@ -12,6 +12,12 @@ The USB device keeps its systemd tag through driver binding so that the device u
 
 Integrated models `045e:02f9` and `045e:091e` may lack a static `mt76x2u` driver match. When one is unbound, Xax checks the USB interface, endpoints and chip revision. It then adds a temporary Linux USB match for that product and interface class and removes it after probing. Linux matches by model, so Xax refuses to add a match when two receivers of that model are present. It leaves existing drivers and matches in place. Integrated boards use `xax pair` and skip the external dongle’s button and indicator commands. This path needs physical testing.
 
+## Receiver startup
+
+On some kernels a warm reboot can leave an MT7632 receiver unbound with `could not get hardware semaphore for ROM PATCH` in the kernel log. On startup, Xax checks the original or slim adapter’s USB identity, chip revision, firmware state and idle radio under an exclusive claim. If the patch is ready and the lock is stuck, Xax releases it and asks Linux to probe that interface once. Xax leaves bound drivers alone. An unsuccessful retry requires a replug.
+
+Each receiver saves its channel separately from its pairings after the first encrypted gamepad report reaches Linux. A permitted channel from suspend takes priority over the saved channel. The receiver tries its usual starting channel if neither is available. With saved controllers, it listens there for five seconds before checking both bands, allowing one second of listening per empty channel and at least two seconds after answering a saved controller’s probe. The startup scan keeps pairing closed and ends on successful input or after one minute. Computer Wi-Fi stays on its selected channel.
+
 ## Wireless wake
 
 Xax enables continuous wake from suspend by default on compatible original and slim adapters with systemd. Connect it to a powered, wake-capable USB port and pair a controller first. The listener has no time limit. It cannot start a shut-down or hibernating PC.
@@ -58,7 +64,7 @@ Both modes use the system's existing Linux wireless driver, a temporary AP for X
 
 | Radio | Confirmed | Still open |
 | --- | --- | --- |
-| Xbox Wireless Adapter original, `045e:02e6` | Two controllers with encrypted input, re-pairing, rumble, battery reporting, pairing button, indicator light and wake from suspend. | First pairing of a new controller, long sessions and suspend power use. |
+| Xbox Wireless Adapter original, `045e:02e6` | Two controllers with encrypted input, re-pairing, rumble, battery reporting, pairing button, indicator light, wake from suspend and recovery from a reproduced ROM patch timeout. | Repeated host reboots, first pairing of a new controller, long sessions and suspend power use. |
 | Xbox Wireless Adapter slim, `045e:02fe` | Linux driver support, recorded controller traffic and simulated USB transfers. | Physical pairing, input, button, LED and wake testing. |
 | Integrated Xbox receivers, `045e:02f9` and `045e:091e` | Simulated USB layout, chip revision and driver-binding checks. | Both models need physical verification. |
 | MediaTek MT7922, `mt7921e`, Fedora 45 | On channel 36, two original Xbox One controllers (`045e:02d1`, firmware 1.1.279.2) authenticated using a saved profile and delivered encrypted input to separate Linux gamepad devices with the USB receiver unplugged. | Startup sometimes required several attempts. Fresh pairing requests arrived on channels 36 and 6, but replies went unacknowledged. |

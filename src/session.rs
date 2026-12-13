@@ -35,6 +35,7 @@ struct Pairing {
     opened_at: Option<Instant>,
     until: Instant,
     next_scan: Option<Instant>,
+    reconnecting: bool,
     candidate: Option<Mac>,
     feedback: Option<PairingFeedback>,
     waiter: Option<UnixStream>,
@@ -49,6 +50,20 @@ impl Pairing {
             waiter: None,
             until: now + Duration::from_secs(60),
             next_scan: Some(now + Duration::from_secs(2)),
+            reconnecting: false,
+        }
+    }
+    // The first channel needs to cover controller power-on. Once scanning,
+    // shorten only empty receiver stops. A saved probe still gets two seconds.
+    fn reconnect_scan(&mut self, now: Instant) {
+        self.reconnecting = true;
+        self.next_scan = Some(now + Duration::from_secs(5));
+    }
+    fn scan_complete(&mut self, now: Instant) {
+        // Restarting the Linux AP can take longer than an entire stop.
+        // Count the listening window only once the new beacon is live.
+        if self.reconnecting {
+            self.next_scan = Some(now + Duration::from_secs(1));
         }
     }
     fn start(&mut self, now: Instant) -> bool {
@@ -59,6 +74,7 @@ impl Pairing {
             self.finish(PairingFeedback::TimedOut);
         }
         self.next_scan = Some(now + Duration::from_secs(2));
+        self.reconnecting = false;
         self.feedback = None;
         self.opened_at = Some(now);
         self.until = now + Duration::from_secs(60);
@@ -92,7 +108,7 @@ impl Pairing {
     }
     fn activity(&mut self, now: Instant) {
         if let Some(deadline) = &mut self.next_scan {
-            *deadline = now + Duration::from_secs(2);
+            *deadline = (*deadline).max(now + Duration::from_secs(2));
         }
     }
     fn led(&self, clients: usize) -> u8 {
@@ -2166,7 +2182,10 @@ impl<'a, R: Wireless> Session<'a, R> {
         match self.pair.tick(Instant::now(), !self.clients.0.is_empty()) {
             Tick::Close => self.finish_scan()?,
             Tick::VerificationExpired => self.end_pairing(PairingFeedback::TimedOut)?,
-            Tick::Scan => self.r.next_channel(self.pair.opened_at.is_some())?,
+            Tick::Scan => {
+                self.r.next_channel(self.pair.opened_at.is_some())?;
+                self.pair.scan_complete(Instant::now());
+            }
             Tick::Idle => {}
         }
         let mut expired = Vec::new();
@@ -2215,6 +2234,15 @@ impl<'a, R: Wireless> Session<'a, R> {
             }
         }
         for (id, reason) in abandoned {
+            // A saved pad can keep polling a dead association after its
+            // handshake stalls. Tell just that pad to start over.
+            let client = &self.clients.0[&id];
+            if reason == Retirement::Security
+                && matches!(client.link, Link::Open { .. })
+                && self.bonds.paired().contains_key(&client.mac)
+            {
+                self.r.disassociate(client.mac)?;
+            }
             self.link_lost(id, reason.message())?;
         }
         Ok(())
@@ -2469,6 +2497,36 @@ mod tests {
             }
             Ok(())
         })
+    }
+
+    #[test]
+    fn reconnect_scan_shortens_only_empty_stops_and_keeps_the_pairing_window() {
+        let start = Instant::now();
+        let at = |secs| start + Duration::from_secs(secs);
+        let mut p = Pairing::new(start);
+        p.reconnect_scan(start);
+        p.activity(start);
+        assert!(!p.accepts(start));
+        assert_eq!(p.tick(at(4), false), Tick::Idle);
+        assert_eq!(p.tick(at(5), false), Tick::Scan);
+        p.scan_complete(at(5));
+        assert_eq!(p.tick(at(6), false), Tick::Scan);
+        p.scan_complete(at(8));
+        assert_eq!(p.tick(at(8), false), Tick::Idle);
+        assert_eq!(p.tick(at(9), false), Tick::Scan);
+        p.scan_complete(at(9));
+        p.activity(at(9));
+        assert_eq!(p.tick(at(10), false), Tick::Idle);
+        assert_eq!(p.tick(at(11), true), Tick::Idle);
+        assert_eq!(p.tick(at(11), false), Tick::Scan);
+        assert_eq!(p.tick(at(60), false), Tick::Close);
+        assert!(p.start(at(61)));
+        assert_eq!(p.tick(at(63), false), Tick::Scan);
+        p.scan_complete(at(63));
+        assert_eq!(p.tick(at(64), false), Tick::Idle);
+        assert_eq!(p.tick(at(65), false), Tick::Scan);
+        assert!(p.accepts(at(120)));
+        assert_eq!(p.tick(at(121), false), Tick::Close);
     }
 
     #[test]

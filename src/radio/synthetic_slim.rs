@@ -199,14 +199,17 @@ impl Transfers for Adapter {
                 state.registers.insert((req, reg), word);
             }
             (0xc0, 7 | 0x47, 0) => {
+                let mut word = *state.registers.get(&(req - 1, reg)).unwrap_or(&0);
                 if req == 7 && reg == 0x7bc {
                     assert_ne!(
                         state.registers.get(&(6, 0)),
                         Some(&0x76120044),
                         "reading the semaphore takes the lock on MT7612"
                     );
+                    if word == 1 {
+                        state.registers.insert((6, reg), 0);
+                    }
                 }
-                let mut word = *state.registers.get(&(req - 1, reg)).unwrap_or(&0);
                 if req == 7 && (0x28..0x38).contains(&reg) {
                     let window = (state.registers[&(6, 0x24)] >> 16) & 0x3f0;
                     let address = window + u32::from(reg - 0x28);
@@ -1700,6 +1703,64 @@ fn wake_ram_upload_is_cold_and_bounded() -> io::Result<()> {
         assert!(host.writes.try_recv().is_err());
     }
     Ok(())
+}
+
+#[test]
+fn warm_probe_releases_only_a_verified_mt7632_lock_and_retries_only_if_stale() {
+    for pid in ["02e6", "02fe"] {
+        for (reg, value, expected) in [
+            (0x7bc, 0, Some(true)),
+            (0x7bc, 1, Some(false)), // a read takes the free semaphore
+            (0x730, 0x801140fa, Some(true)),
+            (0x730, 0, Some(true)),
+            (0x730, 0x80000, None), // partial upload
+            (0x730, u32::MAX, None),
+            (0x7bc, 2, None),
+            (0x7bc, u32::MAX, None),
+            (0x708, 1, Some(true)),
+            (0x708, 3, None),
+            (0x708, 0x1000, None),
+            (0x708, u32::MAX, None),
+            (0, 0x76320045, None),
+            (0x1004, 12, None),
+            (0x1200, 1, None),
+            (0x1200, 2, None),
+        ] {
+            let (usb, _) = adapter();
+            usb.state.lock().unwrap().registers.extend([
+                ((6, 0), 0x76320044),
+                ((6, 0x730), 0x801140fb),
+                ((6, 0x708), 0x1001),
+                ((6, reg), value),
+            ]);
+            assert_eq!(
+                handoff::warm_probe(Port(&usb), pid).ok(),
+                expected,
+                "{pid} {reg:#x}={value:#x}"
+            );
+            let state = usb.state.lock().unwrap();
+            if expected.is_some() {
+                assert_eq!(state.mac_writes, [(0x7bc, 1)]);
+                assert_eq!(state.registers[&(6, 0x7bc)], 1);
+            } else {
+                assert!(state.mac_writes.is_empty());
+            }
+            assert_eq!(
+                (state.usb_resets, state.firmware_resets, state.starts),
+                (0, 0, 0)
+            );
+            assert!(state.uploads.is_empty());
+        }
+    }
+    let (usb, _) = adapter();
+    usb.state
+        .lock()
+        .unwrap()
+        .registers
+        .extend([((6, 0), 0x76120044), ((6, 0x708), 0x1001)]);
+    assert!(!handoff::warm_probe(Port(&usb), "02fe").unwrap());
+    assert!(handoff::warm_probe(Port(&usb), "02e6").is_err());
+    assert!(usb.state.lock().unwrap().mac_writes.is_empty());
 }
 
 #[test]

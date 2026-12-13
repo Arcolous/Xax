@@ -12,7 +12,36 @@ use std::{
     time::{Duration, Instant},
 };
 
+// A failed second probe can leave the very same lock held. Wait for a
+// new enumeration instead of repeating a hardware write on every restart.
+#[derive(Debug)]
+pub struct Replug;
+
+impl std::fmt::Display for Replug {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("mt76x2u failed to bind after ROM patch recovery. Check the kernel log and reconnect the Xbox adapter")
+    }
+}
+
+impl std::error::Error for Replug {}
+
+pub fn needs_replug(error: &io::Error) -> bool {
+    error.get_ref().is_some_and(|cause| cause.is::<Replug>())
+}
+
 impl Adapter {
+    pub(crate) fn recover_driver(&self) -> io::Result<Self> {
+        let current = self.wifi_device()?;
+        if !crate::radio::handoff::recover_unbound(&current)? {
+            return Ok(current);
+        }
+        let rebound = self.current_at(&self.sysfs())?;
+        if rebound.driver.is_none() {
+            return Err(io::Error::other(Replug));
+        }
+        Ok(rebound)
+    }
+
     // Check the ASIC and closed beacon before claiming the interface.
     pub(crate) fn wake_beacon(&self) -> io::Result<(u32, crate::radio::handoff::Beacon)> {
         if !self.supports_wifi() || self.driver.as_deref() != Some("mt76x2u") {

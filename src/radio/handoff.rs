@@ -1,4 +1,4 @@
-//! Give an external Xbox adapter a closed-beacon listener while Linux sleeps.
+//! Hand external Xbox adapters back to Linux after sleep or a failed warm probe.
 //! The diagnostic stages are compiled only in the hardware test harness.
 use super::{Port, Reg, Transfers, io, loader, loader::ram};
 use std::{
@@ -24,7 +24,7 @@ impl Receiver {
             ("02fe", 0x76320044) => Ok(Self::Slim7632),
             ("02fe", 0x76120044) => Ok(Self::Slim7612),
             _ => Err(io::Error::other(format!(
-                "unsupported receiver 045e:{pid} revision {revision:08x} for native wake"
+                "unsupported receiver 045e:{pid} revision {revision:08x}"
             ))),
         }
     }
@@ -291,22 +291,37 @@ fn boot_state(bus: Port<'_>, stage: &str) -> io::Result<()> {
 // warm probe the "already applied" return skips the normal release.
 // MT7612 skips that lock entirely. Even a read would take it.
 pub(super) fn release_patch_lock(bus: Port<'_>, receiver: Receiver) -> io::Result<()> {
-    if Reg(0).get(bus)? != receiver.revision()
-        || Reg(0x730).get(bus)? & 1 != 0
-        || Reg(0x1004).get(bus)? != 0
-        || Reg(0x1200).get(bus)? & 3 != 0
-    {
+    if Reg(0).get(bus)? != receiver.revision() || Reg(0x730).get(bus)? & 1 != 0 {
         return Err(io::Error::other("expected an idle receiver"));
     }
-    // mt76 checks MT_MCU_CLOCK_CTL bit 0 for E3 patch readiness. Require
-    // the exact observed MT7632 value before accessing its semaphore.
+    let clock = idle_patch_clock(bus)?;
+    if receiver != Receiver::Slim7612 {
+        if clock != 0x1001 {
+            return Err(io::Error::other("unexpected loader clock after reset"));
+        }
+        unlock_patch(bus)?;
+    }
+    Ok(())
+}
+
+fn idle_patch_clock(bus: Port<'_>) -> io::Result<u32> {
+    if Reg(0x1004).get(bus)? != 0 || Reg(0x1200).get(bus)? & 3 != 0 {
+        return Err(io::Error::other("expected an idle receiver"));
+    }
+    // mt76 uses MT_MCU_CLOCK_CTL bit 0 for E3 patch readiness. Other
+    // bits can differ between a failed driver probe and a loader reset.
     let clock = Reg(0x708).get(bus)?;
-    if clock == u32::MAX || clock & 1 == 0 || (receiver != Receiver::Slim7612 && clock != 0x1001) {
-        return Err(io::Error::other("receiver ROM patch is not ready"));
+    if clock == u32::MAX || clock & 1 == 0 {
+        return Err(io::Error::other(format!(
+            "receiver ROM patch is not ready (clock {clock:08x})"
+        )));
     }
-    if receiver == Receiver::Slim7612 {
-        return Ok(());
-    }
+    Ok(clock)
+}
+
+// Reading a free semaphore takes it. Always give it back, but only report
+// a stale lock if it was already held under our exclusive USB claim.
+fn unlock_patch(bus: Port<'_>) -> io::Result<bool> {
     let semaphore = Reg(0x7bc);
     let previous = semaphore.get(bus)?;
     if previous > 1 {
@@ -314,7 +329,51 @@ pub(super) fn release_patch_lock(bus: Port<'_>, receiver: Receiver) -> io::Resul
     }
     semaphore.put(bus, 1)?;
     wake_trace!("Released the ROM patch semaphore for Linux (previous value {previous}).");
-    Ok(())
+    Ok(previous == 0)
+}
+
+// Linux stops the MAC on probe failure, but the previous stock firmware
+// can still be resident. Do not reset it or touch a partial RAM upload.
+pub(super) fn warm_probe(bus: Port<'_>, pid: &str) -> io::Result<bool> {
+    let receiver = Receiver::detect(pid, Reg(0).get(bus)?)?;
+    if receiver == Receiver::Slim7612 {
+        return Ok(false);
+    }
+    let mcu = Reg(0x730).get(bus)?;
+    if !matches!(mcu, 0 | 0x801140fa | 0x801140fb) {
+        return Err(io::Error::other(format!(
+            "unexpected receiver MCU state {mcu:08x}"
+        )));
+    }
+    // The failed mt76x2u probe leaves 0x0001 on the original adapter.
+    // The stock loader can also have its clock enabled (0x1001).
+    if !matches!(idle_patch_clock(bus)?, 1 | 0x1001) {
+        return Err(io::Error::other("unexpected clock after receiver probe"));
+    }
+    unlock_patch(bus)
+}
+
+pub(crate) fn recover_unbound(adapter: &crate::usb::Adapter) -> io::Result<bool> {
+    if adapter.driver.is_some()
+        || !matches!(adapter.pid.as_str(), "02e6" | "02fe")
+        || !Path::new("/sys/bus/usb/drivers/mt76x2u").is_dir()
+    {
+        return Ok(false);
+    }
+    let descriptors = ram::descriptors::Descriptors::read(adapter)?;
+    // A concurrent probe or another application wins. Never detach an owner.
+    let usb = crate::usb::Usb::open(adapter, false)?;
+    let bus = Port(&usb);
+    descriptors.verify(bus)?;
+    if !warm_probe(bus, &adapter.pid)? {
+        return Ok(false);
+    }
+    eprintln!(
+        "Released a stale ROM patch lock on {}. Requesting a new Linux probe.",
+        adapter.port
+    );
+    usb.rebind();
+    Ok(true)
 }
 
 // Register reads can work while the device is still presenting a
@@ -619,7 +678,7 @@ fn rebind(
     let bus = Port(&usb);
     verify_descriptor(bus, adapter, receiver)?;
     wake_trace!("Asking Linux to reclaim this Xbox adapter. Unplug if stalled for ten seconds.");
-    usb.rebind_after_reset();
+    usb.rebind();
     // The adapter verifies driver, node, parent USB interface
     // and the new station's radio. A physical replug invalidates the test.
     let (name, index) = adapter.station()?;

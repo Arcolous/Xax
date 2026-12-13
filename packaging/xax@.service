@@ -9,6 +9,8 @@ StartLimitIntervalSec=0
 Type=exec
 ExecStart=/usr/local/bin/xax serve %f
 Restart=on-failure
+# A second failed mt76x2u probe requires a fresh USB enumeration.
+RestartPreventExitStatus=69
 RestartSec=3s
 NoNewPrivileges=yes
 ProtectSystem=strict

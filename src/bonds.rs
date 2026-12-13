@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
     fs::{self, DirBuilder, File, OpenOptions},
-    io::{self, Write},
+    io,
     os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
     time::{Duration, Instant},
@@ -51,6 +51,34 @@ pub struct Bonds {
     rumble_read_failed: bool,
     records: BTreeMap<Mac, SavedDevice>,
     pending: Option<(Mac, Instant)>,
+}
+
+// Each writer holds this radio's reservation. Commit the file first so
+// callers can update in-memory state before syncing the containing directory.
+pub(crate) fn replace_state_file(
+    path: &Path,
+    write: impl FnOnce(&mut File) -> io::Result<()>,
+) -> io::Result<()> {
+    let tmp = path.with_added_extension("new");
+    let mut out = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
+        .mode(0o600)
+        .open(&tmp)?;
+    let meta = out.metadata()?;
+    if !meta.is_file()
+        || meta.nlink() != 1
+        || meta.uid() != Uid::effective().as_raw()
+        || meta.mode() & 0o077 != 0
+    {
+        return Err(io::Error::other("unsafe Xax temporary file"));
+    }
+    out.set_len(0)?;
+    write(&mut out)?;
+    out.sync_all()?;
+    fs::rename(tmp, path)
 }
 
 impl Bonds {
@@ -233,6 +261,10 @@ impl Bonds {
         &self.records
     }
 
+    pub fn channel_path(&self) -> PathBuf {
+        self.file.with_extension("channel")
+    }
+
     pub fn forget(&mut self, mac: Mac) -> io::Result<()> {
         let mut updated = self.records.clone();
         updated.remove(&mac);
@@ -274,18 +306,10 @@ impl Bonds {
         updated: BTreeMap<Mac, SavedDevice>,
         cancel: Option<Mac>,
     ) -> io::Result<()> {
-        let tmp = self.file.with_extension("new");
-        let mut out = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .custom_flags(nix::libc::O_NOFOLLOW)
-            .mode(0o600)
-            .open(&tmp)?;
-        serde_json::to_writer(&mut out, &updated.iter().collect::<Vec<_>>())?;
-        out.flush()?;
-        out.sync_all()?;
-        fs::rename(tmp, &self.file)?;
+        replace_state_file(&self.file, |out| {
+            serde_json::to_writer(out, &updated.iter().collect::<Vec<_>>())?;
+            Ok(())
+        })?;
         // The rename is visible even if syncing the directory fails.
         self.records = updated;
         if self.pending.is_some_and(|(peer, _)| Some(peer) == cancel) {

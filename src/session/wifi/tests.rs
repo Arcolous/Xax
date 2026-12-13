@@ -293,6 +293,147 @@ fn connect(s: &mut Session<Wifi<Recording>>, slot: u8, mac: Mac, key: u8) -> io:
 }
 
 #[test]
+fn stalled_saved_handshake_requests_a_fresh_association_only_for_that_peer() -> io::Result<()> {
+    let mut radio = Wifi::new(AP, vec![36, 1], Recording::default());
+    let mut s = Session::new(
+        &mut radio,
+        false,
+        Instant::now(),
+        Bonds::fixture([FIRST, SECOND]),
+    );
+    connect(&mut s, 1, FIRST, 1)?;
+    s.wifi_packet(&mut packet(SECOND, 0, &[0; 14]), Instant::now())?;
+    for data in [
+        hello(0, 0x045e, 0x02d1, [1, 1, 279, 2]),
+        gip::packet(4, SYSTEM, 2, &metadata::gamepad_example((1, 1), 14, false)),
+        gip::packet(3, SYSTEM, 3, &[0x80]),
+    ] {
+        s.wifi_packet(&mut packet(SECOND, 0x1188, &data), Instant::now())?;
+        drain(&mut s, 2)?;
+    }
+    let ep = s
+        .clients
+        .0
+        .get_mut(&2)
+        .unwrap()
+        .endpoints
+        .get_mut(&0)
+        .unwrap();
+    assert!(ep.security.is_some());
+    ep.auth_deadline = Some(Instant::now());
+    s.r.io.frames.borrow_mut().clear();
+    s.tick()?;
+    assert!(s.clients.0[&1].connected());
+    assert!(!s.r.peers.contains_key(&2));
+    assert_eq!(
+        *s.r.io.frames.borrow(),
+        [wire::frame(0xa0, AP, SECOND, &[1, 0])]
+    );
+    assert!(s.r.io.changes.borrow().is_empty());
+    connect(&mut s, 2, SECOND, 2)?;
+    assert_eq!(s.snapshot(Instant::now()).connected, 2);
+    Ok(())
+}
+
+#[test]
+fn only_completed_protected_discovery_can_replace_the_receivers_preference() -> io::Result<()> {
+    let mut radio = Wifi::new(AP, vec![36, 1, 44], Recording::default());
+    let mut s = Session::new(&mut radio, false, Instant::now(), Bonds::fixture([FIRST]));
+    let guard = interface::Guard {
+        confirmed_channel: Some(AtomicU8::new(0)),
+        ..interface::Guard::default()
+    };
+    let confirmed = guard.confirmed_channel.as_ref().unwrap();
+    s.r.next_channel(false)?;
+    s.confirm_channel(&guard);
+    assert_eq!(confirmed.load(Ordering::Relaxed), 0);
+    begin_protected_discovery(&mut s, 1, FIRST, 7)?;
+    s.confirm_channel(&guard);
+    assert_eq!(confirmed.load(Ordering::Relaxed), 0);
+    drain(&mut s, 1)?;
+    let identify = gip::packet(4, SYSTEM, 2, &metadata::SAMPLE);
+    s.wifi_packet(&mut encrypted(FIRST, 7, 1, &identify), Instant::now())?;
+    drain(&mut s, 1)?;
+    s.confirm_channel(&guard);
+    assert_eq!(confirmed.load(Ordering::Relaxed), 0);
+    let input = gip::packet(0x20, 0, 1, &[0; 14]);
+    s.wifi_packet(&mut encrypted(FIRST, 7, 2, &input), Instant::now())?;
+    s.confirm_channel(&interface::Guard::default());
+    assert_eq!(s.r.scan, [36, 1, 44]);
+    assert!(s.pair.next_scan.is_some());
+    s.confirm_channel(&guard);
+    assert_eq!(confirmed.load(Ordering::Relaxed), 1);
+    assert_eq!(s.r.scan, [1, 36, 44]);
+    assert_eq!(s.r.channel(), 1);
+    assert!(s.pair.next_scan.is_none());
+    assert_eq!(*s.r.io.changes.borrow(), [(1, false)]);
+    Ok(())
+}
+
+#[test]
+fn channel_storage_is_per_receiver_and_never_changes_a_bond() -> io::Result<()> {
+    use std::{
+        fs,
+        os::unix::fs::{MetadataExt, symlink},
+    };
+    let mut salt = [0; 8];
+    openssl::rand::rand_bytes(&mut salt)?;
+    let dir = std::env::temp_dir().join(format!("xax-channels-{}", crate::hex(&salt)));
+    let mut bonds = Bonds::load(&dir, AP)?;
+    let other = Bonds::load(&dir, [0x62, 2, 3, 4, 5, 6])?;
+    let now = Instant::now();
+    bonds.invite(FIRST, now);
+    assert!(bonds.authorize(
+        FIRST,
+        Bonds::fixture([FIRST]).credential(FIRST).unwrap(),
+        now
+    )?);
+    let profile = dir.join(crate::hex(&AP));
+    let before = fs::read(&profile)?;
+    let file = bonds.channel_path();
+    let mut hint = saved::Channel::load(&bonds);
+    assert!(hint.last.is_none());
+    hint.remember(0);
+    assert!(!file.exists());
+    hint.remember(1);
+    let inode = file.metadata()?.ino();
+    assert_eq!(file.metadata()?.mode() & 0o777, 0o600);
+    hint.remember(1);
+    assert_eq!(file.metadata()?.ino(), inode);
+    let reloaded = Bonds::load(&dir, AP)?;
+    assert_eq!(saved::Channel::load(&reloaded).last, Some(1));
+    assert_eq!(saved::Channel::load(&other).last, None);
+    hint.remember(165);
+    assert_eq!(saved::Channel::load(&reloaded).last, Some(165));
+    assert_eq!(saved::select(&dir, [0x62; 6])?, AP);
+    for bad in [
+        "",
+        "1\n2",
+        "invalid",
+        "256",
+        "165\nextra",
+        "1\n1234",
+        "+1",
+        "00001",
+    ] {
+        fs::write(&file, bad)?;
+        assert!(saved::Channel::load(&reloaded).last.is_none());
+    }
+    fs::remove_file(&file)?;
+    symlink(&profile, &file)?;
+    assert!(saved::Channel::load(&reloaded).last.is_none());
+    let tmp = file.with_added_extension("new");
+    symlink(&profile, &tmp)?;
+    hint.remember(36);
+    assert_eq!(fs::read(&profile)?, before);
+    fs::remove_file(&tmp)?;
+    fs::hard_link(&profile, &tmp)?;
+    hint.remember(44);
+    assert_eq!(fs::read(&profile)?, before);
+    fs::remove_dir_all(dir)
+}
+
+#[test]
 fn only_invited_controller_can_associate_and_cancellation_removes_it() -> io::Result<()> {
     let mut radio = Wifi::new(AP, vec![36], Recording::default());
     let mut s = Session::new(&mut radio, false, Instant::now(), Bonds::fixture([]));

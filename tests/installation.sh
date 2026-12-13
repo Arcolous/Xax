@@ -94,6 +94,8 @@ grep -Fxq 'ExecStart=/usr/local/bin/xax serve %f --no-native-wake' "$unit"
 ./install.sh > /tmp/default.log
 cmp /tmp/opt-out.log /tmp/default.log
 cmp packaging/xax@.service "$unit"
+grep -Fxq 'Restart=on-failure' "$unit"
+grep -Fxq 'RestartPreventExitStatus=69' "$unit"
 [[ $(/usr/local/bin/xax) == one ]]
 [[ ! -e /tmp/module-log ]]
 [[ ! -e $trust ]]

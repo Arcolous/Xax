@@ -63,7 +63,7 @@ impl Adapter {
         Ok(bound)
     }
 
-    fn current_at(&self, device: &Path) -> io::Result<Self> {
+    pub(super) fn current_at(&self, device: &Path) -> io::Result<Self> {
         adapter_at(device)?
             .filter(|a| a.pid == self.pid && a.node == self.node && a.port == self.port)
             .ok_or_else(|| io::Error::other("adapter changed during startup or suspend"))
