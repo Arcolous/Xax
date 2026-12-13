@@ -97,6 +97,14 @@ pub fn display(model: &str, nickname: Option<&str>, limit: usize) -> String {
     format!("{} - {model}", nickname[..end].trim_end())
 }
 
+// Match the slot prefix in xax status, even when the nickname is unset.
+pub fn linux_name(slot: u8, model: &str, nickname: Option<&str>, limit: usize) -> String {
+    let mut name = format!("[{slot}] ");
+    name.truncate(limit);
+    name.push_str(&display(model, nickname, limit - name.len()));
+    name
+}
+
 pub fn label(slot: u8, index: u8, name: &str) -> String {
     if name.is_empty() {
         return format!("Slot {slot}.{index}");
@@ -108,6 +116,26 @@ pub fn label(slot: u8, index: u8, name: &str) -> String {
 mod tests {
     use super::*;
     use Layout::*;
+
+    #[test]
+    fn linux_names_distinguish_slots_and_reserve_space_for_the_model() {
+        let model = "Xbox One Wireless Controller";
+        assert_eq!(
+            linux_name(1, model, None, 127),
+            "[1] Xbox One Wireless Controller"
+        );
+        assert_eq!(
+            linux_name(2, model, None, 127),
+            "[2] Xbox One Wireless Controller"
+        );
+        let long = "🎮".repeat(16);
+        let input = linux_name(16, model, Some(&long), 78);
+        assert_eq!(input, format!("[16] {} - {model}", "🎮".repeat(10)));
+        assert_eq!(
+            linux_name(16, model, Some(&long), 127),
+            format!("[16] {long} - {model}")
+        );
+    }
 
     #[test]
     fn names_preserve_the_model_and_truncate_on_utf8_boundaries() {

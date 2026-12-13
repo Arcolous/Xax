@@ -154,7 +154,7 @@ impl Battery {
         if self.retry_at.is_some_and(|retry| now < retry) {
             return;
         }
-        match self.publish(name, reading.report(), |name| {
+        match self.publish(slot, name, reading.report(), |name| {
             open_supply(identity, name, peer, slot, index)
         }) {
             Ok(()) => self.retry_at = None,
@@ -173,6 +173,7 @@ impl Battery {
 
     fn publish(
         &mut self,
+        slot: u8,
         model: &str,
         report: [u8; 4],
         create: impl FnOnce(&str) -> io::Result<Hid>,
@@ -181,7 +182,8 @@ impl Battery {
             Some(hid) => hid,
             None => {
                 self.pending = true;
-                let name = crate::device_name::display(model, self.nickname.as_deref(), 127);
+                let name =
+                    crate::device_name::linux_name(slot, model, self.nickname.as_deref(), 127);
                 self.hid.insert(create(&name)?)
             }
         };
@@ -199,23 +201,23 @@ mod tests {
     use super::*;
 
     #[test]
-    fn rename_republishes_reading_once_and_clear_restores_model() -> io::Result<()> {
+    fn rename_republishes_reading_once_and_clear_keeps_slot_and_model() -> io::Result<()> {
         let mut battery = Battery::default();
         let model = "Xbox One Wireless Controller";
         battery.update(0x9a, 1, 0, model);
         let report = battery.reading.unwrap().report();
         for (nickname, expected) in [
-            (None, model),
-            (Some("Main"), "Main - Xbox One Wireless Controller"),
+            (None, "[1] Xbox One Wireless Controller"),
+            (Some("Main"), "[1] Main - Xbox One Wireless Controller"),
             (
                 Some("José’s Pad"),
-                "José’s Pad - Xbox One Wireless Controller",
+                "[1] José’s Pad - Xbox One Wireless Controller",
             ),
-            (None, model),
+            (None, "[1] Xbox One Wireless Controller"),
         ] {
             let (device, reader) = Hid::test_pair()?;
             battery.set_nickname(nickname);
-            battery.publish(model, report, |name| {
+            battery.publish(1, model, report, |name| {
                 assert_eq!(name, expected);
                 Ok(device)
             })?;
@@ -223,7 +225,9 @@ mod tests {
             let n = reader.recv(&mut event)?;
             assert_eq!(&event[6..n], &[1, 50, 1, 1]);
             battery.set_nickname(nickname);
-            battery.publish(model, report, |_| panic!("unchanged name reopened supply"))?;
+            battery.publish(1, model, report, |_| {
+                panic!("unchanged name reopened supply")
+            })?;
             assert_eq!(
                 reader.recv(&mut event).unwrap_err().kind(),
                 io::ErrorKind::WouldBlock
@@ -232,7 +236,7 @@ mod tests {
         battery.set_nickname(Some("New"));
         assert!(
             battery
-                .publish(model, report, |_| Err(
+                .publish(1, model, report, |_| Err(
                     io::ErrorKind::PermissionDenied.into()
                 ))
                 .is_err()

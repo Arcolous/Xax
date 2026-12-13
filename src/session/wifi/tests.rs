@@ -406,6 +406,25 @@ fn loss_before_first_input_does_not_reserve_a_new_gamepad() -> io::Result<()> {
 }
 
 #[test]
+fn reconnect_in_another_slot_replaces_the_old_input_name() -> io::Result<()> {
+    let mut radio = Wifi::new(AP, vec![36], Recording::default());
+    let mut s = Session::new(&mut radio, false, Instant::now(), Bonds::fixture([FIRST]));
+    connect(&mut s, 1, FIRST, 1)?;
+    s.link_lost(1, "test")?;
+    assert!(s.reconnects.0[0].pad.is_some());
+
+    // Another player took slot 1 while the gamepad was disconnected.
+    s.clients
+        .0
+        .insert(1, crate::session::Client::new(SECOND, Link::Encrypted));
+    identify(&mut s, 2, FIRST, 2)?;
+    let ep = &s.clients.0[&2].endpoints[&0];
+    assert!(ep.pad.is_some() && ep.reserved_until.is_none());
+    assert!(s.reconnects.0.is_empty());
+    Ok(())
+}
+
+#[test]
 fn rejoining_gamepad_expires_while_waiting_for_first_input() -> io::Result<()> {
     for tick_first in [false, true] {
         let mut radio = Wifi::new(AP, vec![36], Recording::default());

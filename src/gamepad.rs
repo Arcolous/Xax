@@ -458,10 +458,10 @@ impl Pad {
     }
 
     pub fn create(
+        slot: u8,
         model: &str,
         nickname: Option<&str>,
-        vendor: u16,
-        product: u16,
+        (vendor, product): (u16, u16),
         version: u16,
         profile: Profile,
         controls: Option<Controls>,
@@ -475,7 +475,7 @@ impl Pad {
             _ => "",
         };
         // evdev's builder reserves two bytes in the 80-byte uinput name.
-        let mut name = crate::device_name::display(model, nickname, 78 - suffix.len());
+        let mut name = crate::device_name::linux_name(slot, model, nickname, 78 - suffix.len());
         name.push_str(suffix);
         let mut b = VirtualDevice::builder()?
             .name(&name)
@@ -1457,26 +1457,26 @@ pub(crate) mod tests {
     #[ignore = "requires writable /dev/uinput and access to the resulting event devices"]
     fn linux_two_gamepads() -> io::Result<()> {
         let mut a = Pad::create(
+            1,
             "Xbox One Wireless Controller",
             None,
-            0x045e,
-            0x02dd,
+            (0x045e, 0x02dd),
             0x100,
             crate::metadata::profile(&crate::metadata::SAMPLE, (0, 0), (1, 0)).unwrap(),
             None,
         )?;
         let mut b = Pad::create(
+            2,
             "Xbox Elite Wireless Controller",
             None,
-            0x045e,
-            0x02e3,
+            (0x045e, 0x02e3),
             0x100,
             original_elite(29),
             None,
         )?;
         let (mut da, mut db) = (reader(&mut a)?, reader(&mut b)?);
-        assert_eq!(da.name(), Some("Xbox One Wireless Controller"));
-        assert_eq!(db.name(), Some("Xbox Elite Wireless Controller"));
+        assert_eq!(da.name(), Some("[1] Xbox One Wireless Controller"));
+        assert_eq!(db.name(), Some("[2] Xbox Elite Wireless Controller"));
         let mut data = [0; 14];
         data[0] = 0x10;
         data[6..8].copy_from_slice(&16000i16.to_le_bytes());
@@ -1589,10 +1589,10 @@ pub(crate) mod tests {
         let profile = profile(&raw, (0, 0), (1, 0)).unwrap();
         let controls = Controls::parse(Layout::Wheel, &[10, 8, 8, 0, 0, 0, 0, 0, 0, 1, 0]).unwrap();
         let mut pad = Pad::create(
+            1,
             "Test wheel",
             None,
-            0xfade,
-            0x9981,
+            (0xfade, 0x9981),
             1,
             profile,
             Some(controls),

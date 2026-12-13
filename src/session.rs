@@ -1333,10 +1333,10 @@ impl Endpoint {
         let [major, minor, build, revision] = identity.firmware();
         let version = (major << 8) | minor;
         let result = Pad::create(
+            route.id,
             &self.name,
             self.input_nickname.as_deref(),
-            vendor,
-            product,
+            (vendor, product),
             version,
             profile,
             controls,
@@ -1758,9 +1758,9 @@ struct DroppedPeer {
     reset_at: Option<Instant>,
 }
 impl Reconnects {
-    fn take(&mut self, mac: Mac) -> Option<Box<PausedPad>> {
+    fn take(&mut self, mac: Mac) -> Option<DroppedPeer> {
         let index = self.0.iter().position(|p| p.mac == mac)?;
-        self.0.remove(index)?.pad
+        self.0.remove(index)
     }
     fn lost(&mut self, mac: Mac, slot: u8, pad: Option<Box<PausedPad>>) {
         self.take(mac);
@@ -2321,7 +2321,11 @@ impl<'a, R: Wireless> Session<'a, R> {
                             {
                                 client.chatpad = saved.chatpad;
                             }
-                            self.reconnects.take(mac)
+                            // uinput names are fixed at creation and include the slot.
+                            self.reconnects
+                                .take(mac)
+                                .filter(|peer| peer.slot == id)
+                                .and_then(|peer| peer.pad)
                         };
                         println!("{}: enabled wireless encryption", client.label(id));
                         if let Some(ep) = client.endpoints.get_mut(&0) {
@@ -5754,7 +5758,7 @@ mod tests {
             .event_path
             .as_deref()
             .expect("missing gamepad event path");
-        let expected = "Blue Pad - Xbox Elite Wireless Controller Series 2";
+        let expected = "[1] Blue Pad - Xbox Elite Wireless Controller Series 2";
         assert_eq!(evdev::Device::open(path)?.name(), Some(expected));
         assert_eq!(dev.name(), Some(expected));
         assert_eq!(dev.input_id().product(), 0x0b00);

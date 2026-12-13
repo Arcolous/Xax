@@ -157,10 +157,10 @@ fn linux_gamepad_reader_survives_handoff() -> io::Result<()> {
     let radio = [0x62; 6];
     let (mut device, _) = held([4; 6], clock()? + GRACE.as_nanos() as i64)?;
     device.pad = Pad::create(
+        device.player.slot,
         "Xbox One Wireless Controller",
         None,
-        0x045e,
-        0x02d1,
+        (0x045e, 0x02d1),
         0x100,
         device.pad.profile,
         None,
