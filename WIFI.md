@@ -43,7 +43,9 @@ Run `xax wifi` to see the current setting and available commands. Use `sudo xax 
 
 For one session, leave the service off and run `sudo xax wifi run INTERFACE --saved`. Replace the interface name with your own.
 
-- Plugging in a supported dongle releases the computer card. With more than one dongle, Xax waits for the last to be unplugged before restarting the card. A startup failure on a plugged-in dongle leaves the card idle. Each handoff starts a new authenticated controller session and may change Linux input devices.
+- Plugging in a supported dongle releases the computer card. With more than one dongle, Xax waits for the last to be unplugged before restarting the card. A startup failure on a plugged-in dongle leaves the card idle. The installed Wi-Fi service retries failures after three seconds, with a limit of five starts per minute.
+- When the radio changes, Xax releases held controls and keeps each Linux gamepad open for up to 30 seconds from its original disconnect. The installed `xax-gamepads.service` holds the devices between radio sessions. A standalone foreground watcher does this while it runs. Input resumes after fresh authentication and protected device identification. Each controller keeps its own device even if players return in a different order.
+- An expired timer, a different pairing or a change to the controller’s identity, input layout or nickname requires a new gamepad. Uploaded rumble effects remain available on a reused device. Playback requested while disconnected is discarded.
 - Add `--wifi-only` to the foreground command to ignore dongle arrivals. Omit `--saved` to use the card’s own pairing profile. For `--wifi-only --saved`, stop any other session using that profile first. A USB service with a different identity remains independent.
 - A foreground session stops with Ctrl-C. The pairing option `--pair` opens a window once on the card. A later handoff never reopens it.
 - To inspect the card, run `xax status --port wifi:INTERFACE`. Use `xax status` for USB receivers.

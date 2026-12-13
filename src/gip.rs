@@ -330,6 +330,10 @@ impl Reliable {
         &self.packet
     }
 
+    pub fn pending_packet(&self) -> Option<&[u8]> {
+        (!self.paused).then_some(self.packet())
+    }
+
     pub fn acknowledge(&mut self, sequence: u8, ack: &[u8], now: Instant) -> TxAck {
         let Ok(&[0, command, flags, a, b, c, d, lo, hi]) = <&[u8; 9]>::try_from(ack) else {
             return TxAck::Ignore;
@@ -387,7 +391,7 @@ pub enum TxAck {
     Done,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Identity([u8; 28]);
 
 impl Identity {

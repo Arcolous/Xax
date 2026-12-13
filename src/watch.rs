@@ -31,6 +31,9 @@ pub fn run(
     stop: &AtomicBool,
     serve: impl FnMut(Adapter) -> io::Result<()>,
 ) -> io::Result<()> {
+    if let Err(e) = crate::session::gamepads::foreground() {
+        eprintln!("Cannot keep gamepads across radio switches: {e}");
+    }
     supervise(target, stop, usb::adapters, serve, || {
         thread::sleep(Duration::from_millis(500))
     })

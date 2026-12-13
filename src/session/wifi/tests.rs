@@ -111,11 +111,12 @@ fn saved_profile_reconnect_stays_closed_and_preserves_original_records() -> io::
         Ok(())
     };
     save(native)?;
-    assert!(saved::load(&dir, native).is_err());
+    assert!(saved::select(&dir, native).is_err());
     save(AP)?;
     let file = dir.join(crate::hex(&AP));
     let before = fs::read(&file)?;
-    let (mac, bonds) = saved::load(&dir, native)?;
+    let mac = saved::select(&dir, native)?;
+    let bonds = Bonds::load(&dir, mac)?;
     assert_eq!(mac, AP);
     let mut radio = Wifi::new(mac, vec![36], Recording::default());
     let mut s = Session::new(&mut radio, false, now, bonds);
@@ -139,7 +140,7 @@ fn saved_profile_reconnect_stays_closed_and_preserves_original_records() -> io::
     assert!(!s.bonds.authorize(SECOND, bond, now)?);
     assert_eq!(fs::read(file)?, before);
     save(other)?;
-    assert!(saved::load(&dir, native).is_err());
+    assert!(saved::select(&dir, native).is_err());
     fs::remove_dir_all(dir)
 }
 
@@ -178,7 +179,7 @@ fn enrollment_and_saved_reconnect_verify_finished_and_require_fresh_keys() -> io
     for reconnect in [false, true] {
         let mut radio = Wifi::new(AP, vec![36], Recording::default());
         let bonds = if reconnect {
-            saved::load(&dir, [0x62, 1, 2, 3, 4, 5])?.1
+            Bonds::load(&dir, saved::select(&dir, [0x62, 1, 2, 3, 4, 5])?)?
         } else {
             Bonds::load(&dir, AP)?
         };
@@ -739,8 +740,13 @@ fn late_security_ack_retires_only_the_acknowledged_retry() -> io::Result<()> {
     drain(&mut s, 1)?;
     let tx = gip::Reliable::start(6, SYSTEM, 5, vec![1; 90], Instant::now())?;
     let first = tx.packet().to_vec();
-    let ack = |sequence, offset| {
-        gip::packet(1, SYSTEM, sequence, &[0, 6, SYSTEM, offset, 0, 0, 0, 32, 0])
+    let ack = |sequence, offset, window| {
+        gip::packet(
+            1,
+            SYSTEM,
+            sequence,
+            &[0, 6, SYSTEM, offset, 0, 0, 0, window, 0],
+        )
     };
     let mut expected = vec![6, 0xb0, 5, 0xa0, 0, 58];
     expected.extend([1; 32]);
@@ -753,16 +759,20 @@ fn late_security_ack_retires_only_the_acknowledged_retry() -> io::Result<()> {
         .unwrap()
         .tx = Some(tx);
     // A retry is queued after the first transmission but before a late ACK.
-    for (reply, want) in [
-        (ack(4, 58), &first),
-        (ack(5, 59), &first),
-        (ack(5, 58), &expected),
-    ] {
+    for reply in [ack(4, 58, 32), ack(5, 59, 32)] {
         s.r.gip(1, FIRST, false, &first)?;
         s.wifi_packet(&mut packet(FIRST, 0x1188, &reply), Instant::now())?;
-        assert_eq!(&s.r.io.frames.borrow().last().unwrap()[26..], want);
+        assert_eq!(s.r.io.frames.borrow().last().unwrap()[26..], first);
         assert!(s.r.peers[&1].pending.borrow().is_empty());
     }
+    // A zero receive window acknowledges the retry and pauses the next fragment.
+    s.r.gip(1, FIRST, false, &first)?;
+    s.wifi_packet(&mut packet(FIRST, 0x1188, &ack(5, 58, 0)), Instant::now())?;
+    assert_eq!(s.r.io.frames.borrow().last().unwrap()[0], 0xc8);
+    assert!(s.r.peers[&1].pending.borrow().is_empty());
+    s.wifi_packet(&mut packet(FIRST, 0x1188, &ack(5, 58, 32)), Instant::now())?;
+    assert_eq!(s.r.io.frames.borrow().last().unwrap()[26..], expected);
+    assert!(s.r.peers[&1].pending.borrow().is_empty());
     Ok(())
 }
 
@@ -1465,5 +1475,95 @@ fn wifi_processing_latency() -> io::Result<()> {
         "Protected frame to recorded input, 20,000 samples, ns: p50 {} p95 {} p99 {} max {}",
         samples[9999], samples[18999], samples[19799], samples[19999]
     );
+    Ok(())
+}
+
+#[test]
+fn radio_switch_preserves_two_gamepads_and_requires_fresh_protected_input() -> io::Result<()> {
+    use crate::gamepad::Pad;
+    use crate::session::gamepads::tests::switch;
+    use std::os::unix::net::UnixDatagram;
+
+    let mut dongle = Wifi::new(AP, vec![44], Recording::default());
+    let mut card = Wifi::new(AP, vec![36], Recording::default());
+    let start = || Bonds::fixture([FIRST, SECOND]);
+    let mut outgoing = Session::new(&mut dongle, false, Instant::now(), start());
+    let mut incoming = Session::new(&mut card, false, Instant::now(), start());
+    let mut readers = Vec::new();
+    for (slot, mac) in [(1, FIRST), (2, SECOND)] {
+        connect(&mut outgoing, slot, mac, slot)?;
+        let ep = outgoing
+            .clients
+            .0
+            .get_mut(&slot)
+            .unwrap()
+            .endpoints
+            .get_mut(&0)
+            .unwrap();
+        let (dev, reader) = UnixDatagram::pair()?;
+        dev.set_nonblocking(true)?;
+        reader.set_nonblocking(true)?;
+        let mut pad = Pad::with_test_fd(ep.pad.as_ref().unwrap().profile, dev.into());
+        pad.event_path = Some(format!("/dev/input/event{slot}"));
+        pad.guide(true)?;
+        assert!(reader.recv(&mut [0; 128])? > 0);
+        ep.pad = Some(pad);
+        readers.push(reader);
+    }
+    // One player was already offline before the radio switch.
+    outgoing.link_lost(1, "test")?;
+    let until = outgoing.reconnects.0[0].pad.as_ref().unwrap().until;
+    switch(AP, &mut outgoing, &mut incoming)?;
+    drop(outgoing);
+    assert_eq!(incoming.snapshot(Instant::now()).connected, 0);
+    assert!(incoming.reconnects.0[0].pad.as_ref().unwrap().until <= until);
+    let mut bytes = [0; 2048];
+    for reader in &readers {
+        let n = reader.recv(&mut bytes)?;
+        let size = size_of::<evdev::InputEvent>();
+        assert!(n > 2 * size);
+        assert!(
+            bytes[..n]
+                .chunks_exact(size)
+                .all(|event| event[size - 4..] == [0; 4])
+        );
+    }
+    for (slot, mac) in [(2, SECOND), (1, FIRST)] {
+        let reader = &readers[usize::from(slot - 1)];
+        begin_protected_discovery(&mut incoming, slot, mac, slot + 5)?;
+        let input = gip::packet(0x20, 0, 3, &[0x10; 14]);
+        incoming.wifi_packet(&mut encrypted(mac, slot, 10, &input), Instant::now())?;
+        incoming.wifi_packet(&mut packet(mac, 0x1188, &input), Instant::now())?;
+        assert!(incoming.clients.0[&slot].endpoints[&0].pad.is_none());
+        assert_eq!(
+            reader.recv(&mut bytes).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        let metadata = gip::packet(4, SYSTEM, 2, &metadata::SAMPLE);
+        incoming.wifi_packet(&mut encrypted(mac, slot + 5, 1, &metadata), Instant::now())?;
+        assert!(!incoming.clients.0[&slot].connected());
+        incoming.wifi_packet(&mut encrypted(mac, slot + 5, 2, &input), Instant::now())?;
+        assert!(reader.recv(&mut bytes)? > 0);
+        assert!(incoming.clients.0[&slot].connected());
+    }
+    let snapshot = incoming.snapshot(Instant::now());
+    assert_eq!(snapshot.connected, 2);
+    assert_eq!(
+        snapshot.devices[0].endpoint.event_path.as_deref(),
+        Some("/dev/input/event1")
+    );
+    assert_eq!(
+        snapshot.devices[1].endpoint.event_path.as_deref(),
+        Some("/dev/input/event2")
+    );
+    let mut back = Wifi::new(AP, vec![36], Recording::default());
+    let mut restored = Session::new(&mut back, false, Instant::now(), start());
+    switch(AP, &mut incoming, &mut restored)?;
+    for (slot, mac) in [(1, FIRST), (2, SECOND)] {
+        let reader = &readers[usize::from(slot - 1)];
+        reader.recv(&mut bytes)?; // release on the return switch
+        connect(&mut restored, slot, mac, slot + 10)?;
+        assert!(reader.recv(&mut bytes)? > 0);
+    }
     Ok(())
 }

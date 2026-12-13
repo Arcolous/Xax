@@ -9,6 +9,7 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "0.4"
+serde = { version = "1.0.230", features = ["derive"] }
 
 [[bin]]
 name = "packets"

@@ -5,6 +5,13 @@ use evdev::{FFCondition, FFEffectCode as Code, FFEffectData, FFEffectKind as Kin
 use nix::{errno::Errno, libc};
 use std::{io, os::fd::AsRawFd};
 
+#[derive(Clone, Copy, serde::Serialize, serde::Deserialize)]
+pub struct Rumble {
+    pub magnitudes: [u16; 2],
+    pub delay: u16,
+    pub length: u16,
+}
+
 nix::ioctl_readwrite!(begin_upload, b'U', 200, libc::uinput_ff_upload);
 nix::ioctl_write_ptr!(end_upload, b'U', 201, libc::uinput_ff_upload);
 
@@ -102,7 +109,7 @@ pub fn upload(
     dev: &impl AsRawFd,
     request_id: i32,
     wheel: Option<&mut Wheel>,
-    effect: &mut Option<FFEffectData>,
+    effect: &mut Option<Rumble>,
 ) -> io::Result<()> {
     // uinput fills the inline structure for this request ID.
     let mut request: libc::uinput_ff_upload = unsafe { std::mem::zeroed() };
@@ -118,7 +125,7 @@ pub fn upload(
 fn complete_upload(
     request: &mut libc::uinput_ff_upload,
     wheel: Option<&mut Wheel>,
-    effect: &mut Option<FFEffectData>,
+    effect: &mut Option<Rumble>,
     acknowledge: impl FnOnce(&libc::uinput_ff_upload) -> nix::Result<i32>,
 ) -> io::Result<()> {
     let prepared = decode(&request.effect).and_then(|(data, condition)| {
@@ -141,8 +148,16 @@ fn complete_upload(
     {
         if let Some(wheel) = wheel {
             wheel.store(slot, data, condition);
-        } else {
-            *effect = Some(data);
+        } else if let Kind::Rumble {
+            strong_magnitude,
+            weak_magnitude,
+        } = data.kind
+        {
+            *effect = Some(Rumble {
+                magnitudes: [strong_magnitude, weak_magnitude],
+                delay: data.replay.delay,
+                length: data.replay.length,
+            });
         }
     }
     Ok(())

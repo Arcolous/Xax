@@ -124,6 +124,7 @@ fn wireless_commands_are_available_in_the_standard_build() {
         "across",
         "Dongles take priority",
         "unblocked",
+        "30 seconds",
     ] {
         assert!(String::from_utf8_lossy(&wifi.stdout).contains(field));
     }

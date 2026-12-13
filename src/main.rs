@@ -567,6 +567,7 @@ fn main() -> ExitCode {
         [s, args @ ..] if s == "wifi" => session::wifi::command(args),
         [s] if s == "probe" => probe(),
         [s] if s == "prepare-sleep" => power::wait_for_adapters(),
+        [s] if s == "hold-gamepads" => session::gamepads::hold(),
         [s, path, opts @ ..] if s == "serve" => serve_device(path, opts),
         [s, opts @ ..] if s == "run" => run(opts),
         [s, port, opts @ ..] if s == "test-triggers" && !port.starts_with('-') => {

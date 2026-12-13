@@ -1,15 +1,15 @@
 //! Xbox One input reports and per-controller uinput devices.
 use crate::controls::Controls;
 use crate::metadata::{DLI_BYTES, Layout, Paddles, Profile, SHARE_BYTES};
+use crate::uinput_ff::Rumble;
 use evdev::{
     AbsInfo, AbsoluteAxisCode as Axis, AbsoluteAxisEvent, AttributeSet, BusType, EventSummary,
-    FFEffectCode, FFEffectData, FFEffectKind, FFReplay, InputEvent, InputId, KeyCode as Key,
-    KeyEvent, SynchronizationCode, SynchronizationEvent, UInputCode, UinputAbsSetup,
-    uinput::VirtualDevice,
+    FFEffectCode, FFReplay, InputEvent, InputId, KeyCode as Key, KeyEvent, SynchronizationCode,
+    SynchronizationEvent, UInputCode, UinputAbsSetup, uinput::VirtualDevice,
 };
 use std::{
     io,
-    os::fd::AsRawFd,
+    os::fd::{AsFd, AsRawFd, OwnedFd},
     time::{Duration, Instant},
 };
 
@@ -321,7 +321,7 @@ impl InputState {
 }
 
 enum Output {
-    Uinput(VirtualDevice),
+    Uinput(OwnedFd),
     #[cfg(test)]
     Recording(Vec<InputEvent>),
     #[cfg(test)]
@@ -357,7 +357,7 @@ fn write_report(dev: &impl AsRawFd, events: &mut Vec<InputEvent>) -> io::Result<
 }
 
 impl Output {
-    fn uinput(&mut self) -> Option<&mut VirtualDevice> {
+    fn uinput(&self) -> Option<&OwnedFd> {
         match self {
             Self::Uinput(dev) => Some(dev),
             #[cfg(test)]
@@ -406,13 +406,57 @@ pub struct Pad {
     dev: Output,
     events: Vec<InputEvent>,
     controls: Option<Controls>,
-    effect: Option<FFEffectData>,
+    effect: Option<Rumble>,
     gain: u16,
     cycle: Option<MotorCycle>,
     pub rumble_enabled: bool,
     pub wheel: Option<crate::wheel::Wheel>,
 }
+
+// The handle carries the kernel device. Only the uploaded rumble definition
+// and gain are needed to interpret a future play request on that device.
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(super) struct Parked {
+    profile: Profile,
+    event_path: Option<String>,
+    gain: u16,
+    rumble: Option<Rumble>,
+}
+
+impl Parked {
+    pub fn resume(self, fd: OwnedFd) -> io::Result<Pad> {
+        if self.profile.layout != Layout::Gamepad {
+            return Err(io::Error::other("expected a gamepad"));
+        }
+        crate::set_nonblocking(&fd)?;
+        let mut pad = Pad::new(Output::Uinput(fd), self.profile, None, None);
+        pad.event_path = self.event_path;
+        pad.gain = self.gain;
+        pad.rumble_enabled = false;
+        pad.effect = self.rumble;
+        Ok(pad)
+    }
+}
+
 impl Pad {
+    pub fn parked(&self) -> Parked {
+        Parked {
+            profile: self.profile,
+            event_path: self.event_path.clone(),
+            gain: self.gain,
+            rumble: self.effect,
+        }
+    }
+
+    pub fn device_fd(&self) -> io::Result<&OwnedFd> {
+        self.dev.uinput().ok_or(io::ErrorKind::InvalidInput.into())
+    }
+
+    #[cfg(test)]
+    pub fn with_test_fd(profile: Profile, fd: OwnedFd) -> Self {
+        Self::new(Output::Uinput(fd), profile, None, None)
+    }
+
     pub fn create(
         model: &str,
         nickname: Option<&str>,
@@ -531,27 +575,31 @@ impl Pad {
                 ))?;
             }
         }
-        let dev = b.build()?;
+        let mut dev = b.build()?;
         crate::set_nonblocking(&dev)?;
-        Ok(Self::new(Output::Uinput(dev), profile, controls, wheel))
+        let event_path = dev
+            .enumerate_dev_nodes_blocking()
+            .ok()
+            .and_then(|mut nodes| nodes.next()?.ok()?.into_os_string().into_string().ok());
+        // evdev builds the device. Own its open file description directly so
+        // it can move between radio processes without a second UI_DEV_CREATE.
+        let fd = dev.as_fd().try_clone_to_owned()?;
+        let mut pad = Self::new(Output::Uinput(fd), profile, controls, wheel);
+        pad.event_path = event_path;
+        Ok(pad)
     }
 
     fn new(
-        mut dev: Output,
+        dev: Output,
         profile: Profile,
         controls: Option<Controls>,
         wheel: Option<crate::wheel::Wheel>,
     ) -> Self {
-        // Resolve the kernel event node once, outside the input and status loops.
-        let event_path = dev.uinput().and_then(|device| {
-            let path = device.enumerate_dev_nodes_blocking().ok()?.next()?.ok()?;
-            path.into_os_string().into_string().ok()
-        });
         // Reserve once for every key, the axes, profile and SYN_REPORT.
         let axes = controls.as_ref().map_or(8, |c| c.axes.len() + 2);
         let capacity = keys(profile, controls.as_ref()).count() + axes + 2;
         Self {
-            event_path,
+            event_path: None,
             state: InputState::new(),
             profile,
             controls,
@@ -691,23 +739,28 @@ impl Pad {
         if matches!(self.dev, Output::Failed) {
             return Err(io::Error::from_raw_os_error(nix::libc::ENODEV));
         }
-        let events = if let Some(dev) = self.dev.uinput() {
-            match dev.fetch_events() {
-                Ok(events) => events.collect::<Vec<_>>(),
-                Err(e)
-                    if matches!(
-                        e.kind(),
-                        io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
-                    ) =>
-                {
-                    Vec::new()
+        let mut events = [InputEvent::new(0, 0, 0); 32];
+        let mut count = 0;
+        if let Some(dev) = self.dev.uinput() {
+            // SAFETY: InputEvent is transparent over Linux input_event. The
+            // kernel writes at most this array, in whole input_event records.
+            let n = unsafe {
+                nix::libc::read(
+                    dev.as_raw_fd(),
+                    events.as_mut_ptr().cast(),
+                    size_of_val(&events),
+                )
+            };
+            match nix::errno::Errno::result(n) {
+                Ok(n) if n > 0 && (n as usize).is_multiple_of(size_of::<InputEvent>()) => {
+                    count = n as usize / size_of::<InputEvent>();
                 }
-                Err(e) => return Err(e),
+                Ok(_) => return Err(io::Error::other("short uinput feedback read")),
+                Err(nix::errno::Errno::EAGAIN | nix::errno::Errno::EINTR) => {}
+                Err(e) => return Err(e.into()),
             }
-        } else {
-            Vec::new()
-        };
-        self.process_feedback(enabled, events, Instant::now())
+        }
+        self.process_feedback(enabled, events[..count].iter().copied(), Instant::now())
     }
 
     fn process_feedback(
@@ -773,16 +826,14 @@ impl Pad {
                     if count <= 0 {
                         self.cycle = None;
                         command = Some(stop_rumble())
-                    } else if let Some(effect) = self.effect
-                        && let FFEffectKind::Rumble {
-                            strong_magnitude,
-                            weak_magnitude,
-                        } = effect.kind
-                    {
+                    } else if let Some(effect) = self.effect {
                         self.cycle = Some(MotorCycle {
-                            magnitudes: [strong_magnitude, weak_magnitude],
+                            magnitudes: effect.magnitudes,
                             start: now,
-                            replay: effect.replay,
+                            replay: FFReplay {
+                                delay: effect.delay,
+                                length: effect.length,
+                            },
                             count: count as u32,
                             gamepad: self.profile.layout == Layout::Gamepad,
                             next_write: Some(now),
@@ -825,7 +876,7 @@ pub fn stop_rumble() -> [u8; 9] {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use evdev::Device;
+    use evdev::{Device, FFEffectData, FFEffectKind};
 
     #[test]
     fn one_write_per_report_includes_the_sync_marker() -> io::Result<()> {
@@ -1098,6 +1149,33 @@ pub(crate) mod tests {
         assert!(report(profile, 0x26, &overflow[..23]).is_none());
     }
     #[test]
+    fn handoff_keeps_uploaded_rumble_but_discards_offline_playback() -> io::Result<()> {
+        let (fd, game) = std::os::unix::net::UnixDatagram::pair()?;
+        fd.set_nonblocking(true)?;
+        let profile = crate::metadata::profile(&crate::metadata::SAMPLE, (0, 0), (1, 0)).unwrap();
+        let mut pad = Pad::with_test_fd(profile, fd.into());
+        pad.effect = Some(Rumble {
+            magnitudes: [u16::MAX, 32768],
+            delay: 0,
+            length: 100,
+        });
+        let ff = |code, value| InputEvent::new(evdev::EventType::FORCEFEEDBACK.0, code, value);
+        let play = ff(0, 1);
+        write_report(&game, &mut vec![ff(FFEffectCode::FF_GAIN.0, 32768), play])?;
+        let active = pad.feedback(true)?.unwrap();
+        assert_eq!(active[4..7], [50, 25, 10]);
+        assert_eq!(pad.feedback(false)?, Some(stop_rumble()));
+        let mut resumed = pad.parked().resume(pad.device_fd()?.try_clone()?)?;
+        drop(pad);
+        write_report(&game, &mut vec![play])?;
+        assert!(resumed.feedback(false)?.is_none());
+        assert!(resumed.feedback(true)?.is_none());
+        write_report(&game, &mut vec![play])?;
+        assert_eq!(resumed.feedback(true)?, Some(active));
+        Ok(())
+    }
+
+    #[test]
     fn gain_updates_active_rumble_without_restarting_playback() -> io::Result<()> {
         let profile = crate::metadata::profile(&crate::metadata::SAMPLE, (0, 0), (1, 0)).unwrap();
         let mut pad = Pad::recording(profile);
@@ -1106,14 +1184,10 @@ pub(crate) mod tests {
         let ff = |code, value| InputEvent::new(evdev::EventType::FORCEFEEDBACK.0, code, value);
         let gain = |v| ff(FFEffectCode::FF_GAIN.0, v);
         let play = ff(0, 1);
-        let effect = |delay, length| FFEffectData {
-            direction: 0,
-            trigger: Default::default(),
-            replay: FFReplay { delay, length },
-            kind: FFEffectKind::Rumble {
-                strong_magnitude: u16::MAX,
-                weak_magnitude: 32768,
-            },
+        let effect = |delay, length| Rumble {
+            magnitudes: [u16::MAX, 32768],
+            delay,
+            length,
         };
         pad.effect = Some(effect(0, 0));
         assert_eq!(
@@ -1359,21 +1433,19 @@ pub(crate) mod tests {
         )
     }
     pub(crate) fn reader(pad: &mut Pad) -> io::Result<Device> {
-        let dev = pad.dev.uinput().expect("expected a uinput pad");
+        let path = pad.event_path.as_ref().expect("expected a uinput pad");
         for _ in 0..50 {
-            for node in dev.enumerate_dev_nodes_blocking()? {
-                match Device::open(node?) {
-                    Ok(dev) => {
-                        dev.set_nonblocking(true)?;
-                        return Ok(dev);
-                    }
-                    Err(e)
-                        if matches!(
-                            e.kind(),
-                            io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied
-                        ) => {}
-                    Err(e) => return Err(e),
+            match Device::open(path) {
+                Ok(dev) => {
+                    dev.set_nonblocking(true)?;
+                    return Ok(dev);
                 }
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied
+                    ) => {}
+                Err(e) => return Err(e),
             }
             std::thread::sleep(std::time::Duration::from_millis(20));
         }

@@ -67,7 +67,8 @@ pub(super) fn overview() -> io::Result<()> {
 When enabled, Xax can reconnect your controllers through your computer’s
 Wi-Fi card. Xbox adapters take priority. Unplug the last adapter and Xax
 switches back to the card if it’s on and disconnected from Wi-Fi.
-Switching can briefly interrupt play.
+Input pauses during the switch. Xax keeps each gamepad available to games
+for 30 seconds while the controller reconnects.
 
 Pair your controllers on one Xbox adapter first. Automatic switching needs
 one saved Xax profile and a card with AP and monitor support on channel 36.
@@ -178,7 +179,7 @@ pub(super) fn on(requested: Option<&str>) -> io::Result<()> {
     eprintln!(
         "Warning: Xax will use {name} across reboots when no dongle is connected.\n\
          The card must be disconnected from Wi-Fi and unblocked. Network scans can\n\
-         interrupt play. Switching radios can change the input device a game sees.\n\
+         interrupt play. Xax keeps gamepads available for 30 seconds during a switch.\n\
          Requires one saved adapter profile and AP and monitor modes on channel 36.\n\
          No new pairing or PC wake in this mode. Disable with sudo xax wifi off."
     );

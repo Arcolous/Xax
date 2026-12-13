@@ -45,7 +45,8 @@ Automatic switching
   to disable it. Dongles take priority. The card must be disconnected from
   Wi-Fi and unblocked. Automatic mode uses one saved adapter profile and
   requires AP and monitor modes on channel 36. Network scans can interrupt
-  play. Switching radios can change input devices. The card cannot wake the PC.
+  play. Xax keeps each gamepad available to games for 30 seconds during a
+  switch. The card cannot wake the PC.
 
 Manual sessions
   probe        Check the card’s capabilities without changing its settings
@@ -287,13 +288,11 @@ fn run(
 ) -> io::Result<Option<u8>> {
     // In saved mode the adapter control socket must never accept pair,
     // unpair, rename or setting changes for the original USB profile.
-    let (bonds, mut control) = if start == Start::Saved {
-        let (address, bonds) = saved::load(&Bonds::state_dir()?, plan.mac)?;
-        plan.use_saved(address)?;
-        (bonds, None)
+    let mut control = if start == Start::Saved {
+        plan.use_saved(saved::select(&Bonds::state_dir()?, plan.mac)?)?;
+        None
     } else {
-        let control = control_socket::Server::new(control_socket::adapter(port)?)?;
-        (Bonds::open(plan.mac)?, Some(control))
+        Some(control_socket::Server::new(control_socket::adapter(port)?)?)
     };
     // Drop the AP, monitor and identity before a potentially slow station
     // restore. A dongle can take over without waiting on NetworkManager.
@@ -301,6 +300,14 @@ fn run(
     let _reservation = control_socket::reserve(plan.mac)?;
     if matches!(role, Role::Supplement) && crate::watch::dongle_present(&usb::adapters()?) {
         return Ok(None);
+    }
+    // The outgoing driver could have renamed or unpaired a controller
+    // while we were waiting for its radio reservation.
+    let bonds = Bonds::open(plan.mac)?;
+    if start == Start::Saved && bonds.paired().is_empty() {
+        return Err(io::Error::other(
+            "the saved adapter profile has no paired controllers",
+        ));
     }
     let mut status = status::Server::bind(port)?;
     let mac = plan.mac;
@@ -330,6 +337,7 @@ fn run(
         Role::Receiver(_, wake) => *wake,
         _ => None,
     };
+    session.resume_gamepads(mac);
     let result = channels.guard(role, |guard| {
         session.listen(stop, guard, control.as_mut(), &mut status)
     });
@@ -341,22 +349,26 @@ fn run(
     }
     // Only a completed sleep preparation with an authenticated controller
     // can supply a channel hint. Never remember a pairing scan position.
-    let resume = (session.r.stopping && session.clients.0.values().any(|c| c.connected()))
+    let sleeping = session.r.stopping;
+    let resume = (sleeping && session.clients.0.values().any(|c| c.connected()))
         .then(|| session.r.channel());
-    if !session.r.stopping {
+    if !sleeping {
         // A normal exit or handoff must not power down the controller.
         session.r.stopping = true;
         for (&id, client) in &mut session.clients.0 {
             client.stop_outputs(id, session.r);
         }
-    } else if let Some((adapter, active)) = wake
+    }
+    session.park_gamepads(mac);
+    if sleeping
+        && let Some((adapter, active)) = wake
         && result.is_ok()
         && !stop.load(Ordering::Relaxed)
         && !session.bonds.paired().is_empty()
         && Path::new(power::SLEEP).is_dir()
     {
         // The interface guard has joined and released the LED/button USB
-        // handle. Retire client secrets, input devices and control sockets
+        // handle. Retire client secrets, accessories and control sockets
         // while retaining the verified AP and the exclusive radio identity.
         let peers: Vec<_> = session.bonds.paired().keys().copied().collect();
         let channel = session.r.channel();
@@ -1019,7 +1031,7 @@ impl<T: Air> Session<'_, Wifi<T>> {
             if let Some(id) = self.r.ack_window.take()
                 && let Some(station) = self.r.peers.get_mut(&id)
             {
-                // A valid cumulative ACK advances or completes the sender.
+                // A valid cumulative ACK advances, pauses or completes the sender.
                 // Invalid ACKs leave its packet, including the retry, intact.
                 let current = self
                     .clients
@@ -1027,7 +1039,7 @@ impl<T: Air> Session<'_, Wifi<T>> {
                     .get(&id)
                     .and_then(|c| c.endpoints.get(&0))
                     .and_then(|ep| ep.tx.as_ref())
-                    .map(crate::gip::Reliable::packet);
+                    .and_then(crate::gip::Reliable::pending_packet);
                 station.pending.get_mut().pop_front_if(|cmd| {
                     cmd.security_fragment()
                         .is_some_and(|fragment| Some(fragment) != current)

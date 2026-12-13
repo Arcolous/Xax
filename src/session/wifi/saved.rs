@@ -4,7 +4,7 @@ use super::{Bonds, Mac};
 use crate::session::DeviceTarget;
 use std::{fs, io, path::Path};
 
-pub(super) fn load(dir: &Path, native: Mac) -> io::Result<(Mac, Bonds)> {
+pub(super) fn select(dir: &Path, native: Mac) -> io::Result<Mac> {
     let mut found = None;
     for entry in fs::read_dir(dir)? {
         let name = entry?.file_name();
@@ -19,7 +19,7 @@ pub(super) fn load(dir: &Path, native: Mac) -> io::Result<(Mac, Bonds)> {
         if bonds.paired().is_empty() {
             continue;
         }
-        if found.replace((mac, bonds)).is_some() {
+        if found.replace(mac).is_some() {
             return Err(io::Error::other(
                 "multiple saved Xax profiles, cannot choose one safely",
             ));

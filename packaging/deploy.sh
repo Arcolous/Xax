@@ -11,8 +11,9 @@ receipt=$state/installed-files
 rules=$config/udev/rules.d/80-xax.rules
 unit=$config/systemd/system/xax@.service
 supplement=$config/systemd/system/xax-wifi@.service
+gamepads=$config/systemd/system/xax-gamepads.service
 files=("$licenses/LICENSE"
-    "$binary" "$unit" "$supplement"
+    "$binary" "$unit" "$supplement" "$gamepads"
     "${unit%/*}/xax-sleep.service" "${unit%/*}/sleep.target.d/80-xax-sleep.conf")
 
 if [[ $ID == steamos ]]; then
@@ -126,6 +127,9 @@ remove_installation() {
     if owns "$unit"; then
         systemctl stop 'xax@*.service'
     fi
+    if owns "$gamepads"; then
+        systemctl stop xax-gamepads.service
+    fi
     while IFS= read -r path; do
         rm -f -- "$path"
     done < "$receipt"
@@ -220,6 +224,7 @@ pending=''
 
 systemctl daemon-reload
 udevadm control --reload
+systemctl try-restart xax-gamepads.service
 refresh_devices start
 # The template stays dormant unless the administrator enabled an instance.
 systemctl try-restart 'xax-wifi@*.service'

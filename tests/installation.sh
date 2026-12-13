@@ -238,6 +238,14 @@ fi
 cmp packaging/xax@.service "$unit"
 supplement=${unit%/*}/xax-wifi@.service
 cmp packaging/xax-wifi@.service "$supplement"
+gamepads=${unit%/*}/xax-gamepads.service
+cmp packaging/xax-gamepads.service "$gamepads"
+for service in "$unit" "$supplement"; do
+    grep -Fxq 'Wants=xax-gamepads.service' "$service"
+    grep -Eq '^After=.*xax-gamepads\.service' "$service"
+done
+grep -Fxq 'Restart=on-failure' "$supplement"
+grep -Fxq 'try-restart xax-gamepads.service' /tmp/systemctl-log
 if grep -Eq '^(enable|start) xax-wifi@' /tmp/systemctl-log; then exit 1; fi
 sleep_unit=${unit%/*}/xax-sleep.service
 sleep_wants=${unit%/*}/sleep.target.d/80-xax-sleep.conf
@@ -346,7 +354,8 @@ ln -s "$supplement" /run/systemd/system/multi-user.target.wants/xax-wifi@wlan8.s
 ./uninstall.sh
 grep -Fxq 'disable xax-wifi@wlan7.service' /tmp/systemctl-log
 grep -Fxq 'disable --runtime xax-wifi@wlan8.service' /tmp/systemctl-log
-[[ ! -e $supplement ]]
+grep -Fxq 'stop xax-gamepads.service' /tmp/systemctl-log
+[[ ! -e $supplement && ! -e $gamepads ]]
 ./uninstall.sh
 [[ ! -e $trust && ! -e $licenses ]]
 [[ ! -e $sleep_unit && ! -e $sleep_wants ]]
@@ -390,6 +399,8 @@ deck=/var/lib/xax
 cmp packaging/80-xax.rules /etc/udev/rules.d/80-xax.rules
 [[ ! -e /etc/modprobe.d/80-xax-adapter.conf ]]
 grep -Fxq 'ExecStart=/var/lib/xax/xax wifi run %I --saved' /etc/systemd/system/xax-wifi@.service
+grep -Fxq 'ExecStart=/var/lib/xax/xax hold-gamepads' /etc/systemd/system/xax-gamepads.service
+grep -Fxq '/etc/systemd/system/xax-gamepads.service' "$keep"
 grep -Fxq 'ExecStart=/var/lib/xax/xax serve %f' /etc/systemd/system/xax@.service
 grep -Fxq 'ExecStart=-/var/lib/xax/xax prepare-sleep' /etc/systemd/system/xax-sleep.service
 if grep -q '^/usr/' "$deck/installed-files"; then exit 1; fi
@@ -428,6 +439,7 @@ cmp packaging/xax.conf "$keep"
 [[ ! -e $keep && $(cat /etc/atomic-update.conf.d/other.conf) == unrelated ]]
 [[ ! -e $deck && ! -e /etc/udev/rules.d/80-xax.rules && ! -e /etc/systemd/system/xax@.service ]]
 [[ ! -e /etc/modprobe.d/80-xax-adapter.conf && ! -e /etc/systemd/system/xax-sleep.service ]]
+[[ ! -e /etc/systemd/system/xax-gamepads.service ]]
 [[ ! -e /tmp/network-log && ! -e /tmp/module-log && ! -s $driver/unbind && $wifi/driver -ef $driver ]]
 echo 'Installation lifecycle passed.'
 TEST

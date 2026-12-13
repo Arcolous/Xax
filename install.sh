@@ -61,7 +61,7 @@ if [[ $ID == steamos ]]; then
 else
     bash packaging/build-release.sh "$stage/xax"
 fi
-install -m 0644 packaging/{xax@.service,xax-wifi@.service,xax-sleep.service,80-xax-sleep.conf} "$stage/"
+install -m 0644 packaging/{xax@.service,xax-wifi@.service,xax-gamepads.service,xax-sleep.service,80-xax-sleep.conf} "$stage/"
 
 if [[ $ID == steamos ]]; then
     install -m 0644 packaging/xax.conf "$stage/"

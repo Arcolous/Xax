@@ -1,7 +1,8 @@
 [Unit]
 Description=Xax Xbox Wireless Adapter on %f
 BindsTo=%i.device
-After=%i.device
+Wants=xax-gamepads.service
+After=%i.device xax-gamepads.service
 StartLimitIntervalSec=0
 
 [Service]

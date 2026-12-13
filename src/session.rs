@@ -1,6 +1,7 @@
 //! One event loop owns the radio and all wireless client IDs (WCIDs).
 mod check;
 mod diagnostics;
+pub(crate) mod gamepads;
 mod snapshot;
 pub(crate) mod wifi;
 use crate::{
@@ -1103,6 +1104,14 @@ impl Endpoint {
         test: &mut TriggerTest,
         deliver: impl FnOnce(&mut Pad) -> io::Result<bool>,
     ) -> io::Result<bool> {
+        // Playback can arrive between protected identification and the first
+        // report, while the motor stop command is still in its quiet period.
+        if self.reserved_until.is_some()
+            && let Some(pad) = &mut self.pad
+            && let Err(error) = pad.feedback(false)
+        {
+            self.recover_input(route, test, error)?;
+        }
         let Some(pad) = &mut self.pad else {
             return Ok(false);
         };
@@ -1389,7 +1398,11 @@ impl Endpoint {
             return Ok(());
         }
         let testing_triggers = route.index == 0 && test.owns(route.id);
-        let feedback = match pad.feedback(rumble_enabled && !checking_motors && !testing_triggers) {
+        let play = rumble_enabled
+            && self.reserved_until.is_none()
+            && !checking_motors
+            && !testing_triggers;
+        let feedback = match pad.feedback(play) {
             Ok(feedback) => feedback,
             Err(error) => return self.recover_input(route, test, error),
         };
@@ -1530,7 +1543,7 @@ impl PausedPad {
         }
         let identity = ep.identity?;
         let mut pad = ep.pad.take()?;
-        let until = ep.reserved_until.unwrap_or(now + Duration::from_secs(30));
+        let until = ep.reserved_until.unwrap_or(now + gamepads::GRACE);
         if now >= until || pad.profile.layout != metadata::Layout::Gamepad {
             return None;
         }
@@ -2244,7 +2257,7 @@ impl Session<'_, Radio<'_>> {
             let packet = packet?;
             let event = wire::decode(&packet.data, self.r.mac);
             if let Some((id, _)) = self.clients.departure(event, packet.received) {
-                self.remove(id, "system suspend")?;
+                self.link_lost(id, "system suspend")?;
             }
         }
         Ok(())
@@ -2318,6 +2331,9 @@ pub fn run(
             .ok()
     });
     session.set_pairing(false)?;
+    if port.is_some() {
+        session.resume_gamepads(session.r.mac);
+    }
     let done = AtomicBool::new(false);
     let result = thread::scope(|scope| {
         let (tx, rx) = mpsc::sync_channel(128);
@@ -2391,13 +2407,21 @@ pub fn run(
         }
         done.store(true, Ordering::Relaxed);
         drop(rx);
+        if !matches!(result, Ok(SessionEnd::Suspend))
+            && !result.as_ref().is_err_and(crate::usb::disconnected)
+        {
+            for (&id, client) in &mut session.clients.0 {
+                client.stop_outputs(id, session.r);
+            }
+        }
+        // Release held controls before waiting for pending USB reads to end.
+        if port.is_some() {
+            session.park_gamepads(session.r.mac);
+        }
         result
     });
     if !result.as_ref().is_err_and(crate::usb::disconnected) {
-        for (&id, client) in &mut session.clients.0 {
-            if !matches!(result, Ok(SessionEnd::Suspend)) {
-                client.stop_outputs(id, session.r);
-            }
+        for &id in session.clients.0.keys() {
             let _ = session.r.remove(id);
         }
     }

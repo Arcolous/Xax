@@ -8,7 +8,7 @@ bwrap --unshare-user --uid 0 --gid 0 --unshare-pid --die-with-parent \
     --tmpfs /etc --tmpfs /usr/local --tmpfs /var/lib --ro-bind "$PWD" /tmp/src \
     --chdir /tmp -- bash -euo pipefail <<'TEST'
 mkdir -p bin /sys/bus/usb/devices /sys/class/net /etc/systemd/system
-install -m0644 src/packaging/xax-wifi@.service /etc/systemd/system/
+install -m0644 src/packaging/{xax-wifi@.service,xax-gamepads.service} /etc/systemd/system/
 touch /etc/systemd/system/multi-user.target
 ln -s /tmp/src/target/debug/xax bin/xax
 cat > bin/systemctl <<'EOF'
@@ -32,6 +32,7 @@ grep -q 'is off' status
 grep -Fxf status overview
 grep -q 'sudo xax wifi on' overview
 grep -q 'sudo xax wifi off' overview
+grep -q '30 seconds' overview
 grep -q 'xax wifi --help' overview
 test ! -e log
 usb=/sys/bus/usb/devices/1-2
@@ -54,6 +55,7 @@ station wl-card /sys/devices/pci
 xax wifi on 2>warning | grep 'standby, Xbox receiver preferred'
 grep -q 'Warning.*wl-card' warning
 grep -q 'No new pairing' warning
+grep -q '30 seconds' warning
 xax wifi > overview
 grep 'on for wl-card' overview
 grep -q 'sudo xax wifi off' overview
