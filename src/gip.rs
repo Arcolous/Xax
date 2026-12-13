@@ -206,11 +206,21 @@ impl Receiver {
         result
     }
 
-    pub fn tick(&mut self, now: Instant) -> ReceiveTick {
+    pub fn tick(&mut self, now: Instant, auth_deadline: Option<Instant>) -> ReceiveTick {
         let Some(t) = self.transfer.as_mut() else {
             return ReceiveTick::Idle;
         };
-        if now.duration_since(t.last_progress) >= TIMEOUT {
+        // A busy radio can delay replies beyond the normal one-second
+        // transfer window. Spread the same eight ACKs over the existing
+        // security deadline. Contiguous progress resets the backoff.
+        let (deadline, interval) = match auth_deadline {
+            Some(due) if t.id.command == 6 && t.id.flags & SYSTEM != 0 => {
+                let shift = t.retries.saturating_sub(2).min(3);
+                (due, ACK_INTERVAL * (1 << shift))
+            }
+            _ => (t.last_progress + TIMEOUT, ACK_INTERVAL),
+        };
+        if now >= deadline {
             let expired = ReceiveTick::Expired {
                 command: t.id.command,
                 received: t.data.len(),
@@ -219,7 +229,7 @@ impl Receiver {
             self.transfer = None;
             return expired;
         }
-        if t.retries < 8 && now.duration_since(t.last_ack) >= ACK_INTERVAL {
+        if t.retries < 8 && now.duration_since(t.last_ack) >= interval {
             t.retries += 1;
             return ReceiveTick::Ack(t.ack(now));
         }
@@ -429,6 +439,9 @@ impl Identity {
     pub fn product(self) -> u16 {
         u16::from_le_bytes([self.0[10], self.0[11]])
     }
+    pub fn original_xbox_one(self) -> bool {
+        (self.vendor(), self.product()) == (0x045e, 0x02d1)
+    }
     pub fn firmware(self) -> [u16; 4] {
         std::array::from_fn(|n| u16::from_le_bytes([self.0[12 + 2 * n], self.0[13 + 2 * n]]))
     }
@@ -525,6 +538,69 @@ mod tests {
     }
 
     #[test]
+    fn delayed_certificate_tail_uses_the_existing_ack_budget_and_stage_deadline() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let certificate: Vec<u8> = (0..825).map(|n| n as u8).collect();
+        let fragment = |offset, end| {
+            let mut bytes = vec![
+                6,
+                if offset == 0 { 0xf0 } else { 0xb0 },
+                3,
+                (end - offset) as u8,
+            ];
+            encode_length(if offset == 0 { 825 } else { offset }, &mut bytes);
+            bytes.extend(&certificate[offset..end]);
+            bytes
+        };
+        // The last 82 bytes of a real 825-byte transfer went missing.
+        let mut rx = Receiver::default();
+        let mut offset = 0;
+        for end in [
+            58, 116, 174, 232, 285, 343, 401, 459, 517, 569, 627, 685, 743,
+        ] {
+            receive(&mut rx, &fragment(offset, end), start);
+            offset = end;
+        }
+        let mut retries = Vec::new();
+        for ms in (100..=3500).step_by(100) {
+            match rx.tick(at(ms), Some(at(4000))) {
+                ReceiveTick::Ack(ack) => {
+                    assert_eq!(&ack[7..], [0xe7, 2, 0, 0, 82, 0]);
+                    retries.push(ms);
+                }
+                ReceiveTick::Idle => {}
+                _ => panic!("discarded an active certificate"),
+            }
+        }
+        assert_eq!(retries, [100, 200, 300, 500, 900, 1700, 2500, 3300]);
+        receive(&mut rx, &fragment(743, 801), at(3510));
+        assert!(matches!(
+            rx.tick(at(3610), Some(at(4000))),
+            ReceiveTick::Ack(_)
+        ));
+        receive(&mut rx, &fragment(801, 825), at(3650));
+        let done = fragment(825, 825);
+        assert_eq!(
+            receive(&mut rx, &done, at(3700)).message.as_deref(),
+            Some(&certificate[..])
+        );
+        assert!(receive(&mut rx, &done, at(3710)).message.is_none());
+
+        // Progress on a restarted transfer cannot move the hard deadline.
+        receive(&mut rx, &fragment(0, 58), at(3950));
+        assert!(matches!(
+            rx.tick(at(4000), Some(at(4000))),
+            ReceiveTick::Expired {
+                command: 6,
+                received: 58,
+                total: 825
+            }
+        ));
+        assert!(rx.transfer.is_none());
+    }
+
+    #[test]
     fn metadata_fragments_cannot_keep_a_request_alive_indefinitely() {
         let mut rx = Receiver::default();
         let mut request = RequestTimer::new(Instant::now());
@@ -556,18 +632,21 @@ mod tests {
         assert!(rx.transfer.is_none());
         receive(&mut rx, &[4, 0xf0, 1, 1, 0x80, 1, 0], now);
         assert!(matches!(
-            rx.tick(now + Duration::from_millis(99)),
+            rx.tick(now + Duration::from_millis(99), None),
             ReceiveTick::Idle
         ));
         for n in 1..=8 {
             assert!(matches!(
-                rx.tick(now + ACK_INTERVAL * n),
+                rx.tick(now + ACK_INTERVAL * n, None),
                 ReceiveTick::Ack(_)
             ));
         }
-        assert!(matches!(rx.tick(now + ACK_INTERVAL * 9), ReceiveTick::Idle));
         assert!(matches!(
-            rx.tick(now + TIMEOUT),
+            rx.tick(now + ACK_INTERVAL * 9, None),
+            ReceiveTick::Idle
+        ));
+        assert!(matches!(
+            rx.tick(now + TIMEOUT, None),
             ReceiveTick::Expired {
                 command: 4,
                 received: 1,

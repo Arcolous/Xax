@@ -127,6 +127,15 @@ impl Exchange {
         self.version as u8
     }
 
+    // A matching fragment can retire a pending read. Only receive() may
+    // validate the complete message and advance the transcript.
+    pub fn starts_device_hello(&self, fragment: &[u8]) -> bool {
+        matches!(self.phase, Phase::PeerHello)
+            && matches!(fragment, [0, 0xc2, 0, envelope, _, _, command, version, ..]
+                if *envelope == self.version.hello() + 1
+                    && command == envelope && *version == self.version as u8)
+    }
+
     // Keep handshake diagnostics independent of credential and key data.
     pub fn waiting_for(&self) -> &'static str {
         match self.phase {
@@ -336,10 +345,10 @@ mod capture;
 pub(crate) mod synthetic;
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use openssl::sha::sha256;
-    pub(super) fn client_data(command: u8, version: u8, payload: &[u8]) -> Vec<u8> {
+    pub(crate) fn client_data(command: u8, version: u8, payload: &[u8]) -> Vec<u8> {
         let mut out = vec![0, 0xc2, 0, command];
         out.extend(((payload.len() + 4) as u16).to_be_bytes());
         out.extend([command, version]);

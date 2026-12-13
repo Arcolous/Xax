@@ -466,9 +466,10 @@ impl Command {
 
     fn security_fragment(&self) -> Option<&[u8]> {
         let data = self.frame.get(26..)?;
-        (self.frame[1] & 0x40 == 0
-            && matches!(data, [6, flags, _, _, ..] if flags & 0x3f == SYSTEM | 0x10))
-        .then_some(data)
+        // Include the zero-length terminator of a fragmented host key.
+        // Security Complete is a separate, non-reliable command (0x20).
+        (self.frame[1] & 0x40 == 0 && matches!(data, [6, 0x30 | 0xf0 | 0xb0 | 0xa0, _, _, ..]))
+            .then_some(data)
     }
 }
 
@@ -507,16 +508,18 @@ impl Peer {
             {
                 defer = true;
             }
-            // A security ACK can advance the sender in this same window.
-            if self.key.is_none()
-                && frame.command == 1
-                && frame.flags == SYSTEM
-                && matches!(frame.payload, [0, 6, ..] if frame.payload.len() == 9)
-                && pending
-                    .front()
-                    .is_none_or(|c| c.security_fragment().is_some())
-            {
-                defer = true;
+            // Either the transport ACK or the actual security response can
+            // supersede a queued retry before it takes this wake window.
+            if self.key.is_none() {
+                let transport_ack = frame.command == 1
+                    && frame.flags == SYSTEM
+                    && matches!(frame.payload, [0, 6, ..] if frame.payload.len() == 9);
+                if transport_ack && pending.is_empty()
+                    || (transport_ack || frame.command == 6)
+                        && pending.iter().any(|c| c.security_fragment().is_some())
+                {
+                    defer = true;
+                }
             }
         }
         defer
@@ -760,7 +763,7 @@ impl<T: Air> Session<'_, Wifi<T>> {
                     && let Some(ep) = client.endpoints.get_mut(&0)
                     && ep
                         .identity
-                        .is_some_and(|i| (i.vendor(), i.product()) == (0x045e, 0x02d1))
+                        .is_some_and(crate::gip::Identity::original_xbox_one)
                 {
                     let route = super::Route {
                         id: slot,
@@ -1101,8 +1104,8 @@ impl<T: Air> Session<'_, Wifi<T>> {
             if let Some(id) = self.r.ack_window.take()
                 && let Some(station) = self.r.peers.get_mut(&id)
             {
-                // A valid cumulative ACK advances, pauses or completes the sender.
-                // Invalid ACKs leave its packet, including the retry, intact.
+                // Only the current sender's packet can still be useful. An
+                // ignored response leaves its pending retry intact.
                 let current = self
                     .clients
                     .0
@@ -1110,9 +1113,9 @@ impl<T: Air> Session<'_, Wifi<T>> {
                     .and_then(|c| c.endpoints.get(&0))
                     .and_then(|ep| ep.tx.as_ref())
                     .and_then(crate::gip::Reliable::pending_packet);
-                station.pending.get_mut().pop_front_if(|cmd| {
+                station.pending.get_mut().retain(|cmd| {
                     cmd.security_fragment()
-                        .is_some_and(|fragment| Some(fragment) != current)
+                        .is_none_or(|fragment| Some(fragment) == current)
                 });
                 station.respond(&self.r.io, now)?;
             }

@@ -6,7 +6,7 @@
 
 ## Features
 
-Available features depend on the device. See the [hardware checklist](#hardware-checklist) for tested models.
+See [hardware compatibility](#hardware-compatibility) for features and test coverage by device.
 
 - **Input and feedback** — Controller buttons, sticks, triggers and rumble, plus input from compatible accessories and force feedback on supported wheels.
 - **LEDs** — Adapter pairing and connection lights, controller startup indicators and adjustable lighting on compatible flight sticks.
@@ -59,27 +59,37 @@ To check the adapter in Konsole, run `/var/lib/xax/xax probe`. Use `/var/lib/xax
 
 Xax should survive normal SteamOS updates. If you installed an earlier version, run `./install.sh` once from the latest source before your next SteamOS update.
 
-## Hardware checklist
+## Hardware compatibility
 
-Checked models have been tested on physical hardware, including earlier driver versions. See [hardware results](WIFI.md#hardware-results) and the [test procedures](TEST.md#hardware-test-specification).
+The original Xbox Wireless Adapter and original Xbox One Wireless Controller have been tested together on Linux. The tables separate the features Xax implements from the tests behind them.
+
+- **Hardware** — Tested with the physical device, including on earlier Xax versions.
+- **Simulated** — Tests imitate the device in software.
+- **Capture** — Tests use [recorded Windows traffic](TEST.md#windows-capture-tests).
+- **Shared** — Tests cover the device type. Compatibility with a specific model is still unknown.
+
+Devices without a **Hardware** result still need physical testing. See [hardware results](WIFI.md#hardware-results) and [how to test your setup](TEST.md#hardware-test-specification).
 
 ### Wireless adapters
 
-- [x] Original Xbox Wireless Adapter (`045e:02e6`)
-- [ ] Xbox Wireless Adapter v2 (slim, model 1790, `045e:02fe`) — implemented and tested with simulated USB transfers and a Windows capture. Physical verification is pending.
-- [ ] Integrated Xbox Wireless receiver (`045e:02f9`) — experimental Linux driver binding
-- [ ] Integrated Xbox Wireless receiver (`045e:091e`) — experimental Linux driver binding
+| Adapter | Xax support | Test coverage |
+| --- | --- | --- |
+| Original Xbox Wireless Adapter (`045e:02e6`) | Pairing, multiple controllers, indicator light and PC wake | **Hardware** — two controllers, re-pairing, button, light and wake from suspend |
+| Xbox Wireless Adapter v2 (slim, model 1790, `045e:02fe`) | Pairing, multiple controllers, indicator light and PC wake | **Simulated + capture** — USB transfers and recorded controller traffic |
+| Integrated Xbox Wireless receivers (`045e:02f9`, `045e:091e`) | Experimental Linux driver binding. Pair with `xax pair`. No PC wake. | **Simulated** — USB layout, chip revision and driver binding for both models |
 
 ### Controllers and gamepads
 
-- [x] Original Xbox One Wireless Controller (`045e:02d1`)
-- [ ] Revised Xbox One Wireless Controller (model 1697)
-- [ ] Xbox One S Wireless Controller (model 1708) - Simulated Tests, needs an actual hardware test.
-- [ ] Xbox Elite Wireless Controller (Series 1, `045e:02e3`) — simulated tests passed for encrypted input, paddles, Guide, battery status, startup lighting, rumble commands and reconnects. Physical verification is still needed.
-- [ ] Xbox Elite Wireless Controller Series 2 (`045e:0b00`) — simulated input, paddle and profile tests passed. Physical verification is pending.
-- [ ] Xbox Wireless Controller for Series X|S - Simulated Tests, needs an actual hardware test.
-- [ ] Xbox Adaptive Controller
-- [ ] Third-party gamepads that connect through Xbox Wireless
+| Controller | Xax support | Test coverage |
+| --- | --- | --- |
+| Original Xbox One (`045e:02d1`) | Gamepad input, rumble and battery status | **Hardware** — two controllers with independent input, rumble and battery reporting |
+| Revised Xbox One (model 1697) | Uses standard gamepad support | **Shared** — gamepad input |
+| Xbox One S (model 1708, `045e:02ea`) | Standard gamepad input | **Simulated + capture** — buttons, sticks, triggers and recorded connection data |
+| Xbox Elite Series 1 (`045e:02e3`) | Gamepad input and [independent paddles](#elite-paddles) | **Simulated** — encrypted input, paddles, Guide, battery, startup light, rumble commands and reconnects |
+| Xbox Elite Series 2 (`045e:0b00`) | Gamepad input, [independent paddles and profile slots](#elite-paddles) | **Simulated + capture** — input, paddles, profile changes and recorded connection data |
+| Xbox Wireless Controller for Series X\|S (`045e:0b12`) | Gamepad input and Share button | **Simulated** — input including Share with firmware versions 5.13 and 5.23 |
+| Xbox Adaptive Controller (`045e:0b0a`) | Recognized as a gamepad | **Shared** — adaptive controls remain unverified |
+| Third-party Xbox Wireless gamepads | Depends on the controls the device reports | **Shared** — standard gamepad input |
 
 #### Elite paddles
 
@@ -91,13 +101,15 @@ Xax reports P1–P4 as Linux `BTN_GRIPR`, `BTN_GRIPR2`, `BTN_GRIPL` and `BTN_GRI
 
 ### Accessories
 
-- [ ] Xbox One Chatpad
-- [ ] Xbox One Chat Headset
-- [ ] Xbox One Stereo Headset Adapter with a headset
-- [ ] Racing wheel and pedals
-- [ ] Flight stick
-- [ ] Arcade stick
-- [ ] Navigation controller
+| Accessory | Xax support | Test coverage |
+| --- | --- | --- |
+| Xbox One Chatpad | Keyboard input with user approval | **Simulated** — key presses, approval and revocation |
+| Xbox One Chat Headset | Mono audio and volume reporting | **Simulated** — audio setup and volume reports |
+| Xbox One Stereo Headset Adapter with a headset | [Headset audio](#desktop-audio) and mixer controls | **Shared** — playback, microphone and mixer tests |
+| Racing wheel and pedals | Steering, pedals and [force feedback](#battery-and-accessory-controls) on compatible wheels | **Shared** — wheel input and force feedback tests |
+| Flight stick | Stick, throttle, buttons and [LED controls](#battery-and-accessory-controls) | **Shared** — axis and button tests |
+| Arcade stick | Stick and buttons | **Shared** — axis and button tests |
+| Navigation controller | D-pad and buttons | **Shared** — navigation input tests |
 
 ### Manual dependency installation
 

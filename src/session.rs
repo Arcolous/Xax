@@ -281,7 +281,8 @@ struct Client {
 enum Retirement {
     Reset,
     Authentication,
-    Security,
+    SecurityTimeout,
+    SecurityFailed,
     ActiveStatus,
     FirstInput,
     Configuration,
@@ -295,7 +296,8 @@ impl Retirement {
         match self {
             Self::Reset => "controller session reset",
             Self::Authentication => "controller authentication timed out",
-            Self::Security => "security exchange timed out",
+            Self::SecurityTimeout => "security exchange timed out",
+            Self::SecurityFailed => "security exchange failed",
             Self::ActiveStatus => "timed out awaiting active status",
             Self::FirstInput => "timed out waiting for first gamepad input",
             Self::Configuration => "class configuration timed out",
@@ -685,6 +687,21 @@ impl Endpoint {
             (route.transmit)(&ack)?;
         }
         let Some(data) = result.message else {
+            // The controller numbers its replies independently, especially
+            // after reassociation. Once a response starts, reassembly owns
+            // recovery even if the request's delivery ACK was lost.
+            if frame.command == 6
+                && frame.flags & SYSTEM != 0
+                && frame.starts_message()
+                && self.last_security_rx != Some(frame.sequence)
+                && self.identity.is_some_and(Identity::original_xbox_one)
+                && self
+                    .security
+                    .as_ref()
+                    .is_some_and(|auth| auth.starts_device_hello(frame.payload))
+            {
+                self.tx = None;
+            }
             return Ok(());
         };
         // Some firmware strips the CCMP packet number. Suppress repeated
@@ -727,7 +744,6 @@ impl Endpoint {
                 if self.last_security_rx == Some(frame.sequence) {
                     return Ok(());
                 }
-                self.last_security_rx = Some(frame.sequence);
                 let auth = self.security.as_mut().unwrap();
                 match auth.receive(&data) {
                     Ok(Reply::Data(next)) => self.send_security(route, next)?,
@@ -763,12 +779,16 @@ impl Endpoint {
                         self.key = Some((key, self.security_sequence, bond));
                         println!("{}: verified security Finished", route.label(&self.name));
                     }
-                    Ok(Reply::Ignore) => {}
+                    Ok(Reply::Ignore) => return Ok(()),
                     Err(error) => {
                         eprintln!("{}: security failed: {error}", route.label(&self.name));
-                        self.reset(route, test);
+                        self.fail(route, test, Retirement::SecurityFailed);
+                        return Ok(());
                     }
                 }
+                // Only a reply that advanced the exchange consumes a sequence.
+                // A stale, out-of-phase message can precede the real reply.
+                self.last_security_rx = Some(frame.sequence);
             }
             (true, 2) => {
                 if let Some(identity) = Identity::parse(&data) {
@@ -1381,6 +1401,13 @@ impl Endpoint {
     fn acknowledge_start(&mut self, route: &Route) -> io::Result<()> {
         if !self.protected && self.start_request.take().is_some() {
             let (auth, hello) = Exchange::begin()?;
+            // START enables reports before authentication. On the original
+            // Xbox One pad a moving stick can consume every wake and starve
+            // security replies. Pause once, then resume after protected
+            // discovery through the normal START path.
+            if route.index == 0 && self.identity.is_some_and(Identity::original_xbox_one) {
+                self.send(route, 5, SYSTEM, &[1])?;
+            }
             self.security = Some(auth);
             self.send_security(route, hello)?;
         }
@@ -1393,6 +1420,7 @@ impl Endpoint {
         self.auth_deadline = Some(Instant::now() + Duration::from_secs(4));
         Ok(())
     }
+
     fn rumble(&mut self, route: &Route, payload: &[u8; 9]) -> io::Result<()> {
         let Some(pad) = &self.pad else {
             return Ok(());
@@ -1440,7 +1468,7 @@ impl Endpoint {
             eprintln!("{}: UHID failed: {e}", route.label(&self.name));
             self.reset(route, test);
         }
-        match self.rx.tick(now) {
+        match self.rx.tick(now, self.auth_deadline) {
             ReceiveTick::Ack(ack) => (route.transmit)(&ack)?,
             ReceiveTick::Expired {
                 command: command @ (4 | 6),
@@ -1486,7 +1514,7 @@ impl Endpoint {
                     exchange.waiting_for()
                 );
             }
-            self.fail(route, test, Retirement::Security);
+            self.fail(route, test, Retirement::SecurityTimeout);
         }
         if let Some(wait) = &mut self.start_request {
             match wait.tick(now) {
@@ -2204,7 +2232,7 @@ impl<'a, R: Wireless> Session<'a, R> {
                     &mut self.trigger_test,
                 )?;
                 if let Some(reason) = client.retirement() {
-                    return self.link_lost(id, reason.message());
+                    return self.retire(id, reason);
                 }
                 if secure {
                     client.observe_recovery();
@@ -2338,6 +2366,20 @@ impl<'a, R: Wireless> Session<'a, R> {
         }
         Ok(())
     }
+    fn retire(&mut self, id: u8, reason: Retirement) -> io::Result<()> {
+        // A saved pad can keep polling a dead association after failed
+        // discovery or authentication. A real power-off needs no reply.
+        let client = &self.clients.0[&id];
+        if matches!(
+            reason,
+            Retirement::Metadata | Retirement::SecurityTimeout | Retirement::SecurityFailed
+        ) && matches!(client.link, Link::Open { .. })
+            && self.bonds.paired().contains_key(&client.mac)
+        {
+            self.r.disassociate(client.mac)?;
+        }
+        self.link_lost(id, reason.message())
+    }
     fn link_lost(&mut self, id: u8, reason: &'static str) -> io::Result<()> {
         if let Some(client) = self.clients.0.get_mut(&id)
             && client.link == Link::Encrypted
@@ -2455,16 +2497,7 @@ impl<'a, R: Wireless> Session<'a, R> {
             }
         }
         for (id, reason) in abandoned {
-            // A saved pad can keep polling a dead association after Identify
-            // or authentication stalls. Encrypted links are handled in link_lost.
-            let client = &self.clients.0[&id];
-            if matches!(reason, Retirement::Metadata | Retirement::Security)
-                && matches!(client.link, Link::Open { .. })
-                && self.bonds.paired().contains_key(&client.mac)
-            {
-                self.r.disassociate(client.mac)?;
-            }
-            self.link_lost(id, reason.message())?;
+            self.retire(id, reason)?;
         }
         Ok(())
     }
