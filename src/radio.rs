@@ -184,6 +184,12 @@ pub trait Wireless {
     fn associate(&mut self, id: u8, peer: Mac) -> io::Result<bool>;
     fn enable_encryption(&self, id: u8, peer: Mac) -> io::Result<bool>;
     fn disassociate(&self, peer: Mac) -> io::Result<()>;
+    // The USB firmware can transmit the final command before slot removal.
+    // A host-managed Wi-Fi link must wait for the pad's next wake instead.
+    fn power_off_unpaired(&mut self, id: u8, peer: Mac, packet: &[u8]) -> io::Result<()> {
+        self.gip(id, peer, true, packet)?;
+        self.disassociate(peer)
+    }
     fn remove(&mut self, id: u8) -> io::Result<()>;
     // Native USB radio firmware monitors link activity itself.
     fn received(&mut self, _id: u8, _at: std::time::Instant, _data: &[u8]) -> io::Result<()> {

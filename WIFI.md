@@ -20,6 +20,8 @@ Each receiver saves its channel separately from its pairings after the first enc
 
 If no controller has connected, the receiver then checks both bands. It listens for one second per empty channel and at least two seconds after answering a saved controller’s probe. The startup scan keeps pairing closed and ends on successful input or one minute after startup. Computer Wi-Fi stays on its selected channel.
 
+When you start pairing by command or button, an idle receiver returns to its preferred channel for the first 15 seconds. It then listens for two seconds per channel after each new beacon is ready. Changing channels takes time on the Linux driver. The pairing window still closes after one minute and the receiver stays on its current channel while a controller is connected.
+
 ## Automatic channel optimization
 
 On a receiver with multiple permitted channels, Xax can change the starting channel of a reconnect scan after the last controller loses its link. The controller must have delivered encrypted input. Optimization never interrupts play, setup, a pairing scan or verification. Computer cards, shared connections and trigger tests do not use automatic optimization.

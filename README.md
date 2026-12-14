@@ -165,13 +165,15 @@ Plug in the adapter. Xax starts a service for each supported adapter and stops i
 
 Use `xax pair --wait` to keep the command open until the controller connects. It prints the device name and slot once setup is complete. For gamepads, Xax waits for the first valid main input report to reach Linux. A resting report counts, so you can leave the controls untouched. It exits with an error if pairing times out, fails or is cancelled. Only one command can wait per adapter. A second waiter replaces the first.
 
-Plain `xax pair` returns immediately. Use `xax status --watch` to follow pairing started from the command line or the adapter button. The window closes when a device responds. Verification can take up to another 60 seconds.
+Plain `xax pair` returns immediately. Use `xax status --watch` to follow pairing started from the command line or the adapter button. The window closes when a device responds. Verification can take up to another 60 seconds. If the controller is saved but the wireless link drops during encryption setup, leave it on. Xax keeps waiting for that controller to reconnect within the original verification period.
 
 To stop early, run `xax pair --stop`. This closes the pairing window and cancels any unfinished invitation. Already paired devices stay paired. With multiple adapters, use the same port for both commands, for example `xax pair --stop --port 1-3`.
 
 Run `xax paired` to see saved devices and their current slots. To disconnect and forget the controller in slot 2, run `xax unpair 2`. Slots 1–16 select the device connected at the time the command runs. Slots can change after reconnecting.
 
-For an offline or pending device, or to target a specific controller regardless of slot changes, run `xax unpair DEVICE_ID` with the 12-digit hexadecimal ID from the first column. Pair the device again to reconnect.
+For an offline or pending device, or to target a specific controller regardless of slot changes, run `xax unpair DEVICE_ID` with the 12-digit hexadecimal ID from the first column.
+
+When you unpair a connected wireless gamepad, Xax asks only that gamepad to turn off. If its Xbox light stays on or keeps flashing, hold the Xbox button until the light goes out. To pair again, start pairing on the receiver, turn the controller back on and hold its pairing button until the light flashes rapidly.
 
 With multiple adapters, append `--port PORT` to these commands, for example `xax pair --port 1-3`. Find the port with `xax probe`. On SteamOS, use `/var/lib/xax/xax` in place of `xax`.
 

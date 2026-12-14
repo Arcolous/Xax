@@ -486,6 +486,27 @@ const COMMAND_TID: u8 = 6;
 const EMPTY_INTERVAL: Duration = Duration::from_millis(62);
 
 impl Peer {
+    fn encode(&self, ap: Mac, secure: bool, data: &[u8]) -> io::Result<Vec<u8>> {
+        let mut frame = wire::frame(
+            if secure { 0x4288 } else { 0x0288 },
+            ap,
+            self.mac,
+            &[COMMAND_TID, 0],
+        );
+        frame[2] = 160;
+        if secure {
+            let key = self
+                .key
+                .as_ref()
+                .ok_or_else(|| io::Error::other("missing Wi-Fi link key"))?;
+            let header = *frame.first_chunk().unwrap();
+            key.seal(&header, data, &mut frame)?;
+        } else {
+            frame.extend(data);
+        }
+        Ok(frame)
+    }
+
     // A single wake can carry several GIP messages. Let reassembly produce
     // the cumulative ACK before choosing a response, including for fragments
     // that implicitly need an ACK at the start or end of a transfer.
@@ -597,6 +618,13 @@ struct Delivery {
 
 const PAIR_ATTEMPTS: u8 = 3;
 
+// The slot, link key and all ordinary output are released immediately.
+// Only this sealed command can outlive its association, for one wake.
+struct PowerOff {
+    frame: Vec<u8>,
+    until: Instant,
+}
+
 struct Wifi<T> {
     mac: Mac,
     scan: Vec<u8>,
@@ -604,6 +632,7 @@ struct Wifi<T> {
     io: T,
     indicator: Option<Arc<AtomicU8>>,
     peers: BTreeMap<u8, Peer>,
+    power_offs: BTreeMap<Mac, PowerOff>,
     delivery: Delivery,
     ack_window: Option<u8>,
     stopping: bool,
@@ -618,6 +647,7 @@ impl<T: Air> Wifi<T> {
             io,
             indicator: None,
             peers: BTreeMap::new(),
+            power_offs: BTreeMap::new(),
             delivery: Delivery::default(),
             ack_window: None,
             stopping: false,
@@ -851,6 +881,23 @@ impl<T: Air> Wireless for Wifi<T> {
         // Always finish local teardown even if the peer cannot be notified.
         self.send(peer, 0xa0, &[1, 0]).map(drop)
     }
+    fn power_off_unpaired(&mut self, id: u8, peer: Mac, packet: &[u8]) -> io::Result<()> {
+        let station = self
+            .peers
+            .get(&id)
+            .filter(|p| p.mac == peer)
+            .ok_or_else(|| io::Error::other("unknown Wi-Fi controller"))?;
+        let mut frame = station.encode(self.mac, true, packet)?;
+        frame[22..24].copy_from_slice(&station.sequence.get().to_le_bytes());
+        self.power_offs.insert(
+            peer,
+            PowerOff {
+                frame,
+                until: Instant::now() + Duration::from_millis(250),
+            },
+        );
+        Ok(())
+    }
     fn remove(&mut self, id: u8) -> io::Result<()> {
         self.peers.remove(&id);
         Ok(())
@@ -902,26 +949,7 @@ impl<T: Air> Wireless for Wifi<T> {
             .get(&id)
             .filter(|p| p.mac == peer)
             .ok_or_else(|| io::Error::other("unknown Wi-Fi controller"))?;
-        let encode = || -> io::Result<_> {
-            let mut frame = wire::frame(
-                if secure { 0x4288 } else { 0x0288 },
-                self.mac,
-                peer,
-                &[COMMAND_TID, 0],
-            );
-            frame[2] = 160;
-            if secure {
-                let key = station
-                    .key
-                    .as_ref()
-                    .ok_or_else(|| io::Error::other("missing Wi-Fi link key"))?;
-                let header = *frame.first_chunk().unwrap();
-                key.seal(&header, data, &mut frame)?;
-            } else {
-                frame.extend(data);
-            }
-            Ok(frame)
-        };
+        let encode = || station.encode(self.mac, secure, data);
         if self.stopping {
             return station.transmit(&self.io, &mut encode()?);
         }
@@ -1013,6 +1041,30 @@ impl<T: Air> Session<'_, Wifi<T>> {
             return Ok(());
         };
         let peer = frame.peer;
+        if let Some(off) = self.r.power_offs.get(&peer) {
+            // The key is gone. Use only the wake timing, never process
+            // input or let the old session survive a new association.
+            match frame.kind {
+                Kind::Data(header, body) if header[1] & 0x40 == 0 || body.len() < 16 => {
+                    return Ok(());
+                }
+                Kind::Poll { .. } | Kind::Data(..) if now < off.until => {
+                    match self.r.io.transmit(&off.frame, false) {
+                        Ok(()) => {
+                            self.r.power_offs.remove(&peer);
+                            println!("Sent power-off to the unpaired controller");
+                        }
+                        Err(e) if tx_rejected(&e) => (),
+                        Err(e) => return Err(e),
+                    }
+                    return Ok(());
+                }
+                Kind::Pair { .. } | Kind::Associate | Kind::Reassociate | Kind::Disconnect => {
+                    self.r.power_offs.remove(&peer);
+                }
+                _ => (),
+            }
+        }
         let invited = self.pair.candidate == Some(peer)
             && self.bonds.invited(peer, now)
             && self.clients.existing_slot(peer).is_none();
@@ -1072,7 +1124,10 @@ impl<T: Air> Session<'_, Wifi<T>> {
                     .map(|v| format!(" · {v} dBm"))
                     .unwrap_or_default();
                 let attempt = if retry { "retry" } else { "request" };
-                println!("Controller pairing {attempt}{signal}");
+                println!(
+                    "Controller pairing {attempt}{signal} · channel {}",
+                    self.r.channel()
+                );
                 Some(Event::Pair(peer))
             }
             Kind::Associate => Some(Event::Associate(peer)),
@@ -1084,15 +1139,21 @@ impl<T: Air> Session<'_, Wifi<T>> {
                 None
             }
             Kind::Probe
-                if self.bonds.admits(peer, now)
-                    && self.clients.existing_slot(peer).is_none_or(|slot| {
-                        self.clients.0[&slot].link == super::Link::Encrypted
-                    }) =>
+                if self
+                    .clients
+                    .existing_slot(peer)
+                    .is_none_or(|slot| self.clients.0[&slot].link == super::Link::Encrypted) =>
             {
-                // Give a saved controller time to associate before leaving
-                // the channel on which it just found the receiver.
-                let beacon = wire::beacon_frame(self.r.mac, self.r.channel(), false);
-                if self.r.send(peer, 0x50, &beacon[24..])? {
+                let pairing = self.pair.accepts(now);
+                let admitted = self.bonds.admits(peer, now);
+                if !pairing && !admitted {
+                    return Ok(());
+                }
+                // A directed probe must see the same pairing flag as the
+                // beacon. Only a separate pairing request grants admission.
+                let beacon = wire::beacon_frame(self.r.mac, self.r.channel(), pairing);
+                // Unpaired probes cannot hold the scan on one channel.
+                if self.r.send(peer, 0x50, &beacon[24..])? && admitted {
                     self.pair.activity(now);
                 }
                 None
@@ -1126,6 +1187,17 @@ impl<T: Air> Session<'_, Wifi<T>> {
     // Signal a loss of established input to the shared-radio guard only
     // when reception times out. Failed setup and local teardown are unrelated.
     fn expire_wifi(&mut self, now: Instant) -> io::Result<bool> {
+        let expired: Vec<_> = self
+            .r
+            .power_offs
+            .iter()
+            .filter_map(|(&mac, off)| (now >= off.until).then_some(mac))
+            .collect();
+        for mac in expired {
+            self.r.power_offs.remove(&mac);
+            eprintln!("Unpaired controller missed the power-off request. Turn it off manually.");
+            self.r.disassociate(mac)?;
+        }
         if let Some(at) = self.r.delivery.failed_at
             && now.saturating_duration_since(at) >= Duration::from_secs(2)
         {
