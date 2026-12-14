@@ -26,6 +26,30 @@ pub fn dongle_present(adapters: &[Adapter]) -> bool {
         .any(|a| a.supports_wifi() || a.driver.as_deref() == Some("usbfs"))
 }
 
+// An incomplete USB scan is not a hotplug event. Keep the current radio
+// selection until a successful scan and log a persistent error only once.
+#[derive(Default)]
+pub(crate) struct Discovery(Option<String>);
+
+impl Discovery {
+    pub fn observe(&mut self, scan: io::Result<Vec<Adapter>>) -> Option<Vec<Adapter>> {
+        match scan {
+            Ok(adapters) => {
+                self.0 = None;
+                Some(adapters)
+            }
+            Err(e) => {
+                let message = e.to_string();
+                if self.0.as_ref() != Some(&message) {
+                    eprintln!("USB discovery: {message}; continuing to watch");
+                    self.0 = Some(message);
+                }
+                None
+            }
+        }
+    }
+}
+
 pub fn run(
     target: Target<'_>,
     stop: &AtomicBool,
@@ -53,7 +77,7 @@ fn supervise(
     mut wait: impl FnMut(),
 ) -> io::Result<()> {
     let mut failures: HashMap<PathBuf, Failure> = HashMap::new();
-    let mut scan_error = None;
+    let mut discovery = Discovery::default();
     let mut using_dongle = false;
     if let Target::Usb(port) = target {
         println!(
@@ -69,20 +93,9 @@ fn supervise(
             wait();
             continue;
         }
-        let adapters = match scan() {
-            Ok(adapters) => {
-                scan_error = None;
-                adapters
-            }
-            Err(e) => {
-                let message = e.to_string();
-                if scan_error.as_ref() != Some(&message) {
-                    eprintln!("USB discovery: {message}; continuing to watch");
-                    scan_error = Some(message);
-                }
-                wait();
-                continue;
-            }
+        let Some(adapters) = discovery.observe(scan()) else {
+            wait();
+            continue;
         };
         failures.retain(|node, _| adapters.iter().any(|a| &a.node == node));
         if let Target::Supplement {
@@ -171,6 +184,24 @@ mod tests {
             node: format!("/dev/bus/usb/005/{number:03}").into(),
             driver: None,
         }
+    }
+
+    #[test]
+    fn failed_scans_neither_start_the_card_nor_force_a_handoff() {
+        let mut discovery = Discovery::default();
+        for _ in 0..2 {
+            assert!(
+                discovery
+                    .observe(Err(io::ErrorKind::Interrupted.into()))
+                    .is_none()
+            );
+        }
+        assert!(discovery.0.is_some());
+        assert!(dongle_present(
+            &discovery.observe(Ok(vec![adapter("5-2", 1)])).unwrap()
+        ));
+        assert!(discovery.0.is_none());
+        assert!(!dongle_present(&discovery.observe(Ok(vec![])).unwrap()));
     }
 
     #[test]

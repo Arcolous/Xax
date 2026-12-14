@@ -139,6 +139,11 @@ fn wireless_commands_are_available_in_the_standard_build() {
         "across",
         "Dongles take priority",
         "unblocked",
+        "pauses scans",
+        "--auto",
+        "xax unpair",
+        "6 GHz",
+        "temporary roam to 5 GHz",
         "30 seconds",
     ] {
         assert!(String::from_utf8_lossy(&wifi.stdout).contains(field));
@@ -149,6 +154,13 @@ fn wireless_commands_are_available_in_the_standard_build() {
         &["wifi", "on", "wlan0", "--share"],
         &["wifi", "off", "all"],
         &["wifi", "status", "--now"],
+        &["wifi", "probe", "wlan0", "--auto"],
+        &["wifi", "run", "wlan0", "--auto", "--saved"],
+        &["wifi", "run", "wlan0", "--auto", "--wifi-only"],
+        &["wifi", "run", "wlan0", "--share", "--auto"],
+        &["wifi", "run", "wlan0", "--auto", "--pair"],
+        &["wifi", "run", "wlan0", "--auto", "--pause-nm"],
+        &["test-triggers", "wifi:wlan0", "--takeover"],
         &["wifi", "run", "../lo"][..],
         &["wifi", "probe", "wlan0", "--channel", "52"],
         &["wifi", "run", "wlan0", "--share", "--channel", "36"],
@@ -169,6 +181,9 @@ fn wireless_commands_are_available_in_the_standard_build() {
     ] {
         assert_eq!(run(args).status.code(), Some(2), "{args:?}");
     }
+    let output = run(&["run", "wifi:lo"]);
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("no Wi-Fi radio"));
     let output = run(&["wifi", "probe", "lo"]);
     assert!(!output.status.success());
     assert!(String::from_utf8_lossy(&output.stderr).contains("no Wi-Fi radio"));
@@ -211,4 +226,60 @@ fn usb_firmware_and_takeover_require_explicit_local_configuration() {
         assert_eq!(out.status.code(), Some(1));
         assert!(out.stdout.is_empty(), "must validate before watching USB");
     }
+}
+
+#[test]
+#[ignore = "requires Linux abstract Unix sockets"]
+fn linux_status_wifi_cli_routes_controller_commands_to_the_selected_card() -> std::io::Result<()> {
+    use nix::poll::{PollFd, PollFlags, poll};
+    use std::{
+        io::{self, Write},
+        os::{
+            fd::AsFd,
+            linux::net::SocketAddrExt,
+            unix::net::{SocketAddr, UnixListener},
+        },
+        process::Stdio,
+        time::Duration,
+    };
+
+    let port = format!("wifi:test{}", std::process::id());
+    let addr = SocketAddr::from_abstract_name(format!("xax.adapter.{port}"))?;
+    let server = UnixListener::bind_addr(&addr)?;
+    for args in [
+        &["pair"][..],
+        &["pair", "--stop"],
+        &["pair", "--wait"],
+        &["paired"],
+        &["unpair", "1"],
+        &["unpair", "7e0203040506"],
+        &["rename", "1", "Living Room"],
+        &["rename", "1", "--clear"],
+        &["identify", "1"],
+        &["rumble", "off"],
+        &["rumble", "1", "on"],
+        &["test-rumble", "1"],
+        &["test-triggers"],
+        &["approve", "0123456789abcdef"],
+        &["deny", "0123456789abcdef"],
+        &["chatpad", "1", "off"],
+    ] {
+        let child = Command::new(env!("CARGO_BIN_EXE_xax"))
+            .args(args)
+            .args(["--port", &port])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        let mut fds = [PollFd::new(server.as_fd(), PollFlags::POLLIN)];
+        assert_eq!(poll(&mut fds, 2000_u16)?, 1, "{args:?}");
+        let (mut peer, _) = server.accept()?;
+        peer.set_read_timeout(Some(Duration::from_secs(2)))?;
+        assert_eq!(io::read_to_string(&peer)?, args.join(" "));
+        peer.write_all(b"OK accepted")?;
+        drop(peer);
+        let output = child.wait_with_output()?;
+        assert!(output.status.success(), "{args:?}: {output:?}");
+        assert_eq!(output.stdout, b"accepted\n");
+    }
+    Ok(())
 }

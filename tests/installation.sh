@@ -251,6 +251,11 @@ for service in "$unit" "$supplement"; do
     grep -Eq '^After=.*xax-gamepads\.service' "$service"
 done
 grep -Fxq 'Restart=on-failure' "$supplement"
+grep -Fxq 'RestartPreventExitStatus=69' "$supplement"
+grep -Fxq 'RuntimeDirectory=xax-wifi-%I' "$supplement"
+grep -Fxq 'RuntimeDirectoryMode=0700' "$supplement"
+grep -Fxq 'KillMode=mixed' "$supplement"
+grep -Fxq 'ExecStopPost=/usr/local/bin/xax wifi restore %I' "$supplement"
 grep -Fxq 'try-restart xax-gamepads.service' /tmp/systemctl-log
 if grep -Eq '^(enable|start) xax-wifi@' /tmp/systemctl-log; then exit 1; fi
 sleep_unit=${unit%/*}/xax-sleep.service
@@ -410,7 +415,8 @@ cmp LICENSE "$deck/LICENSE"
 [[ ! -e $deck/xax-trust.pem ]]
 cmp packaging/80-xax.rules /etc/udev/rules.d/80-xax.rules
 [[ ! -e /etc/modprobe.d/80-xax-adapter.conf ]]
-grep -Fxq 'ExecStart=/var/lib/xax/xax wifi run %I --saved' /etc/systemd/system/xax-wifi@.service
+grep -Fxq 'ExecStart=/var/lib/xax/xax wifi run %I --auto' /etc/systemd/system/xax-wifi@.service
+grep -Fxq 'ExecStopPost=/var/lib/xax/xax wifi restore %I' /etc/systemd/system/xax-wifi@.service
 grep -Fxq 'ExecStart=/var/lib/xax/xax hold-gamepads' /etc/systemd/system/xax-gamepads.service
 grep -Fxq '/etc/systemd/system/xax-gamepads.service' "$keep"
 grep -Fxq 'ExecStart=/var/lib/xax/xax serve %f' /etc/systemd/system/xax@.service

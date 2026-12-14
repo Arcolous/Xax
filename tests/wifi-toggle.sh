@@ -6,7 +6,11 @@ cargo build --locked
 bwrap --unshare-user --uid 0 --gid 0 --unshare-pid --die-with-parent \
     --ro-bind / / --dev /dev --proc /proc --tmpfs /run --tmpfs /tmp --tmpfs /sys \
     --tmpfs /etc --tmpfs /usr/local --tmpfs /var/lib --ro-bind "$PWD" /tmp/src \
-    --chdir /tmp -- bash -euo pipefail <<'TEST'
+    --ro-bind /usr/bin /tmp/tools --tmpfs /usr/bin \
+    --chdir /tmp -- /tmp/tools/bash -euo pipefail <<'TEST'
+# Xax invokes nmcli by absolute path. Supply it even on hosts without NetworkManager.
+export PATH=/tmp/bin:/usr/bin:/tmp/tools
+ln -s /tmp/tools/{bash,systemctl} /usr/bin/
 mkdir -p bin /sys/bus/usb/devices /sys/class/net /etc/systemd/system
 install -m0644 src/packaging/{xax-wifi@.service,xax-gamepads.service} /etc/systemd/system/
 touch /etc/systemd/system/multi-user.target
@@ -16,7 +20,8 @@ cat > bin/systemctl <<'EOF'
 set -eu
 echo "$*" >> /tmp/log
 case $1 in
-    is-active) echo active ;;
+    is-active) echo "${service_state:-active}" ;;
+    show) [[ $2 == -p && $3 == ExecMainStatus && $4 == --value ]]; echo 69 ;;
     enable|disable)
         [[ $2 == --now && $3 == xax-wifi@*.service ]]
         exec /usr/bin/systemctl --root=/ "$1" "${@:3}" ;;
@@ -24,7 +29,16 @@ case $1 in
 esac
 EOF
 chmod +x bin/systemctl
-export PATH="/tmp/bin:$PATH"
+cat > /usr/bin/nmcli <<'EOF'
+#!/bin/bash
+case "$*" in
+    '--wait 4 --colors no -g GENERAL.STATE device show wl-card') cat /tmp/nm-state ;;
+    '--wait 4 --colors no -g GENERAL.CON-PATH device show wl-card') cat /tmp/activation ;;
+    '--wait 4 --colors no device set wl-card managed reset') echo reset >> /tmp/nm-changes ;;
+    *) echo "unexpected $*" >> /tmp/nm-changes; exit 99 ;;
+esac
+EOF
+chmod +x /usr/bin/nmcli
 xax wifi > overview
 xax wifi status > status
 grep -q 'is off' status
@@ -54,7 +68,8 @@ test ! -e log
 station wl-card /sys/devices/pci
 xax wifi on 2>warning | grep 'standby, Xbox receiver preferred'
 grep -q 'Warning.*wl-card' warning
-grep -q 'No new pairing' warning
+grep -q 'xax pair --wait' warning
+grep -q '6 GHz to 5 GHz' warning
 grep -q '30 seconds' warning
 xax wifi > overview
 grep 'on for wl-card' overview
@@ -67,7 +82,104 @@ xax wifi status | grep 'is off'
 if xax wifi on; then exit 1; fi
 xax wifi on wl-card 2>/dev/null | grep 'on for wl-card'
 test "$(cat /sys/class/net/wl-card/carrier)" = 1
+# Removing the dongle makes the enabled service the default for commands.
+# No real sockets are needed to test discovery and the offline status.
+mv "$usb" /tmp/receiver
+xax probe | grep -F 'wifi:wl-card'
+xax status --json | grep -F '"port":"wifi:wl-card"'
+xax wifi status | grep -F 'Wi-Fi connected'
+service_state=failed xax wifi status | grep -F 'stopped after Wi-Fi reception stalled'
+mkdir /sys/class/net/wl-card/phy80211/rfkill0
+echo 1 > /sys/class/net/wl-card/phy80211/rfkill0/soft
+xax wifi status | grep -F 'unblocked'
+mv /tmp/receiver "$usb"
+if xax status --json | grep -F '"port":"wifi:wl-card"'; then exit 1; fi
+# Simulate ExecStopPost after the service died while holding this station.
+export RUNTIME_DIRECTORY=/run/xax-wifi-wl-card
+mkdir -m 0700 "$RUNTIME_DIRECTORY"
+echo 23 > /sys/class/net/wl-card/ifindex
+echo 5 > /sys/class/net/wl-card/phy80211/index
+# The shared stop hook must only release the original network. Never
+# request a return roam, read credentials, or edit a NetworkManager profile.
+cat > /usr/bin/busctl <<'EOF'
+#!/bin/bash
+set -eu
+[[ $1 == --system && $2 == --auto-start=no && $3 == --timeout=3 ]]
+shift 3
+case "$*" in
+    'call org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus GetNameOwner s fi.w1.wpa_supplicant1')
+        echo "s \"$owner\"" ;;
+    "get-property :1.8 $interface fi.w1.wpa_supplicant1.Interface CurrentNetwork")
+        echo "o \"$current\"" ;;
+    "set-property :1.8 $interface/Networks/1 fi.w1.wpa_supplicant1.Network Properties a{sv} 1 bssid s any")
+        [[ ! -e /tmp/reject-release ]] || exit 1
+        [[ ! -e /sys/class/net/xax5ap && ! -e /sys/class/net/xax5rx ]] || exit 1
+        echo release >> /tmp/unpinned ;;
+    *) exit 99 ;;
+esac
+EOF
+chmod +x /usr/bin/busctl
+export interface=/fi/w1/wpa_supplicant1/Interfaces/3
+export owner=:1.8 current=$interface/Networks/1
+active=/org/freedesktop/NetworkManager/ActiveConnection/8
+echo "$active" > activation
+shared_restore() {
+    cat > "$RUNTIME_DIRECTORY/shared" <<EOF
+{"parent":23,"phy":5,"activation":"$active","power_save":false,"network":{"owner":":1.8","interface":"$interface","path":"$interface/Networks/1"}}
+EOF
+    xax wifi restore wl-card
+    test ! -e "$RUNTIME_DIRECTORY/shared"
+}
+owner=:1.9 shared_restore
+current=$interface/Networks/3 shared_restore
+echo "${active}9" > activation
+shared_restore
+echo "$active" > activation
+echo 6 > /sys/class/net/wl-card/phy80211/index
+shared_restore
+test ! -e unpinned
+echo 5 > /sys/class/net/wl-card/phy80211/index
+# A failed cleanup is retryable and retains its original ownership record.
+touch reject-release
+if shared_restore; then exit 1; fi
+test -e "$RUNTIME_DIRECTORY/shared"
+test ! -e unpinned
+rm reject-release
+xax wifi restore wl-card
+test ! -e "$RUNTIME_DIRECTORY/shared"
+[[ $(< unpinned) == release ]]
+rm unpinned
+# The socket owner died, but kernel interface removal is asynchronous.
+# A slow AP teardown must finish before we release the station restriction.
+mkdir /sys/class/net/{xax5ap,xax5rx}
+(sleep 0.1; rmdir /sys/class/net/xax5rx; sleep 0.1; rmdir /sys/class/net/xax5ap) &
+removal=$!
+shared_restore
+wait "$removal"
+xax wifi restore wl-card
+[[ $(< unpinned) == release ]]
+echo '' > activation
+current=/ shared_restore
+[[ $(wc -l < unpinned) == 2 ]]
+echo '10 (unmanaged)' > nm-state
+xax wifi restore wl-card
+restore() {
+    echo "$1" > "$RUNTIME_DIRECTORY/paused"
+    xax wifi restore wl-card
+    test ! -e "$RUNTIME_DIRECTORY/paused"
+}
+restore 22  # name reused by a different device
+echo '30 (disconnected)' > nm-state
+restore 23
+test ! -e nm-changes
+echo '10 (unmanaged)' > nm-state
+restore 23
+[[ $(< nm-changes) == reset ]]
+mv /sys/class/net/wl-card/phy80211 /tmp/old-radio
+restore 23  # replacement is not a wireless device
 mv /sys/class/net/wl-card /tmp/unplugged
+restore 23
+[[ $(< nm-changes) == reset ]]
 xax wifi off
 xax wifi off
 xax wifi status | grep 'is off'

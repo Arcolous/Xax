@@ -56,18 +56,21 @@ const USAGE: &str = "Xax — Linux Xbox Wireless Adapter driver
   xax rename SLOT|DEVICE_ID NAME|--clear [--port PORT]
   xax identify SLOT|DEVICE_ID [--port PORT]
   xax test-rumble SLOT|DEVICE_ID [--port PORT]
-  xax rumble on|off
+  xax rumble on|off [--port wifi:INTERFACE]
   xax rumble SLOT|DEVICE_ID on|off [--port PORT]
   xax status [SLOT] [--port PORT] [--watch] [--json]
   xax run [PORT] [--no-native-wake | --usb-firmware FILE [--takeover]]
+  xax run wifi:INTERFACE
   xax wifi [status | on [INTERFACE] | off]
   xax wifi probe|test-radio|run INTERFACE [OPTIONS]
   xax serve SYSFS_DEVICE [--no-native-wake] [--direct-usb PID...]
   xax control PID.SLOT.INDEX leds|led|mixer|force|power [ARGS...]
   xax test-triggers PORT [--usb-firmware FILE [--takeover]]
+  xax test-triggers [--port wifi:INTERFACE]
 
 Getting started
-  Plug in your Xbox Wireless Adapter. The installed service starts automatically.
+  Plug in an Xbox Wireless Adapter or run xax wifi for card setup.
+  Controller commands prefer USB. Without a receiver they use the enabled card.
   Turn on a paired controller, or run xax pair --wait and hold the controller’s
   pairing button until the Xbox light flashes rapidly.
 
@@ -98,7 +101,18 @@ fn hex(bytes: &[u8]) -> String {
 
 fn probe() -> io::Result<()> {
     let adapters = usb::adapters()?;
-    if adapters.is_empty() {
+    if let Some(port) = session::wifi::automatic_port(&adapters)? {
+        println!("{port}   Xbox Wireless over Wi-Fi (experimental)");
+        match status::read(&port) {
+            Ok(view) => {
+                if let Some(channel) = view.channel {
+                    println!("  Channel {channel}");
+                }
+                println!("  {} connected. Pair with xax pair --wait.", view.connected);
+            }
+            Err(e) => println!("  Status unavailable ({e}). Check xax wifi status."),
+        }
+    } else if adapters.is_empty() {
         println!("No supported Xbox Wireless Adapter detected.");
     }
     for a in adapters {
@@ -217,6 +231,17 @@ impl Backend {
 }
 
 fn run(args: &[String]) -> io::Result<()> {
+    if let Some(port) = args.first()
+        && let Some(name) = port.strip_prefix("wifi:")
+    {
+        if args.len() != 1 || !session::wifi::port(port) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Usage: xax run wifi:INTERFACE",
+            ));
+        }
+        return session::wifi::command(&["run".into(), name.into(), "--auto".into()]);
+    }
     let (port, opts) = match args {
         [port, opts @ ..] if !port.starts_with('-') && !port.is_empty() => {
             (Some(port.as_str()), opts)
@@ -421,6 +446,46 @@ fn serve(
     }
 }
 
+fn wifi_command(port: &str, request: &str) -> io::Result<()> {
+    control_socket::command(control_socket::adapter(port)?, request).map_err(|e| {
+        if e.kind() == io::ErrorKind::ConnectionRefused {
+            io::Error::other(format!(
+                "no active Wi-Fi session on {port}. Check xax wifi status"
+            ))
+        } else {
+            e
+        }
+    })
+}
+
+fn test_triggers(args: &[String]) -> io::Result<()> {
+    const HELP: &str = "Usage: xax test-triggers PORT [--usb-firmware FILE [--takeover]]
+       xax test-triggers [--port wifi:INTERFACE]
+
+With Wi-Fi, tap A on the controller to test in the running session.
+With USB, stop the adapter service first and specify its port from xax probe.";
+    let invalid = || io::Error::new(io::ErrorKind::InvalidInput, HELP);
+    match args {
+        [flag] if matches!(flag.as_str(), "--help" | "-h") => {
+            println!("{HELP}");
+            Ok(())
+        }
+        [] => {
+            let port = session::wifi::automatic_port(&usb::adapters()?)?.ok_or_else(invalid)?;
+            wifi_command(&port, "test-triggers")
+        }
+        [port] if session::wifi::port(port) => wifi_command(port, "test-triggers"),
+        [flag, port] if flag == "--port" && session::wifi::port(port) => {
+            wifi_command(port, "test-triggers")
+        }
+        [port, opts @ ..] if !port.starts_with('-') && !port.starts_with("wifi:") => {
+            Backend::parse(opts)
+                .and_then(|backend| serve(find(port)?, &backend, true, stop_signals()?.as_ref()))
+        }
+        _ => Err(invalid()),
+    }
+}
+
 fn adapter_command(args: &[String]) -> io::Result<()> {
     let usage = match args[0].as_str() {
         "approve" => {
@@ -439,7 +504,7 @@ fn adapter_command(args: &[String]) -> io::Result<()> {
 Example: xax rename 1 "Living Room""#
         }
         "rumble" => {
-            "Usage: xax rumble on|off
+            "Usage: xax rumble on|off [--port wifi:INTERFACE]
        xax rumble SLOT|DEVICE_ID on|off [--port PORT]
 
 Global off mutes all adapters without changing device preferences."
@@ -476,9 +541,13 @@ Global off mutes all adapters without changing device preferences."
                 && code.bytes().all(|c| c.is_ascii_hexdigit()) => {}
         [cmd] if matches!(cmd.as_str(), "pair" | "paired") => {}
         [cmd, option] if cmd == "pair" && matches!(option.as_str(), "--wait" | "--stop") => {}
-        [cmd, state]
-            if cmd == "rumble" && port.is_none() && matches!(state.as_str(), "on" | "off") =>
-        {
+        [cmd, state] if cmd == "rumble" && matches!(state.as_str(), "on" | "off") => {
+            if let Some(port) = port {
+                if !session::wifi::port(port) {
+                    return Err(invalid());
+                }
+                return wifi_command(port, &request.join(" "));
+            }
             if nix::unistd::Uid::effective().is_root() {
                 bonds::Bonds::set_offline_rumble(state == "on")?;
                 println!("Global rumble {state}.");
@@ -487,7 +556,11 @@ Global off mutes all adapters without changing device preferences."
             // All adapters owned by the driver share the same switch. Only
             // skip a port when no listener accepted the connection.
             let request = request.join(" ");
-            for adapter in usb::adapters()? {
+            let adapters = usb::adapters()?;
+            if let Some(port) = session::wifi::automatic_port(&adapters)? {
+                return wifi_command(&port, &request);
+            }
+            for adapter in adapters {
                 match control_socket::command(control_socket::adapter(&adapter.port)?, &request) {
                     Err(e) if e.kind() == io::ErrorKind::ConnectionRefused => continue,
                     result => return result,
@@ -515,12 +588,16 @@ Global off mutes all adapters without changing device preferences."
         _ => return Err(invalid()),
     }
     if let Some(port) = port.filter(|p| session::wifi::port(p)) {
-        return control_socket::command(control_socket::adapter(port)?, &request.join(" "));
+        return wifi_command(port, &request.join(" "));
     }
     let adapter = if let Some(port) = port {
         find(port)?
     } else {
-        let mut adapters = usb::adapters()?.into_iter();
+        let adapters = usb::adapters()?;
+        if let Some(port) = session::wifi::automatic_port(&adapters)? {
+            return wifi_command(&port, &request.join(" "));
+        }
+        let mut adapters = adapters.into_iter();
         let first = adapters
             .next()
             .ok_or_else(|| io::Error::other("no Xbox Wireless Adapter detected"))?;
@@ -601,15 +678,16 @@ fn main() -> ExitCode {
         [s] if s == "hold-gamepads" => session::gamepads::hold(),
         [s, path, opts @ ..] if s == "serve" => serve_device(path, opts),
         [s, opts @ ..] if s == "run" => run(opts),
-        [s, port, opts @ ..] if s == "test-triggers" && !port.starts_with('-') => {
-            Backend::parse(opts)
-                .and_then(|backend| serve(find(port)?, &backend, true, stop_signals()?.as_ref()))
-        }
+        [s, args @ ..] if s == "test-triggers" => test_triggers(args),
         _ => {
             eprintln!("{USAGE}");
             return ExitCode::from(2);
         }
     };
+    exit_status(result)
+}
+
+fn exit_status(result: io::Result<()>) -> ExitCode {
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) if e.kind() == io::ErrorKind::InvalidInput => {
@@ -618,8 +696,8 @@ fn main() -> ExitCode {
         }
         Err(e) => {
             eprintln!("xax: {e}");
-            if usb::needs_replug(&e) {
-                // EX_UNAVAILABLE. xax@.service waits for a new USB enumeration.
+            if usb::needs_replug(&e) || session::wifi::reception_stalled(&e) {
+                // EX_UNAVAILABLE. Neither service should retry a failed radio.
                 ExitCode::from(69)
             } else {
                 ExitCode::FAILURE
@@ -631,6 +709,31 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wifi_run_never_accepts_usb_options() {
+        for flag in ["--takeover", "--no-native-wake", "--usb-firmware"] {
+            let error = run(&["wifi:wl0".into(), flag.into()]).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        }
+    }
+
+    #[test]
+    fn wifi_trigger_checks_never_accept_usb_options_or_invalid_ports() {
+        for args in [
+            &["wifi:wl0", "--usb-firmware", "unused"][..],
+            &["wifi:wl0", "--takeover"],
+            &["--port", "wifi:../wl0"],
+            &["wifi:"],
+            &["--port", "wifi:wl0", "--no-native-wake"],
+        ] {
+            let args = args.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+            assert_eq!(
+                test_triggers(&args).unwrap_err().kind(),
+                io::ErrorKind::InvalidInput
+            );
+        }
+    }
 
     #[test]
     fn local_files_never_select_a_transport_by_presence() {

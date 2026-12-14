@@ -257,6 +257,9 @@ impl Options {
                 online: reply.is_ok(),
                 radio_blocked,
                 error: reply.as_ref().err().map(|e| match e.kind() {
+                    io::ErrorKind::ConnectionRefused if adapter.is_none() => {
+                        "No active Wi-Fi session. Check xax wifi status.".into()
+                    }
                     io::ErrorKind::ConnectionRefused => {
                         "No status socket. Check that the updated Xax driver is running.".into()
                     }
@@ -296,11 +299,23 @@ impl Options {
         out.flush()
     }
 
-    fn adapters(&self) -> io::Result<Vec<usb::Adapter>> {
-        if self.port.as_deref().is_some_and(crate::session::wifi::port) {
-            return Ok(Vec::new());
-        }
-        usb::adapters()
+    // Resolve the default on each refresh. A watch follows handoffs while
+    // an explicit Wi-Fi port remains independent of USB discovery.
+    fn refresh(
+        &self,
+        discover: impl FnOnce() -> io::Result<Vec<usb::Adapter>>,
+        automatic: impl FnOnce(&[usb::Adapter]) -> io::Result<Option<String>>,
+    ) -> io::Result<(Self, Vec<usb::Adapter>)> {
+        let adapters = if self.port.as_deref().is_some_and(crate::session::wifi::port) {
+            Vec::new()
+        } else {
+            discover()?
+        };
+        let port = match &self.port {
+            Some(port) => Some(port.clone()),
+            None => automatic(&adapters)?,
+        };
+        Ok((Self { port, ..*self }, adapters))
     }
 
     pub fn run(&self) -> io::Result<()> {
@@ -309,7 +324,9 @@ impl Options {
         let terminal = out.is_terminal();
         while !stop.load(Ordering::Relaxed) {
             let next = Instant::now() + Duration::from_secs(1);
-            if let Err(e) = self.write(&mut out, terminal, self.adapters()?, read) {
+            let (current, adapters) =
+                self.refresh(usb::adapters, crate::session::wifi::automatic_port)?;
+            if let Err(e) = current.write(&mut out, terminal, adapters, read) {
                 if e.kind() == io::ErrorKind::BrokenPipe {
                     break;
                 }

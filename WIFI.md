@@ -1,6 +1,6 @@
 # Xbox Wireless over Linux Wi-Fi
 
-The stock Linux wireless backend runs on the original and slim Xbox Wireless Adapters. Normal installation and `xax run` use only the receiver attached to the selected USB port. Computer Wi-Fi is optional and disabled by default.
+The stock Linux wireless backend runs on the original and slim Xbox Wireless Adapters. By default, `xax run` watches for USB receivers. Computer Wi-Fi is optional and disabled by default.
 
 ## Receiver isolation
 
@@ -61,20 +61,26 @@ See the [listener tests](TEST.md#wireless-wake-listener), [USB wake test](TEST.m
 
 Run `xax wifi` to see the current setting and available commands. Use `sudo xax wifi on` to enable automatic switching across reboots. If several cards are available, specify one with `sudo xax wifi on INTERFACE`. The toggle excludes Xbox receivers. Check the selected card and its current state with `xax wifi status`. Run `sudo xax wifi off` to stop and disable it, including when the card is unplugged. Switching cards requires turning the service off first.
 
-**This service is experimental.** It requires one nonempty saved receiver profile, AP and monitor support, and permission to start on channel 36. It waits while the selected station is connected or its radio is blocked. It never enables sharing, pauses NetworkManager, opens pairing or writes to the saved profile. Network scans can disrupt play. When the station connects, Xax releases its temporary interfaces. If setup fails, check `xax wifi status` for the service log command.
+**This service is experimental.** The card needs AP and monitor support and a permitted Xbox channel. Xax waits for an unblocked radio and for Wi-Fi connection attempts to finish.
 
-For one session, leave the service off and run `sudo xax wifi run INTERFACE --saved`. Replace the interface name with your own.
+- On a connected card, Xax [shares the current channel](#internet-on-the-same-radio) if supported. On 6 GHz it requests a temporary roam to 5 GHz on the same network. **Sharing can interrupt Wi-Fi even after Xax stops.** Keep another way to access the computer.
+- On a disconnected card, Xax prefers the receiver’s last working channel if permitted, then the lowest available Xbox channel on 5 GHz, then 2.4 GHz. NetworkManager and `nmcli` 1.58 or newer [pause scans and automatic connections](#reduce-background-scans-on-an-idle-radio) on this card until it is released. On older versions scans can disrupt play.
 
-- Plugging in a supported dongle releases the computer card. With more than one dongle, Xax waits for the last to be unplugged before restarting the card. A startup failure on a plugged-in dongle leaves the card idle. The installed Wi-Fi service retries failures after three seconds, with a limit of five starts per minute.
+Check for `shared` or `dedicated` with `xax wifi status`. With no USB receiver, `xax probe`, `xax status` and controller commands select the enabled card. Pairing stays closed until you request it.
+
+1. For an existing pairing, just turn the controller on. To add one, run `xax pair --wait` and hold the controller’s pairing button until its light flashes rapidly. Cancel with `xax pair --stop`.
+2. Run `xax paired` to see saved controllers. Use `xax identify 1` to check slot 1 or `xax status --watch` to follow a switch between radios.
+3. To forget a controller, run `xax unpair SLOT` while connected or `xax unpair DEVICE_ID` using its saved ID.
+
+No previous Xbox adapter is required. On first use the card uses its own radio identity. If one Xax profile already contains controllers, the service uses that profile exclusively. **Changes to that profile apply to the original receiver too.** Removing the last controller keeps its empty profile available for pairing. Xax will not merge profiles or choose between multiple populated profiles.
+
+To run the same mode in the foreground, leave the service off and run `sudo xax wifi run INTERFACE --auto` or `sudo xax run wifi:INTERFACE`. Add `--port wifi:INTERFACE` to controller commands in another terminal. For a read-only session with a saved receiver profile, see [the manual checks below](#reconnect-a-controller-already-paired-through-xax).
+
+- Plugging in a supported dongle releases the computer card. With more than one dongle, Xax waits for the last to be unplugged before restarting the card. A startup failure on a plugged-in dongle leaves the card idle. If shared setup fails, check the journal command in `xax wifi status`. Xax waits for a new connection. To retry manually, turn the service off and back on.
+- If USB discovery fails, Xax keeps the current radio selection until it can check again. It won't start the card on an incomplete scan.
 - When the radio changes, Xax releases held controls and keeps each Linux gamepad open for up to 30 seconds from its original disconnect. The installed `xax-gamepads.service` holds the devices between radio sessions. A standalone foreground watcher does this while it runs. Input resumes after fresh authentication and protected device identification. Each controller keeps its own device even if players return in a different order.
 - An expired timer, a different pairing or a change to the controller’s slot, identity, input layout or nickname requires a new gamepad. Uploaded rumble effects remain available on a reused device. Playback requested while disconnected is discarded.
-- Add `--wifi-only` to the foreground command to ignore dongle arrivals. Omit `--saved` to use the card’s own pairing profile. For `--wifi-only --saved`, stop any other session using that profile first. A USB service with a different identity remains independent.
-- A foreground session stops with Ctrl-C. The pairing option `--pair` opens a window once on the card. A later handoff never reopens it.
-- To inspect the card, run `xax status --port wifi:INTERFACE`. Use `xax status` for USB receivers.
-
-**Shared mode can interrupt Wi-Fi access even after Xax stops.** On one MT7922, both gamepads and the internet connection stopped receiving at the same time. Only use `--share` with an independent way to access the machine. See [shared radio testing](#internet-on-the-same-radio).
-
-Both modes use the system's existing Linux wireless driver, a temporary AP for Xbox beacons and management replies, and a companion monitor for Xbox frames. Xax performs the controller protocol, CCMP and input processing in userspace. The optional computer card can operate without a USB adapter. Both modes use the distribution’s radio firmware. Linux still requires permission to administer the new interfaces, use a packet socket, and open `/dev/uinput`. The examples use sudo only for active operations.
+- Stop a foreground session with Ctrl-C. For manual options such as `--wifi-only`, `--saved` and `--pair`, use `xax wifi run INTERFACE` without `--auto`. The `--pair` flag opens pairing once on the card’s own profile. A later handoff never reopens it. The `--wifi-only` flag ignores dongle arrivals, but only one radio can use a given identity at a time.
 
 ## Hardware results
 
@@ -83,7 +89,7 @@ Both modes use the system's existing Linux wireless driver, a temporary AP for X
 | Xbox Wireless Adapter original, `045e:02e6` | Two controllers with encrypted input, re-pairing, rumble, battery reporting, pairing button, indicator light, wake from suspend and recovery from a reproduced ROM patch timeout. | Repeated host reboots, first pairing of a new controller, long sessions and suspend power use. |
 | Xbox Wireless Adapter slim, `045e:02fe` | Linux driver support, recorded controller traffic and simulated USB transfers. | Physical pairing, input, button, LED and wake testing. |
 | Integrated Xbox receivers, `045e:02f9` and `045e:091e` | Simulated USB layout, chip revision and driver-binding checks. | Both models need physical verification. |
-| MediaTek MT7922, `mt7921e`, Fedora 45 | On channel 36, two original Xbox One controllers (`045e:02d1`, firmware 1.1.279.2) authenticated using a saved profile and delivered encrypted input to separate Linux gamepad devices with the USB receiver unplugged. | Startup sometimes required several attempts. Fresh pairing requests arrived on channels 36 and 6, but replies went unacknowledged. |
+| MediaTek MT7922, `mt7921e`, Fedora 45 | Two saved original Xbox One controllers (`045e:02d1`, firmware 1.1.279.2) delivered encrypted input on dedicated channel 36 and [shared channel 44](#shared-mode-results). The USB receiver was unplugged. | Sustained downloads during sharing and fresh pairing. Previous pairing requests on channels 36 and 6 went unacknowledged. |
 | Other manufacturers | Discovery uses Linux wireless capabilities without a vendor allowlist. Tests model the interface limits of Intel `iwlwifi` and Qualcomm Atheros `ath9k`. | Those tests cover the capability check only. Radio setup, controller traffic and latency require live tests. |
 
 ### Polling with two controllers
@@ -117,17 +123,23 @@ These short samples cannot establish long-session stability, a sustained 125 Hz 
 
 A single-controller trace caught a reassociation request and a 4.22 s gap. Xax now answers directed probes on the encrypted link and replies to reassociation requests for existing peers. These management frames do not restart authentication, reset packet counters or extend the link timeout. A follow-up test confirmed a successful reassociation. Earlier tests on channel 165 also saw disconnects after one of two controllers was switched off. That scenario still needs retesting.
 
+On the MT7922, repeated scans lasting about 13 seconds each left neither controller ready after a minute on channel 36. Using the same build with scans paused, both delivered encrypted input on their first association, after 3.56 and 3.85 seconds. Over the next 12-second sample they delivered 121.1 and 120.4 reports/s with no reconnects. Changing the startup rate alone had not resolved the timeouts.
+
 Before empty replies were spaced, a two-stick test on channel 36 overlapped a NetworkManager scan. It measured 65.2 and 66.7 input reports/s with wake gaps around 175 ms. When management of the disconnected station was paused, both controllers reached 88.7 and 93.5 reports/s during a later sample in the same session. Other stalls still occurred, so scans alone do not explain the issue.
 
 ### What the controller expects
 
 On channel 36, a capture of the original adapter and the same controller showed a wake interval of about 8 ms. The adapter answered the controller's Hello with an empty QoS frame numbered 63. It sent Identify on the next poll, about 120 µs after that poll, using frame number 64 and payload `04 20 01 00`. The controller began returning metadata on the next wake. These timings describe one setup exchange. They do not measure button latency.
 
-Xax queues commands separately for each controller and assigns one sequence across empty and data replies. A replay test checks the first 65 sequence numbers and the Identify payload. The computer card requests HT20 MCS 6 with a long guard interval. The receiver requests the 6 Mb/s basic rate during startup, then HT20 MCS 6 for play. The driver may choose a different rate. The time when Linux reports an acknowledgment does not establish when the frame went over the air.
+Xax queues commands separately for each controller and assigns one sequence across empty and data replies. A replay test checks the first 65 sequence numbers and the Identify payload. Both computer cards and receivers request the 6 Mb/s basic rate for setup through encrypted identification, then HT20 MCS 6 with a long guard interval for play. The driver may choose a different rate. The time when Linux reports an acknowledgment does not establish when the frame went over the air.
 
 The adapter used traffic ID 0. The successful MT7922 test used traffic ID 6 for commands, kept empty replies at 0 and bypassed software queueing on Xax's monitor socket. These changes were tested together. The managed station retains its normal queues.
 
 If Linux is busy or the submission confirmation is lost, Xax waits for that controller to repeat its request. Other players can keep sending input. An unconfirmed reply does not use a pairing attempt or delay the idle channel scan. A radio going offline still triggers adapter recovery.
+
+If Linux explicitly reports that the first encryption reply went unacknowledged, Xax retries that reply once while waiting for protected metadata. A positive acknowledgment, a second submitted reply or any authenticated controller packet suppresses the retry. The key, queued commands and identification deadline stay unchanged. Controllers still need to complete encrypted identification before Linux receives input.
+
+If a controller repeats its association request before its first poll or Hello, Xax can answer again without restarting authentication. Four seconds of silence before discovery releases that controller’s slot. A controller already exchanging metadata or waiting for approval keeps its existing deadline.
 
 The queue holds up to 16 outgoing frames per controller. If it overflows, Xax retires only that connection. An unanswered Identify can use one extra wake window. A matching cleartext delivery acknowledgment or a primary metadata response cancels the queued retry. Battery and input reports leave the retry intact. Each protected copy gets a distinct CCMP packet number. Duplicate polls cannot advance the queue. Xax filters duplicate setup frames and processes input immediately after authentication and replay checks. A temporarily busy socket defers the pending command to the next poll while still delivering input.
 
@@ -155,7 +167,7 @@ sudo ./target/release/xax wifi test-radio INTERFACE
 
 Replace `INTERFACE` with your managed Wi-Fi interface. The read-only probe checks driver capabilities and permitted channels. The active test starts a temporary AP and monitor, transmits closed-pairing beacons for one second, checks the channel and AP address, then releases the interfaces. It does not pair a controller. Start with an idle radio and keep another way to access the machine during testing.
 
-By default Xax asks NetworkManager to leave only its new AP unmanaged for the lifetime of that interface. It leaves the parent interface under its existing management. Xax does not edit saved networks, routing or the regulatory domain. The kernel owns the temporary interfaces through the creating socket and removes them when it closes. No DHCP server, bridging, internet sharing to controllers or ordinary Wi-Fi client admission is configured.
+Xax asks NetworkManager to leave its temporary AP unmanaged for the lifetime of that interface. The parent station stays managed during sharing. Only dedicated sessions can pause management of a disconnected station. Xax does not edit saved networks, routing or the regulatory domain. The kernel owns the temporary interfaces through the creating socket and removes them when it closes. No DHCP server, bridging, internet sharing to controllers or ordinary Wi-Fi client admission is configured.
 
 ## Reconnect a controller already paired through Xax
 
@@ -167,17 +179,19 @@ sudo ./target/release/xax wifi run INTERFACE --saved
 
 Power on a controller normally and move a stick. Wait for `first input report delivered` before turning on a second controller. Leave the pairing buttons alone. This mode presents the unplugged adapter's radio address on the temporary AP. It checks the existing device identity through the usual controller authentication process. The saved profile contains identity fingerprints and device preferences. Xax negotiates a fresh link key on each connection.
 
-The profile is read-only. Pairing and changes to saved settings are disabled. A [Chatpad decision](README.md#uncertified-devices) for a user-approved controller applies only to this connection. Use the notification or the commands shown by `xax status --port wifi:INTERFACE`. To save a permanent choice, use the original adapter. Xax refuses to choose between multiple nonempty profiles, excludes this radio's native profile, and checks for USB receivers both at startup and during use. Plug the adapter back in to give it priority. A controller associated with the AP still needs to complete authentication, encryption and input delivery.
+The profile is read-only. Pairing and changes to saved settings are disabled. A [Chatpad decision](README.md#uncertified-devices) for a user-approved controller applies only to this connection. Use the notification or the commands shown by `xax status --port wifi:INTERFACE`. To save a permanent choice, use the automatic service or the original adapter. Xax refuses to choose between multiple nonempty profiles, excludes this radio's native profile, and checks for USB receivers both at startup and during use. Plug the adapter back in to give it priority. A controller associated with the AP still needs to complete authentication, encryption and input delivery.
 
 ### Reduce background scans on an idle radio
 
-If you use Ethernet or a second radio for internet, you can temporarily pause NetworkManager on the disconnected station. This prevents NetworkManager from scanning for or connecting to networks on that station during play. Xax checks that the station is disconnected and managed and requires both NetworkManager and `nmcli` 1.58 or later. The option is incompatible with `--share`.
+The service, its foreground equivalent `wifi run INTERFACE --auto` and a dedicated `--saved` session with dongle priority pause NetworkManager automatically while the disconnected card serves controllers. This also prevents automatic Wi-Fi reconnection, even while waiting for a controller. Xax leaves already unmanaged stations alone. An older NetworkManager or `nmcli` cannot clear a temporary override, so Xax leaves management unchanged.
+
+For other dedicated sessions, add `--pause-nm` to require a managed, disconnected station and version 1.58 or newer of both tools. It cannot be combined with `--share`. For example, to ignore dongle arrivals and require paused scans, run
 
 ```sh
-sudo ./target/release/xax wifi run INTERFACE --pause-nm --saved
+sudo ./target/release/xax wifi run INTERFACE --wifi-only --pause-nm --saved
 ```
 
-Use `--channel N` to select an allowed channel. Stop with Ctrl-C. Xax removes its runtime override when the session exits, including on SIGTERM, SIGHUP and setup errors. Look for `NetworkManager runtime override removed`. If Xax was killed with SIGKILL or reported a cleanup error, check the device name and state. If the same station is still unmanaged because of the test, clear the override with `sudo nmcli device set INTERFACE managed reset`.
+Stop with Ctrl-C. Xax clears the runtime override on handoff, errors and normal shutdown, including SIGTERM and SIGHUP. The installed service also checks for an interrupted pause after a crash. It checks the interface name, index and unmanaged state before clearing the override. If a foreground run was killed with SIGKILL or reported a cleanup error, verify that the same station is still unmanaged because of the test before running `sudo nmcli device set INTERFACE managed reset`.
 
 ## Pair and check input
 
@@ -189,7 +203,7 @@ sudo ./target/release/xax wifi run INTERFACE --pair
 
 Hold one controller's pairing button until the light flashes rapidly. Move a stick. A pairing request or an acknowledged reply alone is insufficient. Look for association, encryption, verified metadata and the first input report. Check that the corresponding event device responds. Press Ctrl-C to stop the driver. Omit `--pair` on subsequent runs for an already bonded controller. The radio has a stable local Xbox address derived from its permanent MAC and uses a separate bond file per address.
 
-In another terminal, use the same binary and specify its Wi-Fi port explicitly. Commands without a port continue to select USB adapters.
+In another terminal, use the same binary and specify the manual session’s Wi-Fi port explicitly.
 
 ```sh
 ./target/release/xax status --port wifi:INTERFACE --watch
@@ -198,11 +212,13 @@ In another terminal, use the same binary and specify its Wi-Fi port explicitly. 
 ./target/release/xax pair --stop --port wifi:INTERFACE
 ```
 
-The normal controller authentication and bond checks still apply. If all three pairing replies have explicit delivery failures, Xax allows two seconds for a late association before reporting failure. Missing driver feedback alone does not trigger this timeout. If the controller never associates, the exchange stopped before authentication. Record the driver, kernel, channel, controller model, and last successful stage. Stop testing if the existing connection is affected. The optional computer card releases its temporary interfaces for suspend. Compatible original and slim dongles can run the [native wake listener](#wireless-wake).
+The normal controller authentication and bond checks still apply. After an explicit delivery failure Xax can retry once immediately. It reserves the last of three replies for a repeated controller request. If all three fail, Xax allows two seconds for a late association. A successful association cancels that failure timer. Missing driver feedback alone does not trigger the timeout.
+
+If the controller never associates, the exchange stopped before authentication. Record the driver, kernel, channel, controller model, and last successful stage. Stop testing if the existing connection is affected. The optional computer card releases its temporary interfaces for suspend. Compatible original and slim dongles can run the [native wake listener](#wireless-wake).
 
 ## Internet on the same radio
 
-Dedicated mode starts on channel 36 by default and refuses a connected station. Select another advertised channel with `--channel N`. Shared mode requires an existing connection and an advertised simultaneous station/AP/monitor combination. With a saved profile and the adapter unplugged, use the following commands while connected to a compatible network.
+Dedicated mode refuses a connected station. Use `--channel N` to override [automatic selection](#dongle-priority) on a disconnected card. Shared mode requires an existing connection and an advertised simultaneous station/AP/monitor combination. With a saved profile and the adapter unplugged, use the following commands while connected to a compatible network.
 
 ```sh
 ./target/release/xax wifi probe INTERFACE --share
@@ -210,9 +226,37 @@ sudo ./target/release/xax wifi test-radio INTERFACE --share
 sudo ./target/release/xax wifi run INTERFACE --share --saved
 ```
 
-The controller AP stays on the station's primary channel. Xax rejects 6 GHz, DFS, disabled channels, and frequencies where initiating a transmission is prohibited. It checks for channel changes and stops the controller session if the station leaves the selected channel. It never switches bands or disconnects the station to make sharing work. Firmware may refuse concurrency, affect roaming, or add jitter under load. A second radio or Ethernet can keep internet traffic separate.
+Xax uses the current primary channel on compatible 2.4 and 5 GHz connections. It checks whether the driver supports simultaneous station, AP and monitor interfaces, a compatible channel width and any required matching beacon interval. Regulatory restrictions still apply, including DFS and channels where initiating a transmission is prohibited.
+
+**On 6 GHz**, the automatic service, `run --auto`, `run --share` and `test-radio --share` request a temporary roam to a compatible 5 GHz access point on the same network. This requires NetworkManager, `nmcli`, `busctl` and a running wpa_supplicant with roaming support. The read-only probe uses cached results. Active commands may refresh stale scan results. Xax looks for the strongest permitted candidate with the same SSID bytes and compatible advertised security. If none is available, Xax leaves the connection alone. It never creates or edits a network profile, disables the station or changes routes.
+
+Xax waits for authentication to finish before creating the Xbox AP. After moving from 6 GHz, it restricts the active wpa_supplicant network to the selected 5 GHz access point for the session. Background scans may still run. A profile locked to a specific access point prevents the move. Connections already on compatible channels keep their roaming policy. The temporary Xbox AP uses no IP networking. Xax suppresses automatic IPv6 link-local address generation on that interface so desktop services do not advertise there.
+
+When NetworkManager identifies the active connection and the driver reports power saving enabled, Xax pauses station power saving before starting the temporary interfaces. This can increase power use. Xax releases the temporary access point restriction and restores power saving when the session ends, including on handoff, suspend or a detected stall. The installed service also runs cleanup after a crash. A replacement card or a new connection keeps its own settings.
+
+Xax waits up to seven seconds for Linux to remove both temporary interfaces before releasing the station settings. A timeout still triggers cleanup and prevents a return roam. On normal exit, Xax requests a return to the original 6 GHz access point only if the station, connection and selected access point still match. The crash cleanup never requests a roam. If the network changes channels during play, Xax stops the controller session.
+
+Roaming can drop packets or briefly pause traffic. Keeping the same IP address does not guarantee uninterrupted access. Firmware can also refuse concurrency or stall under load. Keep an independent way to access the machine.
+
+### Shared mode results
+
+On an MT7922, two consecutive shared runs moved from 6135 MHz to 5220 MHz (channel 44) and returned to the original access point, with the same profile and IP. Both saved controllers connected on their first attempt each time. The first run measured 118.2 and 117.3 input reports/s. In the second, encrypted input began 3.72 and 3.65 seconds after association. The controllers delivered 119.0 and 118.6 reports/s during 12 seconds of stick movement with no reconnects.
+
+The second run measured Wi-Fi gateway pings separately for each phase. The gateway check ran outside Xax and was bound to the selected Wi-Fi station.
+
+| Phase | Replies / sent | Mean round trip | Longest round trip |
+| --- | ---: | ---: | ---: |
+| Startup and roam to 5 GHz | 25 / 28 | 170 ms | 1,033 ms |
+| Controller connection and play | 221 / 221 | 2.97 ms | 20.3 ms |
+| Shutdown and return to 6 GHz | 31 / 33 | 143 ms | 1,062 ms |
+
+This short test involved only local gateway traffic. It did not reproduce the sustained download workload below.
+
+In a six-minute follow-up on the same MT7922, Xax held the selected 5 GHz access point and paused station power saving. One saved controller needed a second authentication attempt and delivered its first input 7.10 seconds after the first association. It stayed connected through two scans, including one from 301 to 318 seconds. The Wi-Fi gateway answered all 360 probes during sharing (mean 4.14 ms, maximum 121.75 ms). Shutdown restored the original 6 GHz access point, profile and power setting with the same IP address. The probes excluded both roams. This run did not test sustained downloads or isolate the effect of power saving.
 
 ### Observed sharing failures
+
+With a one-time move to 5 GHz, the station tried to return to 6 GHz twice, each time about 316 seconds after connecting on 5 GHz. Each attempt interrupted Xbox traffic and the controller had to authenticate again. This led to the temporary access point restriction. A later receive stall occurred while the channel stayed fixed.
 
 The MT7922 (`mt7921e`, PCI `14c3:0616`, Fedora kernel `7.3.8-300.fc45.x86_64`) accepted a 20 MHz Xbox AP alongside the 80 MHz Wi-Fi station on channel 44. Both controllers authenticated and delivered input, then timed out 7 ms apart. The monitor receive counter froze. The station still reported an association but its receive count stayed at 3,322 packets while its transmit count rose from 291 to 349. Gateway and HTTPS checks failed after Xax exited. Toggling Wi-Fi did not restore scanning. Reattaching the card to the stock driver restored reception.
 
@@ -223,16 +267,27 @@ Follow-up tests used the same 5 GHz access point via a temporary NetworkManager 
 | 190 seconds of sharing | All 66 small requests succeeded. A separate attempted download transferred zero bytes. Eight scans lasted about 13 seconds each. | The second pad needed a retry. During 14 seconds of stick movement, input averaged 93.2 and 93.1 Hz. Longest observed wake gaps were 153 and 149 ms. |
 | Download with the desktop's Wi-Fi settings closed | A 128 KiB download succeeded before Xax started. A 6 MiB transfer capped at 512 KiB/s stalled during play. The station froze at 4,796 received packets and HTTPS still failed after Xax exited. | Both pads reached encrypted input, then both stopped responding. No scan event was reported during the failure. |
 
-These results demonstrate a shared receive stall. They do not establish which hardware, firmware or driver condition triggers it. A successful handshake, association status or short network request is insufficient evidence of stable sharing.
+A later test used the installed service and one saved Xbox One controller. The card roamed to 5 GHz and delivered encrypted input. About 101 seconds after first input, the controller timed out. The station stopped receiving, the return to 6 GHz failed and an earlier version of the service paused NetworkManager on the disconnected card. Wi-Fi stayed down after stopping Xax and recovered after the card was reattached to its driver.
+
+After the successful six-minute test, the installed service held channel 44 and disabled station power saving on the same card. About 91 seconds after first input, the controller timed out. Over eight checks the station sent five packets while both the station and monitor received zero. No roam was logged. Xax released the access point restriction, restored power saving and stopped without restarting. Reception remained frozen despite the station reporting a connection. Reattaching the card to its driver and activating the existing Wi-Fi profile restored reception on 6 GHz.
+
+The [radio isolation test](TEST.md#isolate-a-shared-wi-fi-receive-stall) reproduced a failure without controllers, a monitor interface or a controller packet socket. On the same 5 GHz connection, the station alone received all 15 gateway replies over 140 seconds. After adding the closed Xbox AP, the first two probes succeeded. Three consecutive probes then failed. Both the main receive queue and a firmware event queue stopped advancing across the missed probes. The test stopped after 25 seconds of AP operation, before reaching either monitor phase.
+
+During teardown the kernel reported `mt7921e: Message 00020002 (seq 10) timeout` and reloaded the firmware. Wi-Fi reconnected on 6 GHz without a manual driver reload. The timeout followed the missed replies. This run narrows the failure to a configuration with a concurrent AP but does not establish the original trigger or prove that every stall has the same cause.
 
 ### Checking the link
 
-The shared-mode guard samples receive counters once per second outside the input loop. After eight consecutive checks with no new station packets, monitor packets or beacons, Xax stops sharing if either condition holds.
+The shared-mode guard samples receive counters once per second outside the input loop. It checks for a station with no new received packets or beacons. Xax stops sharing if any of these conditions holds.
 
-- The station recorded at least three new transmit failures.
-- The station sent at least three packets and either its previously advancing beacon counter froze or its last connected controller timed out during the same gap.
+- The station recorded at least three transmit failures in eight checks, even if the controller monitor still receives traffic.
+- The controller monitor also stayed silent for eight checks, the station sent at least three packets and either its previously advancing beacon counter froze or its last connected controller timed out during the same gap.
+- The monitor has never received a packet and the station transmitted at least three packets in each of two consecutive eight-check windows without receiving anything.
 
-Outgoing traffic alone triggers a warning. New reception or a missing station sample clears the observation window. Xax leaves the card and network settings alone. Stopping the Xbox session cannot guarantee that a stalled Wi-Fi driver will recover.
+If the monitor previously received traffic, the guard remembers a controller timeout for up to 30 checks while both receive paths remain silent. Otherwise it remembers it for eight checks. This allows a delayed burst of outgoing traffic to confirm a stall without counting transmissions across a longer interval. New reception on either path clears the timeout evidence.
+
+Xax warns when it lacks reception counters. One missing sample pauses the check and clears controller timeout evidence. Two consecutive missing samples, a change of access point, or a counter reset clear the window. Outgoing traffic alone cannot stop sharing. Once the service sees an active connection, loss of that connection never qualifies the station for dedicated use during that run. Xax leaves reconnection to the network manager. To deliberately reserve the now-disconnected card, turn Xax Wi-Fi off and back on.
+
+If you stop Xax while both receivers remain frozen after a warning, Xax skips the return roam. Missing statistics and counter resets do not clear this precaution. It takes new reception or a changed station peer. On a confirmed stall, Xax also releases the controller interfaces and stops. The service reports the stall in `xax wifi status` and suppresses automatic restart. Check Wi-Fi before retrying with `sudo xax wifi on`. Use `sudo xax wifi off` to keep it disabled across reboots. Xax never resets the card. Stopping the Xbox session cannot guarantee that a stalled Wi-Fi driver will recover.
 
 Test the Wi-Fi route before starting Xax, during continuous stick movement, and again after stopping. For example, this explicit check sends a small HTTPS request through the Wi-Fi interface even when Ethernet is the default route. Xax itself never sends these requests.
 

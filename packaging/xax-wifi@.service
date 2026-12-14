@@ -2,14 +2,20 @@
 Description=Xax supplemental Wi-Fi on %I
 BindsTo=sys-subsystem-net-devices-%i.device
 Wants=xax-gamepads.service
-After=sys-subsystem-net-devices-%i.device xax-gamepads.service
+After=sys-subsystem-net-devices-%i.device xax-gamepads.service NetworkManager.service
 StartLimitIntervalSec=60
 StartLimitBurst=5
 
 [Service]
 Type=exec
-ExecStart=/usr/local/bin/xax wifi run %I --saved
+ExecStart=/usr/local/bin/xax wifi run %I --auto
+ExecStopPost=/usr/local/bin/xax wifi restore %I
+RuntimeDirectory=xax-wifi-%I
+RuntimeDirectoryMode=0700
+KillMode=mixed
 Restart=on-failure
+# Leave a stalled station available for network recovery.
+RestartPreventExitStatus=69
 RestartSec=3s
 NoNewPrivileges=yes
 ProtectSystem=strict

@@ -15,7 +15,7 @@ See [hardware compatibility](#hardware-compatibility) for features and test cove
 - **Power management** — Xax inhibits automatic sleep during controller use. Paired controllers can wake the PC from suspend on supported [Xbox adapters](WIFI.md#wireless-wake).
 - **Share button** — Use the physical Share button on supported controllers.
 
-- **Connect using Wifi (Experimental)** - Use your computer's built in wifi card to connect your xbox controllers, off by default, when turned on will still prefer any connect dongles [How to enable](#Choose-a-radio).
+- **Computer Wi-Fi (experimental)** — [Use a compatible Wi-Fi card](#choose-a-radio) for controllers. This is off by default. An Xbox adapter takes priority when plugged in.
 
 ## Install
 
@@ -144,20 +144,26 @@ On other distributions, install a C toolchain, `pkg-config`, OpenSSL development
 | Use the receiver’s own radio | `./install.sh` |
 | Disable native wake for this install | `./install.sh --no-native-wake` |
 | Show Wi-Fi options and the current setting | `xax wifi` |
-| Use an idle Wi-Fi card when no dongle is connected | `sudo xax wifi on` |
+| Use your Wi-Fi card when no dongle is connected | `sudo xax wifi on` |
 | Choose a specific card if several are available | `sudo xax wifi on INTERFACE` |
 | Check the saved choice and service state | `xax wifi status` |
 | Stop and disable the computer-card service | `sudo xax wifi off` |
 | Keep a card with its own profile selected for a foreground session | `sudo xax wifi run INTERFACE --wifi-only` |
 | Use direct USB for one explicitly selected receiver model | `./install.sh --usb-firmware /path/to/02e6.bin` |
 
-The [optional Wi-Fi service](WIFI.md#dongle-priority) is off by default. Enable it after pairing your controllers with a dongle. Xax prefers the dongle whenever it’s plugged in. When you unplug the last dongle, Xax can use an idle Wi-Fi card to reconnect your controllers. The setting persists across reboots.
+The [optional Wi-Fi service](WIFI.md#dongle-priority) is off by default. Run `sudo xax wifi on` to enable it across reboots. You can pair your first controller without a dongle. With no receiver attached, `xax probe`, `xax status` and controller commands automatically use the enabled card. Plugging in an Xbox receiver gives it priority.
 
-Replace `INTERFACE` with your Wi-Fi card’s name. Stop the service before starting a manual session on that card. [Sharing your internet connection with controllers](WIFI.md#observed-sharing-failures) can interrupt Wi-Fi access even after Xax exits.
+On 6 GHz, Xax can [temporarily move to 5 GHz](WIFI.md#internet-on-the-same-radio) on the same network and hold that access point during play. Sharing can temporarily disable Wi-Fi power saving, increasing battery use. Xax leaves saved network profiles unchanged.
+
+**Sharing can interrupt Wi-Fi, even after Xax exits.** If Xax detects a [receive stall](WIFI.md#checking-the-link), it stops and leaves recovery to the network manager. On a card that starts disconnected, NetworkManager and nmcli 1.58 or newer pause scans and automatic connections until a receiver takes over or you turn the service off.
+
+Replace `INTERFACE` with your Wi-Fi card’s name. Stop the service before starting a manual session on that card. For manual sessions, add `--port wifi:INTERFACE` to controller commands.
 
 ### Pairing and service management
 
-Plug in the adapter. Xax starts a service for each supported adapter and stops it when you unplug it. Use `xax probe` to check the bound driver and any radio block. Leave the dongle’s station disconnected and down. With NetworkManager, Xax’s udev rule marks the Xbox adapter unmanaged. If you changed drivers, unplug and reinsert the dongle to start from a cold radio.
+For computer Wi-Fi, check that `xax wifi status` shows `shared` or `dedicated`. When a single Xax profile has saved devices, the service reuses it. Pairing, unpairing and preference changes also apply when that receiver returns. Without a previous profile, Xax uses the card’s own identity.
+
+For USB, plug in the adapter. Xax starts a service for each supported adapter and stops it when you unplug it. Use `xax probe` to check the bound driver and any radio block. Leave the dongle’s station disconnected and down. With NetworkManager, Xax’s udev rule marks the Xbox adapter unmanaged. If you changed drivers, unplug and reinsert the dongle to start from a cold radio.
 
 1. Run `xax pair` or press the adapter’s pairing button. The original dongle blinks while the 60-second pairing window is open. Use `xax status --watch` on any model.
 2. Turn on the controller and hold its pairing button until the Xbox light flashes rapidly. Check for an [approval request](#uncertified-devices) if the device has an unfamiliar issuer. Repeat both steps for each new controller.
@@ -173,7 +179,7 @@ Run `xax paired` to see saved devices and their current slots. To disconnect and
 
 For an offline or pending device, or to target a specific controller regardless of slot changes, run `xax unpair DEVICE_ID` with the 12-digit hexadecimal ID from the first column.
 
-When you unpair a connected wireless gamepad, Xax asks only that gamepad to turn off. If its Xbox light stays on or keeps flashing, hold the Xbox button until the light goes out. To pair again, start pairing on the receiver, turn the controller back on and hold its pairing button until the light flashes rapidly.
+When you unpair a connected wireless gamepad, Xax asks only that gamepad to turn off. If its Xbox light stays on or keeps flashing, hold the Xbox button until the light goes out. To pair again, run `xax pair --wait`, turn the controller back on and hold its pairing button until the light flashes rapidly.
 
 With multiple adapters, append `--port PORT` to these commands, for example `xax pair --port 1-3`. Find the port with `xax probe`. On SteamOS, use `/var/lib/xax/xax` in place of `xax`.
 
@@ -183,15 +189,15 @@ With multiple adapters, append `--port PORT` to these commands, for example `xax
 | List connected devices, event numbers, batteries and accessory control IDs | `xax status` |
 | List saved names, device IDs and current slots | `xax paired` |
 | Show naming commands and an example | `xax rename --help` |
-| List active services | `systemctl list-units 'xax@*.service'` |
-| Follow the driver log | `journalctl -b -f -u 'xax@*.service'` |
+| List active services | `systemctl list-units 'xax@*.service' 'xax-wifi@*.service'` |
+| Follow the driver log | `journalctl -b -f -u 'xax@*.service' -u 'xax-wifi@*.service'` |
 | Reinstall from the current checkout | `./install.sh --reinstall` |
 | Remove Xax | `./uninstall.sh` |
 
 
 ### Live device status
 
-Run `xax status` as your regular user. It reads the running driver's state without claiming the USB adapter. Each adapter shows its USB port, active transport (`wifi` or `direct_usb` in JSON), pairing countdown, connected count and wireless slots. Devices still authenticating appear separately from the connected count. Accessories appear under their parent device. Each controller and accessory shows its own vendor and product ID (`VID:PID`) beside its name when available.
+Run `xax status` as your regular user. It reads the running driver's state without claiming the USB adapter. Each adapter shows its USB port or `wifi:INTERFACE`, active transport (`wifi` or `direct_usb` in JSON), pairing countdown, connected count and wireless slots. Devices still authenticating appear separately from the connected count. Accessories appear under their parent device. Each controller and accessory shows its own vendor and product ID (`VID:PID`) beside its name when available.
 
 | Command | Output |
 | --- | --- |
@@ -260,7 +266,7 @@ sudo ./target/release/xax run
 
 Use `run PORT` to select a USB port from `probe`. For direct USB use `run PORT --usb-firmware FILE`. Only this mode accepts `--takeover` to detach a bound driver. The same flags apply to `test-triggers PORT`. Check input with `evtest` or a game. Press Ctrl-C to stop Xax, then replug the adapter to restart the installed service.
 
-To test trigger rumble with the service stopped, run `sudo ./target/release/xax test-triggers PORT` and tap A when ready. The left trigger should pulse, then the right, with both grips quiet.
+For the running Wi-Fi service, use `xax test-triggers` and tap A on a rumble-enabled controller within 30 seconds. For a USB receiver, stop its service, run `sudo ./target/release/xax test-triggers PORT` and tap A when ready. The left trigger should pulse, then the right, with both grips quiet.
 
 ## Battery and accessory controls
 

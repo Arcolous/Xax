@@ -282,6 +282,7 @@ fn trial(handoff: Option<Stage>) -> io::Result<()> {
             ifindex,
             resume: Some(channel),
         },
+        false,
     )?;
     if plan.scan[0] != channel {
         return Err(io::Error::other(
@@ -290,7 +291,7 @@ fn trial(handoff: Option<Stage>) -> io::Result<()> {
     }
     let mac = plan.mac;
     let _reservation = control_socket::reserve(mac)?;
-    let radio = Socket::bind(plan.start()?, mac, true)?;
+    let radio = Socket::bind(plan.start()?, mac)?;
     // Allow the first beacon interval to elapse after starting the AP.
     thread::sleep(Duration::from_millis(125));
     let sleeping = handoff.as_ref().is_some_and(Stage::system_sleep);

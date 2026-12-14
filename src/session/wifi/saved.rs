@@ -1,4 +1,4 @@
-//! Receiver state. Computer Wi-Fi can borrow a saved profile read-only.
+//! Select one radio identity without merging or copying its credentials.
 use super::{Bonds, Mac};
 use crate::session::DeviceTarget;
 use std::{
@@ -64,25 +64,51 @@ impl Channel {
 }
 
 pub(super) fn select(dir: &Path, native: Mac) -> io::Result<Mac> {
-    let mut found = None;
-    for entry in fs::read_dir(dir)? {
+    profile(dir, native, false)
+}
+
+pub(super) fn automatic(dir: &Path, native: Mac) -> io::Result<Mac> {
+    profile(dir, native, true)
+}
+
+fn profile(dir: &Path, native: Mac, automatic: bool) -> io::Result<Mac> {
+    let entries = match fs::read_dir(dir) {
+        Err(e) if automatic && e.kind() == io::ErrorKind::NotFound => return Ok(native),
+        result => result?,
+    };
+    let mut populated = None;
+    let mut empty = None;
+    let mut multiple_empty = false;
+    for entry in entries {
         let name = entry?.file_name();
         let Some(DeviceTarget::Device(mac)) = name.to_str().and_then(DeviceTarget::parse) else {
             continue;
         };
-        // USB calibration always produces an address starting with 62.
-        if mac[0] != 0x62 || mac == native || name != crate::hex(&mac).as_str() {
+        // Manual --saved explicitly excludes the card's own identity.
+        if mac[0] != 0x62 || (!automatic && mac == native) || name != crate::hex(&mac).as_str() {
             continue;
         }
         let bonds = Bonds::load(dir, mac)?;
         if bonds.paired().is_empty() {
-            continue;
-        }
-        if found.replace(mac).is_some() {
+            // Unpairing the last controller leaves a valid empty profile.
+            // Keep that receiver's identity for the next enrollment.
+            if automatic && mac != native && empty.replace(mac).is_some() {
+                multiple_empty = true;
+            }
+        } else if populated.replace(mac).is_some() {
             return Err(io::Error::other(
                 "multiple saved Xax profiles, cannot choose one safely",
             ));
         }
     }
-    found.ok_or_else(|| io::Error::other("no saved Xax adapter profile with paired controllers"))
+    match populated {
+        Some(mac) => Ok(mac),
+        None if !automatic => Err(io::Error::other(
+            "no saved Xax adapter profile with paired controllers",
+        )),
+        None if multiple_empty => Err(io::Error::other(
+            "multiple empty Xax profiles, cannot choose one safely",
+        )),
+        None => Ok(empty.unwrap_or(native)),
+    }
 }

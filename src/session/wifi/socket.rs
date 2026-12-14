@@ -16,7 +16,6 @@ use std::{
 
 pub(super) struct Socket {
     fd: OwnedFd,
-    receiver: bool,
     pub interfaces: Interfaces,
 }
 
@@ -86,7 +85,7 @@ fn receive_filter(fd: &OwnedFd, mac: Mac) -> io::Result<()> {
 }
 
 impl Socket {
-    pub fn bind(interfaces: Interfaces, mac: Mac, receiver: bool) -> io::Result<Self> {
+    pub fn bind(interfaces: Interfaces, mac: Mac) -> io::Result<Self> {
         // Protocol zero receives nothing until the filter and bind are in place.
         let fd = socket::socket(
             AddressFamily::Packet,
@@ -125,11 +124,7 @@ impl Socket {
                 size_of_val(&addr) as _,
             )
         })?;
-        Ok(Self {
-            fd,
-            interfaces,
-            receiver,
-        })
+        Ok(Self { fd, interfaces })
     }
 
     pub fn read(&self, buf: &mut [u8], timeout: Duration) -> io::Result<Option<usize>> {
@@ -157,11 +152,11 @@ impl Socket {
     }
 }
 
-// Preserve sequence and ordering on both paths. During receiver setup use
+// Preserve sequence and ordering on both paths. During setup use
 // the basic OFDM rate (12 half-Mbit units) for the short exchanges including
-// encrypted Identify. Keep the measured HT20 rate for play and other radios.
-fn radiotap(receiver: bool, setup: bool) -> &'static [u8] {
-    if receiver && setup {
+// encrypted Identify. Keep the measured HT20 rate for play.
+fn radiotap(setup: bool) -> &'static [u8] {
+    if setup {
         &[0, 0, 12, 0, 4, 0x80, 0, 0, 12, 0, 0x30, 0]
     } else {
         &[0, 0, 13, 0, 0, 0x80, 8, 0, 0x30, 0, 7, 0, 6]
@@ -181,7 +176,7 @@ impl Air for Socket {
         if frame[0] & 0x0c == 0 {
             return self.interfaces.management(frame);
         }
-        let rt = radiotap(self.receiver, setup);
+        let rt = radiotap(setup);
         let mut packet = [0u8; 4096];
         if frame.len() > packet.len() - rt.len() {
             return Err(io::Error::other("oversized Xbox frame"));
@@ -203,14 +198,13 @@ mod tests {
     use std::os::unix::net::UnixDatagram;
 
     #[test]
-    fn receiver_setup_selects_the_basic_rate_only_until_input_is_ready() {
-        let startup = radiotap(true, true);
+    fn setup_selects_the_basic_rate_only_until_input_is_ready() {
+        let startup = radiotap(true);
         assert_eq!(startup.len(), usize::from(startup[2]));
         assert_eq!(&startup[4..], &[4, 0x80, 0, 0, 12, 0, 0x30, 0]);
-        let playing = radiotap(true, false);
+        let playing = radiotap(false);
         assert_eq!(playing.len(), usize::from(playing[2]));
-        assert_eq!(playing, radiotap(false, true));
-        assert_eq!(playing, radiotap(false, false));
+        assert_eq!(&playing[4..], &[0, 0x80, 8, 0, 0x30, 0, 7, 0, 6]);
     }
 
     #[test]

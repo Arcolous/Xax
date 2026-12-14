@@ -7,6 +7,7 @@ mod interface;
 mod netlink;
 mod nm;
 pub(super) mod polling;
+mod roam;
 mod saved;
 mod socket;
 #[cfg(test)]
@@ -29,6 +30,7 @@ use std::{
     },
     time::{Duration, Instant},
 };
+pub(crate) use toggle::automatic_port;
 
 const HELP: &str = "Optional computer Wi-Fi for Xbox Wireless
 Usage: xax wifi [status]
@@ -36,33 +38,62 @@ Usage: xax wifi [status]
        xax wifi off
        xax wifi probe INTERFACE [--channel N | --share]
        xax wifi test-radio INTERFACE [--channel N | --share]
+       xax wifi run INTERFACE --auto
        xax wifi run INTERFACE [[--channel N] [--pause-nm] | --share]
                               [--pair | --saved] [--wifi-only]
 
 Automatic switching
   Run xax wifi for setup instructions or xax wifi status for a quick check.
-  sudo xax wifi on enables the service across reboots. Use sudo xax wifi off
-  to disable it. Dongles take priority. The card must be disconnected from
-  Wi-Fi and unblocked. Automatic mode uses one saved adapter profile and
-  requires AP and monitor modes on channel 36. Network scans can interrupt
-  play. Xax keeps each gamepad available to games for 30 seconds during a
-  switch. The card cannot wake the PC.
+  sudo xax wifi on enables the service across reboots. Dongles take priority.
+  When unblocked, the card shares a compatible Wi-Fi connection or uses an
+  idle radio. NetworkManager 1.58+ pauses scans and automatic connections
+  on the disconnected card until released. Disable with sudo xax wifi off.
+  If reception stalls, Xax stops and leaves the station to the network manager.
+  Check Wi-Fi before retrying with sudo xax wifi on.
+  Games keep their gamepads for 30 seconds during a switch.
+  Use xax pair --wait, xax paired and xax unpair SLOT without a dongle.
+  Changes apply to the selected profile, including when the adapter returns.
 
 Manual sessions
   probe        Check the card’s capabilities without changing its settings
   test-radio   Briefly start the radio with pairing closed
   run          Use the selected card until you press Ctrl-C
 
+  --auto       Run the automatic service in the foreground
   --wifi-only  Keep using the card even when a dongle is plugged in
-  --saved      Use one saved adapter profile without allowing new pairings
+  --saved      Use one saved adapter profile read-only. On an idle card,
+               automatic switching pauses network scans as described above.
   --pair       Open pairing once using the card’s own profile
-  --channel N  Select a channel for a disconnected card (default 36)
+  --channel N  Override channel selection on a disconnected card
   --pause-nm   Pause NetworkManager scans on an idle card (requires 1.58+)
-  --share      Use a compatible 2.4 or 5 GHz connection while playing
+  --share      Share an active Wi-Fi connection. On 6 GHz, run and test-radio
+               request a temporary roam to 5 GHz on the same network using
+               NetworkManager and wpa_supplicant. Xax holds the selected AP
+               during sharing and pauses station power saving where supported.
+               Probe only reads the cache.
 
+  A dedicated card stays on one channel. With --saved it prefers the adapter’s
+  last working channel if permitted. Otherwise Xax prefers 5 GHz, then 2.4 GHz.
   Only one radio can use a saved profile at a time. Check connected devices
   with xax status --port wifi:INTERFACE. Sharing can disrupt Wi-Fi even after
   Xax exits. Keep another connection available when using --share.";
+
+// Unlike a rejected channel or a connection change, a confirmed receive
+// stall can persist after the Xbox interfaces are gone. Never restart into it.
+#[derive(Debug)]
+struct ReceptionStalled;
+
+impl std::fmt::Display for ReceptionStalled {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Shared Wi-Fi stopped receiving. Xax stopped using the card. Check Wi-Fi connectivity before retrying")
+    }
+}
+
+impl std::error::Error for ReceptionStalled {}
+
+pub(crate) fn reception_stalled(error: &io::Error) -> bool {
+    error.get_ref().is_some_and(|e| e.is::<ReceptionStalled>())
+}
 
 pub(crate) fn port(value: &str) -> bool {
     value
@@ -78,6 +109,9 @@ pub(crate) fn command(args: &[String]) -> io::Result<()> {
         [cmd] if cmd == "off" => return toggle::off(),
         [cmd] if cmd == "on" => return toggle::on(None),
         [cmd, name] if cmd == "on" && interface::valid_name(name) => return toggle::on(Some(name)),
+        [cmd, name] if cmd == "restore" && interface::valid_name(name) => {
+            return nm::restore_service(name);
+        }
         _ => {}
     }
     if let [flag] = args
@@ -92,12 +126,14 @@ pub(crate) fn command(args: &[String]) -> io::Result<()> {
     if !matches!(action.as_str(), "run" | "probe" | "test-radio") || !interface::valid_name(name) {
         return Err(invalid());
     }
+    let automatic = action == "run" && matches!(flags, [flag] if flag == "--auto");
     let mut start = Start::Normal;
     let (mut pause, mut fixed, mut mode) = (false, false, None);
     let mut flags = flags.iter();
     let running = action == "run";
     while let Some(flag) = flags.next() {
         match flag.as_str() {
+            "--auto" if automatic => start = Start::Automatic,
             "--wifi-only" if running && !fixed => fixed = true,
             "--pause-nm" if running && !pause => pause = true,
             "--pair" if running && start == Start::Normal => start = Start::Pair,
@@ -109,67 +145,119 @@ pub(crate) fn command(args: &[String]) -> io::Result<()> {
                     .ok_or_else(invalid)?
                     .parse()
                     .map_err(|_| invalid())?;
-                mode = Some(Mode::Dedicated(ch));
+                mode = Some(Mode::Dedicated(Some(ch)));
             }
             _ => return Err(invalid()),
         }
     }
-    let mode = mode.unwrap_or(Mode::Dedicated(36));
+    let mode = mode.unwrap_or(Mode::Dedicated(None));
     if pause && mode == Mode::Share {
         return Err(invalid());
     }
-    if mode == Mode::Share {
+    if action == "probe" {
+        let plan = Plan::inspect(name, mode, true)?;
+        println!(
+            "Channel {} is available. Use test-radio to check the card.",
+            plan.scan[0]
+        );
+        return Ok(());
+    }
+    if mode == Mode::Share || automatic {
         eprintln!(
             "Sharing can interrupt Wi-Fi even after Xax exits. Keep another connection available."
         );
     }
+    let stop = crate::stop_signals()?;
+    let supplement =
+        automatic || (!fixed && !pause && start == Start::Saved && mode != Mode::Share);
+    if pause || supplement || mode == Mode::Share {
+        signal_hook::flag::register(signal_hook::consts::SIGHUP, stop.clone())?;
+    }
     if !running {
-        let plan = Plan::inspect(name, mode)?;
-        if action == "probe" {
-            println!(
-                "Channel {} is available. Use test-radio to check the card.",
-                plan.scan[0]
-            );
+        let mut plan = Plan::inspect(name, mode, false)?;
+        if stop.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        let shared = plan.prepare_share(name)?;
+        if stop.load(Ordering::Relaxed) {
             return Ok(());
         }
         let mac = plan.mac;
-        let io = socket::Socket::bind(plan.start()?, mac, false)?;
+        let io = socket::Socket::bind(plan.start()?, mac)?;
         io.beacon(false)?;
         std::thread::sleep(Duration::from_secs(1));
         io.interfaces.check()?;
         drop(io);
+        if let Some(mut shared) = shared {
+            shared.restore()?;
+        }
         println!("Radio test passed. Controller connections were not tested.");
         return Ok(());
     }
     interface::computer(name, mode)?;
-    let stop = crate::stop_signals()?;
-    if pause {
-        signal_hook::flag::register(signal_hook::consts::SIGHUP, stop.clone())?;
-    }
     crate::check_inputs()?;
     let port = format!("wifi:{name}");
     let station = Path::new("/sys/class/net").join(name);
-    let supplement = !fixed && !pause && start == Start::Saved && mode != Mode::Share;
     let mut waiting = false;
+    let mut sharing = nm::Sharing::default();
     let mut card = || {
         if Path::new(power::SLEEP).is_dir() {
             return Ok(());
         }
-        if supplement && !interface::idle(&station)? {
+        let scans = if automatic {
+            // A transient sysfs or NetworkManager error must not restart
+            // the service and turn a recovering link into an idle card.
+            sharing.next(&station, name).unwrap_or_else(|e| {
+                if !waiting {
+                    eprintln!("Cannot check Wi-Fi on {name}: {e}");
+                }
+                nm::Action::Wait
+            })
+        } else if supplement {
+            if interface::link(&station)? == interface::Link::Disconnected {
+                nm::automatic(name, interface::Link::Disconnected)?
+            } else {
+                nm::Action::Wait
+            }
+        } else if pause {
+            nm::require_reset()?;
+            nm::Action::Pause
+        } else {
+            nm::Action::Leave
+        };
+        if scans == nm::Action::Wait {
             if !waiting {
-                println!("Waiting for {name} to disconnect and its radio to be enabled.");
+                let condition = if automatic {
+                    "an unblocked radio and a stable Wi-Fi state"
+                } else {
+                    "a disconnected, unblocked radio"
+                };
+                println!("Waiting for {condition} on {name}.");
                 waiting = true;
             }
             return Ok(());
         }
         waiting = false;
+        let selected = if scans == nm::Action::Share {
+            Mode::Share
+        } else {
+            mode
+        };
         let role = if fixed { Role::Fixed } else { Role::Supplement };
-        match Plan::inspect(name, mode)
-            .and_then(|plan| run(plan, name, &port, start, pause, &stop, role))
-        {
-            // The network can reconnect between inspection and AP startup,
-            // or take back the card during play. Release it and wait.
-            Err(_) if supplement && !interface::idle(&station)? => return Ok(()),
+        match Plan::inspect(name, selected, false).and_then(|plan| {
+            run(
+                plan,
+                name,
+                &port,
+                start,
+                scans == nm::Action::Pause,
+                &stop,
+                role,
+            )
+        }) {
+            // Handle a confirmed stall before a concurrent carrier change
+            // can hide it. Exit without a systemd restart or a second roam.
+            Err(e) if reception_stalled(&e) => return Err(e),
             // A dongle can arrive after the last scan and reserve this
             // profile during card setup. Yield without killing the watcher.
             Err(e)
@@ -178,6 +266,24 @@ pub(crate) fn command(args: &[String]) -> io::Result<()> {
                     && crate::watch::dongle_present(&usb::adapters()?) =>
             {
                 return Ok(());
+            }
+            Err(e) if automatic && selected == Mode::Share => {
+                eprintln!(
+                    "Cannot share {name}: {e}. Waiting for a new Wi-Fi connection. To retry, turn Xax Wi-Fi off and on."
+                );
+                sharing.failed(&station);
+                return Ok(());
+            }
+            // A station can start connecting during dedicated setup.
+            Err(e) if supplement => {
+                let link = interface::link(&station)?;
+                if link != interface::Link::Disconnected
+                    || (e.kind() == io::ErrorKind::ResourceBusy
+                        && nm::automatic(name, link)? != scans)
+                {
+                    return Ok(());
+                }
+                return Err(e);
             }
             Ok(_) => {}
             Err(e) => return Err(e),
@@ -229,6 +335,7 @@ enum Role<'a> {
 #[derive(Clone, Copy, PartialEq)]
 enum Start {
     Normal,
+    Automatic,
     Pair,
     Saved,
     Triggers,
@@ -259,7 +366,7 @@ pub(crate) fn receiver(
             result => break result?,
         }
     };
-    let plan = Plan::inspect(&name, Mode::Receiver { ifindex, resume })?;
+    let plan = Plan::inspect(&name, Mode::Receiver { ifindex, resume }, false)?;
     let start = if test_triggers {
         Start::Triggers
     } else {
@@ -286,15 +393,17 @@ fn run(
     stop: &AtomicBool,
     role: Role<'_>,
 ) -> io::Result<Option<u8>> {
-    // Saved mode accepts only connection-local Chatpad decisions. The
-    // adapter's original pairing profile must remain read-only.
-    if start == Start::Saved {
-        plan.use_saved(saved::select(&Bonds::state_dir()?, plan.mac)?)?;
+    // Explicit --saved borrows an identity read-only. Automatic mode
+    // owns the selected profile under the same reservation as a receiver.
+    match start {
+        Start::Saved => plan.use_saved(saved::select(&Bonds::state_dir()?, plan.mac)?)?,
+        Start::Automatic => plan.use_saved(saved::automatic(&Bonds::state_dir()?, plan.mac)?)?,
+        _ => {}
     }
-    let mut control = control_socket::Server::new(control_socket::adapter(port)?)?;
     // Drop the AP, monitor and identity before a potentially slow station
     // restore. A dongle can take over without waiting on NetworkManager.
     let _paused;
+    let mut shared;
     let _reservation = control_socket::reserve(plan.mac)?;
     if matches!(role, Role::Supplement) && crate::watch::dongle_present(&usb::adapters()?) {
         return Ok(None);
@@ -307,8 +416,17 @@ fn run(
             "the saved adapter profile has no paired controllers",
         ));
     }
-    let saved = (matches!(role, Role::Receiver(..)) && start == Start::Normal)
-        .then(|| saved::Channel::load(&bonds));
+    let saved = match (plan.mode, start) {
+        (Mode::Receiver { .. }, Start::Normal) => Some(saved::Channel::load(&bonds)),
+        (Mode::Dedicated(None), Start::Saved | Start::Automatic) => {
+            // Borrow the receiver's last working channel without giving the
+            // card's watcher a handle to update it.
+            plan.mode
+                .prefer_saved(&mut plan.scan, saved::Channel::load(&bonds).last);
+            None
+        }
+        _ => None,
+    };
     let reconnect = saved
         .as_ref()
         .filter(|_| !bonds.paired().is_empty())
@@ -316,9 +434,20 @@ fn run(
     let mut status = status::Server::bind(port)?;
     let mac = plan.mac;
     let channel = plan.scan[0];
-    let scan = plan.scan.clone();
-    let io = socket::Socket::bind(plan.start()?, mac, matches!(role, Role::Receiver(..)))?;
+    let scan = plan.mode.scan_order(&plan.scan).to_vec();
+    let cancelled = || stop.load(Ordering::Relaxed) || Path::new(power::SLEEP).is_dir();
+    if cancelled() {
+        return Ok(None);
+    }
+    shared = plan.prepare_share(name)?;
+    if cancelled() {
+        return Ok(None);
+    }
+    let io = socket::Socket::bind(plan.start()?, mac)?;
     _paused = pause.then(|| io.interfaces.pause_nm(name)).transpose()?;
+    // The status socket already reserves this port. Only accept commands
+    // once the session can process them without waiting for a roam.
+    let mut control = control_socket::Server::new(control_socket::adapter(port)?)?;
     let channels = io.interfaces.channels.clone();
     let mut radio = Wifi::new(mac, scan, io);
     if let Role::Receiver(Some(controls), _) = &role {
@@ -347,7 +476,7 @@ fn run(
         _ => None,
     };
     session.resume_gamepads(mac);
-    let result = channels.guard(role, saved, |guard| {
+    let result = channels.guard(role, saved, shared.as_mut(), |guard| {
         let result = session.listen(stop, guard, Some(&mut control), &mut status);
         // The last report can arrive just before shutdown or a handoff.
         session.confirm_channel(guard);
@@ -422,11 +551,19 @@ struct Peer {
     last_poll: Option<(u8, u16)>,
     last_setup_seq: [Option<u16>; 16],
     start_sent: bool,
+    encryption_reply: Cell<EncryptionReply>,
     next_empty: Option<Instant>,
     null: [u8; 26],
     pending: RefCell<VecDeque<Command>>,
     stalled: Cell<bool>,
     key: Option<ccmp::Key>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum EncryptionReply {
+    Unsent,
+    AwaitingAck,
+    Closed,
 }
 
 struct Command {
@@ -618,6 +755,13 @@ struct Delivery {
 
 const PAIR_ATTEMPTS: u8 = 3;
 
+impl Delivery {
+    fn confirm(&mut self) {
+        self.acknowledged = true;
+        self.failed_at = None;
+    }
+}
+
 // The slot, link key and all ordinary output are released immediately.
 // Only this sealed command can outlive its association, for one wake.
 struct PowerOff {
@@ -764,6 +908,24 @@ impl<T: Air> Session<'_, Wifi<T>> {
             }
             Kind::Disconnect => Some(Event::Disassociate(slot, peer)),
             Kind::Confirm => Some(Event::Encrypt(slot, peer)),
+            Kind::Sent(Reply::Encryption, acked) => {
+                let Some(client) = self.clients.matched(slot, peer, now) else {
+                    return Ok(None);
+                };
+                if station.encryption_reply.get() != EncryptionReply::AwaitingAck {
+                    return Ok(None);
+                }
+                station.encryption_reply.set(EncryptionReply::Closed);
+                // Even one accepted CCMP packet proves the pad switched.
+                // Retry only the management reply, leaving discovery intact.
+                if !acked && client.awaiting_metadata() && client.counters.is_none() {
+                    eprintln!(
+                        "Slot {slot} · No acknowledgment for encryption reply. Retrying once."
+                    );
+                    self.r.send(peer, 0x70, &wire::ENCRYPT_CONFIRM)?;
+                }
+                None
+            }
             Kind::Data(header, body) if header[1] & 0x40 != 0 => {
                 let Some((pn, data)) = station.key.as_ref().and_then(|k| k.open(header, body))
                 else {
@@ -868,6 +1030,7 @@ impl<T: Air> Wireless for Wifi<T> {
                 last_poll: None,
                 last_setup_seq: [None; 16],
                 start_sent: false,
+                encryption_reply: Cell::new(EncryptionReply::Unsent),
                 next_empty: None,
                 null: null.try_into().unwrap(),
                 pending: RefCell::default(),
@@ -935,6 +1098,14 @@ impl<T: Air> Wireless for Wifi<T> {
         if !self.send(peer, 0x70, &wire::ENCRYPT_CONFIRM)? {
             return Ok(false);
         }
+        // A successfully submitted response to a repeated request already
+        // replaces the first reply. Never rearm its automatic retry.
+        station
+            .encryption_reply
+            .set(match station.encryption_reply.get() {
+                EncryptionReply::Unsent => EncryptionReply::AwaitingAck,
+                _ => EncryptionReply::Closed,
+            });
         // The pad has accepted Security Complete. Retire its cleartext
         // retries but keep protected traffic on a duplicate confirmation.
         station
@@ -1072,24 +1243,25 @@ impl<T: Air> Session<'_, Wifi<T>> {
             Kind::Sent(Reply::Pairing, acked) if invited => {
                 let delivery = &mut self.r.delivery;
                 if acked {
-                    delivery.acknowledged = true;
-                    delivery.failed_at = None;
+                    delivery.confirm();
                     println!("Pairing in progress. Waiting for the controller to connect.");
                 } else if !delivery.acknowledged && delivery.missed < delivery.sent {
                     delivery.missed += 1;
                     if delivery.missed == PAIR_ATTEMPTS {
                         delivery.failed_at = Some(now);
                         eprintln!("No ACK for any of the {PAIR_ATTEMPTS} Wi-Fi pairing replies.");
-                    } else if delivery.sent < PAIR_ATTEMPTS {
+                    } else if delivery.sent == 1 {
+                        // Retry once in this window. The controller may have
+                        // left the channel, so reserve the final reply for
+                        // its next request instead of another TX status.
                         self.r.pair(peer)?;
                     }
                 }
                 None
             }
-            Kind::Sent(
-                stage @ (Reply::Association | Reply::Reassociation | Reply::Encryption),
-                acked,
-            ) if self.clients.existing_slot(peer).is_some() => {
+            Kind::Sent(stage @ (Reply::Association | Reply::Reassociation), acked)
+                if self.clients.existing_slot(peer).is_some() =>
+            {
                 if !acked {
                     eprintln!("Controller did not acknowledge the {stage:?} reply.");
                 }
@@ -1130,7 +1302,22 @@ impl<T: Air> Session<'_, Wifi<T>> {
                 );
                 Some(Event::Pair(peer))
             }
-            Kind::Associate => Some(Event::Associate(peer)),
+            Kind::Associate => {
+                // Until the first poll or Hello, a duplicate can mean the
+                // AP reply was lost. Answer without renewing the slot or
+                // resetting discovery. Later requests use normal admission.
+                if let Some(id) = self.clients.existing_slot(peer)
+                    && let Some(station) = self.r.peers.get(&id)
+                    && station.polls == 0
+                    && self.clients.0[&id].endpoints.is_empty()
+                    && matches!(self.clients.0[&id].link, super::Link::Open { deadline } if now < deadline)
+                    && self.bonds.admits(peer, now)
+                {
+                    self.r.send(peer, 0x10, &wire::ASSOC_RESPONSE)?;
+                    return Ok(());
+                }
+                Some(Event::Associate(peer))
+            }
             // During a gap the pad probes and requests reassociation before
             // starting over. A management frame never resets the keys, CCMP
             // counters, input device or the deadline for fresh traffic.
@@ -1162,6 +1349,11 @@ impl<T: Air> Session<'_, Wifi<T>> {
         };
         if let Some(event) = event {
             self.handle(Some(event), now)?;
+            // An accepted association proves the invitation arrived, even
+            // if every TX status reported failure and this link drops.
+            if invited && self.clients.existing_slot(peer).is_some() {
+                self.r.delivery.confirm();
+            }
             if let Some(id) = self.r.ack_window.take()
                 && let Some(station) = self.r.peers.get_mut(&id)
             {
@@ -1221,6 +1413,15 @@ impl<T: Air> Session<'_, Wifi<T>> {
             };
             if peer.stalled.get() {
                 self.link_lost(slot, "Wi-Fi controller transmit queue full")?;
+            } else if matches!(client.link, super::Link::Open { .. })
+                && client.endpoints.is_empty()
+                && now.saturating_duration_since(peer.last_seen) >= Duration::from_secs(4)
+            {
+                // Before Hello there is no metadata or handshake timer.
+                // A silent association would block discovery for a minute.
+                let mac = peer.mac;
+                self.r.disassociate(mac)?;
+                self.remove(slot, "Wi-Fi controller silent before Hello")?;
             } else if client.link == super::Link::Encrypted
                 && now.saturating_duration_since(peer.last_seen) >= Duration::from_secs(2)
             {

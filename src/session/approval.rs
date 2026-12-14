@@ -245,7 +245,7 @@ impl<R: Wireless> Session<'_, R> {
     }
 
     pub(super) fn set_chatpad(&mut self, mac: Mac, enabled: bool) -> io::Result<String> {
-        // Supplemental Wi-Fi only borrows the original adapter's profile.
+        // Manual --saved sessions only borrow the original adapter's profile.
         let state = if enabled { "on" } else { "off" };
         if self.read_only {
             if !self

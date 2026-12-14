@@ -1,11 +1,15 @@
 //! Use a separate AP for hardware ACKs and timed beacons, and a passive
 //! monitor alongside it for Xbox management subtypes and QoS frames.
-//! The original managed interface is only queried unless --pause-nm is explicit.
+//! Only a disconnected, dedicated station can be reserved for Xbox use.
 mod health;
+#[cfg(test)]
+mod isolation;
+pub(super) mod powersave;
 #[cfg(all(test, xax_wake_lab))]
 mod wake_lab;
 
 use super::netlink::{self, Attributes, Nl80211, attributes, get, number};
+use super::roam;
 use crate::session::ReconnectChannel;
 use crate::wire::{self, Mac};
 use std::{
@@ -59,10 +63,11 @@ const SOCKET_OWNER: u16 = 204;
 const STATION: u32 = 2;
 const AP: u32 = 3;
 const MONITOR: u32 = 6;
+const XBOX_BEACON_TU: u16 = 100;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub(super) enum Mode {
-    Dedicated(u8),
+    Dedicated(Option<u8>),
     Receiver { ifindex: u32, resume: Option<u8> },
     Share,
 }
@@ -71,7 +76,7 @@ pub(super) enum Mode {
 // advertising on 2.4 GHz. The kernel still filters every channel.
 const CHANNELS: [u8; 12] = [36, 1, 40, 6, 44, 11, 48, 149, 153, 157, 161, 165];
 
-fn frequency(channel: u8) -> u32 {
+pub(super) fn frequency(channel: u8) -> u32 {
     let base = if channel <= 11 { 2407 } else { 5000 };
     base + 5 * u32::from(channel)
 }
@@ -89,17 +94,25 @@ fn allowed(phy: &[u8], channel: u8) -> bool {
         })
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Sharing {
+    Unsupported,
+    MatchBeacon,
+    Supported,
+}
+
 // Drivers can put AP and station in one combined limit or separate
 // limits. Software interface types do not consume hardware slots.
-fn sharing_supported(phy: &[u8]) -> bool {
+fn sharing_support(phy: &[u8]) -> Sharing {
     let software = get(phy, SOFTWARE).unwrap_or_default();
     let required = [STATION, AP, MONITOR].map(|t| t as u16);
     let hardware = required.into_iter().filter(|&t| get(software, t).is_none());
     let count = hardware.clone().count() as u32;
-    attributes(get(phy, COMBINATIONS).unwrap_or_default()).any(|(_, combo)| {
+    let mut support = Sharing::Unsupported;
+    'combos: for (_, combo) in attributes(get(phy, COMBINATIONS).unwrap_or_default()) {
         // NL80211_IFACE_COMB_MAXNUM and NUM_CHANNELS
         if number(combo, 2).unwrap_or(0) < count || number(combo, 4).unwrap_or(0) == 0 {
-            return false;
+            continue;
         }
         let mut covered = [false; 3];
         for (_, limit) in attributes(get(combo, 1).unwrap_or_default()) {
@@ -110,30 +123,77 @@ fn sharing_supported(phy: &[u8]) -> bool {
                 .filter(|&t| get(types, t).is_some())
                 .count() as u32;
             if used > number(limit, 1).unwrap_or(0) {
-                return false;
+                continue 'combos;
             }
             for (i, t) in required.iter().enumerate() {
                 covered[i] |= get(types, *t).is_some();
             }
         }
-        required
+        if required
             .into_iter()
             .enumerate()
             .all(|(i, t)| covered[i] || get(software, t).is_some())
-    })
+        {
+            // NL80211_IFACE_COMB_STA_AP_BI_MATCH. A different valid
+            // combination can still allow independent beacon intervals.
+            if get(combo, 3).is_none() {
+                return Sharing::Supported;
+            }
+            support = Sharing::MatchBeacon;
+        }
+    }
+    support
+}
+
+fn check_shared_width(station: &[u8]) -> io::Result<()> {
+    // nl80211_chan_width values 6..12 describe channels narrower than
+    // the Xbox AP. Wider channels can share their primary 20 MHz.
+    if matches!(number(station, WIDTH), Some(6..=12)) {
+        return Err(io::Error::new(
+            io::ErrorKind::NetworkDown,
+            "Xbox Wireless cannot share a Wi-Fi channel narrower than 20 MHz",
+        ));
+    }
+    Ok(())
+}
+
+impl Sharing {
+    fn check(self, station: &[u8], interval: impl FnOnce() -> Option<u16>) -> io::Result<()> {
+        if self == Self::Unsupported {
+            return Err(io::Error::other(
+                "radio does not advertise AP and monitor alongside a station",
+            ));
+        }
+        check_shared_width(station)?;
+        // The station's BSS parameters are optional. If unavailable, the
+        // kernel still checks the combination when starting the AP.
+        if self == Self::MatchBeacon
+            && let Some(tu) = interval()
+            && tu != XBOX_BEACON_TU
+        {
+            return Err(io::Error::other(format!(
+                "this radio requires matching beacon intervals. Wi-Fi uses {tu} TU and Xbox Wireless uses {XBOX_BEACON_TU} TU"
+            )));
+        }
+        Ok(())
+    }
 }
 
 fn check_channel(mode: Mode, current: Option<u32>, available: &[u8]) -> io::Result<u8> {
-    match (mode, current) {
-        (Mode::Receiver { resume, .. }, None) => available
+    let preferred = |resume: Option<u8>| {
+        available
             .iter()
             .copied()
             .min_by_key(|&ch| (Some(ch) != resume, ch < 36, ch))
-            .ok_or_else(|| io::Error::other("no permitted Xbox channel on this adapter")),
+            .ok_or_else(|| io::Error::other("no permitted Xbox channel on this adapter"))
+    };
+    let channel = match (mode, current) {
+        (Mode::Receiver { resume, .. }, None) => preferred(resume),
         (Mode::Receiver { .. }, Some(_)) => Err(io::Error::other(
             "Xbox adapter is being used for Wi-Fi. Leave the station disconnected",
         )),
-        (Mode::Dedicated(ch), None) if CHANNELS.contains(&ch) => Ok(ch),
+        (Mode::Dedicated(None), None) => preferred(None),
+        (Mode::Dedicated(Some(ch)), None) if CHANNELS.contains(&ch) => Ok(ch),
         (Mode::Dedicated(_), None) => Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "unsupported Xbox wireless channel",
@@ -142,9 +202,6 @@ fn check_channel(mode: Mode, current: Option<u32>, available: &[u8]) -> io::Resu
             "Wi-Fi is already in use. Use --share on a compatible channel or choose an idle radio",
         )),
         (Mode::Share, None) => Err(io::Error::other("--share needs an active Wi-Fi connection")),
-        (Mode::Share, Some(mhz @ 5925..=7125)) => Err(io::Error::other(format!(
-            "cannot share {mhz} MHz. Xbox Wireless needs a compatible 2.4 or 5 GHz channel. The 6 GHz connection was left unchanged"
-        ))),
         (Mode::Share, Some(mhz)) => CHANNELS
             .into_iter()
             .find(|&ch| frequency(ch) == mhz)
@@ -153,7 +210,13 @@ fn check_channel(mode: Mode, current: Option<u32>, available: &[u8]) -> io::Resu
                     "cannot share {mhz} MHz with Xbox Wireless. No channel change requested"
                 ))
             }),
+    }?;
+    if !available.contains(&channel) {
+        return Err(io::Error::other(format!(
+            "channel {channel} unavailable for initiating Xbox Wireless on this radio"
+        )));
     }
+    Ok(channel)
 }
 
 fn receiver_address(permanent: &str) -> io::Result<Mac> {
@@ -271,22 +334,35 @@ fn carrier(path: &Path) -> io::Result<bool> {
     }
 }
 
-// Only the explicit supplement checks this. Never bring down the station
-// or clear a radio block to make room for controllers.
-pub(super) fn idle(path: &Path) -> io::Result<bool> {
-    if carrier(path)? {
-        return Ok(false);
-    }
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum Link {
+    Blocked,
+    Connected,
+    Disconnected,
+}
+
+pub(super) fn link(path: &Path) -> io::Result<Link> {
     for entry in fs::read_dir(path.join("phy80211"))? {
         let entry = entry?;
         if entry.file_name().as_encoded_bytes().starts_with(b"rfkill")
             && (fs::read_to_string(entry.path().join("soft"))?.trim() != "0"
                 || fs::read_to_string(entry.path().join("hard"))?.trim() != "0")
         {
-            return Ok(false);
+            return Ok(Link::Blocked);
         }
     }
-    Ok(true)
+    Ok(if carrier(path)? {
+        Link::Connected
+    } else {
+        Link::Disconnected
+    })
+}
+
+// A carrier transition invalidates a previous shared-mode failure. Include
+// ifindex so a replacement card never inherits the old card's standby state.
+pub(super) fn connection(path: &Path) -> io::Result<(u32, u64)> {
+    let count = fs::read_to_string(path.join("carrier_changes"))?;
+    Ok((index(path)?, count.trim().parse().map_err(|_| invalid())?))
 }
 
 fn active_frequency(data: &[u8], path: &Path) -> io::Result<Option<u32>> {
@@ -362,17 +438,6 @@ pub(super) fn computer(name: &str, mode: Mode) -> io::Result<()> {
     Ok(())
 }
 
-// A computer card must never retune a user's network. The receiver starts
-// and finishes on its preferred channel and sweeps only permitted channels.
-fn scan_order(mode: Mode, channel: u8, mut available: Vec<u8>) -> Vec<u8> {
-    if matches!(mode, Mode::Receiver { .. }) {
-        prefer_channel(&mut available, channel);
-        available
-    } else {
-        vec![channel]
-    }
-}
-
 fn prefer_channel(scan: &mut [u8], channel: u8) {
     if let Some(index) = scan.iter().position(|&c| c == channel) {
         scan[..=index].rotate_right(1);
@@ -380,18 +445,29 @@ fn prefer_channel(scan: &mut [u8], channel: u8) {
 }
 
 impl Mode {
+    // Choose once before creating the AP. Only receivers may retune it.
+    pub fn scan_order(self, available: &[u8]) -> &[u8] {
+        if matches!(self, Self::Receiver { .. }) {
+            available
+        } else {
+            &available[..1]
+        }
+    }
+
     // Inspection already put any permitted resume channel first. A saved
     // hint cannot displace it or add a channel to the approved list.
     pub fn prefer_saved(self, scan: &mut [u8], saved: Option<u8>) -> ReconnectChannel {
-        if let Self::Receiver { resume, .. } = self {
-            if resume == Some(scan[0]) {
+        match self {
+            Self::Receiver { resume, .. } if resume == Some(scan[0]) => {
                 return ReconnectChannel::Confirmed;
             }
-            if let Some(ch) = saved {
-                prefer_channel(scan, ch);
-                if scan[0] == ch {
-                    return ReconnectChannel::Confirmed;
-                }
+            Self::Receiver { .. } | Self::Dedicated(None) => {}
+            Self::Share | Self::Dedicated(Some(_)) => return ReconnectChannel::Candidate,
+        }
+        if let Some(ch) = saved {
+            prefer_channel(scan, ch);
+            if scan[0] == ch {
+                return ReconnectChannel::Confirmed;
             }
         }
         ReconnectChannel::Candidate
@@ -402,13 +478,14 @@ pub(super) struct Plan {
     nl: Nl80211,
     phy: u32,
     parent: u32,
+    roam: Option<(roam::Target, Sharing)>,
     pub mac: Mac,
     pub scan: Vec<u8>,
     pub mode: Mode,
 }
 
 impl Plan {
-    pub fn inspect(name: &str, mode: Mode) -> io::Result<Self> {
+    pub fn inspect(name: &str, mode: Mode, probe: bool) -> io::Result<Self> {
         let receiver = matches!(mode, Mode::Receiver { .. });
         if !receiver {
             computer(name, mode)?;
@@ -450,31 +527,21 @@ impl Plan {
         if !receiver {
             channels.sort_unstable();
         }
-        let sharing = sharing_supported(&hardware);
+        let sharing = sharing_support(&hardware);
         if !receiver || cfg!(xax_wake_lab) {
             println!(
                 "{name} · phy{phy} · {}",
                 driver.file_name().unwrap_or_default().to_string_lossy()
             );
             println!(
-                "AP {ap} · monitor {monitor} · concurrent station {sharing} · available Xbox channels {channels:?}"
+                "AP {ap} · monitor {monitor} · concurrent station {} · available Xbox channels {channels:?}",
+                sharing != Sharing::Unsupported
             );
         }
         if !ap || !monitor {
             return Err(io::Error::other(
                 "both AP and monitor interfaces are required",
             ));
-        }
-        let channel = check_channel(mode, current, &channels)?;
-        if mode == Mode::Share && !sharing {
-            return Err(io::Error::other(
-                "radio does not advertise AP and monitor alongside a station",
-            ));
-        }
-        if !channels.contains(&channel) {
-            return Err(io::Error::other(format!(
-                "channel {channel} unavailable for initiating Xbox Wireless on this radio"
-            )));
         }
         // Check only siblings on the selected hardware. A receiver session
         // has no reason to enumerate the computer's other network devices.
@@ -499,14 +566,61 @@ impl Plan {
             [0x62, 0x45, 0xbd, digest[0], digest[1], digest[2]]
         };
         check_address(mode, &station, mac, &path)?;
+        let roam = if let (Mode::Share, Some(mhz @ 5925..=7125)) = (mode, current) {
+            sharing.check(&station, || None)?;
+            let target = roam::Target::find(name, mhz, &channels, !probe)?;
+            if probe {
+                println!(
+                    "Sharing would roam from 6 GHz to 5 GHz on this network. Wi-Fi is unchanged."
+                );
+            }
+            Some((target, sharing))
+        } else {
+            if mode == Mode::Share {
+                sharing.check(&station, || health::station_interval(&nl, parent))?;
+            }
+            None
+        };
+        let channel = match &roam {
+            Some((target, _)) => target.channel,
+            None => check_channel(mode, current, &channels)?,
+        };
+        prefer_channel(&mut channels, channel);
         Ok(Self {
             nl,
             phy,
             parent,
+            roam,
             mac,
-            scan: scan_order(mode, channel, channels),
+            scan: channels,
             mode,
         })
+    }
+
+    // Reserve the saved Xbox identity and validate its bonds before touching
+    // Wi-Fi. The caller keeps the shared connection guard until both interfaces are gone.
+    pub fn prepare_share<'a>(
+        &mut self,
+        name: &'a str,
+    ) -> io::Result<Option<roam::SharedConnection<'a>>> {
+        if self.mode != Mode::Share {
+            return Ok(None);
+        }
+        let (target, sharing) = self.roam.take().unzip();
+        let guard = roam::SharedConnection::start(name, self.parent, self.phy, target)?;
+        let Some(sharing) = sharing else {
+            return Ok(guard);
+        };
+        let channel = self.scan[0];
+        let station = query(&self.nl, self.parent)?;
+        check_station(&station, Some(frequency(channel)))?;
+        sharing.check(&station, || health::station_interval(&self.nl, self.parent))?;
+        if !allowed(&hardware(&self.nl, self.phy)?, channel) {
+            return Err(io::Error::other(
+                "Wi-Fi channel is no longer permitted for Xbox Wireless",
+            ));
+        }
+        Ok(guard)
     }
 
     pub fn use_saved(&mut self, mac: Mac) -> io::Result<()> {
@@ -554,6 +668,9 @@ impl Plan {
         }
         let info = query(&self.nl, idx)?;
         let change = mac.filter(|addr| get(&info, MAC) != Some(addr.as_slice()));
+        if role == AP {
+            netlink::suppress_ap_addrgen(idx)?;
+        }
         netlink::set_link(idx, true, change)?;
         let info = query(&self.nl, idx)?;
         if number(&info, IFTYPE) != Some(role)
@@ -567,6 +684,15 @@ impl Plan {
     }
 
     pub fn start(self) -> io::Result<Interfaces> {
+        let channel = self.scan[0];
+        if self.mode == Mode::Share {
+            // The station may have roamed while we reserved the profile.
+            let station = query(&self.nl, self.parent)?;
+            if number(&station, WIPHY) != Some(self.phy) {
+                return Err(invalid());
+            }
+            check_station(&station, Some(frequency(channel)))?;
+        }
         let ap = self
             .create(AP, &format!("xax{}ap", self.phy), Some(&self.mac))
             .map_err(|e| io::Error::other(format!("cannot add temporary Xbox AP: {e}")))?;
@@ -587,7 +713,9 @@ impl Plan {
             channels,
             monitor,
         };
-        interfaces.start_ap(self.scan[0], false)?;
+        interfaces
+            .channels
+            .start_ap(&interfaces.nl, channel, false)?;
         interfaces.check()?;
         Ok(interfaces)
     }
@@ -610,16 +738,22 @@ pub(super) struct Channels {
     channel: Arc<Mutex<u8>>,
 }
 
+fn check_station(parent: &[u8], expected: Option<u32>) -> io::Result<()> {
+    if number(parent, IFTYPE) != Some(STATION) || number(parent, FREQ) != expected {
+        return Err(io::Error::other(
+            "Wi-Fi connection changed. Stopping Xbox Wi-Fi instead of retuning the network",
+        ));
+    }
+    if expected.is_some() {
+        check_shared_width(parent)?;
+    }
+    Ok(())
+}
+
 impl Channels {
     fn check_parent(&self, nl: &Nl80211, channel: u8) -> io::Result<()> {
-        let parent = query(nl, self.parent)?;
         let expected = self.shared_monitor.as_ref().map(|_| frequency(channel));
-        if number(&parent, IFTYPE) != Some(STATION) || number(&parent, FREQ) != expected {
-            return Err(io::Error::other(
-                "Wi-Fi connection changed. Stopping Xbox Wi-Fi instead of retuning the network",
-            ));
-        }
-        Ok(())
+        check_station(&query(nl, self.parent)?, expected)
     }
 
     fn check(&self, nl: &Nl80211) -> io::Result<()> {
@@ -643,6 +777,7 @@ impl Channels {
         self,
         mut role: super::Role<'_>,
         saved: Option<super::saved::Channel>,
+        shared: Option<&mut roam::SharedConnection<'_>>,
         run: impl FnOnce(&Guard) -> io::Result<()>,
     ) -> io::Result<()> {
         let guard = Guard {
@@ -654,7 +789,14 @@ impl Channels {
             let (done, rx) = mpsc::channel::<()>();
             let guard = &guard;
             let watcher = scope.spawn(move || {
-                let result = self.watch(&nl, &mut role, &rx, guard, saved);
+                let mut health = self.shared_monitor.as_deref().and_then(health::Watch::new);
+                let result = self.watch(&nl, &mut role, &rx, guard, saved, health.as_mut());
+                if let Some(shared) = shared {
+                    shared.session_ended(
+                        &result,
+                        health.as_ref().is_some_and(health::Watch::suppress_return),
+                    );
+                }
                 guard.end.store(true, Ordering::Relaxed);
                 result
             });
@@ -671,10 +813,11 @@ impl Channels {
         rx: &mpsc::Receiver<()>,
         guard: &Guard,
         saved: Option<super::saved::Channel>,
+        mut health: Option<&mut health::Watch>,
     ) -> io::Result<()> {
         use super::Role;
         let mut channel = saved.zip(guard.confirmed_channel.as_ref());
-        let mut health = self.shared_monitor.as_deref().and_then(health::Watch::new);
+        let mut discovery = crate::watch::Discovery::default();
         let mut check_at = Instant::now() + Duration::from_secs(1);
         loop {
             let interval = match role {
@@ -695,7 +838,11 @@ impl Channels {
                         guard.button.store(true, Ordering::Relaxed);
                     }
                 }
-                Role::Supplement if crate::watch::dongle_present(&crate::usb::adapters()?) => {
+                Role::Supplement
+                    if discovery
+                        .observe(crate::usb::adapters())
+                        .is_some_and(|list| crate::watch::dongle_present(&list)) =>
+                {
                     println!("Xbox receiver connected. Releasing the computer Wi-Fi card.");
                     return Ok(());
                 }
@@ -711,9 +858,7 @@ impl Channels {
                     guard.controller_timeout.swap(false, Ordering::Relaxed),
                 )
             {
-                return Err(io::Error::other(
-                    "Shared Wi-Fi stopped receiving on both the station and controller monitor. Stopping Xbox Wi-Fi. Check Wi-Fi connectivity before retrying",
-                ));
+                return Err(io::Error::other(super::ReceptionStalled));
             }
             check_at = Instant::now() + Duration::from_secs(1);
         }
@@ -758,40 +903,38 @@ impl Interfaces {
         let mut attrs = Attributes::default();
         attrs.number(IFINDEX, self.channels.ap);
         self.nl.apply(STOP_AP, &attrs)?;
-        self.start_ap(next, pairing)?;
+        self.channels.start_ap(&self.nl, next, pairing)?;
         *channel = next;
         Ok(())
     }
 
-    fn start_ap(&self, channel: u8, pairing: bool) -> io::Result<()> {
-        self.beacon(channel, pairing, true).map_err(|e| {
+    pub fn pairing(&self, enabled: bool) -> io::Result<()> {
+        let channel = *self.channels.channel.lock().unwrap();
+        self.channels.beacon(&self.nl, channel, enabled, false)
+    }
+}
+
+impl Channels {
+    fn start_ap(&self, nl: &Nl80211, channel: u8, pairing: bool) -> io::Result<()> {
+        self.beacon(nl, channel, pairing, true).map_err(|e| {
             io::Error::other(format!(
                 "radio rejected Xbox beacon on channel {channel}: {e}"
             ))
         })?;
         // The receiver uses 6 Mb/s as the basic rate on both bands.
         let mut rates = Attributes::default();
-        rates.number(IFINDEX, self.channels.ap);
+        rates.number(IFINDEX, self.ap);
         rates.put(BASIC_RATES, &[12]);
-        self.nl
-            .apply(SET_BSS, &rates)
+        nl.apply(SET_BSS, &rates)
             .map_err(|e| io::Error::other(format!("setting Xbox basic rate: {e}")))
     }
 
-    pub fn pairing(&self, enabled: bool) -> io::Result<()> {
-        let channel = *self.channels.channel.lock().unwrap();
-        self.beacon(channel, enabled, false)
-    }
-
-    fn beacon(&self, channel: u8, pairing: bool, start: bool) -> io::Result<()> {
+    fn beacon(&self, nl: &Nl80211, channel: u8, pairing: bool, start: bool) -> io::Result<()> {
         let mut attrs = Attributes::default();
-        attrs.number(IFINDEX, self.channels.ap);
-        attrs.put(
-            BEACON_HEAD,
-            &wire::beacon_frame(self.channels.mac, channel, pairing),
-        );
+        attrs.number(IFINDEX, self.ap);
+        attrs.put(BEACON_HEAD, &wire::beacon_frame(self.mac, channel, pairing));
         if start {
-            attrs.number(BEACON_INTERVAL, 100);
+            attrs.number(BEACON_INTERVAL, XBOX_BEACON_TU.into());
             attrs.number(DTIM_PERIOD, 1);
             attrs.number(FREQ, frequency(channel));
             attrs.number(WIDTH, 1); // 20 MHz
@@ -799,8 +942,7 @@ impl Interfaces {
             attrs.number(HIDDEN_SSID, 1);
             attrs.put(PRIVACY, &[]);
         }
-        self.nl
-            .apply(if start { START_AP } else { SET_BEACON }, &attrs)
+        nl.apply(if start { START_AP } else { SET_BEACON }, &attrs)
     }
 }
 
@@ -810,23 +952,45 @@ mod tests {
 
     #[test]
     fn only_a_receiver_scans_permitted_channels() {
-        let allowed = CHANNELS
+        let mut allowed = CHANNELS
             .into_iter()
             .filter(|c| [1, 11, 36, 44, 161].contains(c))
             .collect::<Vec<_>>();
-        assert_eq!(
-            scan_order(
-                Mode::Receiver {
-                    ifindex: 9,
-                    resume: None
-                },
-                36,
-                allowed.clone()
-            ),
-            [36, 1, 44, 11, 161]
-        );
-        assert_eq!(scan_order(Mode::Share, 44, allowed.clone()), [44]);
-        assert_eq!(scan_order(Mode::Dedicated(11), 11, allowed), [11]);
+        let receiver = Mode::Receiver {
+            ifindex: 9,
+            resume: None,
+        };
+        assert_eq!(receiver.scan_order(&allowed), [36, 1, 44, 11, 161]);
+        for mode in [Mode::Share, Mode::Dedicated(Some(44))] {
+            let current = (mode == Mode::Share).then_some(frequency(44));
+            assert!(check_channel(mode, current, &[1, 36]).is_err());
+            prefer_channel(&mut allowed, 44);
+            assert_eq!(
+                mode.prefer_saved(&mut allowed, Some(11)),
+                ReconnectChannel::Candidate
+            );
+            assert_eq!(mode.scan_order(&allowed), [44]);
+        }
+    }
+
+    #[test]
+    fn dedicated_card_uses_a_permitted_receiver_hint_or_prefers_five_ghz() -> io::Result<()> {
+        let mode = Mode::Dedicated(None);
+        for (mut available, saved, expected) in [
+            (vec![1, 11, 36, 40], None, 36),
+            (vec![1, 11, 36, 40], Some(11), 11),
+            (vec![1, 11, 40], Some(36), 40),
+            (vec![1, 11, 40], Some(52), 40),
+            (vec![6, 11], None, 6),
+        ] {
+            let first = check_channel(mode, None, &available)?;
+            prefer_channel(&mut available, first);
+            mode.prefer_saved(&mut available, saved);
+            assert_eq!(mode.scan_order(&available), [expected]);
+        }
+        assert!(check_channel(mode, None, &[]).is_err());
+        assert!(check_channel(mode, Some(5180), &CHANNELS).is_err());
+        Ok(())
     }
 
     #[test]
@@ -844,16 +1008,12 @@ mod tests {
         ] {
             let mode = Mode::Receiver { ifindex: 7, resume };
             let first = check_channel(mode, None, &CHANNELS).unwrap();
-            let mut scan = scan_order(mode, first, CHANNELS.to_vec());
+            let mut scan = CHANNELS.to_vec();
+            prefer_channel(&mut scan, first);
             assert_eq!(mode.prefer_saved(&mut scan, saved), first_channel);
             assert_eq!(scan[0], expected);
             assert!(CHANNELS.iter().all(|c| scan.contains(c)));
             assert_eq!(scan.len(), CHANNELS.len());
-        }
-        for mode in [Mode::Share, Mode::Dedicated(44)] {
-            let mut scan = scan_order(mode, 44, CHANNELS.to_vec());
-            assert_eq!(mode.prefer_saved(&mut scan, Some(1)), Candidate);
-            assert_eq!(scan, [44]);
         }
     }
 
@@ -872,7 +1032,7 @@ mod tests {
         assert!(check(receiver).is_err());
         fs::write(dir.join("flags"), "0x1002\n")?;
         assert!(check(Mode::Share).is_err());
-        assert!(check(Mode::Dedicated(36)).is_err());
+        assert!(check(Mode::Dedicated(Some(36))).is_err());
         check(receiver)?;
         fs::write(dir.join("flags"), "0x1003\n")?;
         assert!(check(receiver).is_err());
@@ -933,28 +1093,24 @@ mod tests {
     }
 
     #[test]
-    fn shared_channel_never_retunes_wifi() {
+    fn shared_ap_cannot_start_on_an_incompatible_frequency() {
         for ch in CHANNELS {
             assert_eq!(
                 check_channel(Mode::Share, Some(frequency(ch)), &CHANNELS).unwrap(),
                 ch
             );
-            assert!(check_channel(Mode::Dedicated(ch), Some(frequency(ch)), &CHANNELS).is_err());
+            assert!(
+                check_channel(Mode::Dedicated(Some(ch)), Some(frequency(ch)), &CHANNELS).is_err()
+            );
         }
-        for freq in [None, Some(5260), Some(2417)] {
+        for freq in [None, Some(5260), Some(2417), Some(6135)] {
             assert!(check_channel(Mode::Share, freq, &CHANNELS).is_err());
         }
-        let error = check_channel(Mode::Share, Some(6135), &CHANNELS).unwrap_err();
-        assert!(
-            error
-                .to_string()
-                .contains("6 GHz connection was left unchanged")
-        );
         assert_eq!(
-            check_channel(Mode::Dedicated(36), None, &CHANNELS).unwrap(),
+            check_channel(Mode::Dedicated(Some(36)), None, &CHANNELS).unwrap(),
             36
         );
-        assert!(check_channel(Mode::Dedicated(52), None, &CHANNELS).is_err());
+        assert!(check_channel(Mode::Dedicated(Some(52)), None, &CHANNELS).is_err());
     }
 
     #[test]
@@ -997,7 +1153,7 @@ mod tests {
         combo
     }
 
-    fn supports(combos: &[&Attributes], software_monitor: bool) -> bool {
+    fn sharing(combos: &[&Attributes], software_monitor: bool) -> Sharing {
         let mut radio = Attributes::default();
         if software_monitor {
             let mut software = Attributes::default();
@@ -1009,7 +1165,47 @@ mod tests {
             all.put(i as u16, combo.bytes());
         }
         radio.put(COMBINATIONS, all.bytes());
-        sharing_supported(radio.bytes())
+        sharing_support(radio.bytes())
+    }
+
+    fn supports(combos: &[&Attributes], software_monitor: bool) -> bool {
+        sharing(combos, software_monitor) != Sharing::Unsupported
+    }
+
+    #[test]
+    fn sharing_checks_beacon_interval_only_if_every_valid_combination_requires_a_match() {
+        let roles = [(1, &[STATION][..]), (1, &[AP][..])];
+        let mut constrained = combination(&roles, 2, 1);
+        constrained.put(3, &[]);
+        let invalid = combination(&roles, 1, 1);
+        let support = sharing(&[&constrained, &invalid], true);
+        assert_eq!(support, Sharing::MatchBeacon);
+        assert!(support.check(&[], || Some(100)).is_ok());
+        assert!(support.check(&[], || None).is_ok());
+        assert!(support.check(&[], || Some(200)).is_err());
+
+        let unrestricted = combination(&roles, 2, 1);
+        let support = sharing(&[&constrained, &unrestricted], true);
+        assert!(support.check(&[], || panic!("extra station query")).is_ok());
+        assert!(
+            Sharing::Unsupported
+                .check(&[], || panic!("extra station query"))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn sharing_rejects_narrow_stations_but_allows_a_wider_primary_channel() {
+        for width in 0..=13 {
+            let mut station = Attributes::default();
+            station.number(WIDTH, width);
+            let result = Sharing::Supported.check(station.bytes(), || unreachable!());
+            if (6..=12).contains(&width) {
+                assert_eq!(result.unwrap_err().kind(), io::ErrorKind::NetworkDown);
+            } else {
+                result.unwrap();
+            }
+        }
     }
 
     #[test]

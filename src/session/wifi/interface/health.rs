@@ -1,8 +1,8 @@
 //! A shared radio can still report its channel after all reception stops.
 //! Observe Linux's counters on the guard thread. Never probe the network,
 //! interrupt scans or reset a user's Wi-Fi device.
-use super::{Attributes, IFINDEX, Nl80211, get, number};
-use std::{fs, path::PathBuf};
+use super::{Attributes, IFINDEX, MAC, Mac, Nl80211, attributes, get, number};
+use std::{collections::VecDeque, fs, path::PathBuf};
 
 // linux/nl80211.h, including the nested station info attributes.
 const GET_STATION: u8 = 17;
@@ -11,9 +11,39 @@ const RX_PACKETS: u16 = 9;
 const TX_PACKETS: u16 = 10;
 const TX_FAILED: u16 = 12;
 const BEACON_RX: u16 = 29;
+const BSS_PARAM: u16 = 15;
+const BSS_BEACON_INTERVAL: u16 = 5;
+
+fn station_dump(nl: &Nl80211, parent: u32) -> Option<Vec<u8>> {
+    let mut attrs = Attributes::default();
+    attrs.number(IFINDEX, parent);
+    nl.dump(GET_STATION, &attrs).ok()
+}
+
+fn station_info(data: &[u8], parent: u32) -> Option<&[u8]> {
+    if number(data, IFINDEX)? != parent {
+        return None;
+    }
+    // A station dump can contain other peers on the same interface.
+    let mut peers = attributes(data).filter(|&(kind, _)| kind == STA_INFO);
+    let (_, info) = peers.next()?;
+    peers.next().is_none().then_some(info)
+}
+
+fn beacon_interval(info: &[u8]) -> Option<u16> {
+    let bytes = get(get(info, BSS_PARAM)?, BSS_BEACON_INTERVAL)?;
+    let interval = u16::from_ne_bytes(bytes.try_into().ok()?);
+    (interval != 0).then_some(interval)
+}
+
+pub(super) fn station_interval(nl: &Nl80211, parent: u32) -> Option<u16> {
+    let data = station_dump(nl, parent)?;
+    beacon_interval(station_info(&data, parent)?)
+}
 
 #[derive(Clone, Copy)]
 struct Sample {
+    peer: Mac,
     monitor: u64,
     rx: u32,
     tx: u32,
@@ -23,11 +53,9 @@ struct Sample {
 
 impl Sample {
     fn parse(data: &[u8], parent: u32, monitor: u64) -> Option<Self> {
-        if number(data, IFINDEX)? != parent {
-            return None;
-        }
-        let info = get(data, STA_INFO)?;
+        let info = station_info(data, parent)?;
         Some(Self {
+            peer: get(data, MAC)?.try_into().ok()?,
             monitor,
             rx: number(info, RX_PACKETS)?,
             tx: number(info, TX_PACKETS)?,
@@ -39,67 +67,133 @@ impl Sample {
     }
 }
 
+const CHECKS: usize = 8;
+const ACTIVE_MONITOR_TIMEOUT_CHECKS: usize = 30;
+const MIN_TX: u32 = 3;
+
 #[derive(Default)]
 struct Progress {
-    baseline: Option<Sample>,
-    silent: u8,
+    history: VecDeque<Sample>,
+    missing: bool,
     saw_beacons: bool,
-    controller_timeout: bool,
+    saw_monitor: bool,
+    monitor_received: bool,
+    timeout_left: usize,
     suspect: bool,
+    frozen: Option<Sample>,
 }
 
 impl Progress {
     fn stalled(&mut self, sample: Option<Sample>, timed_out: bool) -> bool {
         let Some(now) = sample else {
-            // Missing optional telemetry is never a reason to stop sharing.
-            *self = Self::default();
+            // One lost sample is neither reception nor evidence of a stall.
+            // Discard stale evidence if telemetry stays unavailable.
+            if self.missing {
+                self.history.clear();
+                self.saw_beacons = false;
+                self.suspect = false;
+            }
+            self.missing = true;
+            self.timeout_left = 0;
+            self.saw_monitor = false;
             return false;
         };
-        let Some(start) = self.baseline else {
-            self.baseline = Some(now);
-            return false;
-        };
-        let reset = now.rx < start.rx
-            || now.tx < start.tx
-            || now.beacons < start.beacons
-            || now.monitor < start.monitor
-            || now.failed < start.failed;
+        self.missing = false;
+        // Losing telemetry invalidates the stall window, but does not
+        // establish that it is safe to ask a silent station to roam.
+        // Rebase counters that reset and retain unavailable beacon counts.
+        if let Some(last) = self.frozen {
+            let recovered = now.peer != last.peer
+                || now.rx > last.rx
+                || now.monitor > last.monitor
+                || now.beacons.zip(last.beacons).is_some_and(|(a, b)| a > b);
+            self.frozen = (!recovered).then_some(Sample {
+                beacons: now.beacons.or(last.beacons),
+                ..now
+            });
+        }
+        self.monitor_received |= now.monitor != 0;
+        let prev = self.history.back().copied().unwrap_or(now);
+        let reset = now.peer != prev.peer
+            || now.rx < prev.rx
+            || now.tx < prev.tx
+            || now.beacons < prev.beacons
+            || now.monitor < prev.monitor
+            || now.failed < prev.failed;
         if reset {
             self.saw_beacons = false;
-        } else if let (Some(old), Some(new)) = (start.beacons, now.beacons)
+        } else if let (Some(old), Some(new)) = (prev.beacons, now.beacons)
             && new > old
         {
             self.saw_beacons = true;
         }
-        if reset
-            || now.monitor != start.monitor
-            || now.rx != start.rx
-            || now.beacons != start.beacons
-        {
-            self.baseline = Some(now);
-            self.silent = 0;
-            self.controller_timeout = false;
+        self.saw_monitor = !reset && (self.saw_monitor || now.monitor > prev.monitor);
+        if reset || now.rx != prev.rx || now.beacons != prev.beacons {
+            self.history.clear();
             self.suspect = false;
+        }
+        if self.history.is_empty() || now.monitor != prev.monitor {
+            self.timeout_left = 0;
+        } else if timed_out {
+            // A quiet station may send its first burst well after the last
+            // pad times out. Only extend that evidence if the monitor was
+            // receiving before the freeze. The TX window stays at 8 checks.
+            self.timeout_left = if self.saw_monitor {
+                ACTIVE_MONITOR_TIMEOUT_CHECKS
+            } else {
+                CHECKS
+            };
+        } else {
+            self.timeout_left = self.timeout_left.saturating_sub(1);
+        }
+        // A rolling window lets a full-radio outage start at any point
+        // during a quiet station interval. Never accumulate idle TX forever.
+        self.history.push_back(now);
+        if self.history.len() <= CHECKS {
             return false;
         }
-        // A controller normally times out two seconds into a receive gap.
-        // Keep that evidence only while both receive paths stay silent.
-        self.controller_timeout |= timed_out;
-        self.silent += 1;
-        if self.silent < 8 {
-            return false;
+        // A service started on an already stalled station has no controller
+        // timeout or beacon history. Require outgoing traffic in two separate
+        // windows and a monitor that has never received even one packet.
+        let earlier = if self.history.len() > 2 * CHECKS {
+            self.history.pop_front()
+        } else {
+            None
+        };
+        let start = self.history[self.history.len() - CHECKS - 1];
+        let dead_on_start =
+            !self.monitor_received && earlier.is_some_and(|first| start.tx - first.tx >= MIN_TX);
+        let failures = start.failed.zip(now.failed).map(|(a, b)| b - a);
+        let tx = now.tx - start.tx;
+        let sending = tx >= MIN_TX;
+        // Monitor traffic cannot disprove a station failure. Weaker
+        // evidence requires silence on both paths for the entire window.
+        let both = now.monitor == start.monitor;
+        if both && sending {
+            self.frozen.get_or_insert(now);
         }
-        // Do not accumulate a few unrelated transmissions over a long idle.
-        self.baseline = Some(now);
-        self.silent = 0;
-        let failures =
-            matches!((start.failed, now.failed), (Some(a), Some(b)) if b.saturating_sub(a) >= 3);
-        let sending = now.tx - start.tx >= 3;
-        let lost = std::mem::take(&mut self.controller_timeout);
-        // Without independent evidence, outgoing traffic alone warrants
-        // one warning per gap. Some cards filter beacons while idle.
-        let stalled = failures || (sending && (self.saw_beacons || lost));
-        self.suspect |= sending && !stalled;
+        let stalled = failures.is_some_and(|n| n >= MIN_TX)
+            || (both && sending && (self.saw_beacons || self.timeout_left > 0 || dead_on_start));
+        let warned = self.suspect;
+        self.suspect = (both || self.saw_beacons) && !stalled && (sending || self.suspect);
+        if stalled || (self.suspect && !warned) {
+            let state = if stalled { "stalled" } else { "silent" };
+            let failed = failures.map_or_else(|| "unavailable".to_owned(), |n| n.to_string());
+            let monitor = now.monitor - start.monitor;
+            let since = if self.monitor_received {
+                ""
+            } else {
+                " since startup"
+            };
+            let beacons = if now.beacons.is_some() {
+                "0"
+            } else {
+                "unavailable"
+            };
+            eprintln!(
+                "Shared Wi-Fi reception {state} · last {CHECKS} checks · station RX 0, TX {tx}, TX failures {failed}, beacon RX {beacons}, monitor RX {monitor}{since}."
+            );
+        }
         stalled
     }
 }
@@ -118,7 +212,9 @@ impl Watch {
                 .join("statistics/rx_packets"),
             // A missing or late statistics reply must never invalidate a
             // subsequent channel check on the main guard socket.
-            nl: Nl80211::open().ok()?,
+            nl: Nl80211::open()
+                .inspect_err(|e| eprintln!("Cannot monitor shared Wi-Fi reception: {e}"))
+                .ok()?,
             progress: Progress::default(),
         })
     }
@@ -129,19 +225,19 @@ impl Watch {
             .trim()
             .parse()
             .ok()?;
-        let mut attrs = Attributes::default();
-        attrs.number(IFINDEX, parent);
-        let data = self.nl.dump(GET_STATION, &attrs).ok()?;
+        let data = station_dump(&self.nl, parent)?;
         Sample::parse(&data, parent, monitor)
     }
 
+    pub(super) fn suppress_return(&self) -> bool {
+        self.progress.frozen.is_some()
+    }
+
     pub fn stalled(&mut self, parent: u32, timed_out: bool) -> bool {
-        let warned = self.progress.suspect;
+        let missing = self.progress.missing;
         let stalled = self.progress.stalled(self.sample(parent), timed_out);
-        if self.progress.suspect && !warned {
-            eprintln!(
-                "No new packets received on the Wi-Fi station or controller monitor for at least 8 seconds despite outgoing traffic. Check Wi-Fi connectivity."
-            );
+        if self.progress.missing && !missing {
+            eprintln!("Shared Wi-Fi counters unavailable. Reception monitoring is paused.");
         }
         stalled
     }
@@ -151,7 +247,25 @@ impl Watch {
 mod tests {
     use super::*;
 
+    #[test]
+    fn station_beacon_interval_is_a_nested_native_u16() {
+        for (bytes, expected) in [
+            (100u16.to_ne_bytes().to_vec(), Some(100)),
+            (256u16.to_ne_bytes().to_vec(), Some(256)),
+            (vec![0, 0], None),
+            (vec![100], None),
+        ] {
+            let mut bss = Attributes::default();
+            bss.put(BSS_BEACON_INTERVAL, &bytes);
+            let mut info = Attributes::default();
+            info.put(BSS_PARAM, bss.bytes());
+            assert_eq!(beacon_interval(info.bytes()), expected);
+        }
+        assert_eq!(beacon_interval(&[]), None);
+    }
+
     const LIVE: Sample = Sample {
+        peer: [2, 1, 2, 3, 4, 5],
         monitor: 145_737,
         rx: 3322,
         tx: 291,
@@ -203,6 +317,106 @@ mod tests {
                 assert!(!state.stalled(Some(Sample { tx: 300, ..LIVE }), false));
             }
             assert!(!state.stalled(Some(Sample { tx: 301, ..resume }), false));
+        }
+    }
+
+    #[test]
+    fn monitor_traffic_cannot_hide_confirmed_station_failures() {
+        let mut state = healthy();
+        for n in 1..=8 {
+            let sample = Sample {
+                monitor: LIVE.monitor + u64::from(n),
+                tx: LIVE.tx + n,
+                failed: Some(n / 2),
+                ..LIVE
+            };
+            assert_eq!(state.stalled(Some(sample), false), n == 8);
+        }
+    }
+
+    #[test]
+    fn healthy_reception_and_outgoing_traffic_alone_never_stop_sharing() {
+        for live_station in [false, true] {
+            let mut state = healthy();
+            for n in 1..=32 {
+                let sample = Sample {
+                    monitor: LIVE.monitor + u64::from(n),
+                    rx: LIVE.rx + if live_station { n } else { 0 },
+                    tx: LIVE.tx + n,
+                    failed: Some(if live_station { n } else { 0 }),
+                    ..LIVE
+                };
+                assert!(!state.stalled(Some(sample), true));
+            }
+        }
+    }
+
+    #[test]
+    fn a_single_lost_read_pauses_the_window_but_repeated_gaps_reset_it() {
+        for missed in [1, 2] {
+            let mut state = healthy();
+            let sample = Sample { tx: 339, ..LIVE };
+            for _ in 0..7 {
+                assert!(!state.stalled(Some(sample), false));
+            }
+            for _ in 0..missed {
+                assert!(!state.stalled(None, false));
+            }
+            assert_eq!(state.stalled(Some(sample), false), missed == 1);
+        }
+    }
+
+    #[test]
+    fn a_stall_can_begin_between_check_windows() {
+        let mut state = healthy();
+        for n in 1..=15 {
+            let sample = Sample {
+                monitor: LIVE.monitor + n.min(7),
+                tx: LIVE.tx + if n >= 8 { 5 } else { 0 },
+                ..LIVE
+            };
+            assert_eq!(state.stalled(Some(sample), false), n == 15);
+        }
+    }
+
+    #[test]
+    fn failures_spanning_the_eighth_check_share_one_window() {
+        let mut state = healthy();
+        for n in 1u32..=10 {
+            let sample = Sample {
+                failed: Some(n.saturating_sub(7)),
+                ..LIVE
+            };
+            assert_eq!(state.stalled(Some(sample), false), n == 10);
+        }
+    }
+
+    #[test]
+    fn counter_resets_are_detected_even_above_the_original_baseline() {
+        let old = Sample {
+            tx: 345,
+            failed: Some(16),
+            ..LIVE
+        };
+        for reset in [
+            Sample {
+                tx: 310,
+                failed: Some(4),
+                ..LIVE
+            },
+            // A roam on the same channel need not make any counter go down.
+            Sample {
+                peer: [2, 2, 3, 4, 5, 6],
+                ..old
+            },
+        ] {
+            let mut state = healthy();
+            for _ in 0..7 {
+                assert!(!state.stalled(Some(old), false));
+            }
+            for _ in 0..8 {
+                assert!(!state.stalled(Some(reset), false));
+            }
         }
     }
 
@@ -266,6 +480,174 @@ mod tests {
         assert!(!state.suspect);
     }
 
+    const SILENT: Sample = Sample {
+        monitor: 0,
+        beacons: None,
+        failed: None,
+        ..LIVE
+    };
+
+    #[test]
+    fn a_monitor_silent_since_start_needs_two_independent_tx_windows() {
+        for (first, second) in [(3, 3), (2, 3), (3, 2), (8, 0), (0, 8)] {
+            let mut state = Progress::default();
+            for n in 0..=16 {
+                let tx = LIVE.tx + first * n.min(8) / 8 + second * n.saturating_sub(8) / 8;
+                let stalled = state.stalled(Some(Sample { tx, ..SILENT }), false);
+                assert_eq!(stalled, n == 16 && first >= 3 && second >= 3);
+            }
+        }
+    }
+
+    #[test]
+    fn a_silent_monitor_cannot_carry_evidence_across_recovery_or_reset() {
+        for resume in [
+            Sample {
+                rx: LIVE.rx + 1,
+                ..SILENT
+            },
+            Sample {
+                peer: [3; 6],
+                ..SILENT
+            },
+            Sample {
+                beacons: Some(1),
+                ..SILENT
+            },
+            Sample {
+                monitor: 1,
+                ..SILENT
+            },
+        ] {
+            let mut state = Progress::default();
+            for n in 0..=16 {
+                let mut sample = if n < 12 { SILENT } else { resume };
+                sample.tx += n;
+                assert!(!state.stalled(Some(sample), false));
+            }
+            assert!(!state.suspect);
+            if resume.beacons.is_some() {
+                // A newly available counter establishes a baseline.
+                // Only a subsequent increase demonstrates reception.
+                assert!(state.frozen.is_some());
+                assert!(!state.stalled(
+                    Some(Sample {
+                        tx: resume.tx + 17,
+                        beacons: Some(2),
+                        ..resume
+                    }),
+                    false
+                ));
+            }
+            assert!(state.frozen.is_none());
+        }
+    }
+
+    #[test]
+    fn a_warning_suppresses_return_only_while_both_receivers_are_frozen() {
+        let mut state = Progress::default();
+        assert!(!state.stalled(Some(LIVE), false));
+        let mut silent = Sample {
+            tx: LIVE.tx + 3,
+            ..LIVE
+        };
+        for n in 1..=16 {
+            assert!(!state.stalled(Some(silent), false));
+            assert_eq!(state.frozen.is_some(), n >= 8);
+        }
+        silent.monitor += 1;
+        assert!(!state.stalled(Some(silent), false));
+        assert!(state.frozen.is_none());
+
+        let mut state = healthy();
+        for _ in 1..=8 {
+            silent.monitor += 1;
+            assert!(!state.stalled(Some(silent), false));
+        }
+        assert!(state.suspect);
+        assert!(state.frozen.is_none());
+    }
+
+    #[test]
+    fn a_receive_warning_survives_telemetry_gaps_until_recovery() {
+        let silent = Sample {
+            tx: LIVE.tx + MIN_TX,
+            ..LIVE
+        };
+        for resumed in [
+            Sample {
+                rx: silent.rx + 1,
+                ..silent
+            },
+            Sample {
+                monitor: silent.monitor + 1,
+                ..silent
+            },
+            Sample {
+                beacons: Some(1201),
+                ..silent
+            },
+            Sample {
+                peer: [3; 6],
+                ..silent
+            },
+        ] {
+            let mut state = Progress::default();
+            assert!(!state.stalled(Some(LIVE), false));
+            for _ in 0..CHECKS {
+                assert!(!state.stalled(Some(silent), false));
+            }
+            for sample in [
+                None,
+                None,
+                Some(Sample {
+                    beacons: None,
+                    ..silent
+                }),
+            ] {
+                assert!(!state.stalled(sample, false));
+                assert!(state.frozen.is_some());
+            }
+            assert!(!state.stalled(Some(resumed), false));
+            assert!(state.frozen.is_none());
+        }
+    }
+
+    #[test]
+    fn reset_receive_counters_need_new_progress_before_a_return_roam() {
+        let mut state = Progress::default();
+        let mut sample = Sample {
+            beacons: None,
+            ..LIVE
+        };
+        assert!(!state.stalled(Some(sample), false));
+        sample.tx += MIN_TX;
+        for _ in 0..CHECKS {
+            assert!(!state.stalled(Some(sample), false));
+        }
+        sample.rx = 0;
+        sample.monitor = 0;
+        assert!(!state.stalled(Some(sample), false));
+        assert!(state.frozen.is_some());
+        sample.rx = 1;
+        assert!(!state.stalled(Some(sample), false));
+        assert!(state.frozen.is_none());
+    }
+
+    #[test]
+    fn a_reset_to_zero_is_not_a_monitor_that_never_received() {
+        let mut state = Progress::default();
+        assert!(!state.stalled(Some(LIVE), false));
+        for n in 0..=20 {
+            let sample = Sample {
+                monitor: 0,
+                tx: LIVE.tx + n,
+                ..LIVE
+            };
+            assert!(!state.stalled(Some(sample), false));
+        }
+    }
+
     #[test]
     fn loss_of_controller_and_station_reception_with_no_beacon_counter() {
         let mut state = Progress::default();
@@ -280,23 +662,56 @@ mod tests {
     }
 
     #[test]
+    fn delayed_station_traffic_can_confirm_a_frozen_active_monitor() {
+        // The last controller timed out 16 seconds before the station
+        // transmitted enough packets to evaluate its silent receive path.
+        let mut state = Progress::default();
+        let sample = Sample {
+            beacons: None,
+            ..LIVE
+        };
+        assert!(!state.stalled(Some(sample), false));
+        let frozen = Sample {
+            monitor: sample.monitor + 120,
+            ..sample
+        };
+        for n in 0u32..=18 {
+            let tx = LIVE.tx + n.saturating_sub(15);
+            assert_eq!(
+                state.stalled(Some(Sample { tx, ..frozen }), n == 2),
+                n == 18
+            );
+        }
+    }
+
+    #[test]
     fn controller_timeouts_only_count_during_the_same_receive_gap() {
         let sample = Sample {
             beacons: None,
             ..LIVE
         };
+        let active = Sample {
+            monitor: sample.monitor - 120,
+            ..sample
+        };
         for reset in [
             None,
             Some(Sample {
-                monitor: LIVE.monitor + 1,
+                monitor: sample.monitor + 1,
                 ..sample
             }),
             Some(Sample {
-                rx: LIVE.rx + 1,
+                rx: sample.rx + 1,
                 ..sample
             }),
+            Some(Sample {
+                peer: [3; 6],
+                ..sample
+            }),
+            Some(Sample { tx: 1, ..sample }),
         ] {
             let mut state = Progress::default();
+            assert!(!state.stalled(Some(active), false));
             assert!(!state.stalled(Some(sample), false));
             assert!(!state.stalled(Some(sample), true));
             assert!(!state.stalled(reset, false));
@@ -306,10 +721,14 @@ mod tests {
                 assert!(!state.stalled(Some(now), false));
             }
         }
-        let mut state = Progress::default();
-        for n in 0u32..=16 {
-            let tx = LIVE.tx + n.saturating_sub(8);
-            assert!(!state.stalled(Some(Sample { tx, ..sample }), n == 2));
+        // Without a measured monitor increase the shorter limit still applies.
+        for (initial, delay) in [(sample, 8), (active, 30)] {
+            let mut state = Progress::default();
+            assert!(!state.stalled(Some(initial), false));
+            for n in 0u32..=delay + 8 {
+                let tx = LIVE.tx + n.saturating_sub(delay);
+                assert!(!state.stalled(Some(Sample { tx, ..sample }), n == 2));
+            }
         }
     }
 
@@ -336,6 +755,7 @@ mod tests {
         info.put(BEACON_RX, &u64::MAX.to_ne_bytes());
         let mut attrs = Attributes::default();
         attrs.number(IFINDEX, 9);
+        attrs.put(MAC, &LIVE.peer);
         assert!(Sample::parse(attrs.bytes(), 9, 64).is_none());
         attrs.put(STA_INFO, info.bytes());
         assert!(Sample::parse(attrs.bytes(), 10, 64).is_none());
@@ -343,5 +763,9 @@ mod tests {
         assert_eq!((sample.rx, sample.tx, sample.monitor), (3322, 291, 64));
         assert_eq!(sample.failed, None);
         assert_eq!(sample.beacons, Some(u64::MAX));
+        // A dump can include additional peers. Never attribute one peer's
+        // reception or failures to the whole station.
+        attrs.put(STA_INFO, info.bytes());
+        assert!(Sample::parse(attrs.bytes(), 9, 64).is_none());
     }
 }

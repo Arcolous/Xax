@@ -35,6 +35,28 @@ fn enabled() -> io::Result<BTreeSet<String>> {
     configured(&[SYSTEM, RUNTIME])
 }
 
+// Only the selected service participates in implicit command routing.
+// A manual Wi-Fi session is always addressed by its explicit port.
+pub(crate) fn automatic_port(adapters: &[usb::Adapter]) -> io::Result<Option<String>> {
+    if crate::watch::dongle_present(adapters) {
+        return Ok(None);
+    }
+    let units = enabled()?;
+    let Some(unit) = units.first() else {
+        return Ok(None);
+    };
+    if units.len() != 1 {
+        return Err(io::Error::other(
+            "multiple Wi-Fi services, specify --port wifi:INTERFACE",
+        ));
+    }
+    let name = escape(&["--unescape", TEMPLATE, unit])?;
+    if !interface::valid_name(&name) {
+        return Err(io::Error::other("invalid Xax Wi-Fi service interface"));
+    }
+    Ok(Some(format!("wifi:{name}")))
+}
+
 fn escape(args: &[&str]) -> io::Result<String> {
     let out = Command::new("systemd-escape").args(args).output()?;
     if !out.status.success() {
@@ -64,15 +86,18 @@ pub(super) fn overview() -> io::Result<()> {
     status()?;
     println!(
         "
-When enabled, Xax can reconnect your controllers through your computer’s
-Wi-Fi card. Xbox adapters take priority. Unplug the last adapter and Xax
-switches back to the card if it’s on and disconnected from Wi-Fi.
-Input pauses during the switch. Xax keeps each gamepad available to games
-for 30 seconds while the controller reconnects.
+Xax can use your Wi-Fi card without an Xbox adapter. Plugging in an
+adapter gives it priority. Games keep their gamepads for 30 seconds
+while controllers reconnect. The card cannot wake the PC.
 
-Pair your controllers on one Xbox adapter first. Automatic switching needs
-one saved Xax profile and a card with AP and monitor support on channel 36.
-The Wi-Fi card cannot wake the PC.
+Xax shares a compatible connection or uses the disconnected card.
+Sharing may interrupt Wi-Fi and can temporarily move a 6 GHz connection
+to 5 GHz on the same network. NetworkManager 1.58+ pauses scans and
+automatic connections on a disconnected card while Xax uses it.
+
+  xax pair --wait              Pair a controller without a dongle
+  xax paired                   List saved controllers
+  xax unpair SLOT|DEVICE_ID    Forget a controller on the active profile
 
   sudo xax wifi on             Enable automatic switching across reboots
   sudo xax wifi on INTERFACE   Choose a card if you have more than one
@@ -95,6 +120,21 @@ pub(super) fn status() -> io::Result<()> {
             .args(["is-active", &unit])
             .output()?;
         let state = String::from_utf8_lossy(&out.stdout);
+        let mut ready = false;
+        if state.trim() == "failed"
+            && Command::new("systemctl")
+                .args(["show", "-p", "ExecMainStatus", "--value", &unit])
+                .output()
+                .is_ok_and(|out| out.status.success() && out.stdout.trim_ascii() == b"69")
+        {
+            println!(
+                "Supplemental Wi-Fi is enabled for {name} but stopped after Wi-Fi reception stalled."
+            );
+            println!(
+                "Check Wi-Fi before retrying with sudo xax wifi on. Disable with sudo xax wifi off."
+            );
+            continue;
+        }
         let state = match state.trim() {
             "" => {
                 return Err(io::Error::other(
@@ -102,18 +142,43 @@ pub(super) fn status() -> io::Result<()> {
                 ));
             }
             "active" if crate::watch::dongle_present(&usb::adapters()?) => {
-                "standby, Xbox receiver preferred"
+                "standby, Xbox receiver preferred".to_owned()
             }
-            "active" if super::status::read(&format!("wifi:{name}")).is_ok() => {
-                "serving saved controllers"
+            "active" => {
+                let station = Path::new("/sys/class/net").join(&name);
+                match (
+                    super::status::read(&format!("wifi:{name}")),
+                    interface::link(&station),
+                ) {
+                    (Ok(snapshot), link) => {
+                        ready = true;
+                        let mode = if matches!(link, Ok(interface::Link::Connected)) {
+                            "shared"
+                        } else {
+                            "dedicated"
+                        };
+                        let pairing = if snapshot.pairing {
+                            ", pairing open"
+                        } else {
+                            ""
+                        };
+                        format!("{mode}, {} connected{pairing}", snapshot.connected)
+                    }
+                    (_, Ok(interface::Link::Blocked)) => {
+                        "waiting for the radio to be unblocked".into()
+                    }
+                    (_, Ok(interface::Link::Connected)) => {
+                        "Wi-Fi connected, sharing not ready".into()
+                    }
+                    _ => "waiting for the card or starting".into(),
+                }
             }
-            "active" => "waiting for an idle radio or starting",
-            other => other,
+            other => other.to_owned(),
         };
         println!("Supplemental Wi-Fi is on for {name} ({state}).");
-        if state == "serving saved controllers" {
-            println!("Check controllers with xax status --port wifi:{name}");
-        } else if state == "failed" {
+        if ready {
+            println!("Check controllers with xax status or pair one with xax pair --wait.");
+        } else if state == "failed" || state.ends_with("not ready") {
             println!("Check the service log with journalctl -b -u '{unit}'");
         }
     }
@@ -159,7 +224,7 @@ pub(super) fn on(requested: Option<&str>) -> io::Result<()> {
                 && interface::valid_name(name)
                 && entry.path().join("phy80211").is_dir()
                 && fs::read_to_string(entry.path().join("type"))?.trim() == "1"
-                && interface::computer(name, interface::Mode::Dedicated(36)).is_ok()
+                && interface::computer(name, interface::Mode::Dedicated(None)).is_ok()
             {
                 names.push(name.to_owned());
             }
@@ -169,7 +234,7 @@ pub(super) fn on(requested: Option<&str>) -> io::Result<()> {
     if !interface::valid_name(&name) {
         return Err(io::Error::other("invalid Wi-Fi interface"));
     }
-    interface::computer(&name, interface::Mode::Dedicated(36))?;
+    interface::computer(&name, interface::Mode::Dedicated(None))?;
     let unit = escape(&[TEMPLATE, &name])?;
     if units.iter().any(|u| u != &unit) {
         return Err(io::Error::other(
@@ -178,10 +243,11 @@ pub(super) fn on(requested: Option<&str>) -> io::Result<()> {
     }
     eprintln!(
         "Warning: Xax will use {name} across reboots when no dongle is connected.\n\
-         The card must be disconnected from Wi-Fi and unblocked. Network scans can\n\
-         interrupt play. Xax keeps gamepads available for 30 seconds during a switch.\n\
-         Requires one saved adapter profile and AP and monitor modes on channel 36.\n\
-         No new pairing or PC wake in this mode. Disable with sudo xax wifi off."
+         Sharing can interrupt Wi-Fi and temporarily move 6 GHz to 5 GHz on the same network.\n\
+         On a disconnected card, NetworkManager 1.58+ pauses scans and automatic connections.\n\
+         Xax keeps gamepads available for 30 seconds during a switch.\n\
+         Use xax pair --wait to pair without a dongle. Changes apply to the selected profile.\n\
+         Disable with sudo xax wifi off."
     );
     change("enable", &unit, false)?;
     status()
@@ -230,7 +296,10 @@ mod tests {
             fs::write(tmp.join("carrier"), carrier)?;
             fs::write(switch.join("soft"), soft)?;
             fs::write(switch.join("hard"), hard)?;
-            assert_eq!(interface::idle(&tmp)?, idle);
+            assert_eq!(
+                interface::link(&tmp)? == interface::Link::Disconnected,
+                idle
+            );
             assert_eq!(fs::read_to_string(switch.join("soft"))?, soft);
         }
         fs::remove_dir_all(tmp)

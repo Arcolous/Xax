@@ -540,6 +540,31 @@ fn linux_status_delivers_a_full_radio_with_history() -> io::Result<()> {
 }
 
 #[test]
+fn watch_follows_automatic_wifi_and_dongles_without_changing_explicit_ports() -> io::Result<()> {
+    let watch = parse("--watch --json 2").unwrap();
+    for usb in [false, true, false] {
+        let (current, adapters) = watch.refresh(
+            || Ok(if usb { vec![adapter("1-2")] } else { vec![] }),
+            |adapters| Ok(adapters.is_empty().then(|| "wifi:wl0".to_owned())),
+        )?;
+        let mut out = Vec::new();
+        current.write(&mut out, false, adapters, |_| Ok(snapshot()))?;
+        let report: Value = serde_json::from_slice(&out)?;
+        let seen = &report["adapters"][0];
+        assert_eq!(seen["port"], if usb { "1-2" } else { "wifi:wl0" });
+        assert_eq!(seen["devices"][0]["slot"], 2);
+    }
+    let fixed = parse("--port wifi:wl1").unwrap();
+    let (current, adapters) = fixed.refresh(|| panic!("USB scan"), |_| panic!("override"))?;
+    assert_eq!(current.port, fixed.port);
+    assert!(adapters.is_empty());
+    parse("--port 1-3")
+        .unwrap()
+        .refresh(|| Ok(vec![]), |_| panic!("override"))?;
+    Ok(())
+}
+
+#[test]
 fn native_wifi_is_explicit_and_keeps_usb_status_separate() -> io::Result<()> {
     let usb = serde_json::to_value(diagnostic_snapshot())?;
     assert_eq!(usb["transport"], "direct_usb");

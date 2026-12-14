@@ -763,6 +763,7 @@ impl Endpoint {
                     return Ok(());
                 }
                 let auth = self.security.as_mut().unwrap();
+                let expected = auth.waiting_for();
                 match auth.receive(&data) {
                     Ok(Reply::Data(next)) => self.send_security(route, next)?,
                     Ok(Reply::VerifiedDeviceKey(next)) => {
@@ -799,7 +800,10 @@ impl Endpoint {
                     }
                     Ok(Reply::Ignore) => return Ok(()),
                     Err(error) => {
-                        eprintln!("{}: security failed: {error}", route.label(&self.name));
+                        eprintln!(
+                            "{}: security failed: {error} (waiting for {expected})",
+                            route.label(&self.name)
+                        );
                         self.fail(route, test, Retirement::SecurityFailed);
                         return Ok(());
                     }
@@ -2000,12 +2004,19 @@ impl<'a, R: Wireless> Session<'a, R> {
         let result = match request {
             _ if self.read_only
                 && !matches!(
+                    request,
+                    "paired" | "test-triggers" | "rumble on" | "rumble off"
+                )
+                && !matches!(
                     request.split_once(' '),
-                    Some(("approve" | "deny" | "chatpad", _))
+                    Some((
+                        "approve" | "deny" | "chatpad" | "identify" | "test-rumble",
+                        _
+                    ))
                 ) =>
             {
                 Err(io::Error::other(
-                    "saved Wi-Fi profiles only accept Chatpad decisions for this connection",
+                    "--saved is read-only. Use xax wifi on for pairing and profile changes",
                 ))
             }
             "pair" => {
@@ -2067,6 +2078,10 @@ impl<'a, R: Wireless> Session<'a, R> {
                     devices.join("\n")
                 })
             }
+            "test-triggers" if !self.bonds.global_rumble => {
+                Err(io::Error::other("global rumble is disabled"))
+            }
+            "test-triggers" => self.trigger_test.arm(now),
             "rumble on" | "rumble off" => {
                 let enabled = request == "rumble on";
                 self.bonds
@@ -3960,9 +3975,11 @@ mod tests {
         })
     }
 
-    #[test]
-    fn v2_enrollment_and_idle_reconnect_use_fresh_keys_and_protected_input() -> io::Result<()> {
-        check_v2_sessions(&[
+    // Product, firmware, report length and descriptor for both radio transports.
+    pub(super) type GamepadCase = (u16, u16, u16, u16, Vec<u8>);
+
+    pub(super) fn v2_gamepads() -> [GamepadCase; 8] {
+        [
             (
                 0x02ea,
                 3,
@@ -3977,10 +3994,18 @@ mod tests {
                 50,
                 metadata::gamepad_example((4, 8), 50, true),
             ),
-            (0x0b00, 5, 23, 47, elite_split_metadata()),
+            (0x0b00, 5, 10, 46, elite_metadata(10, 46)),
+            (0x0b00, 5, 11, 46, elite_metadata(11, 46)),
+            (0x0b00, 5, 23, 47, elite_metadata(23, 47)),
             (0x0b12, 5, 13, 44, metadata::series_example((5, 13), true)),
             (0x0b12, 5, 23, 44, metadata::series_example((5, 23), true)),
-        ])
+            (0x0b12, 5, 23, 32, metadata::series_example((5, 23), false)),
+        ]
+    }
+
+    #[test]
+    fn v2_enrollment_and_idle_reconnect_use_fresh_keys_and_protected_input() -> io::Result<()> {
+        check_v2_sessions(&v2_gamepads())
     }
 
     #[test]
@@ -3999,7 +4024,7 @@ mod tests {
         check_v2_sessions(&[(0x02ea, 3, 1, 14, one), (0x0b00, 4, 8, 50, elite)])
     }
 
-    fn check_v2_sessions(cases: &[(u16, u16, u16, u16, Vec<u8>)]) -> io::Result<()> {
+    fn check_v2_sessions(cases: &[GamepadCase]) -> io::Result<()> {
         use crate::security::synthetic::{prepare_v2, protected_frame};
         use openssl::{
             ec::{EcGroup, EcKey},
@@ -4014,7 +4039,7 @@ mod tests {
             let ap = radio.mac;
             let pkt = controller_packets(ap);
             for &(pid, major, minor, len, ref metadata) in cases {
-                let dir = root.join(format!("{pid}-{minor}"));
+                let dir = root.join(format!("{pid}-{major}-{minor}-{len}"));
                 let identity = EcKey::generate(&group)?;
                 let identify = gip::packet(4, SYSTEM, 2, metadata);
                 let mut previous = None;
@@ -5653,13 +5678,13 @@ mod tests {
         })
     }
 
-    fn elite_split_metadata() -> Vec<u8> {
+    fn elite_metadata(minor: u16, length: u16) -> Vec<u8> {
         metadata::example(
             "Windows.Xbox.Input.Gamepad",
             &[],
             &[],
-            &[(0x20, 47, 0x10), (0x0c, 17, 0x10), (0x4d, 64, 0x1a)],
-            (5, 23),
+            &[(0x20, length, 0x10), (0x0c, 17, 0x10), (0x4d, 64, 0x1a)],
+            (5, minor),
             &[],
         )
     }
@@ -5672,7 +5697,7 @@ mod tests {
             let packet = controller_packets(radio.mac);
             let mut session = Session::new(radio, false, Instant::now(), Bonds::fixture([[2; 6]]));
             let announce = hello(0, 0x045e, 0x0b00, [5, 23, 0, 0]);
-            let identify = gip::packet(4, SYSTEM, 2, &elite_split_metadata());
+            let identify = gip::packet(4, SYSTEM, 2, &elite_metadata(23, 47));
             let confirm = packet(0x70, &wire::ENCRYPT_CONFIRM);
             let ack = gip::packet(1, SYSTEM, 1, &[0, 0x4d, 0, 2, 0, 0, 0, 0, 0]);
             let requests = || writes.try_iter().filter(|p| p.get(60) == Some(&0x4d));
@@ -5739,7 +5764,7 @@ mod tests {
     #[test]
     fn synthetic_elite_paddle_timeouts_are_bounded_and_isolated() -> io::Result<()> {
         let profile =
-            metadata::profile(&elite_split_metadata(), (0x045e, 0x0b00), (5, 23)).unwrap();
+            metadata::profile(&elite_metadata(23, 47), (0x045e, 0x0b00), (5, 23)).unwrap();
         let mut ep = Endpoint::default();
         let mut test = TriggerTest::new(false);
         let attempts = std::cell::Cell::new(0);
@@ -5833,7 +5858,7 @@ mod tests {
         let tx = |_: &[u8]| Ok(());
         let announce = hello(0, 0x045e, 0x0b00, [5, 23, 0, 0]);
         peer.receive(1, &announce, &tx, &mut test)?;
-        let identify = gip::packet(4, SYSTEM, 2, &elite_split_metadata());
+        let identify = gip::packet(4, SYSTEM, 2, &elite_metadata(23, 47));
         peer.endpoints.get_mut(&0).unwrap().input_nickname = Some("Blue Pad".into());
         peer.receive(1, &identify, &tx, &mut test)?;
         let ep = peer.endpoints.get_mut(&0).unwrap();

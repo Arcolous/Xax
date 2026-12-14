@@ -247,11 +247,44 @@ impl Nl80211 {
     }
 }
 
-// RTM_SETLINK addresses only the newly-created device by kernel index, never
-// the user's interface by name. Only the IFF_UP bit is changed.
-pub(super) fn set_link(index: u32, up: bool, mac: Option<&crate::wire::Mac>) -> io::Result<()> {
+// RTM_SETLINK addresses only a newly created device by kernel index.
+fn link_info(index: u32) -> [u8; 16] {
     let mut info = [0; 16]; // struct ifinfomsg
     info[4..8].copy_from_slice(&index.to_ne_bytes());
+    info
+}
+
+fn update_link(info: &[u8; 16], attrs: &Attributes) -> io::Result<()> {
+    Socket::new(SockProtocol::NetlinkRoute)?
+        .request(libc::RTM_SETLINK, info, attrs, Reply::Ack)
+        .map(drop)
+}
+
+fn ap_address_mode() -> Attributes {
+    // linux/if_link.h. Equivalent to "ip link set ... addrgenmode none".
+    const IFLA_INET6_ADDR_GEN_MODE: u16 = 8;
+    const IN6_ADDR_GEN_MODE_NONE: u8 = 1;
+    let mut ipv6 = Attributes::default();
+    ipv6.put(IFLA_INET6_ADDR_GEN_MODE, &[IN6_ADDR_GEN_MODE_NONE]);
+    let mut families = Attributes::default();
+    families.put(libc::AF_INET6 as u16, ipv6.bytes());
+    let mut attrs = Attributes::default();
+    attrs.put(libc::IFLA_AF_SPEC, families.bytes());
+    attrs
+}
+
+// Xbox traffic never uses IP. Suppress link-local address generation before
+// IFF_UP so desktop services do not advertise on the temporary AP.
+pub(super) fn suppress_ap_addrgen(index: u32) -> io::Result<()> {
+    // IPv6 or its per-link configuration may be unavailable.
+    update_link(&link_info(index), &ap_address_mode()).or_else(|e| match e.raw_os_error() {
+        Some(libc::EAFNOSUPPORT | libc::EOPNOTSUPP) => Ok(()),
+        _ => Err(e),
+    })
+}
+
+pub(super) fn set_link(index: u32, up: bool, mac: Option<&crate::wire::Mac>) -> io::Result<()> {
+    let mut info = link_info(index);
     if up {
         info[8..12].copy_from_slice(&libc::IFF_UP.to_ne_bytes());
     }
@@ -260,14 +293,29 @@ pub(super) fn set_link(index: u32, up: bool, mac: Option<&crate::wire::Mac>) -> 
     if let Some(mac) = mac {
         attrs.put(1, mac); // IFLA_ADDRESS
     }
-    Socket::new(SockProtocol::NetlinkRoute)?
-        .request(libc::RTM_SETLINK, &info, &attrs, Reply::Ack)
-        .map(drop)
+    update_link(&info, &attrs)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ap_address_mode_targets_only_ipv6_without_changing_link_flags() {
+        let info = link_info(0x1234);
+        assert_eq!(&info[..4], &[0; 4]);
+        assert_eq!(&info[4..8], &0x1234u32.to_ne_bytes());
+        assert_eq!(&info[8..], &[0; 8]);
+
+        let attrs = ap_address_mode();
+        // Native-endian attribute headers, nested AF_INET6, one padded u8.
+        let mut expected = [16u16, 26, 12, 10, 5, 8]
+            .into_iter()
+            .flat_map(u16::to_ne_bytes)
+            .collect::<Vec<_>>();
+        expected.extend([1, 0, 0, 0]);
+        assert_eq!(attrs.bytes(), expected);
+    }
 
     #[test]
     fn checked_attribute_lengths_and_kernel_ack() {

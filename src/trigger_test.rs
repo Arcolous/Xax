@@ -14,17 +14,34 @@ enum Step {
 
 pub(crate) struct TriggerTest {
     armed: bool,
+    deadline: Option<Instant>,
     active: Option<(u8, Step, Instant)>,
 }
 impl TriggerTest {
     pub fn new(armed: bool) -> Self {
         Self {
             armed,
+            deadline: None,
             active: None,
         }
     }
+    pub fn arm(&mut self, now: Instant) -> std::io::Result<String> {
+        if self.active.is_some() || self.waiting(now) {
+            return Err(std::io::Error::other(
+                "trigger test already armed or running",
+            ));
+        }
+        // An unattended service must not take over rumble hours after a
+        // forgotten request. The foreground hardware test has no deadline.
+        self.armed = true;
+        self.deadline = Some(now + Duration::from_secs(30));
+        Ok("Tap A on a rumble-enabled gamepad within 30 seconds to test the left and right triggers.".into())
+    }
+    fn waiting(&self, now: Instant) -> bool {
+        self.armed && self.deadline.is_none_or(|until| now < until)
+    }
     pub fn select(&mut self, id: u8, name: &str, report: &[u8], big_endian: bool, now: Instant) {
-        if self.armed && report.len() >= 14 && report[usize::from(big_endian)] & 0x10 != 0 {
+        if self.waiting(now) && report.len() >= 14 && report[usize::from(big_endian)] & 0x10 != 0 {
             self.armed = false;
             self.active = Some((id, Step::Silence, now));
             println!(
@@ -79,6 +96,25 @@ impl TriggerTest {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn service_trigger_request_expires_and_cannot_replace_active_pulses() {
+        let mut test = TriggerTest::new(false);
+        let start = Instant::now();
+        let mut report = [0; 14];
+        report[0] = 0x10;
+        test.arm(start).unwrap();
+        assert!(test.arm(start).is_err());
+        let later = start + Duration::from_secs(30);
+        test.select(1, "Pad", &report, false, later);
+        assert!(!test.owns(1));
+        test.arm(later).unwrap();
+        test.select(2, "Pad", &report, false, later);
+        assert!(test.arm(later).is_err());
+        assert!(test.owns(2));
+        test.cancel(2, "Pad", "disconnected");
+        test.arm(later).unwrap();
+    }
+
     #[test]
     fn isolated_pulses_and_stop() {
         let t = Instant::now();
