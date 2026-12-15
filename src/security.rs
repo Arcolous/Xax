@@ -107,7 +107,11 @@ impl<'a> Incoming<'a> {
                     record: payload,
                 })
             }
-            _ => Err(Error::other("invalid accessory authentication response")),
+            (0xc1, _, _) => Err(Error::other(
+                "invalid accessory authentication acknowledgment",
+            )),
+            (0xc2, _, _) => Err(Error::other("invalid accessory authentication record")),
+            _ => Err(Error::other("unknown accessory authentication response")),
         }
     }
 }

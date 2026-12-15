@@ -290,6 +290,7 @@ struct Client {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Retirement {
     Reset,
+    InactiveStatus,
     Authentication,
     SecurityTimeout,
     SecurityFailed,
@@ -305,6 +306,7 @@ impl Retirement {
     fn message(self) -> &'static str {
         match self {
             Self::Reset => "controller session reset",
+            Self::InactiveStatus => "controller reported inactive status",
             Self::Authentication => "controller authentication timed out",
             Self::SecurityTimeout => "security exchange timed out",
             Self::SecurityFailed => "security exchange failed",
@@ -336,7 +338,9 @@ struct Endpoint {
     // gamepad's first main input report after encryption.
     start_request: Option<RequestTimer>,
     security_sequence: u8,
-    last_security_rx: Option<u8>,
+    // Only messages that advanced this exchange (at most nine). The
+    // controller's ACKs have identical bodies, even across different stages.
+    security_rx: Vec<u8>,
     key: Option<(LinkKey, u8, Bond)>,
     tx: Option<gip::Reliable>,
     auth_deadline: Option<Instant>,
@@ -711,7 +715,7 @@ impl Endpoint {
             if frame.command == 6
                 && frame.flags & SYSTEM != 0
                 && frame.starts_message()
-                && self.last_security_rx != Some(frame.sequence)
+                && !self.security_rx.contains(&frame.sequence)
                 && self.identity.is_some_and(Identity::original_xbox_one)
                 && self
                     .security
@@ -759,7 +763,7 @@ impl Endpoint {
                 }
             }
             (true, 6) if self.security.is_some() => {
-                if self.last_security_rx == Some(frame.sequence) {
+                if self.security_rx.contains(&frame.sequence) {
                     return Ok(());
                 }
                 let auth = self.security.as_mut().unwrap();
@@ -810,7 +814,7 @@ impl Endpoint {
                 }
                 // Only a reply that advanced the exchange consumes a sequence.
                 // A stale, out-of-phase message can precede the real reply.
-                self.last_security_rx = Some(frame.sequence);
+                self.security_rx.push(frame.sequence);
             }
             (true, 2) => {
                 if let Some(identity) = Identity::parse(&data) {
@@ -919,8 +923,12 @@ impl Endpoint {
             }
             (true, 3) if matches!(data.len(), 1 | 4..) => {
                 if data[0] >> 6 == 0 {
-                    println!("{}: powering off or resetting", route.label(&self.name));
-                    self.reset(route, test);
+                    if index == 0 && self.identity.is_some() {
+                        self.fail(route, test, Retirement::InactiveStatus);
+                    } else {
+                        println!("{}: powering off or resetting", route.label(&self.name));
+                        self.reset(route, test);
+                    }
                 } else if data[0] >> 6 == 2 {
                     self.acknowledge_start(route)?;
                     self.battery.update(data[0], id, index, &self.name);
@@ -2438,7 +2446,10 @@ impl<'a, R: Wireless> Session<'a, R> {
             && client.link == Link::Encrypted
         {
             let retirement = client.retirement();
-            if retirement.is_some_and(|reason| reason != Retirement::Reset) {
+            if !matches!(
+                retirement,
+                None | Some(Retirement::Reset | Retirement::InactiveStatus)
+            ) {
                 self.r.disassociate(client.mac)?;
             }
             let pad = client

@@ -33,7 +33,9 @@ cat > /usr/bin/nmcli <<'EOF'
 #!/bin/bash
 case "$*" in
     '--wait 4 --colors no -g GENERAL.STATE device show wl-card') cat /tmp/nm-state ;;
-    '--wait 4 --colors no -g GENERAL.CON-PATH device show wl-card') cat /tmp/activation ;;
+    '--wait 4 --colors no -g GENERAL.CON-PATH device show wl-card')
+        [[ -z ${nm_error:-} ]] || exit "$nm_error"
+        cat /tmp/activation ;;
     '--wait 4 --colors no device set wl-card managed reset') echo reset >> /tmp/nm-changes ;;
     *) echo "unexpected $*" >> /tmp/nm-changes; exit 99 ;;
 esac
@@ -147,6 +149,15 @@ test ! -e unpinned
 rm reject-release
 xax wifi restore wl-card
 test ! -e "$RUNTIME_DIRECTORY/shared"
+[[ $(< unpinned) == release ]]
+rm unpinned
+# An NM outage must not strand the original supplicant network on 5 GHz.
+# Other query failures cannot establish ownership.
+if nm_error=1 shared_restore; then exit 1; fi
+test -e "$RUNTIME_DIRECTORY/shared"
+nm_error=8 owner=:1.9 shared_restore
+test ! -e unpinned
+nm_error=8 shared_restore
 [[ $(< unpinned) == release ]]
 rm unpinned
 # The socket owner died, but kernel interface removal is asynchronous.

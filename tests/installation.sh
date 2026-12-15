@@ -239,6 +239,23 @@ if [[ -n $real_udev ]]; then
                 elif grep -q 'NM_UNMANAGED=' <<< "$properties"; then exit 1; fi
             done
         done
+
+        # On a computer radio only Xax's AP is reserved at device creation.
+        # A digit followed by a wildcard alone would also match xax2labap.
+        for spec in xax0ap:wlan xax23ap:wlan wlp9s0:wlan xax23rx:wlan xax23ap:ether \
+                    xaxap:wlan xax2labap:wlan xax09ap:wlan xax23ap0:wlan; do
+            name=${spec%:*}
+            iface=/sys/devices/test-pci/net/$name
+            mkdir -p "$iface"
+            ln -sfn /sys/class/net "$iface/subsystem"
+            printf 'INTERFACE=%s\nIFINDEX=100\nDEVTYPE=%s\n' "$name" "${spec#*:}" > "$iface/uevent"
+            for action in add change; do
+                properties=$("$real_udev" test --action="$action" "$iface" 2>/tmp/udev-log)
+                if [[ $spec == xax0ap:wlan || $spec == xax23ap:wlan ]]; then
+                    grep -Eq '^[[:space:]]*NM_UNMANAGED=1$' <<< "$properties"
+                elif grep -q 'NM_UNMANAGED=' <<< "$properties"; then exit 1; fi
+            done
+        done
     )
 fi
 cmp packaging/xax@.service "$unit"

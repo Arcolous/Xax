@@ -1,12 +1,17 @@
-//! Optional ownership of a disconnected NetworkManager station during a run.
+//! Reserve the temporary AP and optionally a disconnected station during a run.
 //! No saved connection or permanent managed setting is changed.
-use super::interface::{self, Link};
+use super::{
+    interface::{self, Link},
+    netlink,
+};
 use std::{
     fs, io,
     io::Write,
     os::unix::process::CommandExt,
     path::{Path, PathBuf},
     process::Command,
+    thread,
+    time::{Duration, Instant},
 };
 
 pub(super) fn nmcli(args: &[&str]) -> io::Result<String> {
@@ -24,10 +29,17 @@ pub(super) fn nmcli(args: &[&str]) -> io::Result<String> {
         ));
     }
     if !result.status.success() {
-        return Err(io::Error::other(format!(
-            "nmcli failed: {}",
-            String::from_utf8_lossy(&result.stderr).trim()
-        )));
+        let kind = match result.status.code() {
+            Some(10) => io::ErrorKind::NotFound,
+            _ => io::ErrorKind::Other,
+        };
+        return Err(io::Error::new(
+            kind,
+            format!(
+                "nmcli failed: {}",
+                String::from_utf8_lossy(&result.stderr).trim()
+            ),
+        ));
     }
     Ok(String::from_utf8_lossy(&result.stdout).trim().to_owned())
 }
@@ -43,6 +55,123 @@ fn state(name: &str) -> io::Result<u32> {
         .next()
         .and_then(|code| code.parse().ok())
         .ok_or_else(|| io::Error::other("cannot determine NetworkManager device state"))
+}
+
+#[derive(Debug, PartialEq)]
+enum Reservation {
+    Wait,
+    Request,
+    Ready,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Claim {
+    New,
+    Requested,
+    Udev,
+}
+
+// A newly discovered device may be "unmanaged" only until udev finishes.
+// Setting managed=no at that point can succeed and still leave NM scanning
+// on our AP. Check both NMDeviceState and NMDeviceStateReason.
+fn ap_reservation(reply: Option<&str>, claim: Claim) -> io::Result<Reservation> {
+    // NetworkManager can omit a Wi-Fi Direct group owner entirely.
+    let Some(reply) = reply else {
+        return Ok(if claim == Claim::Udev {
+            Reservation::Ready
+        } else {
+            Reservation::Wait
+        });
+    };
+    let mut fields = reply
+        .lines()
+        .map(|s| s.split_whitespace().next()?.parse::<u32>().ok());
+    match (fields.next().flatten(), fields.next().flatten()) {
+        (Some(10), Some(71)) => Ok(Reservation::Wait), // link not initialized
+        (Some(10), Some(72 | 73)) => Err(io::Error::other(
+            "NetworkManager is stopping or networking is disabled",
+        )),
+        (Some(10), Some(74..=77)) => Ok(Reservation::Ready), // config, explicit, settings or udev
+        (Some(10), Some(0 | 3)) if claim != Claim::New => Ok(Reservation::Ready),
+        (Some(10 | 20 | 30), Some(_)) => match claim {
+            Claim::New => Ok(Reservation::Request),
+            Claim::Requested => Ok(Reservation::Wait),
+            Claim::Udev => Err(io::Error::other(
+                "NetworkManager still controls the Wi-Fi Direct interface",
+            )),
+        },
+        _ => Err(io::Error::other(
+            "cannot confirm ownership of the temporary Wi-Fi AP",
+        )),
+    }
+}
+
+fn check_udev(path: &Path, name: &str, idx: u32) -> io::Result<()> {
+    let result = Command::new("/usr/bin/udevadm")
+        .args(["info", "--wait-for-initialization=2", "--query=property"])
+        .arg(path)
+        .process_group(0)
+        .output()?;
+    let properties = String::from_utf8_lossy(&result.stdout);
+    if !result.status.success() || !reserved_by_udev(&properties, name, idx) {
+        return Err(io::Error::other(
+            "cannot verify ownership of the Wi-Fi Direct interface. Install the current Xax udev rules",
+        ));
+    }
+    Ok(())
+}
+
+fn reserved_by_udev(properties: &str, name: &str, idx: u32) -> bool {
+    [
+        "DEVTYPE=wlan",
+        "NM_UNMANAGED=1",
+        &format!("INTERFACE={name}"),
+        &format!("IFINDEX={idx}"),
+    ]
+    .iter()
+    .all(|expected| properties.lines().any(|line| line == *expected))
+}
+
+pub(super) fn claim_ap(name: &str, idx: u32, group_owner: bool) -> io::Result<()> {
+    if !Path::new("/run/NetworkManager/devices").is_dir() {
+        return Ok(());
+    }
+    let path = Path::new("/sys/class/net").join(name);
+    let mut claim = if group_owner {
+        check_udev(&path, name, idx)?;
+        Claim::Udev
+    } else {
+        Claim::New
+    };
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut first = true;
+    while Instant::now() < deadline {
+        let reply = nmcli(&["-g", "GENERAL.STATE,GENERAL.REASON", "device", "show", name]);
+        if interface::index(&path)? != idx {
+            return Err(io::Error::other("temporary Wi-Fi AP was replaced"));
+        }
+        let listed = match reply {
+            Ok(text) => Some(text),
+            Err(e) if e.kind() == io::ErrorKind::NotConnected && first => return Ok(()),
+            // Only nmcli exit 10 means the device is absent. ENOENT from
+            // launching nmcli is an error regardless of the udev properties.
+            Err(e) if e.kind() == io::ErrorKind::NotFound && e.raw_os_error().is_none() => None,
+            Err(e) => return Err(e),
+        };
+        first = false;
+        match ap_reservation(listed.as_deref(), claim)? {
+            Reservation::Ready => return netlink::set_link(idx, false, None),
+            Reservation::Request => {
+                // Foreground runs can precede installation of the udev rule.
+                nmcli(&["device", "set", name, "managed", "no"])?;
+                claim = Claim::Requested;
+            }
+            Reservation::Wait => thread::sleep(Duration::from_millis(25)),
+        }
+    }
+    Err(io::Error::other(format!(
+        "NetworkManager did not release {name}"
+    )))
 }
 
 // Only a disconnected, managed station can be borrowed. In particular,
@@ -257,6 +386,65 @@ impl Drop for Pause<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn udev_reservation_belongs_to_one_initialized_wireless_link() {
+        let properties = "INTERFACE=xax4ap\nDEVTYPE=wlan\nIFINDEX=13\nNM_UNMANAGED=1\n";
+        let reserved = |lines: &str| reserved_by_udev(lines, "xax4ap", 13);
+        assert!(reserved(properties));
+        for (expected, other) in [
+            ("xax4ap", "xax4rx"),
+            ("IFINDEX=13", "IFINDEX=130"),
+            ("DEVTYPE=wlan", "DEVTYPE=wwan"),
+            ("NM_UNMANAGED=1", "NM_UNMANAGED=0"),
+        ] {
+            assert!(!reserved(&properties.replace(expected, other)));
+            assert!(!reserved(&properties.replace(expected, "")));
+        }
+    }
+
+    #[test]
+    fn unlisted_group_owner_requires_verified_udev_ownership() -> io::Result<()> {
+        use Claim::*;
+        use Reservation::*;
+        assert_eq!(ap_reservation(None, New)?, Wait);
+        assert_eq!(ap_reservation(None, Requested)?, Wait);
+        assert_eq!(ap_reservation(None, Udev)?, Ready);
+        assert_eq!(ap_reservation(Some("10\n77"), Udev)?, Ready);
+        assert_eq!(ap_reservation(Some("10\n71"), Udev)?, Wait);
+        for reply in ["", "10\n72", "30\n42", "100\n0"] {
+            assert!(ap_reservation(Some(reply), Udev).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn ap_waits_for_udev_and_confirms_the_runtime_request() -> io::Result<()> {
+        use Claim::*;
+        use Reservation::*;
+        let pending = Some("10 (unmanaged)\n71 (link not initialized)");
+        let managed = Some("30 (disconnected)\n42 (supplicant available)");
+        assert_eq!(ap_reservation(pending, New)?, Wait);
+        assert_eq!(ap_reservation(pending, Requested)?, Wait);
+        assert_eq!(ap_reservation(managed, New)?, Request);
+        assert_eq!(ap_reservation(managed, Requested)?, Wait);
+        assert_eq!(ap_reservation(Some("10\n75"), Requested)?, Ready);
+        assert_eq!(ap_reservation(Some("10\n77"), New)?, Ready);
+        assert_eq!(ap_reservation(Some("10\n70"), Requested)?, Wait);
+        assert_eq!(ap_reservation(Some("10\n0"), New)?, Request);
+        assert_eq!(ap_reservation(Some("10\n0"), Requested)?, Ready);
+        for reply in [
+            "",
+            "10",
+            "10\nunknown",
+            "10\n72",
+            "10\n73",
+            "100 (connected)\n0",
+        ] {
+            assert!(ap_reservation(Some(reply), New).is_err());
+        }
+        Ok(())
+    }
 
     #[test]
     fn dropped_shared_connection_never_becomes_a_dedicated_card() -> io::Result<()> {

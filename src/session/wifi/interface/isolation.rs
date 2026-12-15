@@ -2,7 +2,10 @@
 //! controller identity, pairing window, or changes to saved connections.
 use super::*;
 use crate::session::wifi::{automatic_port, nm::nmcli};
-use std::{net::Ipv4Addr, process::Stdio};
+use std::{
+    net::Ipv4Addr,
+    process::{Command, Stdio},
+};
 
 fn gateway(name: &str) -> io::Result<Ipv4Addr> {
     nmcli(&["-g", "IP4.GATEWAY", "device", "show", name])?
@@ -103,7 +106,7 @@ impl Trial<'_> {
         }
         let monitor = format!("xax{}rx", plan.phy);
         let ap = matches!(phase, Phase::Ap | Phase::Both)
-            .then(|| plan.create(AP, &format!("xax{}ap", plan.phy), Some(&plan.mac)))
+            .then(|| plan.create(plan.ap_role, &format!("xax{}ap", plan.phy), Some(&plan.mac)))
             .transpose()?;
         let observe = matches!(phase, Phase::Monitor | Phase::Both);
         if observe {
@@ -111,7 +114,9 @@ impl Trial<'_> {
         }
         let channels = ap.map(|ap| Channels {
             parent: plan.parent,
-            shared_monitor: observe.then(|| monitor.clone()),
+            phy: plan.phy,
+            ap_role: plan.ap_role,
+            shared_monitor: Some(monitor.clone()),
             ap,
             mac: plan.mac,
             channel: Arc::new(Mutex::new(self.channel)),
@@ -135,14 +140,10 @@ impl Trial<'_> {
         let mut mon = monitor_rx()?;
         loop {
             self.check()?;
-            station()?;
-            if let Some(ap) = ap {
-                let info = query(&plan.nl, ap)?;
-                if number(&info, FREQ) != Some(frequency(self.channel))
-                    || number(&info, IFTYPE) != Some(AP)
-                {
-                    return Err(io::Error::other("test access point changed"));
-                }
+            if let Some(channels) = &channels {
+                channels.check(&plan.nl)?;
+            } else {
+                station()?;
             }
             if start.elapsed() >= next {
                 if ping(self.name, self.ip)? {

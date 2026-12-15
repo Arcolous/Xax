@@ -48,7 +48,9 @@ fn access_points(name: &str, refresh: bool) -> io::Result<String> {
         "ifname",
         name,
         "--rescan",
-        if refresh { "auto" } else { "no" },
+        // Even a recent scan may have missed the other band. The caller
+        // requests one scan only after a cache miss on an active start.
+        if refresh { "yes" } else { "no" },
     ])
 }
 
@@ -296,18 +298,26 @@ impl Changes {
         Ok(self.same_card(name)? && activation(name)?.as_ref() == Some(&self.activation))
     }
 
-    fn release(&self, name: &str) -> io::Result<()> {
-        // A disconnected card can have no activation. Still release the
-        // override on the original object, never on a replacement.
-        if !self.same_card(name)? || activation(name)?.is_some_and(|a| a != self.activation) {
-            return Ok(());
+    // A disconnected station or a stopped NetworkManager cannot authorize a
+    // return roam. The original supplicant object and power setting can
+    // still be released independently on the same card.
+    fn release(&self, name: &str) -> io::Result<bool> {
+        if !self.same_card(name)? {
+            return Ok(false);
         }
+        let same_activation = match activation(name) {
+            Ok(Some(active)) if active != self.activation => return Ok(false),
+            Ok(Some(_)) => true,
+            Ok(None) => false,
+            Err(e) if e.kind() == io::ErrorKind::NotConnected => false,
+            Err(e) => return Err(e),
+        };
         let result = self.unpin();
         if self.power_save {
             powersave::set(self.parent, self.phy, true)?;
             println!("Restored Wi-Fi power saving.");
         }
-        result
+        result.map(|()| same_activation)
     }
 
     fn unpin(&self) -> io::Result<()> {
@@ -518,7 +528,9 @@ impl<'a> SharedConnection<'a> {
         // request another roam while an interface might still be active.
         let removed = wait_for_removal(self.changes.phy);
         if std::mem::take(&mut self.armed) {
-            self.changes.release(self.name)?;
+            if !self.changes.release(self.name)? {
+                self.restore_on_exit = false;
+            }
             if let Some(path) = marker(self.name, "shared") {
                 fs::remove_file(path)?;
             }

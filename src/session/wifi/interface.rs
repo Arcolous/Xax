@@ -15,7 +15,6 @@ use crate::wire::{self, Mac};
 use std::{
     fs, io,
     path::Path,
-    process::Command,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicU8, Ordering},
@@ -51,6 +50,8 @@ const FREQ: u16 = 38;
 const FRAME_DATA: u16 = 51;
 const SSID: u16 = 52;
 const PRIVACY: u16 = 70;
+const TX_FRAME_TYPES: u16 = 99;
+const FRAME_TYPE: u16 = 101;
 const WOWLAN_TRIGGERS_SUPPORTED: u16 = 118;
 const COMBINATIONS: u16 = 120;
 const SOFTWARE: u16 = 121;
@@ -63,6 +64,7 @@ const SOCKET_OWNER: u16 = 204;
 const STATION: u32 = 2;
 const AP: u32 = 3;
 const MONITOR: u32 = 6;
+const P2P_GO: u32 = 9;
 const XBOX_BEACON_TU: u16 = 100;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -103,15 +105,15 @@ enum Sharing {
 
 // Drivers can put AP and station in one combined limit or separate
 // limits. Software interface types do not consume hardware slots.
-fn sharing_support(phy: &[u8]) -> Sharing {
+fn sharing_support(phy: &[u8], ap_role: u32, channels: u32) -> Sharing {
     let software = get(phy, SOFTWARE).unwrap_or_default();
-    let required = [STATION, AP, MONITOR].map(|t| t as u16);
+    let required = [STATION, ap_role, MONITOR].map(|t| t as u16);
     let hardware = required.into_iter().filter(|&t| get(software, t).is_none());
     let count = hardware.clone().count() as u32;
     let mut support = Sharing::Unsupported;
     'combos: for (_, combo) in attributes(get(phy, COMBINATIONS).unwrap_or_default()) {
         // NL80211_IFACE_COMB_MAXNUM and NUM_CHANNELS
-        if number(combo, 2).unwrap_or(0) < count || number(combo, 4).unwrap_or(0) == 0 {
+        if number(combo, 2).unwrap_or(0) < count || number(combo, 4).unwrap_or(0) < channels {
             continue;
         }
         let mut covered = [false; 3];
@@ -143,6 +145,33 @@ fn sharing_support(phy: &[u8]) -> Sharing {
         }
     }
     support
+}
+
+// Management TX permissions are per interface type. Xbox uses association,
+// reassociation, probe, pairing/encryption and disassociation replies.
+fn supports_replies(phy: &[u8], role: u32) -> bool {
+    let Some(types) = get(phy, TX_FRAME_TYPES).and_then(|list| get(list, role as u16)) else {
+        return false;
+    };
+    [0x10_u16, 0x30, 0x50, 0x70, 0xa0].into_iter().all(|frame| {
+        attributes(types).any(|(kind, bytes)| kind == FRAME_TYPE && bytes == frame.to_ne_bytes())
+    })
+}
+
+// Some drivers advertise a separate concurrency mode for Wi-Fi Direct
+// group owners. Prefer it only if the AP combination lacks that capability.
+// Both interfaces still use the station's primary channel during play.
+fn ap_role(mode: Mode, phy: &[u8]) -> u32 {
+    if mode == Mode::Share
+        && get(phy, SUPPORTED).is_some_and(|roles| get(roles, P2P_GO as u16).is_some())
+        && supports_replies(phy, P2P_GO)
+        && sharing_support(phy, P2P_GO, 2) == Sharing::Supported
+        && sharing_support(phy, AP, 2) == Sharing::Unsupported
+    {
+        P2P_GO
+    } else {
+        AP
+    }
 }
 
 fn check_shared_width(station: &[u8]) -> io::Result<()> {
@@ -384,38 +413,6 @@ fn active_frequency(data: &[u8], path: &Path) -> io::Result<Option<u32>> {
     Ok(mhz)
 }
 
-// A desktop network manager can turn a freshly created AP back into a
-// scanning station and randomize its MAC. Only yield the temporary AP to
-// Xax, by its verified name and ifindex, with no persistent NM setting.
-fn claim_ap(name: &str, idx: u32) -> io::Result<()> {
-    if !Path::new("/run/NetworkManager/devices").is_dir() {
-        return Ok(());
-    }
-    let path = Path::new("/sys/class/net").join(name);
-    let mut attempts = 20;
-    loop {
-        attempts -= 1;
-        if index(&path)? != idx {
-            return Err(invalid());
-        }
-        let output = Command::new("/usr/bin/nmcli")
-            .args(["--wait", "2", "device", "set", name, "managed", "no"])
-            .output()
-            .map_err(|e| io::Error::new(e.kind(), format!("need nmcli to reserve {name}: {e}")))?;
-        match output.status.code() {
-            Some(0) => return netlink::set_link(idx, false, None),
-            Some(8) => return Ok(()), // NetworkManager is not running
-            Some(10) if attempts > 0 => thread::sleep(Duration::from_millis(25)), // not discovered yet
-            _ => {
-                return Err(io::Error::other(format!(
-                    "cannot reserve {name}: {}",
-                    String::from_utf8_lossy(&output.stderr).trim()
-                )));
-            }
-        }
-    }
-}
-
 // Validate the explicit interface even while waiting for a dongle. Never
 // start a second session on an Xbox station passed as the computer card.
 pub(super) fn computer(name: &str, mode: Mode) -> io::Result<()> {
@@ -482,6 +479,7 @@ pub(super) struct Plan {
     pub mac: Mac,
     pub scan: Vec<u8>,
     pub mode: Mode,
+    ap_role: u32,
 }
 
 impl Plan {
@@ -517,7 +515,8 @@ impl Plan {
         let hardware = hardware(&nl, phy)?;
         let supported = get(&hardware, SUPPORTED).ok_or_else(invalid)?;
         let software = get(&hardware, SOFTWARE).unwrap_or_default();
-        let ap = get(supported, AP as u16).is_some();
+        let ap_role = ap_role(mode, &hardware);
+        let ap = get(supported, ap_role as u16).is_some();
         let monitor =
             get(supported, MONITOR as u16).is_some() || get(software, MONITOR as u16).is_some();
         let mut channels: Vec<_> = CHANNELS
@@ -527,14 +526,18 @@ impl Plan {
         if !receiver {
             channels.sort_unstable();
         }
-        let sharing = sharing_support(&hardware);
+        let sharing = sharing_support(&hardware, ap_role, 1);
+        if ap_role == P2P_GO {
+            println!("Sharing with a Wi-Fi Direct group owner.");
+        }
         if !receiver || cfg!(xax_wake_lab) {
             println!(
                 "{name} · phy{phy} · {}",
                 driver.file_name().unwrap_or_default().to_string_lossy()
             );
             println!(
-                "AP {ap} · monitor {monitor} · concurrent station {} · available Xbox channels {channels:?}",
+                "AP {} · monitor {monitor} · concurrent station {} · available Xbox channels {channels:?}",
+                get(supported, AP as u16).is_some(),
                 sharing != Sharing::Unsupported
             );
         }
@@ -594,6 +597,7 @@ impl Plan {
             mac,
             scan: channels,
             mode,
+            ap_role,
         })
     }
 
@@ -657,23 +661,24 @@ impl Plan {
         }
         // The Xbox-only udev rule keeps every interface on the USB radio
         // unmanaged. A dongle session must never run nmcli.
-        if role == AP && !matches!(self.mode, Mode::Receiver { .. }) {
-            claim_ap(name, idx)?;
-            if number(&query(&self.nl, idx)?, IFTYPE) != Some(AP) {
+        if matches!(role, AP | P2P_GO) && !matches!(self.mode, Mode::Receiver { .. }) {
+            super::nm::claim_ap(name, idx, role == P2P_GO)?;
+            if number(&query(&self.nl, idx)?, IFTYPE) != Some(role) {
                 let mut attrs = Attributes::default();
                 attrs.number(IFINDEX, idx);
-                attrs.number(IFTYPE, AP);
+                attrs.number(IFTYPE, role);
                 self.nl.apply(SET_INTERFACE, &attrs)?;
             }
         }
         let info = query(&self.nl, idx)?;
         let change = mac.filter(|addr| get(&info, MAC) != Some(addr.as_slice()));
-        if role == AP {
+        if matches!(role, AP | P2P_GO) {
             netlink::suppress_ap_addrgen(idx)?;
         }
         netlink::set_link(idx, true, change)?;
         let info = query(&self.nl, idx)?;
         if number(&info, IFTYPE) != Some(role)
+            || number(&info, WIPHY) != Some(self.phy)
             || mac.is_some_and(|addr| get(&info, MAC) != Some(addr))
         {
             return Err(io::Error::other(
@@ -692,9 +697,12 @@ impl Plan {
                 return Err(invalid());
             }
             check_station(&station, Some(frequency(channel)))?;
+            if get(&station, MAC) == Some(&self.mac) {
+                return Err(io::Error::other("Wi-Fi address conflict after roaming"));
+            }
         }
         let ap = self
-            .create(AP, &format!("xax{}ap", self.phy), Some(&self.mac))
+            .create(self.ap_role, &format!("xax{}ap", self.phy), Some(&self.mac))
             .map_err(|e| io::Error::other(format!("cannot add temporary Xbox AP: {e}")))?;
         let monitor_name = format!("xax{}rx", self.phy);
         let monitor = self
@@ -702,8 +710,10 @@ impl Plan {
             .map_err(|e| io::Error::other(format!("cannot add companion monitor: {e}")))?;
         let channels = Channels {
             parent: self.parent,
+            phy: self.phy,
             shared_monitor: (self.mode == Mode::Share).then_some(monitor_name),
             ap,
+            ap_role: self.ap_role,
             mac: self.mac,
             channel: Arc::new(Mutex::new(self.scan[0])),
         };
@@ -730,9 +740,11 @@ pub(super) struct Interfaces {
 #[derive(Clone)]
 pub(super) struct Channels {
     parent: u32,
+    phy: u32,
     // Only shared sessions watch for loss of reception on both interfaces.
     shared_monitor: Option<String>,
     ap: u32,
+    ap_role: u32,
     mac: Mac,
     // Serialize AP restarts with the off-thread health check only.
     channel: Arc<Mutex<u8>>,
@@ -753,7 +765,13 @@ fn check_station(parent: &[u8], expected: Option<u32>) -> io::Result<()> {
 impl Channels {
     fn check_parent(&self, nl: &Nl80211, channel: u8) -> io::Result<()> {
         let expected = self.shared_monitor.as_ref().map(|_| frequency(channel));
-        check_station(&query(nl, self.parent)?, expected)
+        let station = query(nl, self.parent)?;
+        if number(&station, WIPHY) != Some(self.phy)
+            || (expected.is_some() && get(&station, MAC) == Some(&self.mac))
+        {
+            return Err(io::Error::other("Wi-Fi station changed while sharing"));
+        }
+        check_station(&station, expected)
     }
 
     fn check(&self, nl: &Nl80211) -> io::Result<()> {
@@ -763,7 +781,11 @@ impl Channels {
         let mhz = number(&info, FREQ);
         let role = number(&info, IFTYPE);
         let same_address = get(&info, MAC) == Some(&self.mac);
-        if mhz != Some(frequency(*channel)) || role != Some(AP) || !same_address {
+        if mhz != Some(frequency(*channel))
+            || number(&info, WIPHY) != Some(self.phy)
+            || role != Some(self.ap_role)
+            || !same_address
+        {
             return Err(io::Error::other(format!(
                 "temporary Xbox AP changed or stopped (frequency {mhz:?}, type {role:?}, address unchanged {same_address})"
             )));
@@ -1153,7 +1175,7 @@ mod tests {
         combo
     }
 
-    fn sharing(combos: &[&Attributes], software_monitor: bool) -> Sharing {
+    fn radio(combos: &[&Attributes], software_monitor: bool) -> Attributes {
         let mut radio = Attributes::default();
         if software_monitor {
             let mut software = Attributes::default();
@@ -1165,7 +1187,70 @@ mod tests {
             all.put(i as u16, combo.bytes());
         }
         radio.put(COMBINATIONS, all.bytes());
-        sharing_support(radio.bytes())
+        radio
+    }
+
+    fn sharing(combos: &[&Attributes], software_monitor: bool) -> Sharing {
+        sharing_support(radio(combos, software_monitor).bytes(), AP, 1)
+    }
+
+    #[test]
+    fn only_shared_sessions_use_a_distinct_concurrent_group_owner_role() {
+        let station_ap = combination(&[(1, &[STATION]), (1, &[AP])], 2, 1);
+        let go = combination(&[(2, &[STATION, 8]), (1, &[P2P_GO]), (1, &[10])], 3, 2);
+        let tx = |missing: Option<u16>| {
+            let mut types = Attributes::default();
+            let mut replies = Attributes::default();
+            for frame in [0x10_u16, 0x30, 0x50, 0x70, 0xa0, 0xd0] {
+                if Some(frame) != missing {
+                    replies.put(FRAME_TYPE, &frame.to_ne_bytes());
+                }
+            }
+            types.put(P2P_GO as u16, replies.bytes());
+            types
+        };
+        let mut phy = radio(&[&station_ap, &go], true);
+        phy.put(TX_FRAME_TYPES, tx(None).bytes());
+        assert_eq!(ap_role(Mode::Share, phy.bytes()), AP);
+        let mut supported = Attributes::default();
+        for role in [STATION, AP, P2P_GO, MONITOR] {
+            supported.put(role as u16, &[]);
+        }
+        phy.put(SUPPORTED, supported.bytes());
+        assert_eq!(ap_role(Mode::Share, phy.bytes()), P2P_GO);
+        assert_eq!(ap_role(Mode::Dedicated(None), phy.bytes()), AP);
+        let receiver = Mode::Receiver {
+            ifindex: 4,
+            resume: Some(44),
+        };
+        assert_eq!(ap_role(receiver, phy.bytes()), AP);
+
+        for frame in [0x10, 0x30, 0x50, 0x70, 0xa0] {
+            let mut phy = radio(&[&station_ap, &go], true);
+            phy.put(SUPPORTED, supported.bytes());
+            assert_eq!(ap_role(Mode::Share, phy.bytes()), AP);
+            phy.put(TX_FRAME_TYPES, tx(Some(frame)).bytes());
+            assert_eq!(ap_role(Mode::Share, phy.bytes()), AP);
+        }
+
+        let mut constrained = combination(&[(1, &[STATION]), (1, &[P2P_GO])], 2, 2);
+        constrained.put(3, &[]);
+        for (candidate, software) in [
+            (go, false),
+            (constrained, true),
+            (combination(&[(1, &[STATION]), (1, &[P2P_GO])], 2, 1), true),
+            (
+                combination(&[(1, &[STATION]), (1, &[P2P_GO, AP])], 2, 2),
+                true,
+            ),
+            (combination(&[(1, &[STATION, P2P_GO])], 2, 2), true),
+            (combination(&[(1, &[STATION]), (1, &[8])], 2, 2), true),
+        ] {
+            let mut phy = radio(&[&station_ap, &candidate], software);
+            phy.put(SUPPORTED, supported.bytes());
+            phy.put(TX_FRAME_TYPES, tx(None).bytes());
+            assert_eq!(ap_role(Mode::Share, phy.bytes()), AP);
+        }
     }
 
     fn supports(combos: &[&Attributes], software_monitor: bool) -> bool {

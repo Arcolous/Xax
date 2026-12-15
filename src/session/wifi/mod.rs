@@ -435,6 +435,7 @@ fn run(
     let mac = plan.mac;
     let channel = plan.scan[0];
     let scan = plan.mode.scan_order(&plan.scan).to_vec();
+    let shared_radio = plan.mode == Mode::Share;
     let cancelled = || stop.load(Ordering::Relaxed) || Path::new(power::SLEEP).is_dir();
     if cancelled() {
         return Ok(None);
@@ -450,6 +451,7 @@ fn run(
     let mut control = control_socket::Server::new(control_socket::adapter(port)?)?;
     let channels = io.interfaces.channels.clone();
     let mut radio = Wifi::new(mac, scan, io);
+    radio.shared = shared_radio;
     if let Role::Receiver(Some(controls), _) = &role {
         radio.indicator = Some(controls.indicator());
     }
@@ -552,6 +554,7 @@ struct Peer {
     last_setup_seq: [Option<u16>; 16],
     start_sent: bool,
     encryption_reply: Cell<EncryptionReply>,
+    setup: bool,
     next_empty: Option<Instant>,
     null: [u8; 26],
     pending: RefCell<VecDeque<Command>>,
@@ -617,9 +620,8 @@ const MAX_PENDING: usize = 16;
 // MT7922 the controller answered Identify at TID 6 after TID 0 timed out.
 // Set the traffic ID before sealing, as it is part of the CCMP nonce and AAD.
 const COMMAND_TID: u8 = 6;
-// Once input is ready, sending a QoS null after every wake competes with
-// the other pads' uplinks. This only spaces empty replies, never commands,
-// input processing, or the radio's own 802.11 acknowledgments.
+// Empty replies compete with other pads' uplinks. Their pacing is
+// independent of setup TX rates, command delivery and hardware ACKs.
 const EMPTY_INTERVAL: Duration = Duration::from_millis(62);
 
 impl Peer {
@@ -699,7 +701,7 @@ impl Peer {
     fn transmit(&self, io: &impl Air, frame: &mut [u8]) -> io::Result<()> {
         let seq = self.sequence.get();
         frame[22..24].copy_from_slice(&seq.to_le_bytes());
-        io.transmit(frame, self.next_empty.is_none())?;
+        io.transmit(frame, self.setup)?;
         self.sequence.set(seq.wrapping_add(0x10));
         Ok(())
     }
@@ -780,6 +782,7 @@ struct Wifi<T> {
     delivery: Delivery,
     ack_window: Option<u8>,
     stopping: bool,
+    shared: bool,
 }
 
 impl<T: Air> Wifi<T> {
@@ -795,6 +798,7 @@ impl<T: Air> Wifi<T> {
             delivery: Delivery::default(),
             ack_window: None,
             stopping: false,
+            shared: false,
         }
     }
 
@@ -1031,6 +1035,7 @@ impl<T: Air> Wireless for Wifi<T> {
                 last_setup_seq: [None; 16],
                 start_sent: false,
                 encryption_reply: Cell::new(EncryptionReply::Unsent),
+                setup: true,
                 next_empty: None,
                 null: null.try_into().unwrap(),
                 pending: RefCell::default(),
@@ -1068,7 +1073,7 @@ impl<T: Air> Wireless for Wifi<T> {
     fn received(&mut self, id: u8, at: Instant, data: &[u8]) -> io::Result<()> {
         // Session has already checked the link state and replay counter.
         if let Some(peer) = self.peers.get_mut(&id) {
-            if (peer.next_empty.is_none() || data.first() == Some(&4)) && peer.setup_window(data) {
+            if (peer.setup || data.first() == Some(&4)) && peer.setup_window(data) {
                 self.ack_window = Some(id);
             } else {
                 peer.respond(&self.io, at)?;
@@ -1169,7 +1174,7 @@ impl<T: Air> Wireless for Wifi<T> {
             [5, SYSTEM, _, 1, state @ (0 | 1)] if secure => {
                 // Each protected metadata retry starts with Pause. Replace
                 // any unfinished round before queuing Pause/Start/Identify.
-                if state == 1 && station.next_empty.is_none() {
+                if state == 1 && station.setup {
                     Command::retire_discovery(&mut pending);
                 }
                 CommandKind::Discovery
@@ -1405,6 +1410,7 @@ impl<T: Air> Session<'_, Wifi<T>> {
         // or a poll can extend the lifetime of an encrypted link.
         let mut timed_out = false;
         let mut still_connected = false;
+        let competing = self.r.shared && self.r.peers.len() > 1;
         for slot in 1..=super::MAX_SLOTS {
             let (Some(peer), Some(client)) =
                 (self.r.peers.get_mut(&slot), self.clients.0.get_mut(&slot))
@@ -1429,8 +1435,13 @@ impl<T: Air> Session<'_, Wifi<T>> {
                 self.signal_lost(slot, "Wi-Fi controller stopped responding", now)?;
             } else if client.connected() {
                 still_connected = true;
+                peer.setup = false;
                 peer.next_empty.get_or_insert(now);
                 client.rx_stats.sample_wifi(now);
+            } else if competing && peer.start_sent {
+                // Leave airtime for simultaneous handshakes after START.
+                // Keep the setup rate and ACK handling through discovery.
+                peer.next_empty.get_or_insert(now);
             }
         }
         Ok(timed_out && !still_connected)

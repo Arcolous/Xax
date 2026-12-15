@@ -115,7 +115,7 @@ A separate run compared three minimum intervals with both sticks moving on chann
 | 62 ms | 119.0 / 119.0 | 10.6 / 10.4 ms | 16.6 / 16.3 ms | 60 of 60 / 61 of 61 |
 | 94 ms | 118.7 / 119.5 | 9.1 / 9.1 ms | 16.4 / 16.8 ms | 38 of 40 / 37 of 40 |
 
-Xax uses **62 ms** because it delivered similar input rates to 94 ms with fewer missed acknowledgments. This only limits optional empty replies after input is ready. Each controller has its own timer. Every fresh poll still updates link activity and can carry the next pending command. Xax processes incoming reports immediately. The radio still handles ordinary Wi-Fi acknowledgments.
+Xax uses **62 ms** because it delivered similar input rates to 94 ms with fewer missed acknowledgments. This limits only optional empty replies. With multiple controllers sharing an active Wi-Fi connection, spacing starts once Xax sends START to each pad. Other sessions start spacing after input is ready. Each controller has its own timer. Every fresh poll still updates link activity and can carry the next pending command. Xax processes incoming reports immediately. The radio still handles ordinary Wi-Fi acknowledgments.
 
 These short samples cannot establish long-session stability, a sustained 125 Hz rate or a button-to-input latency advantage over Bluetooth or the USB adapter. The status field `driver_delay` measures from the Xax socket read to input delivery. Controller scanning, radio transit and kernel queues precede that measurement.
 
@@ -151,7 +151,7 @@ The original Xbox One controller (`045e:02d1`) acknowledges transport delivery s
 
 On `045e:02d1`, START enables gamepad reports before authentication. Moving a stick at power-on can use almost every wake window for input, delaying the security replies. Once the controller acknowledges START, Xax pauses reporting before sending the host Hello. A 14-byte primary report can still signal START if the active status was lost. Xax discards that report. The normal encrypted discovery sequence enables input only after credential and metadata verification.
 
-Identical pending authentication messages share one queue entry. A valid transport acknowledgment can advance the sender and deliver the next fragment in the same window. A security response can also retire an obsolete retry before it consumes that window. An out-of-phase response leaves the sequence available for the expected reply.
+Identical pending authentication messages share one queue entry. A valid transport acknowledgment can advance the sender and deliver the next fragment in the same window. A security response can also retire an obsolete retry before it consumes that window. The controller uses identical acknowledgment payloads for several authentication steps. Xax remembers the sequence of each accepted reply for the current exchange so a delayed duplicate cannot advance a later step. An out-of-phase response leaves the sequence available for the expected reply.
 
 On the original adapter (`045e:02e6`) on channel 11, one controller running firmware 1.1.279.2 took 3.17 seconds at rest and 18.41 seconds with continuous stick movement, including three security timeouts. With reporting paused during authentication, the first moving-stick trial took 5.07 seconds. After installation, two controllers tested in succession with stick movement took 3.18 and 3.21 seconds. All three patched runs succeeded on the first association. Each measurement runs from the first association to the first encrypted input report.
 
@@ -167,7 +167,9 @@ sudo ./target/release/xax wifi test-radio INTERFACE
 
 Replace `INTERFACE` with your managed Wi-Fi interface. The read-only probe checks driver capabilities and permitted channels. The active test starts a temporary AP and monitor, transmits closed-pairing beacons for one second, checks the channel and AP address, then releases the interfaces. It does not pair a controller. Start with an idle radio and keep another way to access the machine during testing.
 
-Xax asks NetworkManager to leave its temporary AP unmanaged for the lifetime of that interface. The parent station stays managed during sharing. Only dedicated sessions can pause management of a disconnected station. Xax does not edit saved networks, routing or the regulatory domain. The kernel owns the temporary interfaces through the creating socket and removes them when it closes. No DHCP server, bridging, internet sharing to controllers or ordinary Wi-Fi client admission is configured.
+The [udev rules](packaging/80-xax.rules) mark temporary Wi-Fi interfaces named `xax<radio number>ap` as unmanaged when they appear. Xax checks why NetworkManager considers the AP unmanaged. While udev is initializing it, this state can be temporary. For a conventional AP without the rule, Xax requests a runtime reservation and checks it before starting beacons. NetworkManager may omit a Wi-Fi Direct group owner from its device list. With NetworkManager running, Xax verifies the udev reservation against the wireless interface name and kernel index before using that role. Install the current rules before testing from a checkout. The parent station stays managed during sharing. Only dedicated sessions can pause management of a disconnected station.
+
+Xax does not edit saved networks, routing or the regulatory domain. The kernel owns the temporary interfaces through the creating socket and removes them when it closes. No DHCP server, bridging, internet sharing to controllers or ordinary Wi-Fi client admission is configured.
 
 ## Reconnect a controller already paired through Xax
 
@@ -228,7 +230,9 @@ sudo ./target/release/xax wifi run INTERFACE --share --saved
 
 Xax uses the current primary channel on compatible 2.4 and 5 GHz connections. It checks whether the driver supports simultaneous station, AP and monitor interfaces, a compatible channel width and any required matching beacon interval. Regulatory restrictions still apply, including DFS and channels where initiating a transmission is prohibited.
 
-**On 6 GHz**, the automatic service, `run --auto`, `run --share` and `test-radio --share` request a temporary roam to a compatible 5 GHz access point on the same network. This requires NetworkManager, `nmcli`, `busctl` and a running wpa_supplicant with roaming support. The read-only probe uses cached results. Active commands may refresh stale scan results. Xax looks for the strongest permitted candidate with the same SSID bytes and compatible advertised security. If none is available, Xax leaves the connection alone. It never creates or edits a network profile, disables the station or changes routes.
+When the driver advertises a two-channel combination for a Wi-Fi Direct group owner alongside the station and monitor, without equivalent support for a conventional AP, Xax prefers the group owner if it allows independent beacon intervals and all the management replies needed for discovery, association, pairing, encryption and disconnection. Both roles use the original Xbox beacon and the same primary channel as the station. This is a Linux interface choice. The controller still uses Xbox Wireless. Dedicated cards and USB receivers always use the conventional AP.
+
+**On 6 GHz**, the automatic service, `run --auto`, `run --share` and `test-radio --share` request a temporary roam to a compatible 5 GHz access point on the same network. This requires NetworkManager, `nmcli`, `busctl` and a running wpa_supplicant with roaming support. The read-only probe uses cached results. If the cache lacks a match, active commands request one scan on the selected Wi-Fi interface. Xax looks for the strongest permitted candidate with the same SSID bytes and compatible advertised security. If none is available, Xax leaves the connection alone. It never creates or edits a network profile, disables the station or changes routes.
 
 Xax waits for authentication to finish before creating the Xbox AP. After moving from 6 GHz, it restricts the active wpa_supplicant network to the selected 5 GHz access point for the session. Background scans may still run. A profile locked to a specific access point prevents the move. Connections already on compatible channels keep their roaming policy. The temporary Xbox AP uses no IP networking. Xax suppresses automatic IPv6 link-local address generation on that interface so desktop services do not advertise there.
 
@@ -254,6 +258,14 @@ This short test involved only local gateway traffic. It did not reproduce the su
 
 In a six-minute follow-up on the same MT7922, Xax held the selected 5 GHz access point and paused station power saving. One saved controller needed a second authentication attempt and delivered its first input 7.10 seconds after the first association. It stayed connected through two scans, including one from 301 to 318 seconds. The Wi-Fi gateway answered all 360 probes during sharing (mean 4.14 ms, maximum 121.75 ms). Shutdown restored the original 6 GHz access point, profile and power setting with the same IP address. The probes excluded both roams. This run did not test sustained downloads or isolate the effect of power saving.
 
+On the same card, a Wi-Fi Direct group owner on channel 161 delivered encrypted input 3.83 seconds after the first association with no retries. One saved controller delivered 18,736 input reports by the 360-second sample. The gateway answered all 370 probes during sharing (mean 3.34 ms, maximum 144.66 ms). Shutdown restored the original 6 GHz access point, profile, IP address and power setting. The gateway measurements exclude both roams.
+
+A two-controller run on the same channel received all 2,229 gateway replies in 558 seconds. Startup took 13.65 and 22.04 seconds including repeat associations. The check ended early when the idle controller's session reset. The other pad was still delivering input at the last sample. The original log could not distinguish a controller reporting inactivity from a change of identity. Xax now reports those events separately.
+
+In a follow-up, Xax ignored delayed authentication acknowledgments and spaced empty replies from START when multiple pads shared the station. With no cached 5 GHz match, scanning and starting the shared radio took 8.30 seconds. The two pads associated 1.85 seconds apart. Both delivered encrypted input on the first try, 3.72 and 3.55 seconds after their respective associations. Over 12 seconds of stick movement they delivered 119.1 and 117.8 reports/s. All 226 gateway probes returned during sharing. Shutdown restored the original 6 GHz access point, profile, IP address and power setting. This short run did not reproduce simultaneous association or test sustained network load.
+
+Separate-channel trials left the station on 6135 MHz and started the Xbox group owner on channel 1, then channel 36. Each trial received 183 of 183 gateway replies with no carrier changes. Neither trial saw a controller association within 45 seconds. Xax therefore keeps both roles on the same channel even when the driver advertises two.
+
 ### Observed sharing failures
 
 With a one-time move to 5 GHz, the station tried to return to 6 GHz twice, each time about 316 seconds after connecting on 5 GHz. Each attempt interrupted Xbox traffic and the controller had to authenticate again. This led to the temporary access point restriction. A later receive stall occurred while the channel stayed fixed.
@@ -274,6 +286,12 @@ After the successful six-minute test, the installed service held channel 44 and 
 The [radio isolation test](TEST.md#isolate-a-shared-wi-fi-receive-stall) reproduced a failure without controllers, a monitor interface or a controller packet socket. On the same 5 GHz connection, the station alone received all 15 gateway replies over 140 seconds. After adding the closed Xbox AP, the first two probes succeeded. Three consecutive probes then failed. Both the main receive queue and a firmware event queue stopped advancing across the missed probes. The test stopped after 25 seconds of AP operation, before reaching either monitor phase.
 
 During teardown the kernel reported `mt7921e: Message 00020002 (seq 10) timeout` and reloaded the firmware. Wi-Fi reconnected on 6 GHz without a manual driver reload. The timeout followed the missed replies. This run narrows the failure to a configuration with a concurrent AP but does not establish the original trigger or prove that every stall has the same cause.
+
+A follow-up on channel 44 received all seven gateway replies in 60 seconds with the AP interface up and beaconing disabled. In that test, Xax recreated the interface for the conventional beacon. NetworkManager 1.58.1 accepted the request to leave it unmanaged, then started scanning on it and changed its address. Xax detected the change. NetworkManager crashed during teardown. Wi-Fi briefly reconnected on 6 GHz, lost the link and later recovered. The conventional phase completed only one probe and the experimental Xbox beacon never ran.
+
+With the temporary interface reserved by udev, a software beacon test on channel 161 lost gateway replies around the first controller association. Xax never received the controller’s initial Hello. Five of ten gateway probes failed before shutdown. The original 6 GHz connection recovered. Disabling hardware beaconing alone did not protect the station.
+
+If NetworkManager stops during cleanup, Xax still attempts to release the original supplicant restriction and restore power saving on the verified card. It skips the return roam in this case.
 
 ### Checking the link
 

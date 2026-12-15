@@ -5,6 +5,9 @@ SUBSYSTEM=="rfkill", ATTR{type}=="wlan", ATTRS{idVendor}=="045e", ATTRS{idProduc
 # Keep desktop scans and autoconnect off the Xbox receiver only. The parent
 # station stays down so the AP can use the controller's saved address.
 ACTION!="remove", SUBSYSTEM=="net", ATTRS{idVendor}=="045e", ATTRS{idProduct}=="02e6|02fe|02f9|091e", ENV{NM_UNMANAGED}="1"
+# Reserve temporary xax<phy>ap interfaces before NetworkManager can scan or
+# randomize their addresses. The station on the same radio stays managed.
+ACTION!="remove", SUBSYSTEM=="net", ENV{DEVTYPE}=="wlan", KERNEL=="xax[0-9]*ap", KERNEL!="xax*[!0-9]*ap|xax0?*ap", ENV{NM_UNMANAGED}="1"
 # Bind events replace the current tags. Keep the device unit present for
 # the full USB lifetime or BindsTo will stop Xax as the driver attaches.
 ACTION!="remove", SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ATTR{idVendor}=="045e", ATTR{idProduct}=="02e6|02fe|02f9|091e", ENV{.XAX_TRANSPORT}=="", ENV{.XAX_TRANSPORT}="wifi"
