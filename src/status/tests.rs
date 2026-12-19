@@ -195,6 +195,32 @@ fn slot_details_and_watch_output_keep_adapter_boundaries() -> io::Result<()> {
 }
 
 #[test]
+fn pairing_station_prompt_keeps_admission_closed_and_explains_the_retry() -> io::Result<()> {
+    let mut view = snapshot();
+    assert!(
+        serde_json::to_value(&view)?
+            .get("pairing_restart_seconds")
+            .is_none()
+    );
+    view.pairing = false;
+    view.pairing_seconds = 0;
+    view.pairing_feedback = Some(PairingFeedback::Verifying);
+    view.pairing_restart_seconds = Some(27);
+    let data = serde_json::to_value(&view)?;
+    assert_eq!(data["pairing_restart_seconds"], 27);
+    assert_eq!(data["pairing_feedback"]["state"], "verifying");
+    let mut out = Vec::new();
+    Options::default().write(&mut out, false, vec![adapter("1-3")], |_| {
+        Ok(serde_json::from_value(data.clone())?)
+    })?;
+    let text = String::from_utf8(out).unwrap();
+    assert!(text.contains("Pairing window closed"));
+    assert!(text.contains("hold sync again") && text.contains("27s left"));
+    assert!(!text.contains("Verifying device"));
+    Ok(())
+}
+
+#[test]
 fn pairing_result_is_visible_after_the_device_leaves() -> io::Result<()> {
     let read = |_: &str| {
         let mut view = snapshot();

@@ -6,6 +6,9 @@ mod frames;
 mod interface;
 mod netlink;
 mod nm;
+mod pairing;
+#[cfg(test)]
+mod pairing_lab;
 pub(super) mod polling;
 mod roam;
 mod saved;
@@ -13,8 +16,9 @@ mod socket;
 #[cfg(test)]
 mod tests;
 mod toggle;
+mod wake;
 
-use super::{Bonds, Event, Mac, Session, Wireless, control_socket, wire};
+use super::{Bonds, Event, Mac, RetryBeacon, Session, Wireless, control_socket, wire};
 use crate::{gip::SYSTEM, power, status, usb};
 use frames::{Incoming, Kind, Reply};
 pub(crate) use interface::receiver_wake;
@@ -38,9 +42,10 @@ Usage: xax wifi [status]
        xax wifi off
        xax wifi probe INTERFACE [--channel N | --share]
        xax wifi test-radio INTERFACE [--channel N | --share]
-       xax wifi run INTERFACE --auto
+       xax wifi test-wake INTERFACE [[--channel N] [--pause-nm] | --share]
+       xax wifi run INTERFACE --auto [--wake]
        xax wifi run INTERFACE [[--channel N] [--pause-nm] | --share]
-                              [--pair | --saved] [--wifi-only]
+                              [--pair | --saved] [--wifi-only] [--wake]
 
 Automatic switching
   Run xax wifi for setup instructions or xax wifi status for a quick check.
@@ -57,7 +62,13 @@ Automatic switching
 Manual sessions
   probe        Check the card’s capabilities without changing its settings
   test-radio   Briefly start the radio with pairing closed
+  test-wake    Test one manual suspend and reconnect with a paired controller
+               Uses the automatic profile read-only. Stop the card service first.
   run          Use the selected card until you press Ctrl-C
+
+  --wake       Try experimental controller wake with an AP and saved controllers
+               Requires the Xax systemd sleep hook. Other traffic can wake the PC.
+               No Wi-Fi Direct or temporary 6 GHz roam. Off by default.
 
   --auto       Run the automatic service in the foreground
   --wifi-only  Keep using the card even when a dongle is plugged in
@@ -123,19 +134,29 @@ pub(crate) fn command(args: &[String]) -> io::Result<()> {
     let [action, name, flags @ ..] = args else {
         return Err(invalid());
     };
-    if !matches!(action.as_str(), "run" | "probe" | "test-radio") || !interface::valid_name(name) {
+    if !matches!(
+        action.as_str(),
+        "run" | "probe" | "test-radio" | "test-wake"
+    ) || !interface::valid_name(name)
+    {
         return Err(invalid());
     }
-    let automatic = action == "run" && matches!(flags, [flag] if flag == "--auto");
-    let mut start = Start::Normal;
+    let testing = action == "test-wake";
+    let mut wake = testing;
+    let mut start = if testing {
+        Start::TestWake
+    } else {
+        Start::Normal
+    };
     let (mut pause, mut fixed, mut mode) = (false, false, None);
     let mut flags = flags.iter();
     let running = action == "run";
     while let Some(flag) = flags.next() {
         match flag.as_str() {
-            "--auto" if automatic => start = Start::Automatic,
+            "--auto" if running && start == Start::Normal => start = Start::Automatic,
+            "--wake" if running && !wake => wake = true,
             "--wifi-only" if running && !fixed => fixed = true,
-            "--pause-nm" if running && !pause => pause = true,
+            "--pause-nm" if (running || testing) && !pause => pause = true,
             "--pair" if running && start == Start::Normal => start = Start::Pair,
             "--saved" if running && start == Start::Normal => start = Start::Saved,
             "--share" if mode.is_none() => mode = Some(Mode::Share),
@@ -150,17 +171,16 @@ pub(crate) fn command(args: &[String]) -> io::Result<()> {
             _ => return Err(invalid()),
         }
     }
+    let automatic = start == Start::Automatic;
+    if automatic && (mode.is_some() || fixed || pause) {
+        return Err(invalid());
+    }
     let mode = mode.unwrap_or(Mode::Dedicated(None));
     if pause && mode == Mode::Share {
         return Err(invalid());
     }
     if action == "probe" {
-        let plan = Plan::inspect(name, mode, true)?;
-        println!(
-            "Channel {} is available. Use test-radio to check the card.",
-            plan.scan[0]
-        );
-        return Ok(());
+        return interface::probe(name, mode);
     }
     if mode == Mode::Share || automatic {
         eprintln!(
@@ -170,8 +190,16 @@ pub(crate) fn command(args: &[String]) -> io::Result<()> {
     let stop = crate::stop_signals()?;
     let supplement =
         automatic || (!fixed && !pause && start == Start::Saved && mode != Mode::Share);
-    if pause || supplement || mode == Mode::Share {
+    if wake {
+        eprintln!(
+            "Experimental Wi-Fi wake. Unrelated traffic may wake the PC. Use the installed Xax sleep hook and keep a manual wake method available."
+        );
+    }
+    if wake || pause || supplement || mode == Mode::Share {
         signal_hook::flag::register(signal_hook::consts::SIGHUP, stop.clone())?;
+    }
+    if testing {
+        return wake::test(name, mode, pause, &stop);
     }
     if !running {
         let mut plan = Plan::inspect(name, mode, false)?;
@@ -244,7 +272,12 @@ pub(crate) fn command(args: &[String]) -> io::Result<()> {
             mode
         };
         let role = if fixed { Role::Fixed } else { Role::Supplement };
-        match Plan::inspect(name, selected, false).and_then(|plan| {
+        let plan = if wake {
+            Plan::with_wake(name, selected, automatic)
+        } else {
+            Plan::inspect(name, selected, false)
+        };
+        match plan.and_then(|plan| {
             run(
                 plan,
                 name,
@@ -339,6 +372,7 @@ enum Start {
     Pair,
     Saved,
     Triggers,
+    TestWake,
 }
 
 pub(crate) fn receiver(
@@ -384,6 +418,23 @@ pub(crate) fn receiver(
     )
 }
 
+// Closing the owner socket only schedules removal. SharedConnection
+// already waits when it has station settings to restore.
+struct SleepCleanup {
+    phy: u32,
+    wait: bool,
+}
+
+impl Drop for SleepCleanup {
+    fn drop(&mut self) {
+        if (self.wait || Path::new(power::SLEEP).is_dir())
+            && let Err(e) = roam::wait_for_removal(self.phy)
+        {
+            eprintln!("Wi-Fi cleanup before sleep: {e}");
+        }
+    }
+}
+
 fn run(
     mut plan: Plan,
     name: &str,
@@ -397,12 +448,17 @@ fn run(
     // owns the selected profile under the same reservation as a receiver.
     match start {
         Start::Saved => plan.use_saved(saved::select(&Bonds::state_dir()?, plan.mac)?)?,
-        Start::Automatic => plan.use_saved(saved::automatic(&Bonds::state_dir()?, plan.mac)?)?,
+        Start::Automatic | Start::TestWake => {
+            plan.use_saved(saved::automatic(&Bonds::state_dir()?, plan.mac)?)?
+        }
         _ => {}
     }
     // Drop the AP, monitor and identity before a potentially slow station
     // restore. A dongle can take over without waiting on NetworkManager.
-    let _paused;
+    // Declared first so sleep waits for both interface removal and
+    // restoration of the shared or paused station, including on errors.
+    let mut active = None;
+    let mut paused;
     let mut shared;
     let _reservation = control_socket::reserve(plan.mac)?;
     if matches!(role, Role::Supplement) && crate::watch::dongle_present(&usb::adapters()?) {
@@ -411,14 +467,23 @@ fn run(
     // The outgoing driver could have renamed or unpaired a controller
     // while we were waiting for its radio reservation.
     let bonds = Bonds::open(plan.mac)?;
-    if start == Start::Saved && bonds.paired().is_empty() {
+    if !matches!(role, Role::Receiver(..)) {
+        // A card plan depends on the current network and must be discarded
+        // if suspend races setup. USB receivers already hold a per-port lock.
+        let Some(lock) = power::try_active_lock(&Bonds::state_dir()?, Path::new(power::SLEEP))?
+        else {
+            return Ok(None);
+        };
+        active = Some(lock);
+    }
+    if matches!(start, Start::Saved | Start::TestWake) && bonds.paired().is_empty() {
         return Err(io::Error::other(
             "the saved adapter profile has no paired controllers",
         ));
     }
     let saved = match (plan.mode, start) {
         (Mode::Receiver { .. }, Start::Normal) => Some(saved::Channel::load(&bonds)),
-        (Mode::Dedicated(None), Start::Saved | Start::Automatic) => {
+        (Mode::Dedicated(None), Start::Saved | Start::Automatic | Start::TestWake) => {
             // Borrow the receiver's last working channel without giving the
             // card's watcher a handle to update it.
             plan.mode
@@ -444,20 +509,27 @@ fn run(
     if cancelled() {
         return Ok(None);
     }
+    let pairing_support = plan.pairing_support();
+    let trigger = plan.wake;
+    let phy = plan.phy;
+    let mut cleanup = (shared.is_none() && !matches!(role, Role::Receiver(..)))
+        .then(|| SleepCleanup { phy, wait: false });
     let io = socket::Socket::bind(plan.start()?, mac)?;
-    _paused = pause.then(|| io.interfaces.pause_nm(name)).transpose()?;
+    paused = pause.then(|| io.interfaces.pause_nm(name)).transpose()?;
     // The status socket already reserves this port. Only accept commands
     // once the session can process them without waiting for a roam.
     let mut control = control_socket::Server::new(control_socket::adapter(port)?)?;
     let channels = io.interfaces.channels.clone();
     let mut radio = Wifi::new(mac, scan, io);
     radio.shared = shared_radio;
+    radio.pairing_support = pairing_support;
     if let Role::Receiver(Some(controls), _) = &role {
         radio.indicator = Some(controls.indicator());
     }
     let now = Instant::now();
     let mut session = Session::new(&mut radio, start == Start::Triggers, now, bonds);
-    session.read_only = start == Start::Saved;
+    let mut trial = (start == Start::TestWake).then(|| wake::Trial::new(now));
+    session.read_only = matches!(start, Start::Saved | Start::TestWake);
     if let Some(first) = reconnect {
         session.pair.reconnect_scan(now, first);
     }
@@ -468,6 +540,8 @@ fn run(
     if start == Start::Pair {
         session.start_pairing(Instant::now())?;
         println!("Hold the pairing button on one controller until the Xbox light flashes rapidly.");
+    } else if start == Start::TestWake {
+        println!("Turn on exactly one paired controller and move a stick within 90 seconds.");
     } else if start == Start::Saved {
         println!("Turn on a paired controller.");
     } else {
@@ -477,13 +551,22 @@ fn run(
         Role::Receiver(_, wake) => *wake,
         _ => None,
     };
-    session.resume_gamepads(mac);
-    let result = channels.guard(role, saved, shared.as_mut(), |guard| {
-        let result = session.listen(stop, guard, Some(&mut control), &mut status);
-        // The last report can arrive just before shutdown or a handoff.
-        session.confirm_channel(guard);
-        result
-    });
+    if trial.is_none() {
+        session.resume_gamepads(mac);
+    }
+    let supplement = matches!(role, Role::Supplement);
+    let result =
+        channels.guard(role, saved, shared.as_mut(), |guard| {
+            let result = session.listen(stop, guard, Some(&mut control), &mut status, |s, now| {
+                match &mut trial {
+                    Some(test) => test.observe(s, now),
+                    None => Ok(false),
+                }
+            });
+            // The last report can arrive just before shutdown or a handoff.
+            session.confirm_channel(guard);
+            result
+        });
     if let Some(peer) = session.pair.waiter.take() {
         control_socket::reply(
             peer,
@@ -502,7 +585,63 @@ fn run(
             client.stop_outputs(id, session.r);
         }
     }
-    session.park_gamepads(mac);
+    if trial.is_none() {
+        session.park_gamepads(mac);
+    }
+    if let Some(trigger) = trigger {
+        result?;
+        if !sleeping || stop.load(Ordering::Relaxed) || session.bonds.paired().is_empty() {
+            return Ok(None);
+        }
+        // Close clients, their session keys and the packet socket. Retain
+        // only the interface owner and profile reservation across sleep.
+        if let Err(e) = session.wake_ready() {
+            if trial.is_some() {
+                return Err(e);
+            }
+            eprintln!("Skipping Wi-Fi wake on {port}: {e}");
+            return Ok(None);
+        }
+        if let Some(test) = &trial {
+            test.ready(&session)?;
+        }
+        drop(session);
+        drop(control);
+        drop(status);
+        let interfaces = radio.into_interfaces();
+        let attempt = (|| {
+            if let Some(connection) = &mut shared {
+                connection.prepare_wake()?;
+            }
+            cleanup
+                .get_or_insert_with(|| SleepCleanup { phy, wait: false })
+                .wait = true;
+            interfaces.sleep(trigger, &mut active, stop, supplement, trial.is_some())
+        })();
+        if let Some(test) = trial {
+            attempt?;
+            active = power::try_active_lock(&Bonds::state_dir()?, Path::new(power::SLEEP))?;
+            if active.is_none() || stop.load(Ordering::Relaxed) {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+            test.reconnect(interfaces, mac, channel, shared_radio, port, stop)?;
+            // The trial reports success only after teardown. Shared station
+            // overrides were released by prepare_wake before arming.
+            if let Some(guard) = &mut cleanup {
+                guard.wait = false;
+            }
+            roam::wait_for_removal(phy)?;
+            if let Some(guard) = &mut paused {
+                guard.restore()?;
+            }
+            return Ok(Some(channel));
+        }
+        if let Err(e) = attempt {
+            eprintln!("Wi-Fi wake on {port} failed: {e}");
+        }
+        // The watcher rediscovers the card and starts a fresh session.
+        return Ok(None);
+    }
     if sleeping
         && let Some((adapter, active)) = wake
         && result.is_ok()
@@ -534,6 +673,8 @@ fn run(
 trait Air {
     fn beacon(&self, pairing: bool) -> io::Result<()>;
     fn tune(&self, channel: u8, pairing: bool) -> io::Result<()>;
+    fn retry_pairing(&self, frame: &[u8]) -> io::Result<()>;
+    fn pairing_station(&self, peer: Mac, add: bool) -> io::Result<()>;
     fn transmit(&self, frame: &[u8], setup: bool) -> io::Result<()>;
 }
 
@@ -745,25 +886,6 @@ impl Peer {
     }
 }
 
-// A reported TX failure is distinct from an absent status. Give delayed
-// association requests a chance after all three attempts explicitly failed.
-#[derive(Default)]
-struct Delivery {
-    sent: u8,
-    missed: u8,
-    acknowledged: bool,
-    failed_at: Option<Instant>,
-}
-
-const PAIR_ATTEMPTS: u8 = 3;
-
-impl Delivery {
-    fn confirm(&mut self) {
-        self.acknowledged = true;
-        self.failed_at = None;
-    }
-}
-
 // The slot, link key and all ordinary output are released immediately.
 // Only this sealed command can outlive its association, for one wake.
 struct PowerOff {
@@ -779,7 +901,12 @@ struct Wifi<T> {
     indicator: Option<Arc<AtomicU8>>,
     peers: BTreeMap<u8, Peer>,
     power_offs: BTreeMap<Mac, PowerOff>,
-    delivery: Delivery,
+    pairing_support: pairing::Support,
+    delivery: pairing::Delivery,
+    #[cfg(test)]
+    trial_peers: Option<Vec<Mac>>,
+    #[cfg(test)]
+    trial_start: Option<Instant>,
     ack_window: Option<u8>,
     stopping: bool,
     shared: bool,
@@ -795,7 +922,12 @@ impl<T: Air> Wifi<T> {
             indicator: None,
             peers: BTreeMap::new(),
             power_offs: BTreeMap::new(),
-            delivery: Delivery::default(),
+            pairing_support: pairing::Support::ApOnly,
+            delivery: pairing::Delivery::default(),
+            #[cfg(test)]
+            trial_peers: None,
+            #[cfg(test)]
+            trial_start: None,
             ack_window: None,
             stopping: false,
             shared: false,
@@ -1014,11 +1146,23 @@ impl<T: Air> Wireless for Wifi<T> {
         self.io.beacon(enabled)
     }
     fn pair(&mut self, peer: Mac) -> io::Result<bool> {
-        let sent = self.send(peer, 0x70, &wire::PAIR_RESPONSE)?;
-        self.delivery.sent += u8::from(sent);
-        Ok(sent)
+        self.submit_pairing(peer)
+    }
+    fn release_pairing_peer(&mut self) -> io::Result<()> {
+        if let Some(peer) = self.delivery.station {
+            match self.io.pairing_station(peer, false) {
+                Ok(()) => (),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+                Err(e) => return Err(e),
+            }
+            self.delivery.station = None;
+        }
+        Ok(())
     }
     fn associate(&mut self, id: u8, peer: Mac) -> io::Result<bool> {
+        if self.delivery.station == Some(peer) {
+            self.release_pairing_peer()?;
+        }
         if !self.send(peer, 0x10, &wire::ASSOC_RESPONSE)? {
             return Ok(false);
         }
@@ -1217,6 +1361,17 @@ impl<T: Air> Session<'_, Wifi<T>> {
             return Ok(());
         };
         let peer = frame.peer;
+        // The isolated hardware trial may only answer the owner's pads.
+        // Enrollment still starts empty and verifies the full credential.
+        #[cfg(test)]
+        if self
+            .r
+            .trial_peers
+            .as_ref()
+            .is_some_and(|peers| !peers.contains(&peer))
+        {
+            return Ok(());
+        }
         if let Some(off) = self.r.power_offs.get(&peer) {
             // The key is gone. Use only the wake timing, never process
             // input or let the old session survive a new association.
@@ -1235,7 +1390,10 @@ impl<T: Air> Session<'_, Wifi<T>> {
                     }
                     return Ok(());
                 }
-                Kind::Pair { .. } | Kind::Associate | Kind::Reassociate | Kind::Disconnect => {
+                Kind::Pair { .. }
+                | Kind::Associate { .. }
+                | Kind::Reassociate
+                | Kind::Disconnect => {
                     self.r.power_offs.remove(&peer);
                 }
                 _ => (),
@@ -1245,24 +1403,8 @@ impl<T: Air> Session<'_, Wifi<T>> {
             && self.bonds.invited(peer, now)
             && self.clients.existing_slot(peer).is_none();
         let event = match frame.kind {
-            Kind::Sent(Reply::Pairing, acked) if invited => {
-                let delivery = &mut self.r.delivery;
-                if acked {
-                    delivery.confirm();
-                    println!("Pairing in progress. Waiting for the controller to connect.");
-                } else if !delivery.acknowledged && delivery.missed < delivery.sent {
-                    delivery.missed += 1;
-                    if delivery.missed == PAIR_ATTEMPTS {
-                        delivery.failed_at = Some(now);
-                        eprintln!("No ACK for any of the {PAIR_ATTEMPTS} Wi-Fi pairing replies.");
-                    } else if delivery.sent == 1 {
-                        // Retry once in this window. The controller may have
-                        // left the channel, so reserve the final reply for
-                        // its next request instead of another TX status.
-                        self.r.pair(peer)?;
-                    }
-                }
-                None
+            Kind::Sent(Reply::Pairing(tx), acked) if invited => {
+                return self.pairing_status(peer, tx, acked, now);
             }
             Kind::Sent(stage @ (Reply::Association | Reply::Reassociation), acked)
                 if self.clients.existing_slot(peer).is_some() =>
@@ -1286,28 +1428,14 @@ impl<T: Air> Session<'_, Wifi<T>> {
                 }
                 None
             }
-            // A retry from the pad does not extend its invitation, reopen
-            // pairing to other devices, or bypass the reply budget.
-            Kind::Pair { .. } if invited => {
-                if self.r.delivery.sent < PAIR_ATTEMPTS && !self.r.delivery.acknowledged {
-                    self.r.pair(peer)?;
-                }
-                None
+            Kind::Pair { sequence, retry } => {
+                return self.pairing_request(peer, sequence, retry, frame.signal, now, invited);
             }
-            Kind::Pair { retry } if self.pair.accepts(now) => {
-                self.r.delivery = Delivery::default();
-                let signal = frame
-                    .signal
-                    .map(|v| format!(" · {v} dBm"))
-                    .unwrap_or_default();
-                let attempt = if retry { "retry" } else { "request" };
-                println!(
-                    "Controller pairing {attempt}{signal} · channel {}",
-                    self.r.channel()
-                );
-                Some(Event::Pair(peer))
+            Kind::Associate { power_on: true } if !self.bonds.admits(peer, now) => {
+                // No association response or admission before sync.
+                return self.prepare_early_reply(peer, now);
             }
-            Kind::Associate => {
+            Kind::Associate { .. } => {
                 // Until the first poll or Hello, a duplicate can mean the
                 // AP reply was lost. Answer without renewing the slot or
                 // resetting discovery. Later requests use normal admission.
@@ -1336,13 +1464,14 @@ impl<T: Air> Session<'_, Wifi<T>> {
                     .existing_slot(peer)
                     .is_none_or(|slot| self.clients.0[&slot].link == super::Link::Encrypted) =>
             {
-                let pairing = self.pair.accepts(now);
+                let pairing = self.pair.accepts(now)
+                    || (invited && self.pair.retry_beacon.is_some_and(|b| now < b.until));
                 let admitted = self.bonds.admits(peer, now);
                 if !pairing && !admitted {
                     return Ok(());
                 }
-                // A directed probe must see the same pairing flag as the
-                // beacon. Only a separate pairing request grants admission.
+                // Once reserved, only the candidate sees a directed retry
+                // invitation. A probe never grants admission.
                 let beacon = wire::beacon_frame(self.r.mac, self.r.channel(), pairing);
                 // Unpaired probes cannot hold the scan on one channel.
                 if self.r.send(peer, 0x50, &beacon[24..])? && admitted {
@@ -1354,10 +1483,10 @@ impl<T: Air> Session<'_, Wifi<T>> {
         };
         if let Some(event) = event {
             self.handle(Some(event), now)?;
-            // An accepted association proves the invitation arrived, even
-            // if every TX status reported failure and this link drops.
+            // Association ends delivery retries even if this link drops.
+            // A pad can remember this address without hearing our reply.
             if invited && self.clients.existing_slot(peer).is_some() {
-                self.r.delivery.confirm();
+                self.pairing_associated(now)?;
             }
             if let Some(id) = self.r.ack_window.take()
                 && let Some(station) = self.r.peers.get_mut(&id)
@@ -1395,17 +1524,7 @@ impl<T: Air> Session<'_, Wifi<T>> {
             eprintln!("Unpaired controller missed the power-off request. Turn it off manually.");
             self.r.disassociate(mac)?;
         }
-        if let Some(at) = self.r.delivery.failed_at
-            && now.saturating_duration_since(at) >= Duration::from_secs(2)
-        {
-            self.r.delivery.failed_at = None;
-            if let Some(peer) = self.pair.candidate
-                && self.clients.existing_slot(peer).is_none()
-            {
-                eprintln!("The controller did not associate. Try a different Wi-Fi radio.");
-                self.end_pairing(status::PairingFeedback::Failed)?;
-            }
-        }
+        self.expire_pairing_delivery(now)?;
         // Idle pads still exchange QoS polls. Only fresh authenticated data
         // or a poll can extend the lifetime of an encrypted link.
         let mut timed_out = false;
@@ -1455,6 +1574,7 @@ impl Session<'_, Wifi<socket::Socket>> {
         guard: &interface::Guard,
         mut control: Option<&mut control_socket::Server>,
         status: &mut status::Server,
+        mut observe: impl FnMut(&Self, Instant) -> io::Result<bool>,
     ) -> io::Result<()> {
         let mut inhibitor = power::Inhibitor::default();
         let mut next_power = Instant::now();
@@ -1485,6 +1605,9 @@ impl Session<'_, Wifi<socket::Socket>> {
                 }
                 if self.expire_wifi(now)? {
                     guard.controller_timeout.store(true, Ordering::Relaxed);
+                }
+                if observe(self, now)? {
+                    return Ok(());
                 }
                 self.maintenance(&mut inhibitor, now);
                 self.confirm_channel(guard);

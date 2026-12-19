@@ -39,8 +39,17 @@ enum ReconnectChannel {
     Candidate,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct RetryBeacon {
+    until: Instant,
+    restart: bool,
+}
+
 struct Pairing {
     opened_at: Option<Instant>,
+    // The Wi-Fi beacon can briefly advertise a retry to the selected
+    // candidate. Only opened_at can grant a new invitation.
+    retry_beacon: Option<RetryBeacon>,
     until: Instant,
     next_scan: Option<Instant>,
     reconnecting: bool,
@@ -58,6 +67,7 @@ impl Pairing {
     fn new(now: Instant) -> Self {
         Self {
             opened_at: None,
+            retry_beacon: None,
             candidate: None,
             last_paired: None,
             feedback: None,
@@ -126,8 +136,31 @@ impl Pairing {
     fn accepts(&self, now: Instant) -> bool {
         self.opened_at.is_some_and(|start| start <= now) && now < self.until
     }
+
+    fn restart_seconds(&self, now: Instant) -> Option<u64> {
+        let retry = self.retry_beacon.filter(|b| b.restart && now < b.until)?;
+        let left = retry.until.duration_since(now);
+        Some(left.as_secs() + u64::from(left.subsec_nanos() != 0))
+    }
+
+    fn progress(&mut self, message: &str) {
+        println!("{message}");
+        if let Some(peer) = &mut self.waiter {
+            let _ = writeln!(peer, "INFO {message}");
+        }
+    }
+
+    fn report_restart(&mut self, now: Instant) {
+        if let Some(seconds) = self.restart_seconds(now)
+            && let Some(waiter) = &mut self.waiter
+        {
+            let _ = writeln!(waiter, "INFO {}", crate::status::restart_prompt(seconds));
+        }
+    }
+
     fn close(&mut self) {
         self.opened_at = None;
+        self.retry_beacon = None;
         self.next_scan = None;
         self.reconnecting = false;
     }
@@ -1926,6 +1959,8 @@ impl<'a, R: Wireless> Session<'a, R> {
             self.end_pairing(PairingFeedback::Cancelled)?;
         }
         if self.pair.start(now) {
+            // A command can arrive after expiry but before the next tick.
+            self.r.release_pairing_peer()?;
             // A manual request can interrupt a closed startup scan on an
             // arbitrary channel. Keep active players on their channel.
             if self.clients.0.is_empty() {
@@ -1937,11 +1972,12 @@ impl<'a, R: Wireless> Session<'a, R> {
     }
 
     fn end_pairing(&mut self, feedback: PairingFeedback) -> io::Result<()> {
-        let was_open = self.pair.opened_at.is_some();
+        let was_open = self.pair.opened_at.is_some() || self.pair.retry_beacon.is_some();
         let candidate = self.pair.candidate;
         self.pair.close();
         self.pair.finish(feedback);
         self.bonds.cancel_invitation();
+        self.r.release_pairing_peer()?;
         if let Some(mac) = candidate {
             self.disconnect_unpaired(mac, "pairing ended")?;
         }
@@ -2004,6 +2040,7 @@ impl<'a, R: Wireless> Session<'a, R> {
                 )),
             );
         }
+        self.pair.report_restart(now);
         self.report_approval();
         Ok(())
     }
@@ -2232,7 +2269,7 @@ impl<'a, R: Wireless> Session<'a, R> {
                     return Ok(());
                 }
                 self.pair.verify(mac, self.bonds.invite(mac, now));
-                println!("Wireless device pairing request answered");
+                println!("Pairing reply submitted. Waiting for the controller to associate.");
                 self.set_pairing(false)?;
             }
             Some(Event::Associate(mac)) if self.bonds.admits(mac, now) => {
@@ -2502,11 +2539,8 @@ impl<'a, R: Wireless> Session<'a, R> {
                 if retry_saved && now < self.pair.until {
                     // Keep the waiter and deadline, never renew permission
                     // to replace a credential or admit a second controller.
-                    let message = "Pairing saved. Waiting for the controller to reconnect.";
-                    println!("{message}");
-                    if let Some(peer) = &mut self.pair.waiter {
-                        let _ = writeln!(peer, "INFO {message}");
-                    }
+                    self.pair
+                        .progress("Pairing saved. Waiting for the controller to reconnect.");
                 } else {
                     self.bonds.cancel_invitation();
                     self.pair.finish(if now >= self.pair.until {
@@ -2525,7 +2559,10 @@ impl<'a, R: Wireless> Session<'a, R> {
     }
     fn tick(&mut self) -> io::Result<()> {
         match self.pair.tick(Instant::now(), &self.clients) {
-            Tick::Close => self.finish_scan()?,
+            Tick::Close => {
+                self.r.release_pairing_peer()?;
+                self.finish_scan()?;
+            }
             Tick::VerificationExpired => self.end_pairing(PairingFeedback::TimedOut)?,
             Tick::Scan => {
                 self.r.next_channel(self.pair.opened_at.is_some())?;

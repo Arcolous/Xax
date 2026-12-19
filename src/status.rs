@@ -138,6 +138,12 @@ pub enum PairingFeedback {
     Failed,
 }
 
+pub(crate) fn restart_prompt(seconds: u64) -> String {
+    format!(
+        "Controller address learned. Turn the same controller off and back on now, then hold sync again until it flashes rapidly ({seconds}s left)."
+    )
+}
+
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum Transport {
@@ -154,6 +160,8 @@ pub struct Snapshot {
     pub connected: usize,
     pub pairing: bool,
     pub pairing_seconds: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pairing_restart_seconds: Option<u64>,
     pub pairing_feedback: Option<PairingFeedback>,
     pub devices: Vec<Device>,
     pub channel: Option<u8>,

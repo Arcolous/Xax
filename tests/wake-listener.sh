@@ -1,11 +1,14 @@
 #!/usr/bin/env bash
-# Offline checks, live observation and isolated RAM tests. Only --handoff-sleep waits for system sleep.
+# Only --wifi-sleep, --wifi-pattern and --handoff-sleep wait for a manual suspend.
 set -euo pipefail
 port_pattern='^[0-9]+-[0-9]+(\.[0-9]+)*$'
 channels='^(1|6|11|36|40|44|48|149|153|157|161|165)$'
 handoff='^--handoff(-(reset|rebind|ram|rx|wake|sleep|return))?$'
 if (( $# == 1 )) && [[ $1 == --check || $1 == --ram-check ]]; then
     mode=${1#--}
+elif (( EUID != 0 && $# == 2 )) && [[ ( $1 == --wifi-observe || $1 == --wifi-sleep || $1 == --wifi-pattern ) && $2 =~ ^[[:alnum:]_][[:alnum:]_.-]{0,14}$ ]]; then
+    mode=${1#--}
+    wifi=$2
 elif (( EUID != 0 && $# == 2 )) && [[ ( $1 == --ram-test || $1 == --usb-test ) && $2 =~ $port_pattern ]]; then
     mode=${1#--}
     port=$2
@@ -22,7 +25,7 @@ elif (( EUID != 0 && $# == 2 )) && [[ $1 =~ $port_pattern && $2 =~ $channels ]];
     port=$1
     channel=$2
 else
-    echo "Run as your normal user with the Xbox USB port and channel from xax status." >&2
+    echo "Usage: bash tests/wake-listener.sh {--wifi-observe | --wifi-sleep | --wifi-pattern} INTERFACE" >&2
     echo "Usage: bash tests/wake-listener.sh --check | --inspect PORT | [--handoff | --handoff-reset | --handoff-rebind | --handoff-ram | --handoff-rx | --handoff-wake | --handoff-sleep | --handoff-return] PORT CHANNEL | --ram-check | --ram-test PORT | --usb-test PORT" >&2
     exit 2
 fi
@@ -77,6 +80,11 @@ if [[ $mode != check && $mode != ram-check ]]; then
 fi
 "$runner" "${offline[@]}" "$lab" radio::loader::sample:: wake_handoff_
 if [[ $mode == check ]]; then exit 0; fi
+if [[ $mode == wifi-* ]]; then
+    test_name=${lab}::${mode/-/_}
+    grep -Fxq "$test_name: test" <<< "$listed"
+    exec sudo env XAX_TEST_WIFI="$wifi" "$runner" --exact "$test_name" --ignored --nocapture
+fi
 if [[ $ram == true ]]; then
     test_name=radio::loader::ram::cold::cold_receiver_upload
     "$runner" --list --exact "$test_name" | grep -Fx "$test_name: test" >/dev/null

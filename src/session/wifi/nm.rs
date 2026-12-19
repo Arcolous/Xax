@@ -337,6 +337,7 @@ pub(super) struct Pause<'a> {
     name: &'a str,
     index: u32,
     marker: Option<PathBuf>,
+    pending: bool,
 }
 
 impl<'a> Pause<'a> {
@@ -360,6 +361,7 @@ impl<'a> Pause<'a> {
             name,
             index,
             marker,
+            pending: true,
         };
         nmcli(&["device", "set", name, "managed", "no"])?;
         if state(name)? != 10 || interface::index(&path)? != index {
@@ -370,11 +372,18 @@ impl<'a> Pause<'a> {
         println!("NetworkManager paused on {name} for this session.");
         Ok(guard)
     }
+
+    pub fn restore(&mut self) -> io::Result<()> {
+        if std::mem::take(&mut self.pending) {
+            restore(self.name, self.index, self.marker.as_deref())?;
+        }
+        Ok(())
+    }
 }
 
 impl Drop for Pause<'_> {
     fn drop(&mut self) {
-        if let Err(e) = restore(self.name, self.index, self.marker.as_deref()) {
+        if let Err(e) = self.restore() {
             eprintln!(
                 "Could not restore {}: {e}. Check the interface before running sudo nmcli device set {} managed reset",
                 self.name, self.name

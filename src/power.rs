@@ -96,20 +96,46 @@ impl Drop for Inhibitor {
     }
 }
 
+pub fn try_active_lock(device: &Path, marker: &Path) -> io::Result<Option<File>> {
+    if marker.try_exists()? {
+        return Ok(None);
+    }
+    let file = File::open(device)?;
+    match file.try_lock_shared() {
+        // The sleep unit may have started between the check and the lock.
+        Ok(()) if !marker.try_exists()? => Ok(Some(file)),
+        Ok(()) | Err(fs::TryLockError::WouldBlock) => Ok(None),
+        Err(fs::TryLockError::Error(e)) => Err(e),
+    }
+}
+
 pub fn active_lock(device: &Path, marker: &Path, stop: &AtomicBool) -> io::Result<Option<File>> {
     while !stop.load(Ordering::Relaxed) {
-        if !marker.try_exists()? {
-            let file = File::open(device)?;
-            match file.try_lock_shared() {
-                // The sleep unit may have started between the check and the lock.
-                Ok(()) if !marker.try_exists()? => return Ok(Some(file)),
-                Ok(()) | Err(fs::TryLockError::WouldBlock) => {}
-                Err(fs::TryLockError::Error(e)) => return Err(e),
-            }
+        if let Some(file) = try_active_lock(device, marker)? {
+            return Ok(Some(file));
         }
         thread::sleep(POLL);
     }
     Ok(None)
+}
+
+fn wait_for_release(path: &Path, name: &str, deadline: Instant) -> io::Result<()> {
+    let dir = match File::open(path) {
+        Ok(dir) => dir,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    loop {
+        match dir.try_lock() {
+            Ok(()) => return Ok(()),
+            Err(fs::TryLockError::WouldBlock) if Instant::now() < deadline => thread::sleep(POLL),
+            Err(e) => {
+                return Err(io::Error::other(format!(
+                    "{name} did not finish sleep preparation: {e}"
+                )));
+            }
+        }
+    }
 }
 
 pub fn wait_for_adapters() -> io::Result<()> {
@@ -120,26 +146,15 @@ pub fn wait_for_adapters() -> io::Result<()> {
     }
     let deadline = Instant::now() + Duration::from_secs(20);
     for adapter in crate::usb::adapters()? {
-        match File::open(adapter.sysfs()) {
-            Ok(dir) => loop {
-                match dir.try_lock() {
-                    Ok(()) => break,
-                    Err(fs::TryLockError::WouldBlock) if Instant::now() < deadline => {
-                        thread::sleep(POLL);
-                    }
-                    Err(e) => {
-                        return Err(io::Error::other(format!(
-                            "adapter {} did not finish sleep preparation: {e}",
-                            adapter.port
-                        )));
-                    }
-                }
-            },
-            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
-            Err(e) => return Err(e),
-        }
+        wait_for_release(
+            &adapter.sysfs(),
+            &format!("adapter {}", adapter.port),
+            deadline,
+        )?;
     }
-    Ok(())
+    // All computer cards share this private, stable directory. No need to
+    // discover unrelated radios or depend on an interface surviving sleep.
+    wait_for_release(&crate::bonds::Bonds::state_dir()?, "Xax Wi-Fi", deadline)
 }
 
 pub fn wake_policy(device: &Path) -> io::Result<Option<bool>> {
@@ -248,6 +263,26 @@ mod tests {
     }
 
     #[test]
+    fn wifi_barrier_waits_for_all_sessions_and_rejects_late_starts() -> io::Result<()> {
+        let root = std::env::temp_dir().join(format!("xax-wifi-pm-{}", std::process::id()));
+        let marker = root.join("sleep");
+        wait_for_release(&root, "Wi-Fi", Instant::now())?; // never started
+        fs::create_dir(&root)?;
+        let a = try_active_lock(&root, &marker)?.unwrap();
+        let b = try_active_lock(&root, &marker)?.unwrap();
+        fs::create_dir(&marker)?;
+        assert!(try_active_lock(&root, &marker)?.is_none());
+        drop(a);
+        assert!(wait_for_release(&root, "Wi-Fi", Instant::now()).is_err());
+        drop(b);
+        wait_for_release(&root, "Wi-Fi", Instant::now() + Duration::from_secs(2))?;
+        assert!(try_active_lock(&root, &marker)?.is_none());
+        fs::remove_dir(&marker)?;
+        assert!(try_active_lock(&root, &marker)?.is_some());
+        fs::remove_dir(root)
+    }
+
+    #[test]
     fn sleep_barrier_and_wake_policy() -> io::Result<()> {
         let root = std::env::temp_dir().join(format!("xax-pm-{}", std::process::id()));
         fs::create_dir(&root)?;
@@ -272,8 +307,10 @@ mod tests {
             Err(fs::TryLockError::WouldBlock)
         ));
         drop(active);
-        barrier.try_lock().unwrap();
         drop(barrier);
+        // Another test can fork with a copy of the lock until exec.
+        // Exercise the same bounded wait as the system sleep hook.
+        wait_for_release(&root, "adapter", Instant::now() + Duration::from_secs(2))?;
 
         let (tx, rx) = std::sync::mpsc::channel();
         thread::scope(|scope| -> io::Result<()> {

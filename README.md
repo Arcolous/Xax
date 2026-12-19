@@ -151,7 +151,7 @@ On other distributions, install a C toolchain, `pkg-config`, OpenSSL development
 | Keep a card with its own profile selected for a foreground session | `sudo xax wifi run INTERFACE --wifi-only` |
 | Use direct USB for one explicitly selected receiver model | `./install.sh --usb-firmware /path/to/02e6.bin` |
 
-The [optional Wi-Fi service](WIFI.md#dongle-priority) is off by default. Run `sudo xax wifi on` to enable it across reboots. You can pair your first controller without a dongle. With no receiver attached, `xax probe`, `xax status` and controller commands automatically use the enabled card. Plugging in an Xbox receiver gives it priority.
+The [optional Wi-Fi service](WIFI.md#dongle-priority) is off by default. Run `sudo xax wifi on` to enable it across reboots. [First pairing without a dongle](TEST.md#fresh-pairing-without-a-dongle) is experimental, even on cards that reconnect saved controllers reliably. With no receiver attached, `xax probe`, `xax status` and controller commands automatically use the enabled card. Plugging in an Xbox receiver gives it priority.
 
 On 6 GHz, Xax can [temporarily move to 5 GHz](WIFI.md#internet-on-the-same-radio) on the same network and hold that access point during play. Sharing can temporarily disable Wi-Fi power saving, increasing battery use. Xax leaves saved network profiles unchanged.
 
@@ -168,6 +168,8 @@ For USB, plug in the adapter. Xax starts a service for each supported adapter an
 1. Run `xax pair` or press the adapter’s pairing button. The original dongle blinks while the 60-second pairing window is open. Use `xax status --watch` on any model.
 2. Turn on the controller and hold its pairing button until the Xbox light flashes rapidly. Check for an [approval request](#uncertified-devices) if the device has an unfamiliar issuer. Repeat both steps for each new controller.
 3. To reconnect a paired controller, press the Xbox button.
+
+**For computer Wi-Fi, start with `xax pair --wait` and the pad off.** Power it on normally, then hold sync until the light flashes rapidly. If the pad remembers this receiver, Xax may print `Prepared a directed reply` before you press sync. A new receiver may still need a second attempt. If Xax says `Controller address learned`, turn the same controller off and back on immediately, then hold sync again until the light flashes rapidly. Leave the command running. See [pairing on a Wi-Fi card](WIFI.md#pair-and-check-input).
 
 Use `xax pair --wait` to keep the command open until the controller connects. It prints the device name and slot once setup is complete. For gamepads, Xax waits for the first valid main input report to reach Linux. A resting report counts, so you can leave the controls untouched. It exits with an error if pairing times out, fails or is cancelled. Only one command can wait per adapter. A second waiter replaces the first.
 

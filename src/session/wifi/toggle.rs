@@ -88,7 +88,8 @@ pub(super) fn overview() -> io::Result<()> {
         "
 Xax can use your Wi-Fi card without an Xbox adapter. Plugging in an
 adapter gives it priority. Games keep their gamepads for 30 seconds
-while controllers reconnect. The card cannot wake the PC.
+while controllers reconnect. Card wake is off by default. Check experimental
+wake support with xax wifi probe INTERFACE.
 
 Xax shares a compatible connection or uses the disconnected card.
 Sharing may interrupt Wi-Fi and can temporarily move a 6 GHz connection

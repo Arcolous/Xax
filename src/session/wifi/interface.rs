@@ -1,12 +1,16 @@
 //! Use a separate AP for hardware ACKs and timed beacons, and a passive
 //! monitor alongside it for Xbox management subtypes and QoS frames.
 //! Only a disconnected, dedicated station can be reserved for Xbox use.
+mod capabilities;
+mod evidence;
 mod health;
 #[cfg(test)]
 mod isolation;
 pub(super) mod powersave;
+mod suspend;
 #[cfg(all(test, xax_wake_lab))]
 mod wake_lab;
+pub(super) mod wow;
 
 use super::netlink::{self, Attributes, Nl80211, attributes, get, number};
 use super::roam;
@@ -31,6 +35,8 @@ const NEW_INTERFACE: u8 = 7;
 const SET_BEACON: u8 = 14;
 const START_AP: u8 = 15;
 const STOP_AP: u8 = 16;
+const NEW_STATION: u8 = 19;
+const DEL_STATION: u8 = 20;
 const SET_BSS: u8 = 25;
 
 // Stable values from linux/nl80211.h.
@@ -42,6 +48,9 @@ const MAC: u16 = 6;
 const BEACON_INTERVAL: u16 = 12;
 const DTIM_PERIOD: u16 = 13;
 const BEACON_HEAD: u16 = 14;
+const STA_AID: u16 = 16;
+const STA_LISTEN_INTERVAL: u16 = 18;
+const STA_SUPPORTED_RATES: u16 = 19;
 const BANDS: u16 = 22;
 const MONITOR_FLAGS: u16 = 23;
 const SUPPORTED: u16 = 32;
@@ -49,6 +58,7 @@ const BASIC_RATES: u16 = 36;
 const FREQ: u16 = 38;
 const FRAME_DATA: u16 = 51;
 const SSID: u16 = 52;
+const STA_FLAGS2: u16 = 67;
 const PRIVACY: u16 = 70;
 const TX_FRAME_TYPES: u16 = 99;
 const FRAME_TYPE: u16 = 101;
@@ -58,6 +68,7 @@ const SOFTWARE: u16 = 121;
 const HIDDEN_SSID: u16 = 126;
 const TX_NO_CCK_RATE: u16 = 135;
 const WIDTH: u16 = 159;
+const STA_CAPABILITY: u16 = 171;
 const SPLIT_WIPHY_DUMP: u16 = 174;
 const SOCKET_OWNER: u16 = 204;
 
@@ -106,17 +117,24 @@ enum Sharing {
 // Drivers can put AP and station in one combined limit or separate
 // limits. Software interface types do not consume hardware slots.
 fn sharing_support(phy: &[u8], ap_role: u32, channels: u32) -> Sharing {
+    combination_support(phy, [STATION, ap_role, MONITOR].map(|t| t as u16), channels)
+}
+
+fn combination_support<const N: usize>(phy: &[u8], required: [u16; N], channels: u32) -> Sharing {
     let software = get(phy, SOFTWARE).unwrap_or_default();
-    let required = [STATION, ap_role, MONITOR].map(|t| t as u16);
     let hardware = required.into_iter().filter(|&t| get(software, t).is_none());
     let count = hardware.clone().count() as u32;
+    // A single hardware interface needs no combination advertisement.
+    if count <= 1 && channels == 1 {
+        return Sharing::Supported;
+    }
     let mut support = Sharing::Unsupported;
     'combos: for (_, combo) in attributes(get(phy, COMBINATIONS).unwrap_or_default()) {
         // NL80211_IFACE_COMB_MAXNUM and NUM_CHANNELS
         if number(combo, 2).unwrap_or(0) < count || number(combo, 4).unwrap_or(0) < channels {
             continue;
         }
-        let mut covered = [false; 3];
+        let mut covered = [false; N];
         for (_, limit) in attributes(get(combo, 1).unwrap_or_default()) {
             // NL80211_IFACE_LIMIT_TYPES and MAX
             let types = get(limit, 2).unwrap_or_default();
@@ -162,12 +180,17 @@ fn supports_replies(phy: &[u8], role: u32) -> bool {
 // group owners. Prefer it only if the AP combination lacks that capability.
 // Both interfaces still use the station's primary channel during play.
 fn ap_role(mode: Mode, phy: &[u8]) -> u32 {
-    if mode == Mode::Share
-        && get(phy, SUPPORTED).is_some_and(|roles| get(roles, P2P_GO as u16).is_some())
-        && supports_replies(phy, P2P_GO)
-        && sharing_support(phy, P2P_GO, 2) == Sharing::Supported
-        && sharing_support(phy, AP, 2) == Sharing::Unsupported
+    let roles = get(phy, SUPPORTED).unwrap_or_default();
+    if mode != Mode::Share || get(roles, P2P_GO as u16).is_none() || !supports_replies(phy, P2P_GO)
     {
+        return AP;
+    }
+    let dual_go = sharing_support(phy, P2P_GO, 2) == Sharing::Supported
+        && sharing_support(phy, AP, 2) == Sharing::Unsupported;
+    let missing_ap = get(roles, AP as u16).is_none()
+        || !supports_replies(phy, AP)
+        || sharing_support(phy, AP, 1) == Sharing::Unsupported;
+    if dual_go || (missing_ap && sharing_support(phy, P2P_GO, 1) != Sharing::Unsupported) {
         P2P_GO
     } else {
         AP
@@ -248,7 +271,7 @@ fn check_channel(mode: Mode, current: Option<u32>, available: &[u8]) -> io::Resu
     Ok(channel)
 }
 
-fn receiver_address(permanent: &str) -> io::Result<Mac> {
+fn unicast_address(permanent: &str) -> io::Result<Mac> {
     let mut parts = permanent.split(':');
     let mut factory = [0; 6];
     for byte in &mut factory {
@@ -261,7 +284,36 @@ fn receiver_address(permanent: &str) -> io::Result<Mac> {
     if parts.next().is_some() || factory == [0; 6] || factory[0] & 1 != 0 {
         return Err(invalid());
     }
-    Ok(crate::usb::xbox_address(factory))
+    Ok(factory)
+}
+
+fn receiver_address(permanent: &str) -> io::Result<Mac> {
+    unicast_address(permanent).map(crate::usb::xbox_address)
+}
+
+// NetworkManager can retain a BSSID after cfg80211 expires it. Check the
+// kernel's cache on this exact station before asking the supplicant to roam.
+pub(super) fn recent_ap(parent: u32, bssid: &str, mhz: u32) -> io::Result<bool> {
+    const GET_SCAN: u8 = 32;
+    let mac = unicast_address(bssid)?;
+    let mut attrs = Attributes::default();
+    attrs.number(IFINDEX, parent);
+    let results = Nl80211::open()?.dump(GET_SCAN, &attrs)?;
+    Ok(seen_recently(&results, &mac, mhz))
+}
+
+fn seen_recently(results: &[u8], mac: &Mac, mhz: u32) -> bool {
+    const BSS: u16 = 47;
+    const BSS_BSSID: u16 = 1;
+    const BSS_FREQUENCY: u16 = 2;
+    const BSS_SEEN_MS_AGO: u16 = 10;
+    // Allow five seconds of margin on cfg80211's 30-second scan lifetime.
+    attributes(results).any(|(kind, row)| {
+        kind == BSS
+            && get(row, BSS_BSSID) == Some(mac)
+            && number(row, BSS_FREQUENCY) == Some(mhz)
+            && number(row, BSS_SEEN_MS_AGO).is_some_and(|age| age < 25_000)
+    })
 }
 
 fn check_address(mode: Mode, station: &[u8], mac: Mac, path: &Path) -> io::Result<()> {
@@ -473,17 +525,32 @@ impl Mode {
 
 pub(super) struct Plan {
     nl: Nl80211,
-    phy: u32,
+    pub phy: u32,
+    basic_rates: [bool; 2],
+    station_tx: bool,
     parent: u32,
     roam: Option<(roam::Target, Sharing)>,
     pub mac: Mac,
     pub scan: Vec<u8>,
     pub mode: Mode,
+    pub wake: Option<wow::Trigger>,
     ap_role: u32,
 }
 
-impl Plan {
-    pub fn inspect(name: &str, mode: Mode, probe: bool) -> io::Result<Self> {
+// A read-only survey is useful even when this radio already has an active
+// session. Only turn it into a startable plan after checking the live link.
+struct Survey {
+    nl: Nl80211,
+    phy: u32,
+    parent: u32,
+    station: Vec<u8>,
+    hardware: Vec<u8>,
+    current: Option<u32>,
+    channels: Vec<u8>,
+}
+
+impl Survey {
+    fn read(name: &str, mode: Mode, probe: bool) -> io::Result<Self> {
         let receiver = matches!(mode, Mode::Receiver { .. });
         if !receiver {
             computer(name, mode)?;
@@ -497,9 +564,9 @@ impl Plan {
             .trim()
             .parse()
             .map_err(|_| invalid())?;
-        let driver = fs::read_link(radio.join("device/driver"))?;
+        let driver = fs::read_link(radio.join("device/driver")).ok();
         if let Mode::Receiver { ifindex, .. } = mode
-            && (parent != ifindex || !driver.ends_with("mt76x2u"))
+            && (parent != ifindex || !driver.as_ref().is_some_and(|d| d.ends_with("mt76x2u")))
         {
             return Err(io::Error::other(
                 "Xbox adapter interface changed during discovery",
@@ -513,12 +580,6 @@ impl Plan {
         }
         let current = active_frequency(&station, &path)?;
         let hardware = hardware(&nl, phy)?;
-        let supported = get(&hardware, SUPPORTED).ok_or_else(invalid)?;
-        let software = get(&hardware, SOFTWARE).unwrap_or_default();
-        let ap_role = ap_role(mode, &hardware);
-        let ap = get(supported, ap_role as u16).is_some();
-        let monitor =
-            get(supported, MONITOR as u16).is_some() || get(software, MONITOR as u16).is_some();
         let mut channels: Vec<_> = CHANNELS
             .into_iter()
             .filter(|&c| allowed(&hardware, c))
@@ -526,39 +587,68 @@ impl Plan {
         if !receiver {
             channels.sort_unstable();
         }
-        let sharing = sharing_support(&hardware, ap_role, 1);
-        if ap_role == P2P_GO {
-            println!("Sharing with a Wi-Fi Direct group owner.");
-        }
+        let survey = Self {
+            nl,
+            phy,
+            parent,
+            station,
+            hardware,
+            current,
+            channels,
+        };
         if !receiver || cfg!(xax_wake_lab) {
-            println!(
-                "{name} · phy{phy} · {}",
-                driver.file_name().unwrap_or_default().to_string_lossy()
-            );
-            println!(
-                "AP {} · monitor {monitor} · concurrent station {} · available Xbox channels {channels:?}",
-                get(supported, AP as u16).is_some(),
-                sharing != Sharing::Unsupported
-            );
+            let driver = driver
+                .as_deref()
+                .and_then(Path::file_name)
+                .and_then(|s| s.to_str())
+                .unwrap_or("unknown driver");
+            println!("{name} · phy{phy} · {driver}");
+            if probe {
+                survey.report(driver, mode);
+            }
         }
-        if !ap || !monitor {
+        capabilities::check(&survey.hardware, mode, !survey.channels.is_empty())?;
+        if !probe && survey.busy(&path)? {
             return Err(io::Error::other(
-                "both AP and monitor interfaces are required",
+                "another interface is active on this radio",
             ));
         }
+        Ok(survey)
+    }
+
+    fn busy(&self, path: &Path) -> io::Result<bool> {
+        let radio = path.join("phy80211");
         // Check only siblings on the selected hardware. A receiver session
         // has no reason to enumerate the computer's other network devices.
         for other in fs::read_dir(radio.join("device/net"))? {
             let p = other?.path();
             if p.file_name() != path.file_name()
                 && fs::read_to_string(p.join("phy80211/index"))
-                    .is_ok_and(|v| v.trim().parse::<u32>() == Ok(phy))
+                    .is_ok_and(|v| v.trim().parse::<u32>() == Ok(self.phy))
                 && fs::read_to_string(p.join("operstate"))?.trim() != "down"
             {
-                return Err(io::Error::other(
-                    "another interface is active on this radio",
-                ));
+                return Ok(true);
             }
+        }
+        Ok(false)
+    }
+
+    fn plan(self, name: &str, mode: Mode, probe: bool) -> io::Result<Plan> {
+        let path = Path::new("/sys/class/net").join(name);
+        let radio = path.join("phy80211");
+        let Self {
+            nl,
+            phy,
+            parent,
+            station,
+            hardware,
+            current,
+            mut channels,
+        } = self;
+        let ap_role = ap_role(mode, &hardware);
+        let sharing = sharing_support(&hardware, ap_role, 1);
+        if ap_role == P2P_GO {
+            println!("Sharing with a Wi-Fi Direct group owner.");
         }
         // Stable per physical radio even if the desktop randomizes the station address.
         let permanent = fs::read_to_string(radio.join("macaddress"))?;
@@ -571,7 +661,7 @@ impl Plan {
         check_address(mode, &station, mac, &path)?;
         let roam = if let (Mode::Share, Some(mhz @ 5925..=7125)) = (mode, current) {
             sharing.check(&station, || None)?;
-            let target = roam::Target::find(name, mhz, &channels, !probe)?;
+            let target = roam::Target::find(name, parent, mhz, &channels, !probe)?;
             if probe {
                 println!(
                     "Sharing would roam from 6 GHz to 5 GHz on this network. Wi-Fi is unchanged."
@@ -589,16 +679,69 @@ impl Plan {
             None => check_channel(mode, current, &channels)?,
         };
         prefer_channel(&mut channels, channel);
-        Ok(Self {
+        Ok(Plan {
             nl,
             phy,
+            basic_rates: capabilities::basic_rates(&hardware),
+            station_tx: capabilities::station_tx(&hardware),
             parent,
             roam,
             mac,
             scan: channels,
             mode,
+            wake: None,
             ap_role,
         })
+    }
+}
+
+pub(super) fn probe(name: &str, mode: Mode) -> io::Result<()> {
+    let survey = Survey::read(name, mode, true)?;
+    let path = Path::new("/sys/class/net").join(name);
+    if link(&path)? == Link::Blocked {
+        println!("Radio blocked. Xax leaves the radio switch unchanged.");
+    } else if survey.busy(&path)? {
+        println!("Radio already in use. Stop the active session before testing.");
+    } else if mode == Mode::Dedicated(None) && survey.current.is_some() {
+        println!(
+            "Wi-Fi connected. Check the active channel with --share or use a disconnected card."
+        );
+    } else {
+        let plan = survey.plan(name, mode, true)?;
+        println!(
+            "Channel {} is available. Use test-radio to check the card.",
+            plan.scan[0]
+        );
+    }
+    Ok(())
+}
+
+impl Plan {
+    // Resolve this after selecting the final channel, including a saved
+    // channel or a shared station's temporary roam.
+    pub fn pairing_support(&self) -> super::pairing::Support {
+        super::pairing::Support::select(self.mode, self.scan[0], self.basic_rates, self.station_tx)
+    }
+
+    pub fn inspect(name: &str, mode: Mode, cache_only: bool) -> io::Result<Self> {
+        Survey::read(name, mode, false)?.plan(name, mode, cache_only)
+    }
+
+    // Resolve eligibility before asking the network manager for any scans.
+    // Automatic switching keeps normal play on an ineligible card.
+    pub fn with_wake(name: &str, mode: Mode, automatic: bool) -> io::Result<Self> {
+        let survey = Survey::read(name, mode, false)?;
+        let wake = match survey.request_wake(mode) {
+            Ok(trigger) => Some(trigger),
+            Err(e) if automatic => {
+                eprintln!("Wi-Fi wake unavailable on {name}: {e}. Using normal suspend.");
+                None
+            }
+            Err(e) => return Err(e),
+        };
+        let mut plan = survey.plan(name, mode, false)?;
+        plan.wake = wake;
+        Ok(plan)
     }
 
     // Reserve the saved Xbox identity and validate its bonds before touching
@@ -636,6 +779,83 @@ impl Plan {
     }
 
     fn create(&self, role: u32, name: &str, mac: Option<&Mac>) -> io::Result<u32> {
+        self.create_with_monitor_flags(role, name, mac, &[])
+    }
+
+    #[cfg(test)]
+    pub(super) fn observer_address(&self, idx: u32) -> io::Result<Mac> {
+        let info = query(&self.nl, idx)?;
+        if number(&info, WIPHY) != Some(self.phy) || number(&info, IFTYPE) != Some(MONITOR) {
+            return Err(invalid());
+        }
+        let mac: Mac = get(&info, MAC)
+            .ok_or_else(invalid)?
+            .try_into()
+            .map_err(|_| invalid())?;
+        if mac == [0; 6] || mac[0] & 1 != 0 {
+            return Err(invalid());
+        }
+        Ok(mac)
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_go(&self) -> bool {
+        self.ap_role == P2P_GO
+    }
+
+    #[cfg(test)]
+    pub(super) fn conventional_ap(&mut self) -> io::Result<()> {
+        let phy = hardware(&self.nl, self.phy)?;
+        capabilities::check(&phy, Mode::Dedicated(None), !self.scan.is_empty())?;
+        sharing_support(&phy, AP, 1).check(&query(&self.nl, self.parent)?, || {
+            health::station_interval(&self.nl, self.parent)
+        })?;
+        self.ap_role = AP;
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(super) fn passive_monitor(&self, channel: u8) -> io::Result<u32> {
+        const SET_CHANNEL: u8 = 65;
+        let shared = self.mode == Mode::Share;
+        if !(shared || matches!(self.mode, Mode::Receiver { .. })) || self.scan[0] != channel {
+            return Err(io::Error::other("observer cannot use the trial channel"));
+        }
+        check_station(
+            &query(&self.nl, self.parent)?,
+            shared.then_some(frequency(channel)),
+        )?;
+        let mut flags = Attributes::default();
+        flags.put(3, &[]); // CONTROL, including ACKs
+        flags.put(4, &[]); // OTHER_BSS, no ACTIVE flag
+        let idx = self.create_with_monitor_flags(
+            MONITOR,
+            &format!("xax{}rx", self.phy),
+            None,
+            flags.bytes(),
+        )?;
+        // A connected observer follows the station. Never retune it.
+        if !shared {
+            let mut attrs = Attributes::default();
+            attrs.number(IFINDEX, idx);
+            attrs.number(FREQ, frequency(channel));
+            attrs.number(WIDTH, 1); // 20 MHz
+            self.nl.apply(SET_CHANNEL, &attrs)?;
+        }
+        let info = query(&self.nl, idx)?;
+        if number(&info, FREQ).is_some_and(|freq| freq != frequency(channel)) {
+            return Err(io::Error::other("observer tuned to the wrong channel"));
+        }
+        Ok(idx)
+    }
+
+    fn create_with_monitor_flags(
+        &self,
+        role: u32,
+        name: &str,
+        mac: Option<&Mac>,
+        flags: &[u8],
+    ) -> io::Result<u32> {
         let mut attrs = Attributes::default();
         attrs.number(WIPHY, self.phy);
         attrs.number(IFTYPE, role);
@@ -645,7 +865,7 @@ impl Plan {
         if role == MONITOR {
             // mac80211 defaults to OTHER_BSS and CONTROL. Keep the physical
             // radio's BSSID filtering enabled and leave ACKs to the AP.
-            attrs.put(MONITOR_FLAGS, &[]);
+            attrs.put(MONITOR_FLAGS, flags);
         }
         if let Some(mac) = mac {
             attrs.put(MAC, mac);
@@ -873,6 +1093,12 @@ impl Channels {
             if Instant::now() < check_at {
                 continue;
             }
+            // NetworkManager can disconnect the shared station during
+            // suspend. Let the session finish powering down its controllers
+            // instead of aborting the drain on an expected carrier loss.
+            if self.shared_monitor.is_some() && Path::new(crate::power::SLEEP).is_dir() {
+                continue;
+            }
             self.check(nl)?;
             if let Some(watch) = &mut health
                 && watch.stalled(
@@ -906,6 +1132,21 @@ impl Interfaces {
 
     pub fn check(&self) -> io::Result<()> {
         self.channels.check(&self.nl)
+    }
+
+    pub(super) fn pairing_station(&self, target: Mac, add: bool) -> io::Result<()> {
+        if add {
+            return self.add_station(target, 1);
+        }
+        self.nl
+            .apply(DEL_STATION, &station_attrs(self.channels.ap, target, None))
+    }
+
+    pub(super) fn add_station(&self, target: Mac, aid: u16) -> io::Result<()> {
+        self.nl.apply(
+            NEW_STATION,
+            &station_attrs(self.channels.ap, target, Some(aid)),
+        )
     }
 
     // Management replies belong to the AP. Use its normal transmit path
@@ -968,9 +1209,71 @@ impl Channels {
     }
 }
 
+// Only on the private Xbox AP. One invitation can own AID 1. No keys
+// or station attributes are ever applied to the managed interface.
+fn station_attrs(ap: u32, target: Mac, aid: Option<u16>) -> Attributes {
+    let mut attrs = Attributes::default();
+    attrs.number(IFINDEX, ap);
+    attrs.put(MAC, &target); // DEL_STATION without MAC would remove every station.
+    if let Some(aid) = aid {
+        attrs.put(STA_AID, &aid.to_ne_bytes());
+        attrs.put(STA_LISTEN_INTERVAL, &1u16.to_ne_bytes());
+        attrs.put(STA_SUPPORTED_RATES, &[0x8c, 0x98, 0xb0]); // 6, 12, 24 Mb/s
+        attrs.put(STA_CAPABILITY, &0x431u16.to_ne_bytes());
+        let mut flags = [0; 8]; // nl80211_sta_flag_update { mask, set }
+        // Clear AUTHORIZED, leaving the controlled port closed.
+        flags[..4].copy_from_slice(&(1u32 << 1).to_ne_bytes());
+        attrs.put(STA_FLAGS2, &flags);
+    }
+    attrs
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pairing_station_keeps_the_port_closed_and_deletes_only_one_peer() {
+        let peer = [2, 1, 2, 3, 4, 5];
+        for aid in [Some(1), Some(8), None] {
+            let attrs = station_attrs(73, peer, aid);
+            let data = attrs.bytes();
+            assert_eq!(number(data, IFINDEX), Some(73));
+            assert_eq!(get(data, MAC), Some(peer.as_slice()));
+            if let Some(id) = aid {
+                assert_eq!(get(data, STA_AID), Some(id.to_ne_bytes().as_slice()));
+                let flags = get(data, STA_FLAGS2).unwrap();
+                assert_eq!(&flags[..4], &2u32.to_ne_bytes());
+                assert_eq!(&flags[4..], &[0; 4]);
+                assert_eq!(attributes(data).count(), 7);
+            } else {
+                assert_eq!(attributes(data).count(), 2);
+            }
+        }
+    }
+
+    #[test]
+    fn a_cached_name_is_insufficient_for_a_return_roam() {
+        let mac = unicast_address("02:00:00:00:11:AB").unwrap();
+        let mut results = Attributes::default();
+        let add = |rows: &mut Attributes, addr: Mac, freq: u32, age: Option<u32>| {
+            let mut bss = Attributes::default();
+            bss.put(1, &addr);
+            bss.number(2, freq);
+            if let Some(ms) = age {
+                bss.number(10, ms);
+            }
+            rows.put(47 | 0x8000, bss.bytes());
+        };
+        add(&mut results, mac, 6135, None);
+        add(&mut results, mac, 6135, Some(25_000));
+        add(&mut results, mac, 6135, Some(31_050));
+        add(&mut results, [4; 6], 6135, Some(1));
+        add(&mut results, mac, 5805, Some(5));
+        assert!(!seen_recently(results.bytes(), &mac, 6135));
+        add(&mut results, mac, 6135, Some(24_999));
+        assert!(seen_recently(results.bytes(), &mac, 6135));
+    }
 
     #[test]
     fn only_a_receiver_scans_permitted_channels() {
@@ -1156,7 +1459,7 @@ mod tests {
         }
     }
 
-    fn combination(groups: &[(u32, &[u32])], total: u32, channels: u32) -> Attributes {
+    pub(super) fn combination(groups: &[(u32, &[u32])], total: u32, channels: u32) -> Attributes {
         let mut limits = Attributes::default();
         for (i, &(max, roles)) in groups.iter().enumerate() {
             let mut types = Attributes::default();
@@ -1175,7 +1478,7 @@ mod tests {
         combo
     }
 
-    fn radio(combos: &[&Attributes], software_monitor: bool) -> Attributes {
+    pub(super) fn radio(combos: &[&Attributes], software_monitor: bool) -> Attributes {
         let mut radio = Attributes::default();
         if software_monitor {
             let mut software = Attributes::default();
@@ -1207,6 +1510,7 @@ mod tests {
                 }
             }
             types.put(P2P_GO as u16, replies.bytes());
+            types.put(AP as u16, replies.bytes());
             types
         };
         let mut phy = radio(&[&station_ap, &go], true);

@@ -10,8 +10,15 @@ pub(super) struct Incoming<'a> {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct PairingTx {
+    pub sequence: u16,
+    pub rate_500kbps: Option<u8>,
+    pub retries: Option<u8>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Reply {
-    Pairing,
+    Pairing(PairingTx),
     Association,
     Reassociation,
     Encryption,
@@ -20,8 +27,8 @@ pub(super) enum Reply {
 
 pub(super) enum Kind<'a> {
     Sent(Reply, bool),
-    Pair { retry: bool },
-    Associate,
+    Pair { sequence: u16, retry: bool },
+    Associate { power_on: bool },
     Reassociate,
     Probe,
     Disconnect,
@@ -75,13 +82,38 @@ pub(super) fn parse(data: &mut [u8], mac: Mac) -> Option<Incoming<'_>> {
             0x8004 => 10,
             _ => return None,
         };
-        let acked = rt.get(offset..offset + 2)?[0] & 1 == 0;
+        if rt.get(7)? & 0x80 != 0 {
+            return None; // extended presence words would shift the TX fields
+        }
+        let flags = rt.get(offset..offset + 2)?[0];
+        // NOACK cannot prove delivery. NOSEQ and ORDER are requests in
+        // outgoing radiotap headers, never mac80211 delivery feedback.
+        if flags & 0x38 != 0 {
+            return None;
+        }
+        let acked = flags & 1 == 0;
         let (header, body) = mpdu.split_first_chunk::<24>()?;
         if header[10..16] != mac || header[16..22] != mac {
             return None;
         }
         let stage = match header[0] {
-            0x70 if body == crate::wire::PAIR_RESPONSE => Reply::Pairing,
+            0x70 if body == crate::wire::PAIR_RESPONSE
+                && header[1] & 0xc7 == 0
+                && header[22] & 15 == 0 =>
+            {
+                // RATE is optional. DATA_RETRIES follows TX_FLAGS and
+                // the optional one-byte RTS_RETRIES field.
+                let retries = if rt[6] & 2 != 0 {
+                    Some(*rt.get(offset + 2 + usize::from(rt[6] & 1))?)
+                } else {
+                    None
+                };
+                Reply::Pairing(PairingTx {
+                    sequence: u16::from_le_bytes([header[22], header[23]]) >> 4,
+                    rate_500kbps: (offset == 10 && rt[8] != 0).then_some(rt[8]),
+                    retries,
+                })
+            }
             0x70 if body == crate::wire::ENCRYPT_CONFIRM => Reply::Encryption,
             0x10 if body == crate::wire::ASSOC_RESPONSE => Reply::Association,
             0x30 if body == crate::wire::ASSOC_RESPONSE => Reply::Reassociation,
@@ -119,10 +151,15 @@ pub(super) fn parse(data: &mut [u8], mac: Mac) -> Option<Incoming<'_>> {
     }
     let kind = match (header[0], header[1] & 0x43) {
         (0x70, 0) if mpdu[24..].starts_with(&[0x70, 1]) => Kind::Pair {
+            sequence: u16::from_le_bytes([header[22], header[23]]) >> 4,
             retry: header[1] & 8 != 0,
         },
         (0x70, 0) if mpdu[24..] == crate::wire::ENCRYPT_CONFIRM => Kind::Confirm,
-        (0, 0) if mpdu.len() >= 28 => Kind::Associate,
+        (0, 0) if mpdu.len() >= 28 => Kind::Associate {
+            // Observed Xbox power-on capability, listen interval and
+            // padding. Only this exact form is an early transmit hint.
+            power_on: mpdu[24..] == [0x10, 0x0f, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        },
         (0x20, 0) if mpdu.len() >= 34 => Kind::Reassociate,
         (0xa0, 0) => Kind::Disconnect,
         (0x40, 0) => Kind::Probe,

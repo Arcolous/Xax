@@ -1,7 +1,7 @@
 //! Scope station settings to a shared session and keep the active connection
 //! through a same-network move from 6 GHz to a compatible 5 GHz access point.
 use super::{
-    interface::{frequency, index, powersave},
+    interface::{frequency, index, powersave, recent_ap},
     nm::{marker, nmcli},
 };
 use std::{
@@ -14,6 +14,7 @@ use std::{
 };
 
 const SUPPLICANT: &str = "fi.w1.wpa_supplicant1";
+const ROOT: &str = "/fi/w1/wpa_supplicant1";
 const IFACE: &str = "fi.w1.wpa_supplicant1.Interface";
 
 fn busctl(args: &[&str]) -> io::Result<String> {
@@ -48,8 +49,7 @@ fn access_points(name: &str, refresh: bool) -> io::Result<String> {
         "ifname",
         name,
         "--rescan",
-        // Even a recent scan may have missed the other band. The caller
-        // requests one scan only after a cache miss on an active start.
+        // Only refresh on a cache miss before a real roam.
         if refresh { "yes" } else { "no" },
     ])
 }
@@ -102,6 +102,7 @@ fn active(rows: &str) -> Option<Ap<'_>> {
 
 pub(super) struct Target {
     original: String,
+    original_mhz: u32,
     destination: String,
     pub channel: u8,
 }
@@ -138,17 +139,36 @@ impl Target {
             ))?;
         Ok(Self {
             original: from.bssid.into(),
+            original_mhz: current,
             destination: to.bssid.into(),
             channel,
         })
     }
 
-    pub fn find(name: &str, current: u32, channels: &[u8], refresh: bool) -> io::Result<Self> {
+    pub fn find(
+        name: &str,
+        parent: u32,
+        current: u32,
+        channels: &[u8],
+        refresh: bool,
+    ) -> io::Result<Self> {
         let cached = Self::select(&access_points(name, false)?, current, channels);
-        if !refresh || cached.is_ok() {
+        if !refresh {
             return cached;
         }
-        Self::select(&access_points(name, true)?, current, channels)
+        let recent = |t: &Self| recent_ap(parent, &t.destination, frequency(t.channel));
+        if let Ok(target) = cached
+            && recent(&target)?
+        {
+            return Ok(target);
+        }
+        let target = Self::select(&access_points(name, true)?, current, channels)?;
+        if !recent(&target)? {
+            return Err(io::Error::other(
+                "no recent kernel scan result for the selected 5 GHz access point",
+            ));
+        }
+        Ok(target)
     }
 }
 
@@ -167,6 +187,28 @@ fn object(reply: &str) -> io::Result<&str> {
         .and_then(|s| s.strip_suffix('"'))
         .filter(|s| s.starts_with('/'))
         .ok_or_else(|| io::Error::other("invalid supplicant object path"))
+}
+
+// busctl prints "ao COUNT ..." for an array of object paths. Only a
+// complete list of siblings can establish that our object has disappeared.
+fn absent(reply: &str, path: &str) -> bool {
+    let Some((parent, _)) = path.rsplit_once('/') else {
+        return false;
+    };
+    let mut words = reply.split_ascii_whitespace();
+    let (Some("ao"), Some(count)) = (words.next(), words.next()) else {
+        return false;
+    };
+    count == words.clone().count().to_string()
+        && words.all(|s| {
+            let Some(other) = s.strip_prefix('"').and_then(|s| s.strip_suffix('"')) else {
+                return false;
+            };
+            other != path
+                && other.rsplit_once('/').is_some_and(|(base, id)| {
+                    base == parent && !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit())
+                })
+        })
 }
 
 fn owner() -> io::Result<String> {
@@ -190,15 +232,7 @@ fn owner() -> io::Result<String> {
 impl Network {
     fn active(name: &str) -> io::Result<Self> {
         let owner = owner()?;
-        let reply = busctl(&[
-            "call",
-            &owner,
-            "/fi/w1/wpa_supplicant1",
-            SUPPLICANT,
-            "GetInterface",
-            "s",
-            name,
-        ])?;
+        let reply = busctl(&["call", &owner, ROOT, SUPPLICANT, "GetInterface", "s", name])?;
         let interface = object(&reply)?;
         let reply = busctl(&["get-property", &owner, interface, IFACE, "CurrentNetwork"])?;
         let path = object(&reply)?;
@@ -218,17 +252,40 @@ impl Network {
         if owner()? != self.owner {
             return Ok(false);
         }
-        let reply = busctl(&[
+        let reply = match busctl(&[
             "get-property",
             &self.owner,
             &self.interface,
             IFACE,
             "CurrentNetwork",
-        ])?;
+        ]) {
+            Err(_) if releasing && self.interface_removed() => return Ok(false),
+            result => result?,
+        };
         let current = object(&reply)?;
         // During a lost association the old network can still exist. Release
         // our restriction so it cannot block the station's own recovery.
         Ok(current == self.path || (releasing && current == "/"))
+    }
+
+    // NetworkManager can delete the interface or just its in-memory
+    // network during suspend. An access error alone proves neither.
+    fn interface_removed(&self) -> bool {
+        busctl(&["get-property", &self.owner, ROOT, SUPPLICANT, "Interfaces"])
+            .is_ok_and(|list| absent(&list, &self.interface))
+    }
+
+    fn network_removed(&self) -> bool {
+        match busctl(&[
+            "get-property",
+            &self.owner,
+            &self.interface,
+            IFACE,
+            "Networks",
+        ]) {
+            Ok(list) => absent(&list, &self.path),
+            Err(_) => self.interface_removed(),
+        }
     }
 
     fn restrict(&self, bssid: &str) -> io::Result<()> {
@@ -317,17 +374,21 @@ impl Changes {
             powersave::set(self.parent, self.phy, true)?;
             println!("Restored Wi-Fi power saving.");
         }
-        result.map(|()| same_activation)
+        result.map(|released| same_activation && released)
     }
 
-    fn unpin(&self) -> io::Result<()> {
-        if let Some(network) = &self.network
-            && network.matches(true)?
-        {
-            network.restrict("any")?;
+    fn unpin(&self) -> io::Result<bool> {
+        if let Some(network) = &self.network {
+            if !network.matches(true)? {
+                return Ok(false);
+            }
+            match network.restrict("any") {
+                Err(_) if network.network_removed() => return Ok(false),
+                result => result?,
+            }
             println!("Released temporary 5 GHz restriction.");
         }
-        Ok(())
+        Ok(true)
     }
 }
 
@@ -517,6 +578,27 @@ impl<'a> SharedConnection<'a> {
             !suppress_return && !result.as_ref().is_err_and(super::reception_stalled);
     }
 
+    // A wake session keeps the AP, so it cannot wait for its removal.
+    // Only direct sharing is eligible. Restore station power saving now
+    // and leave any subsequent connection entirely to the network manager.
+    pub fn prepare_wake(&mut self) -> io::Result<()> {
+        if self.target.is_some() || self.changes.network.is_some() {
+            return Err(io::Error::other(
+                "cannot keep a temporary roam during suspend",
+            ));
+        }
+        if self.armed {
+            if !self.changes.release(self.name)? {
+                return Err(io::Error::other("Wi-Fi connection changed before suspend"));
+            }
+            if let Some(path) = marker(self.name, "shared") {
+                fs::remove_file(path)?;
+            }
+            self.armed = false;
+        }
+        Ok(())
+    }
+
     // Explicit radio checks must report a failed cleanup before printing
     // success. Consume each action once so Drop cannot repeat a failed roam.
     pub fn restore(&mut self) -> io::Result<()> {
@@ -542,13 +624,33 @@ impl<'a> SharedConnection<'a> {
         if !self.restore_on_exit || Path::new(crate::power::SLEEP).is_dir() {
             return Ok(());
         }
-        if current(self.name, self.changes.parent)?.as_deref() == Some(&target.destination)
-            && self.changes.same_station(self.name)?
-            && network.matches(false)?
-        {
-            self.move_to(network, &target.original)?;
-            println!("Returned to the original 6 GHz access point.");
+        let unchanged = || -> io::Result<bool> {
+            Ok(!Path::new(crate::power::SLEEP).try_exists()?
+                && self.changes.same_station(self.name)?
+                && network.matches(false)?
+                && current(self.name, self.changes.parent)?.as_deref() == Some(&target.destination))
+        };
+        if !unchanged()? {
+            return Ok(());
         }
+        let recent = || recent_ap(self.changes.parent, &target.original, target.original_mhz);
+        if !recent()? {
+            // A forced roam to an expired BSS can disconnect an otherwise
+            // healthy station. All Xbox interfaces and overrides are gone
+            // before refreshing, and a scan can itself change the station.
+            access_points(self.name, true)?;
+            if !unchanged()? {
+                return Ok(());
+            }
+            if !recent()? {
+                eprintln!(
+                    "Original 6 GHz access point absent from the recent kernel scan. Leaving roaming to NetworkManager."
+                );
+                return Ok(());
+            }
+        }
+        self.move_to(network, &target.original)?;
+        println!("Returned to the original 6 GHz access point.");
         Ok(())
     }
 }
@@ -568,6 +670,40 @@ mod tests {
     // The SSID bytes include both ':' and non-UTF-8 data.
     const SOURCE: &str = "*:6135 MHz:97:413AFF:WPA3:02:00:00:00:00:01";
     const GOOD: &str = ":5220 MHz:65:413AFF:WPA2 WPA3:02:00:00:00:00:02";
+
+    #[test]
+    #[ignore = "requires XAX_TEST_WIFI with a recently seen NetworkManager access point"]
+    fn linux_wifi_cached_scan() -> io::Result<()> {
+        let name = std::env::var("XAX_TEST_WIFI").unwrap_or_default();
+        if !super::super::interface::valid_name(&name) {
+            return Err(io::Error::other("set XAX_TEST_WIFI to the station name"));
+        }
+        // Read only. No scan request or BSSID/SSID output.
+        let parent = index(&Path::new("/sys/class/net").join(&name))?;
+        let rows = access_points(&name, false)?;
+        let ap = active(&rows).ok_or_else(|| io::Error::other("no active access point"))?;
+        assert!(recent_ap(parent, ap.bssid, ap.mhz)?);
+        assert!(!recent_ap(parent, ap.bssid, 0)?);
+        Ok(())
+    }
+
+    #[test]
+    fn require_a_complete_list_of_sibling_paths_to_confirm_removal() {
+        let removed = |reply| absent(reply, "/Interfaces/3/Networks/1");
+        assert!(removed("ao 0"));
+        assert!(removed(
+            r#"ao 2 "/Interfaces/3/Networks/10" "/Interfaces/3/Networks/0""#
+        ));
+        for reply in [
+            "ao +0",
+            r#"ao 0 "/Interfaces/3/Networks/2""#,
+            r#"ao 1 "/Interfaces/4/Networks/2""#,
+            r#"ao 1 "/Interfaces/3/Networks/""#,
+            r#"ao 2 "/Interfaces/3/Networks/0" "/Interfaces/3/Networks/1""#,
+        ] {
+            assert!(!removed(reply), "{reply}");
+        }
+    }
 
     #[test]
     fn a_receive_stall_skips_roaming_and_prevents_service_restart() {

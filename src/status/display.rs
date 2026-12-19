@@ -99,7 +99,9 @@ impl Adapter {
                 )?;
             }
         }
-        if let Some(feedback) = &snapshot.pairing_feedback {
+        if let Some(seconds) = snapshot.pairing_restart_seconds {
+            writeln!(out, "  {}", super::restart_prompt(seconds))?;
+        } else if let Some(feedback) = &snapshot.pairing_feedback {
             writeln!(out, "  {feedback}")?;
         }
         if snapshot.devices.is_empty() {

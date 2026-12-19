@@ -1,5 +1,7 @@
 //! Hardware experiment only. Link the same freestanding listener used for
 //! offline tests into the test executable, never into the installed service.
+mod wow;
+
 use super::*;
 #[cfg(xax_wake_ram)]
 use crate::radio::handoff::ImageMode;
@@ -79,7 +81,7 @@ fn listen(
     listener: &mut Listener,
     channel: u8,
     stop: &AtomicBool,
-) -> io::Result<()> {
+) -> io::Result<[u8; 22]> {
     let start = Instant::now();
     let mut data = [0; 4096];
     let mut probes = 0;
@@ -119,7 +121,8 @@ fn listen(
                 "Matched a saved association after {} ms, {probes} probes, {reassociations} reassociations. Simulated USB wake only.",
                 start.elapsed().as_millis()
             );
-            return radio.interfaces.check();
+            radio.interfaces.check()?;
+            return frame.first_chunk().copied().ok_or_else(invalid);
         }
         let Some(parsed) = frames::parse(&mut data[..n], radio.interfaces.channels.mac) else {
             continue;
@@ -130,7 +133,7 @@ fn listen(
         match parsed.kind {
             frames::Kind::Probe => probes += 1,
             frames::Kind::Reassociate => reassociations += 1,
-            frames::Kind::Associate => {
+            frames::Kind::Associate { .. } => {
                 return Err(io::Error::other(
                     "listener missed a saved association accepted by Xax",
                 ));
@@ -142,6 +145,170 @@ fn listen(
     Err(io::Error::other(format!(
         "No match, {probes} directed probes, {reassociations} reassociations."
     )))
+}
+
+// Borrow the existing monitor without taking over the AP, stopping Xax or
+// changing WoWLAN. Only the listener's MT76x2 register image is simulated.
+#[test]
+#[ignore = "observe a running computer Wi-Fi session, run tests/wake-listener.sh --wifi-observe"]
+fn wifi_observe() -> io::Result<()> {
+    let name = std::env::var("XAX_TEST_WIFI").map_err(io::Error::other)?;
+    if !valid_name(&name) {
+        return Err(invalid());
+    }
+    computer(&name, Mode::Dedicated(None))?;
+    let port = format!("wifi:{name}");
+    let status = crate::status::read(&port)?;
+    if status.pairing || !status.devices.is_empty() {
+        return Err(io::Error::other(
+            "close pairing and turn off the controllers first",
+        ));
+    }
+    let channel = status
+        .channel
+        .filter(|c| CHANNELS.contains(c))
+        .ok_or_else(invalid)?;
+    let stop = crate::stop_signals()?;
+    let nl = Nl80211::open()?;
+    let net = Path::new("/sys/class/net");
+    let parent = index(&net.join(&name))?;
+    let station = query(&nl, parent)?;
+    let phy = number(&station, WIPHY).ok_or_else(invalid)?;
+    println!("Driver WoWLAN: {}", wake_support(&hardware(&nl, phy)?));
+    let ap = index(&net.join(format!("xax{phy}ap")))?;
+    let info = query(&nl, ap)?;
+    let ap_role = number(&info, IFTYPE)
+        .filter(|r| matches!(*r, AP | P2P_GO))
+        .ok_or_else(invalid)?;
+    let mac: Mac = get(&info, MAC)
+        .and_then(|m| m.try_into().ok())
+        .ok_or_else(invalid)?;
+    let monitor_name = format!("xax{phy}rx");
+    let monitor = index(&net.join(&monitor_name))?;
+    let check_monitor = |nl: &Nl80211| {
+        let data = query(nl, monitor)?;
+        if number(&data, WIPHY) != Some(phy) || number(&data, IFTYPE) != Some(MONITOR) {
+            return Err(invalid());
+        }
+        Ok(())
+    };
+    check_monitor(&nl)?;
+    let channels = Channels {
+        parent,
+        phy,
+        ap,
+        ap_role,
+        mac,
+        channel: Arc::new(Mutex::new(channel)),
+        shared_monitor: number(&station, FREQ).map(|_| monitor_name),
+    };
+    let interfaces = Interfaces {
+        nl,
+        channels,
+        monitor,
+    };
+    interfaces.check()?;
+    let radio = Socket::bind(interfaces, mac)?;
+    let peers: Vec<_> = Bonds::open(mac)?.paired().keys().copied().collect();
+    let mut listener = simulated_listener(mac, channel, &peers)?;
+    println!(
+        "Listening on {name}, channel {channel}, {} saved. Turn on one saved controller now. Xax will answer normally.",
+        peers.len()
+    );
+    listen(&radio, &mut listener, channel, &stop)?;
+    check_monitor(&radio.interfaces.nl)?;
+    let after = crate::status::read(&port)?;
+    if after.pairing || after.channel != Some(channel) {
+        return Err(io::Error::other(
+            "channel or pairing changed during observation",
+        ));
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "one manual suspend with a dedicated MT7922, run tests/wake-listener.sh --wifi-sleep"]
+fn wifi_sleep() -> io::Result<()> {
+    wifi_trial(false)
+}
+
+#[test]
+#[ignore = "one manual suspend with a dedicated MT7922, run tests/wake-listener.sh --wifi-pattern"]
+fn wifi_pattern() -> io::Result<()> {
+    wifi_trial(true)
+}
+
+fn wifi_trial(pattern: bool) -> io::Result<()> {
+    use crate::session::wifi::{nm, saved};
+    let name = std::env::var("XAX_TEST_WIFI").map_err(io::Error::other)?;
+    if !valid_name(&name)
+        || Path::new(power::SLEEP).try_exists()?
+        || crate::watch::dongle_present(&crate::usb::adapters()?)
+    {
+        return Err(io::Error::other(
+            "need an idle computer card and no Xbox receiver",
+        ));
+    }
+    let stop = crate::stop_signals()?;
+    signal_hook::flag::register(signal_hook::consts::SIGHUP, stop.clone())?;
+    nm::require_reset()?;
+    let mut plan = Plan::inspect(&name, Mode::Dedicated(None), false)?;
+    let mac = saved::automatic(&Bonds::state_dir()?, plan.mac)?;
+    plan.use_saved(mac)?;
+    let _paused;
+    let _reservation = control_socket::reserve(mac)?;
+    let bonds = Bonds::open(mac)?;
+    plan.mode
+        .prefer_saved(&mut plan.scan, saved::Channel::load(&bonds).last);
+    let channel = plan.scan[0];
+    let peers: Vec<_> = bonds.paired().keys().copied().collect();
+    let mut listener = simulated_listener(mac, channel, &peers)?;
+    // The experiment keeps the same interface owner across suspend. Do
+    // not take the installed service's sleep barrier or a packet socket.
+    let interfaces = plan.start()?;
+    _paused = interfaces.pause_nm(&name)?;
+    interfaces.check()?;
+    let phy = interfaces.channels.phy;
+    println!("Closed Xbox AP on {name}, channel {channel}.");
+    let (interfaces, trigger) = if pattern {
+        let radio = Socket::bind(interfaces, mac)?;
+        println!("Stay awake. Turn on one saved controller now. Its light will keep flashing.");
+        let header = listen(&radio, &mut listener, channel, &stop)?;
+        println!(
+            "Turn that controller OFF before suspend. Use the same controller for the wake attempt."
+        );
+        listener = simulated_listener(mac, channel, &peers)?;
+        (radio.interfaces, wow::Trigger::Association(header))
+    } else {
+        (interfaces, wow::Trigger::Magic)
+    };
+    wow::with_trigger(&interfaces.nl, phy, &trigger, || {
+        println!(
+            "{} and PCI wake enabled for this test.",
+            if pattern {
+                "Experimental association pattern"
+            } else {
+                "Magic-packet WoWLAN"
+            }
+        );
+        wow::cycle(phy, &stop)
+    })?;
+    println!("WoWLAN and PCI wake restored.");
+    interfaces.check()?;
+    // A fresh socket rules out queued requests from before suspend.
+    let radio = Socket::bind(interfaces, mac)?;
+    println!(
+        "AP identity and channel intact. Listening after resume only. If the controller stopped flashing, turn it on again."
+    );
+    let after = listen(&radio, &mut listener, channel, &stop)?;
+    if let wow::Trigger::Association(before) = trigger
+        && before[10..16] != after[10..16]
+    {
+        return Err(io::Error::other(
+            "a different controller associated after resume",
+        ));
+    }
+    Ok(())
 }
 
 fn receiver(sleeping: bool) -> io::Result<crate::usb::Adapter> {
@@ -333,7 +500,7 @@ fn trial(handoff: Option<Stage>) -> io::Result<()> {
         "Port {}, channel {channel}. Closed beacon verified in SRAM. Turn on one saved controller now. It will flash until normal service resumes.",
         adapter.port
     );
-    listen(&radio, &mut listener, channel, &stop)
+    listen(&radio, &mut listener, channel, &stop).map(drop)
 }
 
 const CHANNEL: u8 = 153;
@@ -357,10 +524,21 @@ fn snapshot(channel: u8) -> Radio {
 }
 
 fn listening(peers: &[Mac]) -> Listener {
+    simulated_listener(AP_MAC, CHANNEL, peers).unwrap()
+}
+
+fn simulated_listener(mac: Mac, channel: u8, peers: &[Mac]) -> io::Result<Listener> {
+    let mut radio = snapshot(channel);
+    let mut bytes = wire::beacon_frame(mac, channel, false);
+    radio.slot[20..76].copy_from_slice(&bytes);
+    bytes.extend(peers.as_flattened());
     let mut listener = Listener::default();
-    assert!(listener.prepare(&policy(peers)));
-    assert!(listener.suspend(&snapshot(CHANNEL), CHANNEL, true));
-    listener
+    if !listener.prepare(&bytes) || !listener.suspend(&radio, channel, true) {
+        return Err(io::Error::other(
+            "expected a valid Xbox identity and 1–16 saved controllers",
+        ));
+    }
+    Ok(listener)
 }
 
 fn policy(peers: &[Mac]) -> Vec<u8> {

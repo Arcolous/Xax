@@ -55,7 +55,7 @@ fn invalid() -> io::Error {
 }
 
 // NL80211_CMD_FRAME and NL80211_ATTR_COOKIE from linux/nl80211.h.
-const FRAME: u8 = 59;
+pub(super) const FRAME: u8 = 59;
 const COOKIE: u16 = 88;
 
 #[derive(Clone, Copy, Eq, PartialEq)]

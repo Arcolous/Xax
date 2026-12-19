@@ -473,8 +473,23 @@ pub(crate) mod tests {
     }
 
     fn connect_v1_with(issuer: Issuer) -> io::Result<(LinkKey, LinkKey)> {
-        let (issuers, der, device) = crate::trust::tests::v1_device(issuer)?;
-        let (mut auth, hello) = Exchange::begin()?;
+        let device = crate::trust::tests::v1_device(issuer)?;
+        let (auth, hello) = Exchange::begin()?;
+        let (mut auth, proof, device_key) = prepare_v1(auth, &hello, issuer, &device)?;
+        let Reply::Key(key) = auth.receive(&proof)? else {
+            panic!()
+        };
+        Ok((key, device_key))
+    }
+
+    // Like prepare_v2, let a simulated controller reuse its identity on
+    // reconnect and send the final proof through the real session.
+    pub(crate) fn prepare_v1(
+        mut auth: Exchange,
+        hello: &[u8],
+        issuer: Issuer,
+        (issuers, der, device): &(crate::trust::Issuers, Vec<u8>, PKey<openssl::pkey::Private>),
+    ) -> io::Result<(Exchange, Vec<u8>, LinkKey)> {
         let mut transcript = hello[6..hello.len() - 8].to_vec();
         let mut random = hello[10..42].to_vec();
         random.extend([7; 32]);
@@ -483,7 +498,7 @@ pub(crate) mod tests {
         let client = client_data(2, 1, &[7; 80]);
         transcript.extend(&client[6..]);
         auth.receive(&client)?;
-        let credential = client_data(3, 1, &der);
+        let credential = client_data(3, 1, der);
         transcript.extend(&credential[6..]);
         let host = if issuer == Issuer::Unknown {
             let Reply::Data(host) = auth.receive(&credential)? else {
@@ -494,7 +509,7 @@ pub(crate) mod tests {
             assert!(auth.receive(&credential).is_err());
             assert!(auth.fingerprint.is_none());
             let Reply::VerifiedCertificate(host) =
-                auth.receive_with_issuers(&credential, &issuers)?
+                auth.receive_with_issuers(&credential, issuers)?
             else {
                 panic!()
             };
@@ -524,14 +539,11 @@ pub(crate) mod tests {
             b"Device Finished",
             &sha256(&transcript),
         )?);
-        let Reply::Key(key) = auth.receive(&client_data(8, 1, &proof))? else {
-            panic!()
-        };
         let device_key = prf(
             &*secret,
             b"EXPORTER DAWN data channel session key for controller",
             &random,
         )?;
-        Ok((key, device_key))
+        Ok((auth, client_data(8, 1, &proof), device_key))
     }
 }

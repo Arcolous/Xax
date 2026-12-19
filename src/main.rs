@@ -62,7 +62,7 @@ const USAGE: &str = "Xax — Linux Xbox Wireless Adapter driver
   xax run [PORT] [--no-native-wake | --usb-firmware FILE [--takeover]]
   xax run wifi:INTERFACE
   xax wifi [status | on [INTERFACE] | off]
-  xax wifi probe|test-radio|run INTERFACE [OPTIONS]
+  xax wifi probe|test-radio|test-wake|run INTERFACE [OPTIONS]
   xax serve SYSFS_DEVICE [--no-native-wake] [--direct-usb PID...]
   xax control PID.SLOT.INDEX leds|led|mixer|force|power [ARGS...]
   xax test-triggers PORT [--usb-firmware FILE [--takeover]]

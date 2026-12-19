@@ -98,7 +98,13 @@ pub fn command(address: SocketAddr, request: &str) -> io::Result<()> {
             .filter(|p| crate::session::wifi::port(p))
             .map(|p| format!(" --port {p}"))
             .unwrap_or_default();
-        eprintln!("Hold the device's pairing button. Run xax pair --stop{suffix} to cancel.");
+        if suffix.is_empty() {
+            eprintln!("Hold the device's pairing button. Run xax pair --stop to cancel.");
+        } else {
+            eprintln!(
+                "Power on the controller normally, then hold its pairing button until it flashes rapidly. Run xax pair --stop{suffix} to cancel."
+            );
+        }
     }
     let mut reply = String::new();
     let mut reader = BufReader::new(s.take(128 * 1024));

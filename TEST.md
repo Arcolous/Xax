@@ -24,7 +24,7 @@ Start Xax and identify the adapter with `xax probe`. Have `evtest` and a game or
 | Startup and pairing | Plug in the adapter. Run `xax pair --wait` and press A’s pairing button. Leave the controls at rest. Repeat for B. | The pairing light blinks during discovery. Both commands succeed with the controls at rest. Each slot shows an encrypted connection, a distinct event device and at least one report in `xax status --json`. |
 | Re-pair by command and button | With both gamepads connected, record their IDs with `xax paired`. Unpair A by ID, watch its light and check B’s input. Run `xax pair --wait`, turn A on and hold its pairing button. Repeat using A’s slot to unpair and the dongle button to open pairing. Watch `xax status --watch`. | Only A switches off and disappears from the saved list. B keeps working. Both runs restore A’s ID and deliver encrypted input. If encryption confirmation times out after A is saved, verification continues until A connects or the original deadline expires. Only the button run logs `Adapter pairing button pressed`. |
 | Card toggle | With no dongle, run `sudo xax wifi on INTERFACE` while connected to a compatible network. Check `xax wifi status`, `xax probe` and `xax status --json`. Finish with `sudo xax wifi off`. | The service reports shared mode. Both commands select the enabled card. Disabling it leaves no enabled instance. |
-| Wi-Fi pairing and controls | On a clean test installation without a dongle, cancel `xax pair --wait` with `xax pair --stop`. Repeat and pair A, then B. Check `xax paired`, `xax identify 1`, rename, rumble settings, `xax test-rumble 1` and `xax test-triggers`. Restart the service, reconnect and unpair by slot and by saved ID. Restart with no devices and pair A again. | Pairing opens only on request. Each command reaches the intended device without a port flag. Preferences survive restart. Removed controllers cannot reconnect without pairing again. The other controller keeps working. |
+| Wi-Fi pairing and controls | On a clean test installation without a dongle, cancel `xax pair --wait` with `xax pair --stop`. Repeat and [pair A, then B](#fresh-pairing-without-a-dongle). Check `xax paired`, `xax identify 1`, rename, rumble settings, `xax test-rumble 1` and `xax test-triggers`. Restart the service, reconnect and unpair by slot and by saved ID. Restart with no devices and pair A again. | Pairing opens only on request. Each command reaches the intended device without a port flag. Preferences survive restart. Removed controllers cannot reconnect without pairing again. The other controller keeps working. |
 | Shared profile | With one saved receiver profile, change a nickname from Wi-Fi and reconnect the receiver. Repeat with multiple populated profiles on a test system. | The receiver sees the change. Multiple profiles produce an error without merging or overwriting them. |
 | Disconnected card | With NetworkManager and nmcli 1.58+, start automatic mode on a disconnected card. Test a dongle handoff, normal stop and forced service exit. Repeat with an already unmanaged card and an older NetworkManager. | Only the idle, managed card on supported versions is paused. The temporary override is removed on release or service cleanup. A connecting card and a replacement interface are left alone. |
 | Shared band change | Start on 6 GHz and run the [shared checks](WIFI.md#internet-on-the-same-radio) for at least six minutes with two controllers. Record the profile, IP, power saving, access point, carrier changes, gateway loss and input. Repeat after a manual network change, with a BSSID lock and with no suitable 5 GHz candidate. | Probe changes nothing. The session stays on the selected 5 GHz access point through background scans. Normal exit restores the original access point and power setting on the same connection. A user-selected replacement, locked profile or missing candidate remains untouched. Record handoff loss separately from play. |
@@ -70,6 +70,7 @@ cargo fmt --check
 | --- | --- | --- |
 | Virtual gamepad names, handoff, input isolation and Elite Series 2 split input | `cargo test --locked --bin xax -- --ignored linux_two_gamepads linux_gamepad_reader_survives_handoff linux_elite_series_2_split_input` | Access to `/dev/uinput` and input event devices |
 | Installer, removal and SteamOS migration | `bash tests/installation.sh` | Bubblewrap with user namespaces and rsync |
+| Fresh Wi-Fi pairing, lost replies, late association and encrypted reconnect | `cargo test --locked --bin xax -- pairing_retry pairing_station pairing_monitor duplicate_pairing_status explicit_delivery_failures missed_pairing_` | Simulated card and controllers with v1 and v2 authentication. Add `cargo test --locked --bin xax -- --ignored linux_wifi_filter` to check the packet filter on Linux. |
 | Missed Wi-Fi encryption replies during pairing and reconnect, plus shared reception stalls | `cargo test --locked --bin xax -- encryption_reply encryption_retry duplicate_confirmations late_encryption_failures interface::health::tests` | Simulated devices and counters, no radio required |
 | Wi-Fi CLI, pairing and unpairing on an isolated profile | `cargo test --locked linux_status_wifi -- --ignored` | Linux abstract Unix sockets, no physical radio needed |
 | Computer Wi-Fi toggle, simulated hardware and systemd links | `bash tests/wifi-toggle.sh` | Bubblewrap with user namespaces and systemd utilities |
@@ -107,6 +108,172 @@ The script uses sudo to pause just that receiver's idle Xax service and run the 
 Move a stick after restart. The listener reports whether it matched a request. The script allows 30 seconds for the restarted service to find a controller during its channel scan, then 15 seconds from the first association for encrypted input. A retry cannot extend that second deadline. A match followed by a failed reconnect makes the script fail.
 
 The PC stays awake throughout. A match shows that the listener recognized a reconnect request. A timeout is inconclusive. Neither outcome tests USB signaling during sleep. See the [receiver tests](WIFI.md#receiver-tests).
+
+### Fresh pairing without a dongle
+
+The [automated tests](#running-the-tests) simulate an original Xbox One controller (`045e:02d1`, firmware 1.1.279.2) from an empty profile through authentication, encrypted input and a saved reconnect. Channel 36 covers an early directed power-on request followed by one sync, a successful monitor retry and an AP reply after two missing ACKs and temporary station setup. On channel 6 the simulated controller associates despite three negative delivery reports. These tests supply incoming frames in software. Only a hardware run can show whether a real controller receives a reply.
+
+Use a controller that has never paired with the selected **receiver address**. An empty Xax profile alone cannot establish this. Pairing can replace the controller's previous wireless association. Keep other controllers off for the first run. Do not remove saved controllers or delete profiles to prepare this test.
+
+1. Build with `cargo build --release --locked`. Unplug all Xbox receivers. Record `./target/release/xax wifi status`, your network and `./target/release/xax wifi probe INTERFACE`. Note the driver, permitted channels and eligibility for monitor and temporary station retries. If the card service is active, finish playing and stop that instance temporarily with `sudo systemctl stop "$(systemd-escape --template=xax-wifi@.service INTERFACE)"`.
+2. Choose one of the following procedures. Use a disconnected card for a dedicated test. Keep another way to access the computer during shared tests.
+   - **No populated profile.** Run `sudo ./target/release/xax wifi run INTERFACE --channel 36 --pair` if permitted. To compare bands after a failure, stop with Ctrl-C and try `--channel 6` if permitted. Add `--pause-nm` to pause scans on a disconnected, managed card with NetworkManager 1.58 or later. For a shared connection, replace the channel and pause options with `--share`.
+   - **One populated profile.** Run `sudo ./target/release/xax wifi run INTERFACE --auto` to use that profile. In another terminal run `./target/release/xax pair --wait --port wifi:INTERFACE`. This adds a successful pairing to the existing profile, including when it belongs to an unplugged receiver. Stop if there are multiple populated profiles.
+3. Turn on the fresh controller and hold its pairing button until it flashes rapidly. If Xax prints `Controller address learned`, follow the [restart procedure](WIFI.md#pair-and-check-input) immediately. Move a stick. Record the channel, request signal, AP submission time, ACK or distinct failure reports, retry route and time to association. These are host timings. Compare the requested rate with the reported rate and retry count when available. A missing TX status is inconclusive. If available, use an independent receiver on the same channel to check whether the AP reply and monitor retry actually went on air.
+4. Check `./target/release/xax status --port wifi:INTERFACE --watch`. Require authentication, encrypted input and a responding gamepad. Stop the foreground session and rerun the same command without `--pair`. Turn the controller on normally. Require fresh encrypted input again with pairing closed. Score first pairing and saved reconnect separately. If only a saved controller connects, fresh pairing remains unverified.
+5. Stop with Ctrl-C. Restore the original network and restart a previously active instance with `sudo systemctl start "$(systemd-escape --template=xax-wifi@.service INTERFACE)"`. Check Wi-Fi and the saved devices. Redact addresses and identifiers before sharing logs.
+
+### Reproduce the pairing timing checks
+
+Run `bash tests/wifi-pair.sh --check` from the checkout for the software checks. For hardware trials, start with an active, idle Xax Wi-Fi service, a saved controller and all pads off. Unplug all receivers except for the four USB comparisons below. Run one command at a time as your normal user. The script builds the checkout, uses sudo to stop the affected services, records a local log under `target/wifi-pair-*.log` and restarts the installed services on exit. **Sharing can interrupt Wi-Fi.** Keep independent access available.
+
+| Command | What to measure |
+| --- | --- |
+| `bash tests/wifi-pair.sh INTERFACE --share` | Shared channel and empty profile at the usual address. Power the pad on normally at `READY`. At `Prepared a directed reply` or after five seconds, hold sync once. Record the first ACK, association and encrypted input separately. |
+| `bash tests/wifi-pair.sh INTERFACE --new-address` | Fresh receiver address, no preloaded station entries, no dongle. Read the recovery warning first. |
+| `bash tests/wifi-pair.sh INTERFACE --restore` | Pair the same controller back to the usual address using the card alone. Prepare temporary transmit entries for the saved addresses before opening pairing. |
+| `bash tests/wifi-pair.sh INTERFACE 36` | Dedicated channel on a disconnected station. Substitute another permitted channel as needed. |
+| `bash tests/wifi-pair.sh INTERFACE --monitor-first` | Shared channel, request 6 Mb/s via the monitor for the first reply if available, then use the AP. Test builds only. |
+| `bash tests/wifi-pair.sh INTERFACE --silent` | Advertise pairing but withhold all Xax replies. Watch for the selected pad's association for up to 30 seconds after its first pairing request. No controller is admitted. |
+
+At `READY` turn on one saved controller normally. Follow the timing prompt, then hold sync until it flashes rapidly. For a one-press measurement, record a restart prompt as a miss. For the recovery path, if Xax prints `Controller address learned`, **immediately power-cycle the pad and hold sync again within the same window**. Briefly removing and reinserting a battery worked on the original Xbox One pad. Move a stick. The enrollment tests restrict the trial to saved controller addresses and authenticate from an empty temporary profile. They compare the resulting credential with the original, reload the temporary record and check the saved profile. Score the controller result and Wi-Fi cleanup separately. Check `xax wifi status` and your network after service restart.
+
+**Recovery warning for `--new-address`, `--observe` and `--prepared`.** The controller can remember the new receiver even if the test stops before input. Once the services restart, turn it off, disconnect any USB receiver and try powering it on normally. If it cannot reconnect, turn it off, run `bash tests/wifi-pair.sh INTERFACE --restore` and sync at `READY`. Check ordinary power-on with pairing closed afterwards. Recovery may need another attempt. If the card does not support temporary stations, pair back using the original dongle's button and the pad's sync button. Keep the saved Xax records.
+
+Each fresh-address trial chooses a random Xbox address distinct from the card's usual receiver address and all Xax profiles. Only the temporary Xbox AP uses it. The station MAC stays unchanged. The original address remains reserved and silent. After the first accepted pairing request a separate receive socket watches for the same pad requesting association at the old address. Such a request can confirm an attempted fallback but can never enroll the pad. The radio may filter it before delivery, so silence on this socket is inconclusive. A pass requires encrypted input at the new address and a matching credential in the temporary profile.
+
+Use `bash tests/wifi-pair.sh INTERFACE --enroll` **only to add a controller to the real profile**. It runs the automatic foreground driver and opens pairing once. Wait for `Pairing open`, then try the controller. Stop with Ctrl-C after the result. Check a normal power-on with pairing closed as a separate test.
+
+#### Optional USB comparisons
+
+Connect exactly one original or slim Xbox dongle online under `mt76x2u`. Start with both services active and all pads off. The script pauses both services. Leave the receiver connected and its sync button alone. Both radios must permit the same channel. The passive observer checks for a closed Xbox beacon before pairing opens. After the services restart the dongle has priority again.
+
+| Command | What to measure |
+| --- | --- |
+| `bash tests/wifi-pair.sh INTERFACE --observe` | Repeat the new-address trial with the dongle listening on a passive monitor. |
+| `bash tests/wifi-pair.sh INTERFACE --prepared` | Same trial with temporary station entries ready before the first request. This and `--restore` use up to eight known addresses. Neither copies credentials. |
+| `bash tests/wifi-pair.sh INTERFACE --reference` | Use the original dongle to pair at its usual address while the computer card listens. The dongle must match the saved profile. |
+| `bash tests/wifi-pair.sh INTERFACE --timing` | Leave controllers off. With pairing closed, compare the USB monitor's own address against a reserved address with no receiver. Measure with and without a matching entry. For USB also check an unrelated entry and its removal. Repeat with a conventional AP if available. |
+
+The observer filters management, ACK, RTS and CTS frames for the trial addresses and saved controllers. In `--timing`, the USB radio can automatically acknowledge its own address. Compare with the unanswered address and check the card’s reported ACK status. Neither destination simulates the controller’s receive window.
+
+For enrollment comparisons the observer logs timing, rate, signal, sequence, retries and whether the reply payload matches. No frame bodies or addresses are saved. `Air` times are host observations, including USB batching. Prefer differences between nearby receiver TSFT readings when available. A radio ACK only identifies its destination. The counter includes only ACKs to the AP observed immediately after a matching reply within 1 ms. This correlation alone cannot prove delivery. A monitor can miss frames, especially short ACKs.
+
+### MT7922 pairing timing
+
+Before the temporary station change, an original Xbox One controller (`045e:02d1`, firmware 1.1.279.2) already knew the receiver address. The MT7922 used `mt7921e` and a shared Wi-Fi Direct group owner on channel 161 with no USB receiver. Each row records one completed attempt. Times are from the first reply submission, or from the first request in the silent control. Input observations are sampled by the test loop.
+
+| Trial | Next request | Association request | Encrypted input |
+| --- | ---: | ---: | ---: |
+| Empty temporary profile, AP first | Time unavailable | 20.377 s | Delivered |
+| Real profile after removing the Xax entry, AP first | 16.235 s | 18.636 s | Delivered |
+| Delay retry advertising by 3.2 s, AP first | 17.743 s | 20.173 s | 25.040 s |
+| Monitor first | 16.865 s | 19.251 s | 23.497 s |
+| Silent control, no Xax replies | 17.367 s | 19.763 s | No admission |
+
+The four responding runs submitted the first reply in 20–208 µs and got three negative delivery reports each. The final report preceded association by 2.336–2.420 s. The five-second grace period preserved the invitation. Delaying the retry beacon and reversing the reply order produced no clear speedup. The delay variant was dropped. Earlier USB receiver logs showed association 1.74–2.87 s after the reply.
+
+The silent control establishes that this pad could return on its own. Empty-profile enrollment and the successful real re-enrollment cannot prove that the pad accepted a pairing reply. After the real profile returned to two saved controllers, normal power-on with pairing closed delivered encrypted input 3.72 s after association and 243 reports without reconnecting.
+
+On Fedora kernel 7.3.9, the same pad requested pairing at a new temporary address on channel 161 at −44 dBm. AP submission took 23 µs. Linux reported no ACK after 11 and 21 ms. The next request arrived after 16.940 s and the final failure after 16.954 s. The pad never associated at the new address. After service restart it associated with the original address within 0.82 s. One authentication retry later, encrypted input resumed without the dongle. Both saved records remained intact.
+
+Treat `reported retries 0` cautiously. The [mt7921 transmit status path](https://codebrowser.dev/linux/linux/drivers/net/wireless/mediatek/mt76/mt7921/mac.c.html#474) calls [mt76 code that clears the rate index](https://codebrowser.dev/linux/linux/drivers/net/wireless/mediatek/mt76/mt76_connac_mac.c.html#759). [mac80211 can then report zero retries](https://codebrowser.dev/linux/linux/net/mac80211/status.c.html#895) even when the actual number of radio attempts is unknown.
+
+One earlier attempt in the real-profile session was interrupted by a station channel change. The first temporary trial and silent control timed out returning to 6 GHz after releasing the station settings. The supplicant reported expired scan entries. The [scan freshness check](WIFI.md#internet-on-the-same-radio) added afterwards passed the read-only check below. The new-address trial completed the return roam to 6 GHz.
+
+```sh
+XAX_TEST_WIFI=INTERFACE cargo test --offline --locked --bin xax -- --ignored linux_wifi_cached_scan
+```
+
+### MT7922 fresh enrollment
+
+On Fedora 45 with Linux 7.3.9, Xax used the MT7922 on shared channel 161 and an original Xbox One controller (045e:02d1, firmware 1.1.279.2). The original Xbox USB receiver (045e:02e6) could also act as an independent observer. The measurements below come from separate runs.
+
+| Measurement | Result |
+| --- | --- |
+| New receiver address, ordinary replies | The USB monitor heard the request, the card’s ACK to the pad, and 45 matching copies of three submitted replies at 6 Mb/s. No ACK to the AP or association followed. First reply observed 6.414 ms after the request. |
+| Hold the beacon unchanged during submission | Host submission took 26 µs. The observer saw the reply 11.130 ms after the request. Still no ACK. This change was discarded. |
+| USB dongle as receiver, card listening | Receiver timestamps showed a 278 µs request-to-reply interval and a further 61 µs to the ACK. Association took 2.560 s. |
+| Card as receiver with the pad address prepared in advance, new AP address | USB monitor saw a matching reply after 276 µs and the ACK 61 µs later. Association took 2.560 s. Encrypted input arrived after 6.466 s. |
+| **No dongle, new AP address, empty profile and no prepared addresses** | Linux accepted both submissions and reported two missing ACKs. Xax learned the address and prepared the temporary entry. After a battery restart and another sync, the next request arrived at 29.491 s. The ACK report came 3 ms later, association followed the request by 2.560 s and encrypted input arrived at 36.576 s overall. The original profile was unchanged. |
+
+The timing comparison sent the same directed pairing response to the USB monitor. In each row the range covers three submissions. The computer’s AP used the same channel and identity throughout each comparison. Host times include USB and scheduling delay.
+
+| AP role | Without an entry | Unrelated entry | After removal | Matching entry | Matching entry creation |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Wi-Fi Direct group owner | 5.671–7.056 ms | 5.435–6.387 ms | 5.275–6.554 ms | 281–290 µs | 24.902 ms |
+| Conventional AP | 5.057–7.207 ms | 6.333–6.501 ms | 6.001–8.130 ms | 299–315 µs | 3.157 ms |
+
+The faster result required both the matching entry and a listening receiver in later tests. The [Linux mt792x transmit path](https://github.com/torvalds/linux/blob/master/drivers/net/wireless/mediatek/mt76/mt792x_core.c#L158-L182) selects different transmit contexts for a known station and an unknown destination. Where the extra time is spent inside the radio remains unknown. Both submission paths, turning off ACK requests, sending a prior probe response and stopping the companion monitor still left multi-millisecond delays.
+
+Registering the station synchronously on the first request cost 24.950 ms through submission. A later request got an ACK but the pad never associated. Pressing sync during an ongoing search also produced a late ACK without association. Retaining the entry through metadata discovery led to a timeout in one trial. A subsequent association after removal delivered encrypted input. These are individual observations. A restart and a fresh sync still matter, and several trials needed retries during setup.
+
+**Recovery without USB.** The first `--restore` run received a late ACK without association. On the repeat the first reply was acknowledged, association took 2.560 s and encrypted input arrived after 6.375 s with one encryption retry. Both saved records and the original station and Xbox AP addresses were intact. The installed Wi-Fi service then reconnected the controller and delivered encrypted input with pairing closed and the dongle unplugged.
+
+### MT7922 one-press enrollment
+
+On shared channel 161, the same original Xbox One pad still remembered the original receiver address. Two `--share` trials used an empty temporary Xax profile, no preloaded station entries and no USB receiver. The card heard the pad’s directed association request at power-on before the user pressed sync. It used the address only to prepare the private AP. Both runs submitted the first directed reply in 21 µs. Linux reported an ACK after 2 ms. This measures the time until Xax received feedback. These two runs had no independent radio measuring transmission time.
+
+| Trial | Association after first reply | First encrypted input | Automatic recovery |
+| --- | ---: | ---: | --- |
+| One sync, movement requested | 2.560 s | 13.023 s | Encryption confirmation timed out, then the pad reconnected |
+| One sync, rest requested | 2.560 s | 13.168 s | An invalid authentication acknowledgment ended the first exchange. A fresh exchange succeeded |
+| Original USB reference | 2.560 s | 5.833 s | None |
+
+Both runs preserved the saved records. After the second test, normal power-on with the installed Wi-Fi service and pairing closed delivered encrypted input. This measures one-press enrollment at a **remembered** receiver. For a receiver the pad has never seen, use the separate `--new-address` trial.
+
+**New-address experiments.** The observer saw no earlier request before the first sync on the new address. Creating the entry in the initial, unassociated station state on a conventional AP took about 2 ms through submission. First replies appeared after 7.345 and 8.848 ms. Neither resulted in association. A late ACK more than 16 seconds later did not lead to enrollment.
+
+- Dedicated channels 161 and 6 both showed about 5.2 ms to the USB address without a station entry and about 0.3 ms with one. A reserved address with no listener still took about 5.2 ms with a matching entry. Slow samples often included a CTS addressed to the AP. Changing the RTS threshold and CTS protection did not eliminate the delay. The original threshold was restored.
+- A separate discovery AP heard the first request. The card prepared the new AP in 185 ms. The observer confirmed the new beacon, but no request reached it in 25 seconds. A separate 23-second passive check on channel 1 saw no early probe from this pad.
+- One broadcast pairing reply was visible 176 µs after the request. The controller never associated. The driver continues to use directed replies.
+
+### Test controller wake on a computer card
+
+Use the current installed build, including its `xax-sleep.service` and udev rules. The hook must wait for the computer-card lock. A binary from a checkout paired with an older installed sleep hook can miss the preparation window. Start with one saved Xax profile and one controller that already delivers input on the card. Save work and keep a physical wake button and independent network connection available. The test never suspends the machine itself.
+
+1. Unplug Xbox receivers. Note the current `xax wifi status`, network and wake settings. Run `xax wifi probe INTERFACE` and record the driver, channel choices, WoWLAN and hardware wake state. If the service is active, stop its instance temporarily with `sudo systemctl stop "$(systemd-escape --template=xax-wifi@.service INTERFACE)"`. Leave the card disconnected for the dedicated test.
+2. Run `sudo xax wifi test-wake INTERFACE`. Use `--channel N` to repeat a specific permitted channel. Add `--pause-nm` to pause scans on a disconnected NetworkManager-managed station with version 1.58 or later. The test selects the automatic profile read-only and leaves pairing closed.
+3. Within 90 seconds, turn on the controller and move a stick. After Xax confirms encrypted input, suspend manually within 90 seconds. Confirm the controller switches off. If it stays on or the machine wakes immediately, record that separately.
+4. After at least five seconds asleep, turn on the same controller. If the PC stays asleep for 15 seconds, wake it manually. Move a stick after resume. Xax waits up to 45 seconds for fresh encrypted input from that controller on the retained AP.
+5. Record the selected sleep mode, approximate time asleep, device wake event counts, IRQ comparison, AP status, whether manual wake was needed and whether encrypted input returned. Compare the probe with step 1. Restore the original network and restart the previously active service with `sudo systemctl start "$(systemd-escape --template=xax-wifi@.service INTERFACE)"`.
+
+**Score wake and reconnect separately.** A zero exit status means Xax observed one successful suspend, restored its policy and saw the same controller deliver fresh input. Manual resume can produce all three. An upstream bridge IRQ may represent many devices. A missing IRQ or wake counter is inconclusive. Report a controller wake only if the PC remained asleep until the button press and woke without another action. Repeat with the controller left off as a negative control, then wake manually and turn on the controller. An independent receiver is needed to check over-the-air beacon continuity.
+
+For shared testing, keep Wi-Fi connected and use `--share` on both the probe and test commands in place of dedicated options. Skip this if the probe selects P2P-GO, a temporary roam or an unavailable wake path. Check station connectivity and power saving after resume. Repeat a successful trial with `sudo xax wifi run INTERFACE --auto --wake` to exercise normal rediscovery and gamepad handoff.
+
+The default Rust suite exercises capability combinations, policy conflicts, lost replies, interruption, marker cancellation, repeat suspend barriers, wake evidence and encrypted reconnect with a new key. These are simulations. The following commands run the focused checks without changing a radio or suspending the host.
+
+```sh
+cargo test --locked --bin xax session::wifi::interface::
+cargo test --locked --bin xax session::wifi::tests::wake_test
+bash tests/wake-listener.sh --check
+```
+
+### Computer Wi-Fi wake experiments
+
+Run the scripts as your normal user. They build locally and use sudo for the selected test. Substitute the computer's Wi-Fi interface for `INTERFACE`. Unplug Xbox receivers, close pairing and switch off the controllers.
+
+With Xax Wi-Fi already running, check what a saved controller sends while the PC is awake.
+
+```sh
+bash tests/wake-listener.sh --wifi-observe INTERFACE
+```
+
+Turn on one saved controller at the prompt. The test listens on a second filtered socket for up to 30 seconds. Xax handles the connection normally. Only directed requests to this Xbox AP are counted. The USB wake decision is simulated.
+
+**Manual suspend tests on a dedicated MT7922.** Save work, keep a physical wake control handy and use an independent network connection. Wi-Fi may stall. Stop Xax Wi-Fi and disconnect only the selected station first. These tests require an idle NetworkManager-managed card with WoWLAN and PCI wake disabled. Choose one test per sleep cycle.
+
+```sh
+bash tests/wake-listener.sh --wifi-sleep INTERFACE
+bash tests/wake-listener.sh --wifi-pattern INTERFACE
+```
+
+Both tests create a closed Xbox AP and temporarily pause management of the idle station. The first uses magic-packet wake as a control. The second checks for a firmware-specific exception to the normal Ethernet pattern format. While still awake, turn on one saved controller at the prompt. When its association matches, turn it off. The test programs a pattern for that request's subtype, receiver address, controller address and BSSID. It ignores the retry flags and duration.
+
+At the suspend prompt, manually suspend within 90 seconds. After five seconds asleep, power on the same controller. If the PC stays asleep for 15 seconds, wake it manually. If the light went out, turn the controller back on immediately. The listener never answers requests. It checks the AP and listens on a new socket after resume. Report whether manual wake was required, even if the test passes.
+
+The tests restore the temporary wake settings on exit and release the station. Reconnect Wi-Fi and restart Xax Wi-Fi if previously running. A match after resume only confirms reception while awake. Neither the wake counters nor an unchanged AP interface prove continuous beacon transmission during sleep.
 
 ### Radio handoff
 

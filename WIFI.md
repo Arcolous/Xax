@@ -51,6 +51,44 @@ If wake setup stops before upload, Xax checks the reset, idle radio and USB link
 
 Continuous listening can increase standby power use. The adapter’s current draw has not been measured against the [USB suspend limit](https://compliance.usb.org/index.asp?UpdateFile=Electrical). To disable the listener, install with `./install.sh --no-native-wake`. Reinstall without the flag to re-enable it.
 
+### Computer Wi-Fi and suspend
+
+**Computer Wi-Fi wake is off by default.** Normally Xax releases the card for suspend and starts a new session after resume. The installed service keeps that behavior. USB receiver wake has separate controls.
+
+```sh
+xax wifi probe INTERFACE
+xax wifi probe INTERFACE --share
+```
+
+Both commands are read-only, including on a busy card. The first reports wake for a dedicated AP. The second reports wake for the shared role Xax would actually use. The probe checks AP and monitor support, required management replies, interface limits, available channels, WoWLAN triggers and the device's wake policy. Software monitor mode saves a hardware slot only if the driver still supports monitor mode. The kernel makes the final decision at interface creation.
+
+| Association wake | Meaning |
+| --- | --- |
+| Expected | The prerequisites are present and the upstream driver requests AP association wake events. This is a driver hint, with physical testing still required. |
+| Experimental | The prerequisites are present. Firmware behavior for controller startup is unknown or previous attempts were unsuccessful. |
+| Unavailable | A required feature is missing or the selected mode cannot safely keep an AP during suspend. The probe gives the reason. |
+
+**No computer card has verified controller wake yet.** A successful suspend, a Wi-Fi interrupt and fresh input after resume each measure something different. Xax never marks a card verified based on those signals alone.
+
+Start with an idle, dedicated card and a controller that already works while awake. Use the [one-cycle test](TEST.md#test-controller-wake-on-a-computer-card) before trying longer sessions. With the automatic service stopped and the current Xax sleep hook installed, choose one command.
+
+```sh
+sudo xax wifi test-wake INTERFACE
+sudo xax wifi run INTERFACE --auto --wake
+```
+
+`--wake` lasts for the foreground session. It also works with manual `wifi run` options such as `--saved` or `--channel 36`. Automatic mode falls back to ordinary suspend when wake is unavailable. A manual request reports the reason before starting. Shared wake needs a real concurrent AP, a stable station on a compatible channel and magic-packet support. Xax skips Wi-Fi Direct group owners and temporary 6 GHz roams. [ath12k skips P2P interfaces](https://codebrowser.dev/linux/linux/drivers/net/wireless/ath/ath12k/wow.c.html#482) when setting up wake. A station disconnect during sleep preparation can still prevent shared wake.
+
+On a system sleep request, Xax closes pairing, drains controller power-off commands, discards session keys and brings down its monitor. With saved controllers and a healthy AP it keeps the AP owner, identity and channel. Xax requests an advertised magic-packet trigger or, on a dedicated card only, disconnect wake. These enter the driver's WoWLAN suspend path. The controller sends neither trigger. [ath10k](https://codebrowser.dev/linux/linux/drivers/net/wireless/ath/ath10k/wow.c.html#280), [ath11k](https://codebrowser.dev/linux/linux/drivers/net/wireless/ath/ath11k/wow.c.html#360) and [ath12k](https://codebrowser.dev/linux/linux/drivers/net/wireless/ath/ath12k/wow.c.html#371) separately request association events alongside other AP events. **Unrelated wireless traffic may wake the PC.** Xax cannot limit firmware wake events to saved controllers. Input still requires fresh authentication and encryption.
+
+Xax refuses to replace existing WoWLAN settings. It verifies its trigger and device wake policy before releasing the systemd sleep barrier. After resume or cancellation, it checks ownership before clearing its trigger and restoring the device policy. A replaced radio or conflicting policy stops cleanup. After a forced kill or a cleanup warning, compare the probe with your original settings before retrying. The normal watcher builds a fresh radio session after resume. The one-cycle test also checks whether the same AP survived and can reconnect.
+
+A saved controller sends an 802.11 association request to the closed Xbox AP. Linux [WoWLAN packet patterns](https://codebrowser.dev/linux/linux/include/uapi/linux/nl80211.h.html#NL80211_WOWLAN_TRIG_PKT_PATTERN) match Ethernet-format data. The [MediaTek driver](https://codebrowser.dev/linux/linux/drivers/net/wireless/mediatek/mt76/mt76_connac_mcu.c.html#mt76_connac_mcu_set_wow_ctrl) exposes no association-request wake trigger.
+
+In [desktop tests](TEST.md#computer-wi-fi-wake-experiments) on an MT7922 with `mt7921e` and Fedora kernel 7.3.8, the listener recognized a saved association while awake on shared channel 161 and dedicated channel 36. Two S3 trials on channel 36 used magic-packet wake and a pattern built from the captured association, respectively. Both required manual wake. The card's wake counter stayed at zero. Linux still reported the same AP address and channel after resume, but neither 30-second check saw a matching request. After the second run, restarting the normal shared session restored encrypted input.
+
+The host cannot observe its own beacons while asleep. A working implementation needs a radio that continues advertising the Xbox AP, recognizes a saved controller's request in hardware or firmware and signals a system wake. Verify those functions and check for wakes from unrelated traffic before enabling support for a card.
+
 ### Receiver tests
 
 The original adapter woke a sleeping PC from a paired controller and resumed encrypted input without a replug. The [receive simulation](tests/wake-rx.c) covers three days of beacons and clock rollovers. Multi-day sleep on physical hardware remains unverified.
@@ -89,7 +127,7 @@ To run the same mode in the foreground, leave the service off and run `sudo xax 
 | Xbox Wireless Adapter original, `045e:02e6` | Two controllers with encrypted input, re-pairing, rumble, battery reporting, pairing button, indicator light, wake from suspend and recovery from a reproduced ROM patch timeout. | Repeated host reboots, first pairing of a new controller, long sessions and suspend power use. |
 | Xbox Wireless Adapter slim, `045e:02fe` | Linux driver support, recorded controller traffic and simulated USB transfers. | Physical pairing, input, button, LED and wake testing. |
 | Integrated Xbox receivers, `045e:02f9` and `045e:091e` | Simulated USB layout, chip revision and driver-binding checks. | Both models need physical verification. |
-| MediaTek MT7922, `mt7921e`, Fedora 45 | Two saved original Xbox One controllers (`045e:02d1`, firmware 1.1.279.2) delivered encrypted input on dedicated channel 36 and [shared channel 44](#shared-mode-results). The USB receiver was unplugged. | Sustained downloads during sharing and fresh pairing. Previous pairing requests on channels 36 and 6 went unacknowledged. |
+| MediaTek MT7922, `mt7921e`, Fedora 45 | Two saved original Xbox One controllers (`045e:02d1`, firmware 1.1.279.2) delivered encrypted input on dedicated channel 36 and [shared channel 44](#shared-mode-results). One paired in a single sync press twice at a remembered address with an empty profile. It also [paired to a new receiver address](TEST.md#mt7922-fresh-enrollment) on shared channel 161 with no dongle, an empty profile and a controller restart. | Single-pass pairing with an unknown controller, fresh pairing on other channels, sustained downloads while sharing and controller wake from suspend. |
 | Other manufacturers | Discovery uses Linux wireless capabilities without a vendor allowlist. Tests model the interface limits of Intel `iwlwifi` and Qualcomm Atheros `ath9k`. | Those tests cover the capability check only. Radio setup, controller traffic and latency require live tests. |
 
 ### Polling with two controllers
@@ -197,13 +235,17 @@ Stop with Ctrl-C. Xax clears the runtime override on handoff, errors and normal 
 
 ## Pair and check input
 
-Disconnect the Xbox dongle for this test. Pairing can replace a controller's previous wireless association. To go back, plug in the dongle and pair with it again.
+Disconnect the Xbox dongle for this test. Pairing can replace a controller's previous wireless association. Use the following command for a fresh card profile. If you already have a populated profile, follow the [automatic profile procedure](TEST.md#fresh-pairing-without-a-dongle) to avoid creating a second populated profile.
 
 ```sh
 sudo ./target/release/xax wifi run INTERFACE --pair
 ```
 
-Hold one controller's pairing button until the light flashes rapidly. Move a stick. A pairing request or an acknowledged reply alone is insufficient. Look for association, encryption, verified metadata and the first input report. Check that the corresponding event device responds. Press Ctrl-C to stop the driver. Omit `--pair` on subsequent runs for an already bonded controller. The radio has a stable local Xbox address derived from its permanent MAC and uses a separate bond file per address.
+Open pairing with the controller off. Turn it on normally, then hold its pairing button until the light flashes rapidly. If it remembers this receiver, its power-on request can give Xax a head start. `Prepared a directed reply` means the card is ready for sync. You can also press sync without the message.
+
+**If Xax prints `Controller address learned`, leave the session running.** Immediately switch the same pad off and back on, then hold sync again until rapid flashing. On the tested Xbox One controller, briefly removing and reinserting one battery during the first rapid flash worked. Pressing sync again while it was still searching failed. Finish the restart and sync within the original 60-second window. If the window expires, run `xax pair --wait` again.
+
+Move a stick. A pairing request or an acknowledged reply alone is insufficient. Look for association, encryption, verified metadata and the first input report. Check that the corresponding event device responds. Press Ctrl-C to stop the driver. Omit `--pair` on subsequent runs for an already bonded controller. The radio has a stable local Xbox address derived from its permanent MAC and uses a separate bond file per address.
 
 In another terminal, use the same binary and specify the manual session’s Wi-Fi port explicitly.
 
@@ -214,9 +256,24 @@ In another terminal, use the same binary and specify the manual session’s Wi-F
 ./target/release/xax pair --stop --port wifi:INTERFACE
 ```
 
-The normal controller authentication and bond checks still apply. After an explicit delivery failure Xax can retry once immediately. It reserves the last of three replies for a repeated controller request. If all three fail, Xax allows two seconds for a late association. A successful association cancels that failure timer. Missing driver feedback alone does not trigger the timeout.
+Xax sends the first reply through the AP. A successful submission means Linux accepted the frame. [Linux reports delivery separately](https://codebrowser.dev/linux/linux/net/mac80211/status.c.html#317). A missing acknowledgment cannot establish whether the controller left the channel, the radio lost the frame or the driver failed to report delivery.
 
-If the controller never associates, the exchange stopped before authentication. Record the driver, kernel, channel, controller model, and last successful stage. Stop testing if the existing connection is affected. The optional computer card releases its temporary interfaces for suspend. Compatible original and slim dongles can run the [native wake listener](#wireless-wake).
+After an explicit failure Xax can retry immediately. On a computer card advertising 6 Mb/s on the selected band, it requests that rate once through the existing monitor interface, using the same Xbox address and payload. The [driver can select the actual rate](https://codebrowser.dev/linux/linux/drivers/net/wireless/mediatek/mt76/mt76_connac_mac.c.html#312). If the rate is absent or the interface rejects this option, Xax uses the AP. The read-only probe reports eligibility. It cannot establish that the radio transmits the retry.
+
+Xax reserves the third and final reply for another request from the same controller. After a failed transmission a computer card can advertise pairing again for up to six seconds. Admission stays closed to new candidates. A missing status or a duplicate failure report cannot trigger another attempt.
+
+A computer card advertising the 6 Mb/s rate on the selected band and [`NEW_STATION`](https://codebrowser.dev/linux/linux/net/wireless/nl80211.c.html#2201) can prepare a temporary station on the Xbox AP. The driver can then use its transmit path for a known destination. The entry has no key and keeps the controlled port closed. Xax never takes ownership of an existing entry. A refusal leaves ordinary replies available.
+
+- **Before sync**, an idle card can use one directed Xbox power-on association request during the open window. Xax checks the receiver, BSSID and observed Xbox request format. It neither answers that unpaired association nor grants an invitation. Only an actual sync request selects the candidate. A different pad can still pair. A previously unknown receiver may get no advance request.
+- **After two distinct negative delivery reports**, Xax can prepare the requesting pad or reuse the matching entry. Only this fallback calls for a controller restart.
+
+If fallback preparation succeeds, Xax asks for the restart in the session log and through `xax pair --wait`. The countdown also appears in `xax status --watch` and as `pairing_restart_seconds` in JSON. The pairing window shows closed because another device cannot join. The retry beacon can stay on for the rest of the original window. Advertising stops on ACK, association or the last submission. Xax removes its entry on ACK, before association, after the last failure, on cancellation or suspend, or at the original deadline. Normal credential verification and encryption still apply. After three distinct negative reports, Xax allows five seconds for a late association.
+
+In [two MT7922 tests](TEST.md#mt7922-one-press-enrollment) with an empty Xax profile and a remembered receiver, the first reply got an ACK and association took **2.56 seconds**, matching the USB receiver. Automatic setup retries delayed encrypted input to 13.02 and 13.17 seconds. In the [new-address test](TEST.md#mt7922-fresh-enrollment), the pad needed a restart and another sync. Encrypted input took 7.09 seconds from the new request and 36.58 seconds overall including the restart.
+
+**Removing a controller from Xax can leave the receiver address in the controller.** On channel 161 the pad requested association after 18.64–20.38 seconds with pairing replies and after 19.76 seconds with [all replies withheld](TEST.md#mt7922-pairing-timing). The [temporary address test](TEST.md#reproduce-the-pairing-timing-checks) excludes that fallback without deleting records. The controller itself may need pairing back to the original receiver afterwards.
+
+If the controller never associates, the exchange stopped before authentication. Record the driver, kernel, channel, controller model, and last successful stage. Stop testing if the existing connection is affected. By default the computer card releases its temporary interfaces for suspend. See [experimental wake](#computer-wi-fi-and-suspend) for the opt-in path. Compatible original and slim dongles can run the [native wake listener](#wireless-wake).
 
 ## Internet on the same radio
 
@@ -239,6 +296,8 @@ Xax waits for authentication to finish before creating the Xbox AP. After moving
 When NetworkManager identifies the active connection and the driver reports power saving enabled, Xax pauses station power saving before starting the temporary interfaces. This can increase power use. Xax releases the temporary access point restriction and restores power saving when the session ends, including on handoff, suspend or a detected stall. The installed service also runs cleanup after a crash. A replacement card or a new connection keeps its own settings.
 
 Xax waits up to seven seconds for Linux to remove both temporary interfaces before releasing the station settings. A timeout still triggers cleanup and prevents a return roam. On normal exit, Xax requests a return to the original 6 GHz access point only if the station, connection and selected access point still match. The crash cleanup never requests a roam. If the network changes channels during play, Xax stops the controller session.
+
+NetworkManager can still list an access point after [Linux expires its scan result](https://codebrowser.dev/linux/linux/net/wireless/scan.c.html#78). Before requesting either roam, Xax checks the destination address, frequency and [scan age](https://codebrowser.dev/linux/linux/net/wireless/nl80211.c.html#11567) on the same interface. It requires a result under 25 seconds old and requests at most one refresh. If the original 6 GHz access point is still missing after cleanup, Xax leaves the station free to roam on its own.
 
 Roaming can drop packets or briefly pause traffic. Keeping the same IP address does not guarantee uninterrupted access. Firmware can also refuse concurrency or stall under load. Keep an independent way to access the machine.
 

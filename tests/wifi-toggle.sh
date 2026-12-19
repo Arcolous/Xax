@@ -15,6 +15,18 @@ mkdir -p bin /sys/bus/usb/devices /sys/class/net /etc/systemd/system
 install -m0644 src/packaging/{xax-wifi@.service,xax-gamepads.service} /etc/systemd/system/
 touch /etc/systemd/system/multi-user.target
 ln -s /tmp/src/target/debug/xax bin/xax
+# A computer-card session has no USB device. Keep the sleep hook waiting
+# until the last station cleanup releases its shared lock.
+mkdir -m 0700 /run/xax-sleep /var/lib/xax-bonds
+exec {session}</var/lib/xax-bonds
+flock --shared "$session"
+xax prepare-sleep {session}<&- &
+hook=$!
+sleep 0.25
+kill -0 "$hook"
+exec {session}<&-
+wait "$hook"
+rmdir /var/lib/xax-bonds /run/xax-sleep
 cat > bin/systemctl <<'EOF'
 #!/bin/bash
 set -eu
@@ -112,7 +124,14 @@ case "$*" in
     'call org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus GetNameOwner s fi.w1.wpa_supplicant1')
         echo "s \"$owner\"" ;;
     "get-property :1.8 $interface fi.w1.wpa_supplicant1.Interface CurrentNetwork")
+        [[ ! -e /tmp/no-current ]] || exit 1
         echo "o \"$current\"" ;;
+    "get-property :1.8 $interface fi.w1.wpa_supplicant1.Interface Networks")
+        [[ -n ${networks:-} ]] || exit 1
+        echo "$networks" ;;
+    "get-property :1.8 /fi/w1/wpa_supplicant1 fi.w1.wpa_supplicant1 Interfaces")
+        [[ -n ${interfaces:-} ]] || { echo "Access denied" >&2; exit 1; }
+        echo "$interfaces" ;;
     "set-property :1.8 $interface/Networks/1 fi.w1.wpa_supplicant1.Network Properties a{sv} 1 bssid s any")
         [[ ! -e /tmp/reject-release ]] || exit 1
         [[ ! -e /sys/class/net/xax5ap && ! -e /sys/class/net/xax5rx ]] || exit 1
@@ -141,6 +160,24 @@ echo 6 > /sys/class/net/wl-card/phy80211/index
 shared_restore
 test ! -e unpinned
 echo 5 > /sys/class/net/wl-card/phy80211/index
+# NetworkManager can remove the supplicant interface before the sleep hook.
+# Query failure alone must never discard a retryable recovery record.
+echo '' > activation
+touch no-current
+for reply in '' 'as 0' 'ao 1' 'ao 1 "invalid"' "ao 1 \"$interface\""; do
+    if interfaces="$reply" shared_restore; then exit 1; fi
+    test -e "$RUNTIME_DIRECTORY/shared"
+done
+interfaces="ao 1 \"${interface}0\"" shared_restore
+rm no-current
+# The old network can also disappear between CurrentNetwork and the release.
+touch reject-release
+if networks="ao 1 \"$current\"" shared_restore; then exit 1; fi
+test -e "$RUNTIME_DIRECTORY/shared"
+networks='ao 0' shared_restore
+rm reject-release
+test ! -e unpinned
+echo "$active" > activation
 # A failed cleanup is retryable and retains its original ownership record.
 touch reject-release
 if shared_restore; then exit 1; fi

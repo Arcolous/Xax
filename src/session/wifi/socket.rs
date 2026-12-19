@@ -67,6 +67,10 @@ fn receive_filter(fd: &OwnedFd, mac: Mac) -> io::Result<()> {
         accept,
         op(BPF_RET | BPF_K, 0, 0),
     ];
+    attach_filter(fd, &mut filter)
+}
+
+pub(super) fn attach_filter(fd: &OwnedFd, filter: &mut [libc::sock_filter]) -> io::Result<()> {
     let program = libc::sock_fprog {
         len: filter.len() as u16,
         filter: filter.as_mut_ptr(),
@@ -86,16 +90,9 @@ fn receive_filter(fd: &OwnedFd, mac: Mac) -> io::Result<()> {
 
 impl Socket {
     pub fn bind(interfaces: Interfaces, mac: Mac) -> io::Result<Self> {
-        // Protocol zero receives nothing until the filter and bind are in place.
-        let fd = socket::socket(
-            AddressFamily::Packet,
-            SockType::Raw,
-            SockFlag::SOCK_CLOEXEC | SockFlag::SOCK_NONBLOCK,
-            None,
-        )?;
-        receive_filter(&fd, mac)?;
-        // Bypass software queueing only for poll responses on Xax's monitor
-        // socket. This leaves the station's network traffic and qdisc alone.
+        let fd = Self::monitor_fd(interfaces.monitor, mac)?;
+        // Only Xax's monitor socket bypasses software queueing, including
+        // the pairing retry. The station's network qdisc stays unchanged.
         let enabled = 1i32;
         // SAFETY: setsockopt copies this integer before returning.
         Errno::result(unsafe {
@@ -107,10 +104,29 @@ impl Socket {
                 size_of_val(&enabled) as _,
             )
         })?;
+        Ok(Self { fd, interfaces })
+    }
+
+    pub(super) fn monitor_fd(monitor: u32, mac: Mac) -> io::Result<OwnedFd> {
+        Self::filtered_fd(monitor, |fd| receive_filter(fd, mac))
+    }
+
+    pub(super) fn filtered_fd(
+        monitor: u32,
+        filter: impl FnOnce(&OwnedFd) -> io::Result<()>,
+    ) -> io::Result<OwnedFd> {
+        // Protocol zero receives nothing until the filter and bind are in place.
+        let fd = socket::socket(
+            AddressFamily::Packet,
+            SockType::Raw,
+            SockFlag::SOCK_CLOEXEC | SockFlag::SOCK_NONBLOCK,
+            None,
+        )?;
+        filter(&fd)?;
         let addr = libc::sockaddr_ll {
             sll_family: libc::AF_PACKET as u16,
             sll_protocol: (libc::ETH_P_ALL as u16).to_be(),
-            sll_ifindex: interfaces.monitor as i32,
+            sll_ifindex: monitor as i32,
             sll_hatype: 0,
             sll_pkttype: 0,
             sll_halen: 0,
@@ -124,11 +140,19 @@ impl Socket {
                 size_of_val(&addr) as _,
             )
         })?;
-        Ok(Self { fd, interfaces })
+        Ok(fd)
     }
 
     pub fn read(&self, buf: &mut [u8], timeout: Duration) -> io::Result<Option<usize>> {
-        let mut fds = [PollFd::new(self.fd.as_fd(), PollFlags::POLLIN)];
+        Self::read_fd(&self.fd, buf, timeout)
+    }
+
+    pub(super) fn read_fd(
+        fd: &OwnedFd,
+        buf: &mut [u8],
+        timeout: Duration,
+    ) -> io::Result<Option<usize>> {
+        let mut fds = [PollFd::new(fd.as_fd(), PollFlags::POLLIN)];
         match poll(
             &mut fds,
             PollTimeout::try_from(timeout).unwrap_or(PollTimeout::MAX),
@@ -144,7 +168,7 @@ impl Socket {
             }
             Ok(_) => {}
         }
-        match socket::recv(self.fd.as_raw_fd(), buf, MsgFlags::MSG_TRUNC) {
+        match socket::recv(fd.as_raw_fd(), buf, MsgFlags::MSG_TRUNC) {
             Ok(n) => Ok((n > 0 && n <= buf.len()).then_some(n)),
             Err(Errno::EAGAIN | Errno::EINTR) => Ok(None),
             Err(e) => Err(e.into()),
@@ -163,6 +187,24 @@ fn radiotap(setup: bool) -> &'static [u8] {
     }
 }
 
+// One management retry at the advertised 6 Mb/s basic rate. Request
+// ordering, but leave ACKs and the AP management sequence to mac80211.
+const PAIR_RADIOTAP: &[u8] = &[0, 0, 12, 0, 4, 0x80, 0, 0, 12, 0, 0x20, 0];
+
+fn send_monitor(fd: &OwnedFd, rt: &[u8], frame: &[u8]) -> io::Result<()> {
+    let mut packet = [0u8; 4096];
+    if frame.len() > packet.len() - rt.len() {
+        return Err(io::Error::other("oversized Xbox frame"));
+    }
+    let data = &mut packet[..rt.len() + frame.len()];
+    data[..rt.len()].copy_from_slice(rt);
+    data[rt.len()..].copy_from_slice(frame);
+    if socket::send(fd.as_raw_fd(), data, MsgFlags::empty())? != data.len() {
+        return Err(io::Error::other("short Xbox Wi-Fi write"));
+    }
+    Ok(())
+}
+
 impl Air for Socket {
     fn beacon(&self, pairing: bool) -> io::Result<()> {
         self.interfaces.pairing(pairing)
@@ -172,22 +214,19 @@ impl Air for Socket {
         self.interfaces.tune(channel, pairing)
     }
 
+    fn pairing_station(&self, peer: Mac, add: bool) -> io::Result<()> {
+        self.interfaces.pairing_station(peer, add)
+    }
+
+    fn retry_pairing(&self, frame: &[u8]) -> io::Result<()> {
+        send_monitor(&self.fd, PAIR_RADIOTAP, frame)
+    }
+
     fn transmit(&self, frame: &[u8], setup: bool) -> io::Result<()> {
         if frame[0] & 0x0c == 0 {
             return self.interfaces.management(frame);
         }
-        let rt = radiotap(setup);
-        let mut packet = [0u8; 4096];
-        if frame.len() > packet.len() - rt.len() {
-            return Err(io::Error::other("oversized Xbox frame"));
-        }
-        let data = &mut packet[..rt.len() + frame.len()];
-        data[..rt.len()].copy_from_slice(rt);
-        data[rt.len()..].copy_from_slice(frame);
-        if socket::send(self.fd.as_raw_fd(), data, MsgFlags::empty())? != data.len() {
-            return Err(io::Error::other("short Xbox Wi-Fi write"));
-        }
-        Ok(())
+        send_monitor(&self.fd, radiotap(setup), frame)
     }
 }
 
@@ -196,6 +235,20 @@ mod tests {
     use super::*;
     use crate::wire::{self, tests::AP};
     use std::os::unix::net::UnixDatagram;
+
+    #[test]
+    fn pairing_retry_uses_ap_address_and_cannot_acknowledge_itself() {
+        use super::super::frames;
+        let peer = [0x7e, 0x02, 3, 4, 5, 6];
+        let frame = wire::frame(0x70, AP, peer, &wire::PAIR_RESPONSE);
+        let mut bytes = [PAIR_RADIOTAP, &frame].concat();
+        let packet = &mut bytes[..];
+        assert_eq!(&packet[..12], &[0, 0, 12, 0, 4, 0x80, 0, 0, 12, 0, 0x20, 0]);
+        assert_eq!(&packet[12..], frame);
+        assert!(frames::parse(packet, AP).is_none());
+        packet[10] = 8; // an explicit no-ACK request cannot confirm delivery
+        assert!(frames::parse(packet, AP).is_none());
+    }
 
     #[test]
     fn setup_selects_the_basic_rate_only_until_input_is_ready() {
@@ -217,6 +270,11 @@ mod tests {
         receive_filter(&fd, AP)?;
         let rx = UnixDatagram::from(fd);
         let other = [2; 6];
+        let reply = wire::frame(0x70, AP, other, &wire::PAIR_RESPONSE);
+        send_monitor(&tx.try_clone()?.into(), PAIR_RADIOTAP, &reply)?;
+        let mut buffer = [0; 128];
+        let n = rx.recv(&mut buffer)?;
+        assert_eq!(&buffer[..n], [PAIR_RADIOTAP, &reply].concat());
         for (src, dst, kind, status, expected) in [
             (other, AP, 0x70, false, true),
             (other, AP, 0x4188, false, true),

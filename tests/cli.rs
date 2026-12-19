@@ -136,6 +136,9 @@ fn wireless_commands_are_available_in_the_standard_build() {
     for field in [
         "wifi on",
         "wifi off",
+        "wifi test-wake",
+        "--wake",
+        "Off by default",
         "across",
         "Dongles take priority",
         "unblocked",
@@ -156,6 +159,16 @@ fn wireless_commands_are_available_in_the_standard_build() {
         &["wifi", "status", "--now"],
         &["wifi", "probe", "wlan0", "--auto"],
         &["wifi", "run", "wlan0", "--auto", "--saved"],
+        &["wifi", "run", "wlan0", "--auto", "--auto"],
+        &["wifi", "run", "wlan0", "--wake", "--wake"],
+        &["wifi", "run", "wlan0", "--wake", "--auto", "--share"],
+        &["wifi", "test-wake", "wlan0", "--pair"],
+        &["wifi", "test-wake", "wlan0", "--share", "--pause-nm"],
+        &["wifi", "test-wake", "wlan0", "--auto"],
+        &["wifi", "test-wake", "wlan0", "--wake"],
+        &["wifi", "test-wake", "../wlan0"],
+        &["wifi", "probe", "wlan0", "--wake"],
+        &["wifi", "test-radio", "wlan0", "--wake"],
         &["wifi", "run", "wlan0", "--auto", "--wifi-only"],
         &["wifi", "run", "wlan0", "--share", "--auto"],
         &["wifi", "run", "wlan0", "--auto", "--pair"],
@@ -187,6 +200,16 @@ fn wireless_commands_are_available_in_the_standard_build() {
     let output = run(&["wifi", "probe", "lo"]);
     assert!(!output.status.success());
     assert!(String::from_utf8_lossy(&output.stderr).contains("no Wi-Fi radio"));
+    for options in [
+        &["--wake"][..],
+        &["--wake", "--auto"],
+        &["--auto", "--wake"],
+        &["--share", "--wake"],
+        &["--saved", "--pause-nm", "--wake"],
+    ] {
+        let output = run(&[&["wifi", "run", "lo"][..], options].concat());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("no Wi-Fi radio"));
+    }
     let idle = run(&[
         "wifi",
         "run",

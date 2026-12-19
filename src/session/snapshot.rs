@@ -134,6 +134,7 @@ impl<R: super::Wireless> Session<'_, R> {
                 .count(),
             pairing: pairing_seconds > 0,
             pairing_seconds,
+            pairing_restart_seconds: pair.restart_seconds(now),
             pairing_feedback: pair.feedback.clone(),
             devices,
         }
