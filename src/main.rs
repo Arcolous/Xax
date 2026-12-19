@@ -18,6 +18,7 @@ mod registers;
 mod security;
 mod session;
 mod status;
+mod tray;
 mod trigger_test;
 mod trust;
 mod uinput_ff;
@@ -56,9 +57,11 @@ const USAGE: &str = "Xax — Linux Xbox Wireless Adapter driver
   xax rename SLOT|DEVICE_ID NAME|--clear [--port PORT]
   xax identify SLOT|DEVICE_ID [--port PORT]
   xax test-rumble SLOT|DEVICE_ID [--port PORT]
+  xax power-off SLOT|DEVICE_ID [--port PORT]
   xax rumble on|off [--port wifi:INTERFACE]
   xax rumble SLOT|DEVICE_ID on|off [--port PORT]
   xax status [SLOT] [--port PORT] [--watch] [--json]
+  xax tray [show|hide|status]
   xax run [PORT] [--no-native-wake | --usb-firmware FILE [--takeover]]
   xax run wifi:INTERFACE
   xax wifi [status | on [INTERFACE] | off]
@@ -76,6 +79,7 @@ Getting started
 
 Common tasks
   xax status --watch   Follow connections and battery levels
+  xax tray show        Restore the desktop tray icon
   xax paired           List saved controllers and their slot numbers
   xax identify 1       Find the controller in slot 1 by its light or rumble
   xax probe            Find adapter ports to use with --port
@@ -511,6 +515,9 @@ Global off mutes all adapters without changing device preferences."
         }
         "identify" => "Usage: xax identify SLOT|DEVICE_ID [--port PORT]",
         "test-rumble" => "Usage: xax test-rumble SLOT|DEVICE_ID [--port PORT]",
+        "power-off" => {
+            "Usage: xax power-off SLOT|DEVICE_ID [--port PORT]\n\nAsk one connected gamepad to turn off and keep its pairing."
+        }
         "unpair" => "Usage: xax unpair SLOT|DEVICE_ID [--port PORT]",
         "paired" => "Usage: xax paired [--port PORT]",
         _ => {
@@ -583,8 +590,10 @@ Global off mutes all adapters without changing device preferences."
                 .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
         }
         [cmd, id]
-            if matches!(cmd.as_str(), "unpair" | "identify" | "test-rumble")
-                && session::DeviceTarget::parse(id).is_some() => {}
+            if matches!(
+                cmd.as_str(),
+                "unpair" | "identify" | "test-rumble" | "power-off"
+            ) && session::DeviceTarget::parse(id).is_some() => {}
         _ => return Err(invalid()),
     }
     if let Some(port) = port.filter(|p| session::wifi::port(p)) {
@@ -651,6 +660,7 @@ fn main() -> ExitCode {
                     | "rumble"
                     | "identify"
                     | "test-rumble"
+                    | "power-off"
                     | "approve"
                     | "deny"
                     | "chatpad"
@@ -673,6 +683,7 @@ fn main() -> ExitCode {
             options.run()
         }
         [s, args @ ..] if s == "wifi" => session::wifi::command(args),
+        [s, args @ ..] if s == "tray" => tray::command(args),
         [s] if s == "probe" => probe(),
         [s] if s == "prepare-sleep" => power::wait_for_adapters(),
         [s] if s == "hold-gamepads" => session::gamepads::hold(),

@@ -1,0 +1,272 @@
+#!/usr/bin/env bash
+# Exercise the desktop protocol and real CLI with a private bus, USB tree and
+# abstract socket namespace. No running Xax service or desktop is involved.
+set -euo pipefail
+cd -- "$(dirname -- "$0")/.."
+cargo build --locked
+bwrap --unshare-user --uid 1000 --gid 1000 --unshare-net --unshare-pid --die-with-parent \
+    --ro-bind / / --proc /proc --dev /dev --tmpfs /sys --tmpfs /run --tmpfs /tmp \
+    --tmpfs /etc/systemd/system --ro-bind "$PWD/target/debug/xax" /tmp/build \
+    --unsetenv XDG_RUNTIME_DIR --setenv HOME /tmp --setenv XDG_CONFIG_HOME /tmp/config --chdir /tmp \
+    -- dbus-run-session -- /usr/bin/python3 - <<'PY'
+import dbus, dbus.service, dbus.mainloop.glib
+import json, shutil, socket, subprocess, threading, time
+from gi.repository import GLib
+from pathlib import Path
+
+dbus.mainloop.glib.DBusGMainLoop(set_as_default=True)
+bus = dbus.SessionBus()
+watcher_name = "org.kde.StatusNotifierWatcher"
+sni = "org.kde.StatusNotifierItem"
+registrations = []
+settings = "org.freedesktop.portal.Settings"
+appearance = "org.freedesktop.appearance"
+
+class Portal(dbus.service.Object):
+    @dbus.service.method(settings, "ss", "v")
+    def ReadOne(self, namespace, key):
+        assert (namespace, key) == (appearance, "color-scheme")
+        return dbus.UInt32(2, variant_level=1)
+
+    @dbus.service.signal(settings, "ssv")
+    def SettingChanged(self, namespace, key, value):
+        pass
+
+portal = Portal(dbus.service.BusName("org.freedesktop.portal.Desktop", bus=bus),
+                "/org/freedesktop/portal/desktop")
+
+class Watcher(dbus.service.Object):
+    @dbus.service.method(watcher_name, "s", "")
+    def RegisterStatusNotifierItem(self, service):
+        registrations.append(service)
+
+def wait_for(check):
+    deadline = time.monotonic() + 6
+    while not check():
+        assert time.monotonic() < deadline, "tray did not update"
+        GLib.MainContext.default().iteration(False)
+        time.sleep(0.025)
+
+def tray(*args):
+    return subprocess.check_output(["./xax", "tray", *args], text=True, timeout=4)
+
+usb = Path("/sys/bus/usb/devices")
+usb.mkdir(parents=True)
+shutil.copyfile("build", "xax")
+Path("xax").chmod(0o755)
+assert "enabled" in tray("status")
+process = subprocess.Popen(["./xax", "tray"])
+# A panel that starts after XDG autostart still receives the item.
+time.sleep(0.2)
+watcher = Watcher(dbus.service.BusName(watcher_name, bus=bus), "/StatusNotifierWatcher")
+wait_for(lambda: registrations)
+item = bus.get_object(registrations[0], "/StatusNotifierItem")
+props = dbus.Interface(item, dbus.PROPERTIES_IFACE)
+assert props.Get(sni, "Id") == "xax" and props.Get(sni, "ItemIsMenu")
+assert props.Get(sni, "Category") == "Hardware"
+menu = dbus.Interface(bus.get_object(registrations[0], props.Get(sni, "Menu")), "com.canonical.dbusmenu")
+
+def layout():
+    def walk(node, path):
+        i, props, children = node
+        if i:
+            path += (str(props.get("label", "")),)
+            yield path, (i, props)
+        for child in children:
+            yield from walk(child, path)
+    return dict(walk(menu.GetLayout(0, -1, [])[1], ()))
+
+def click(*path):
+    i, props = layout()[path]
+    assert props.get("enabled", True), path
+    menu.Event(i, "clicked", dbus.Int32(0, variant_level=1), 0)
+
+def icon():
+    images = props.Get(sni, "IconPixmap", byte_arrays=True)
+    assert [w for w, _, _ in images] == [16, 20, 22, 24, 28, 32, 40, 48, 64]
+    assert all(w == h and len(pixels) == 4 * w * h for w, h, pixels in images)
+    return {int(w): bytes(pixels) for w, _, pixels in images}
+
+def shell():
+    offset = (10 * 32 + 15) * 4
+    return icon()[32][offset:offset+4]
+
+# The portal starts in light mode. Its live signals must update the icon
+# independently of the driver, without re-registering the item.
+wait_for(lambda: shell() == bytes.fromhex("ff253349"))
+empty_light = icon()
+# Panels rely on NewIcon even when they read the pixmap during an update.
+icon_changed = threading.Event()
+item.connect_to_signal("NewIcon", icon_changed.set, dbus_interface=sni)
+portal.SettingChanged(appearance, "color-scheme", dbus.UInt32(1))
+wait_for(lambda: shell() == bytes.fromhex("fff0f6ff") and icon_changed.is_set())
+empty = icon()
+assert all(empty[size] != empty_light[size] for size in empty)
+icon_changed.clear()
+assert ("Xax  ·  No adapter detected",) in layout()
+assert not tray()  # A second launch exits without registering another icon.
+
+def driver(server, state, requests):
+    while True:
+        peer, _ = server.accept()
+        with peer:
+            command = peer.makefile().read()
+            if command == "controllers":
+                peer.sendall(b"OK " + json.dumps(state).encode())
+            else:
+                requests.append(command)
+                peer.sendall(b"OK done")
+
+def serve(port, state):
+    server = socket.socket(socket.AF_UNIX)
+    server.bind("\0xax.adapter." + port)
+    server.listen()
+    requests = []
+    threading.Thread(target=driver, args=(server, state, requests), daemon=True).start()
+    return requests
+
+state = dict(read_only=False, global_rumble=True, pairing_seconds=0, restart_seconds=None,
+             feedback=None, controllers=[])
+requests = serve("1-2", state)
+adapter = usb / "1-2"
+adapter.mkdir()
+for key, value in dict(idVendor="045e", idProduct="02e6", busnum="1", devnum="2").items():
+    (adapter / key).write_text(value)
+wait_for(lambda: ("Start pairing",) in layout())
+click("Start pairing")
+wait_for(lambda: requests == ["pair"])
+state["pairing_seconds"] = 29
+wait_for(lambda: ("Stop pairing  ·  29s left",) in layout())
+click("Stop pairing  ·  29s left")
+wait_for(lambda: requests[-1] == "pair --stop")
+state.update(pairing_seconds=0, feedback={"state": "verifying"}, restart_seconds=17)
+wait_for(lambda: ("Cancel pairing",) in layout())
+click("Cancel pairing")
+wait_for(lambda: requests.count("pair --stop") == 2)
+
+pad = dict(id=[2, 3, 4, 5, 6, 7], slot=2, name="Xbox Wireless Controller", nickname="Blue_Pad",
+           layout="Gamepad", led=True, rumble=True, checking=False, signal_dbm=-56,
+           firmware="5.20.7.0", profile=2, accessories=["Headset"],
+           battery=dict(percent=50, charging=True, estimated=True, rechargeable=True, charge_error=False))
+state.update(feedback=None, restart_seconds=None, controllers=[pad])
+label = "[2] Blue__Pad  ·  ~50% (charging)"
+wait_for(lambda: icon() != empty and icon_changed.is_set())
+wait_for(lambda: (label,) in layout())
+one = icon()
+assert all(one[size] != empty[size] for size in one)
+portal.SettingChanged(appearance, "color-scheme", dbus.UInt32(2))
+wait_for(lambda: shell() == bytes.fromhex("ff253349"))
+assert icon() != empty_light
+portal.SettingChanged(appearance, "color-scheme", dbus.UInt32(0))
+wait_for(lambda: icon() == one)
+assert len(registrations) == 1
+for detail in ["Xbox Wireless Controller", "Signal  ·  ~-56 dBm", "Firmware  ·  5.20.7.0",
+               "Profile  ·  2", "Accessory  ·  Headset"]:
+    assert (label, "Details", detail) in layout()
+for action, cmd in [("Identify", "identify"), ("Test rumble", "test-rumble"),
+                    ("Turn off controller", "power-off")]:
+    click(label, action)
+    wait_for(lambda: requests[-1] == cmd + " 020304050607")
+pad["checking"] = True
+busy = label + "  ·  Checking…"
+wait_for(lambda: (busy,) in layout())
+for action in ["Identify", "Test rumble", "Turn off controller"]:
+    assert not layout()[busy, action][1].get("enabled", True)
+
+# The device switch reflects the saved preference, even under global mute.
+pad["checking"] = False
+red = dict(pad, slot=1, id=[4]*6, nickname="Red", battery=None, led=False)
+state["controllers"] = [red, pad]
+wait_for(lambda: ("[1] Red",) in layout())
+click(label, "Controller rumble")
+wait_for(lambda: requests[-1] == "rumble 020304050607 off")
+pad["rumble"] = False
+muted = label + "  ·  Rumble off"
+wait_for(lambda: (muted,) in layout())
+assert layout()[muted, "Controller rumble"][1]["toggle-state"] == 0
+assert not layout()[muted, "Test rumble"][1].get("enabled", True)
+assert layout()["[1] Red", "Controller rumble"][1]["toggle-state"] == 1
+assert layout()["[1] Red", "Test rumble"][1].get("enabled", True)
+click("Global rumble")
+wait_for(lambda: requests[-1] == "rumble off")
+state["global_rumble"] = False
+wait_for(lambda: (muted, "Global rumble is off") in layout())
+assert not layout()["[1] Red", "Identify"][1].get("enabled", True)
+click(muted, "Controller rumble")
+wait_for(lambda: requests[-1] == "rumble 020304050607 on")
+pad["rumble"] = True
+wait_for(lambda: (label,) in layout())
+assert not layout()[label, "Test rumble"][1].get("enabled", True)
+assert layout()[label, "Identify"][1].get("enabled", True)
+assert layout()[label, "Controller rumble"][1]["toggle-state"] == 1
+click("Global rumble")
+wait_for(lambda: requests[-1] == "rumble on")
+state.update(global_rumble=True, controllers=[pad])
+wait_for(lambda: layout()[label, "Test rumble"][1].get("enabled", True))
+assert (label, "Global rumble is off") not in layout()
+assert (label, "Unpair Blue__Pad") not in layout()
+click(label, "Unpair…", "Unpair Blue__Pad")
+wait_for(lambda: requests[-1] == "unpair 020304050607")
+
+# Limit checks and power commands to the capabilities of the primary device.
+light = dict(pad, slot=1, id=[6]*6, nickname="Light", rumble=None, battery=None,
+             firmware=None, signal_dbm=None, profile=None, accessories=[])
+wheel = dict(light, slot=3, id=[10]*6, nickname="Wheel", layout="Wheel", rumble=True)
+state["controllers"] = [light, wheel]
+wait_for(lambda: ("[3] Wheel",) in layout())
+items = layout()
+assert ("[1] Light", "Identify") in items
+assert ("[1] Light", "Controller rumble") not in items
+assert ("[1] Light", "Test rumble") not in items
+assert ("[3] Wheel", "Controller rumble") in items
+for action in ["Identify", "Test rumble", "Turn off controller"]:
+    assert ("[3] Wheel", action) not in items
+state["controllers"] = [pad]
+
+# Reusing the same slot on another radio must route to its own port and ID.
+second = dict(state, controllers=[dict(pad, nickname="Other", id=[8]*6, battery=None)])
+shutil.copytree(adapter, usb / "1-3")
+wait_for(lambda: ("USB  ·  1-3  ·  Driver offline",) in layout())
+other = serve("1-3", second)
+wait_for(lambda: ("Xax  ·  2 controllers connected",) in layout())
+click("[2] Other", "Identify")
+wait_for(lambda: other == ["identify 080808080808"])
+click("[2] Other", "Turn off controller")
+wait_for(lambda: other[-1] == "power-off 080808080808")
+assert requests[-1] == "unpair 020304050607"
+(usb / "1-3").rename("/sys/unplugged2")
+state["controllers"] = [dict(pad, slot=i, id=[i]*6) for i in range(1, 17)]
+wait_for(lambda: ("Xax  ·  16 controllers connected",) in layout())
+full = icon()
+assert all(full[size] not in (one[size], empty[size]) for size in full)
+icon_changed.clear()
+adapter.rename("/sys/unplugged")
+wait_for(lambda: icon() == empty and icon_changed.is_set())
+# The enabled Wi-Fi card takes over without restarting the tray.
+wants = Path("/etc/systemd/system/multi-user.target.wants")
+wants.mkdir()
+(wants / "xax-wifi@wl0.service").symlink_to("../xax-wifi@.service")
+card = serve("wifi:wl0", dict(second, read_only=True))
+wait_for(lambda: ("Read-only session",) in layout())
+assert ("Start pairing",) not in layout() and ("[2] Other", "Unpair…") not in layout()
+assert not layout()["[2] Other", "Controller rumble"][1].get("enabled", True)
+click("[2] Other", "Identify")
+wait_for(lambda: card == ["identify 080808080808"])
+(wants / "xax-wifi@wl0.service").rename(wants / "xax-wifi@wl1.service")
+wait_for(lambda: ("Wi-Fi  ·  wl1  ·  Driver offline",) in layout())
+assert icon() == empty
+click("Hide tray icon")
+assert process.wait(timeout=4) == 0
+assert "hidden" in tray("status")
+assert not tray()
+assert len(registrations) == 1
+assert "enabled" in tray("show")
+wait_for(lambda: len(registrations) == 2)
+assert "hidden" in tray("hide")
+wait_for(lambda: not bus.name_has_owner(registrations[-1]))
+assert "enabled" in tray("show")
+wait_for(lambda: len(registrations) == 3)
+Path("xax").unlink()
+wait_for(lambda: not bus.name_has_owner(registrations[-1]))
+print("Tray lifecycle passed.")
+PY

@@ -75,7 +75,12 @@ fn authorized(stream: &UnixStream) -> io::Result<bool> {
 const DENIED: &str = "controls require the driver account or the active local user on seat0";
 const MAX_REQUEST: usize = 512;
 
-pub fn command(address: SocketAddr, request: &str) -> io::Result<()> {
+pub fn command(address: SocketAddr, command: &str) -> io::Result<()> {
+    println!("{}", request(address, command)?);
+    Ok(())
+}
+
+pub fn request(address: SocketAddr, request: &str) -> io::Result<String> {
     let mut s = UnixStream::connect_addr(&address)?;
     if !trusted_driver(peer_uid(&s)?) {
         return Err(io::Error::new(
@@ -131,8 +136,7 @@ pub fn command(address: SocketAddr, request: &str) -> io::Result<()> {
                 .unwrap_or("incomplete control reply"),
         )
     })?;
-    println!("{text}");
-    Ok(())
+    Ok(text.to_owned())
 }
 pub fn reply(mut peer: impl Write, result: io::Result<String>) {
     let message = match result {

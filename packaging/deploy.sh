@@ -13,7 +13,7 @@ unit=$config/systemd/system/xax@.service
 supplement=$config/systemd/system/xax-wifi@.service
 gamepads=$config/systemd/system/xax-gamepads.service
 files=("$licenses/LICENSE"
-    "$binary" "$unit" "$supplement" "$gamepads"
+    "$binary" "$unit" "$supplement" "$gamepads" /etc/xdg/autostart/xax-tray.desktop
     "${unit%/*}/xax-sleep.service" "${unit%/*}/sleep.target.d/80-xax-sleep.conf")
 
 if [[ $ID == steamos ]]; then

@@ -1,4 +1,4 @@
-//! Short, connection-scoped controller checks. The session keeps servicing
+//! Short, connection-scoped controller actions. The session keeps servicing
 //! input and Linux force-feedback requests between pulses.
 use super::{Endpoint, Route, SYSTEM, Session, metadata::Layout, stop_rumble};
 use std::{
@@ -28,11 +28,17 @@ pub(super) struct ControllerCheck {
     due: Instant,
 }
 
+pub(super) enum GamepadAction {
+    Identify,
+    TestRumble,
+    PowerOff,
+}
+
 impl<R: super::Wireless> Session<'_, R> {
-    pub(super) fn controller_check(
+    pub(super) fn gamepad_action(
         &mut self,
         target: &str,
-        identify: bool,
+        action: GamepadAction,
         now: Instant,
     ) -> io::Result<String> {
         let Some(mac) = self.saved_target(target) else {
@@ -63,6 +69,18 @@ impl<R: super::Wireless> Session<'_, R> {
         if ep.check.is_some() || self.trigger_test.owns(id) {
             return Err(io::Error::other("controller check already in progress"));
         }
+        let identify = match action {
+            GamepadAction::Identify => true,
+            GamepadAction::TestRumble => false,
+            GamepadAction::PowerOff => {
+                if !ep.input_seen {
+                    return Err(io::Error::other("controller is not ready"));
+                }
+                // Keep the bond and let the normal departure event retire the slot.
+                self.r.gip(id, mac, true, &ep.power_off())?;
+                return Ok(format!("Slot {id}: power-off requested. Pairing retained."));
+            }
+        };
         let flash = identify && profile.led;
         let vibrate = profile.rumble && self.bonds.rumble_enabled(mac);
         let (pulses, action) = match (identify, flash, vibrate) {

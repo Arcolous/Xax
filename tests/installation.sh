@@ -84,6 +84,7 @@ shared=/usr/lib/firmware/other-driver.bin
 managed=/usr/lib/firmware/xax/02fe.bin
 rule=/usr/local/lib/udev/rules.d/80-xax.rules
 unit=/usr/local/lib/systemd/system/xax@.service
+tray=/etc/xdg/autostart/xax-tray.desktop
 printf 'pre-existing firmware\n' > "$shared"
 mkdir -p /usr/lib/firmware/xax
 cp member.bin /usr/lib/firmware/xax/02e6.bin
@@ -97,6 +98,9 @@ grep -Fxq 'ExecStart=/usr/local/bin/xax serve %f --no-native-wake' "$unit"
 ./install.sh > /tmp/default.log
 cmp /tmp/opt-out.log /tmp/default.log
 cmp packaging/xax@.service "$unit"
+cmp packaging/xax-tray.desktop "$tray"
+grep -Fxq 'Exec=/usr/local/bin/xax tray' "$tray"
+grep -Fxq "$tray" "$state/installed-files"
 grep -Fxq 'Restart=on-failure' "$unit"
 grep -Fxq 'RestartPreventExitStatus=69' "$unit"
 [[ $(/usr/local/bin/xax) == one ]]
@@ -388,7 +392,7 @@ ln -s "$supplement" /run/systemd/system/multi-user.target.wants/xax-wifi@wlan8.s
 grep -Fxq 'disable xax-wifi@wlan7.service' /tmp/systemctl-log
 grep -Fxq 'disable --runtime xax-wifi@wlan8.service' /tmp/systemctl-log
 grep -Fxq 'stop xax-gamepads.service' /tmp/systemctl-log
-[[ ! -e $supplement && ! -e $gamepads ]]
+[[ ! -e $supplement && ! -e $gamepads && ! -e $tray ]]
 ./uninstall.sh
 [[ ! -e $trust && ! -e $licenses ]]
 [[ ! -e $sleep_unit && ! -e $sleep_wants ]]
@@ -435,6 +439,8 @@ cmp packaging/80-xax.rules /etc/udev/rules.d/80-xax.rules
 grep -Fxq 'ExecStart=/var/lib/xax/xax wifi run %I --auto' /etc/systemd/system/xax-wifi@.service
 grep -Fxq 'ExecStopPost=/var/lib/xax/xax wifi restore %I' /etc/systemd/system/xax-wifi@.service
 grep -Fxq 'ExecStart=/var/lib/xax/xax hold-gamepads' /etc/systemd/system/xax-gamepads.service
+grep -Fxq 'Exec=/var/lib/xax/xax tray' "$tray"
+grep -Fxq "$tray" "$keep"
 grep -Fxq '/etc/systemd/system/xax-gamepads.service' "$keep"
 grep -Fxq 'ExecStart=/var/lib/xax/xax serve %f' /etc/systemd/system/xax@.service
 grep -Fxq 'ExecStart=-/var/lib/xax/xax prepare-sleep' /etc/systemd/system/xax-sleep.service
@@ -479,7 +485,7 @@ cmp packaging/xax.conf "$keep"
 [[ ! -e $keep && $(cat /etc/atomic-update.conf.d/other.conf) == unrelated ]]
 [[ ! -e $deck && ! -e /etc/udev/rules.d/80-xax.rules && ! -e /etc/systemd/system/xax@.service ]]
 [[ ! -e /etc/modprobe.d/80-xax-adapter.conf && ! -e /etc/systemd/system/xax-sleep.service ]]
-[[ ! -e /etc/systemd/system/xax-gamepads.service ]]
+[[ ! -e /etc/systemd/system/xax-gamepads.service && ! -e $tray ]]
 [[ ! -e /tmp/network-log && ! -e /tmp/module-log && ! -s $driver/unbind && $wifi/driver -ef $driver ]]
 echo 'Installation lifecycle passed.'
 TEST

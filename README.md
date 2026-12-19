@@ -11,6 +11,7 @@ See [hardware compatibility](#hardware-compatibility) for features and test cove
 - **Input and feedback** — Controller buttons, sticks, triggers and rumble, plus input from compatible accessories and force feedback on supported wheels.
 - **LEDs** — Adapter pairing and connection lights, controller startup indicators and adjustable lighting on compatible flight sticks.
 - **Battery** — Four estimated charge levels and charging status on devices that report them.
+- **[Desktop tray](#desktop-tray)** — See the connected controller count, pair controllers, check batteries and test rumble from the panel.
 - **Audio** — Microphone capture, playback and mixer controls for compatible headsets through PipeWire. Physical headset testing is pending.
 - **Power management** — Xax inhibits automatic sleep during controller use. Paired controllers can wake the PC from suspend on supported [Xbox adapters](WIFI.md#wireless-wake).
 - **Share button** — Use the physical Share button on supported controllers.
@@ -177,7 +178,7 @@ Plain `xax pair` returns immediately. Use `xax status --watch` to follow pairing
 
 To stop early, run `xax pair --stop`. This closes the pairing window and cancels any unfinished invitation. Already paired devices stay paired. With multiple adapters, use the same port for both commands, for example `xax pair --stop --port 1-3`.
 
-Run `xax paired` to see saved devices and their current slots. To disconnect and forget the controller in slot 2, run `xax unpair 2`. Slots 1–16 select the device connected at the time the command runs. Slots can change after reconnecting.
+Run `xax paired` to see saved devices and their current slots. Use `xax power-off 2` to turn off the gamepad in slot 2 while keeping it paired. To disconnect and forget it, run `xax unpair 2`. Slots 1–16 select the device connected at the time the command runs. Slots can change after reconnecting.
 
 For an offline or pending device, or to target a specific controller regardless of slot changes, run `xax unpair DEVICE_ID` with the 12-digit hexadecimal ID from the first column.
 

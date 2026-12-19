@@ -1,7 +1,7 @@
 //! The installed template's enablement links are the only saved preference.
 //! list-unit-files lists templates, not necessarily their enabled instances.
 use super::{interface, usb};
-use std::{collections::BTreeSet, fs, io, path::Path, process::Command};
+use std::{collections::BTreeSet, fs, io, path::Path, process::Command, sync::Mutex};
 
 const TEMPLATE: &str = "--template=xax-wifi@.service";
 const SYSTEM: &str = "/etc/systemd/system";
@@ -50,11 +50,22 @@ pub(crate) fn automatic_port(adapters: &[usb::Adapter]) -> io::Result<Option<Str
             "multiple Wi-Fi services, specify --port wifi:INTERFACE",
         ));
     }
+    // Recheck USB presence and enablement every time, but don't spawn
+    // systemd-escape every second for an unchanged tray or status watch.
+    static DECODED: Mutex<Option<(String, String)>> = Mutex::new(None);
+    let mut decoded = DECODED.lock().unwrap();
+    if let Some((previous, port)) = &*decoded
+        && previous == unit
+    {
+        return Ok(Some(port.clone()));
+    }
     let name = escape(&["--unescape", TEMPLATE, unit])?;
     if !interface::valid_name(&name) {
         return Err(io::Error::other("invalid Xax Wi-Fi service interface"));
     }
-    Ok(Some(format!("wifi:{name}")))
+    let port = format!("wifi:{name}");
+    *decoded = Some((unit.clone(), port.clone()));
+    Ok(Some(port))
 }
 
 fn escape(args: &[&str]) -> io::Result<String> {

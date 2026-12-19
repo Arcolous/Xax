@@ -69,11 +69,11 @@ if [[ $ID == steamos ]]; then
 else
     bash packaging/build-release.sh "$stage/xax"
 fi
-install -m 0644 packaging/{xax@.service,xax-wifi@.service,xax-gamepads.service,xax-sleep.service,80-xax-sleep.conf} "$stage/"
+install -m 0644 packaging/{xax@.service,xax-wifi@.service,xax-gamepads.service,xax-sleep.service,80-xax-sleep.conf,xax-tray.desktop} "$stage/"
 
 if [[ $ID == steamos ]]; then
     install -m 0644 packaging/xax.conf "$stage/"
-    sed -i "s|/usr/local/bin/xax|$binary|g" "$stage"/xax*.service
+    sed -i "s|/usr/local/bin/xax|$binary|g" "$stage"/xax*.service "$stage/xax-tray.desktop"
 fi
 if [[ $native_wake == no ]]; then
     sed -i '/^ExecStart=/s/$/ --no-native-wake/' "$stage/xax@.service"
@@ -96,3 +96,9 @@ fi
 cat packaging/80-xax.rules >> "$stage/80-xax.rules"
 install -m 0644 LICENSE "$stage/"
 packaging/deploy.sh "$mode" "$stage"
+
+# XDG autostart covers future logins. Start this desktop's instance as the
+# invoking user only, respecting the same per-user preference as at login.
+if (( EUID != 0 )) && [[ -n ${DBUS_SESSION_BUS_ADDRESS:-} && -n ${WAYLAND_DISPLAY:-}${DISPLAY:-} ]]; then
+    "$binary" tray </dev/null >/dev/null 2>&1 &
+fi

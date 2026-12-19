@@ -1,12 +1,48 @@
-use super::{Bonds, Clients, Endpoint, Link, Session};
+use super::{Bonds, Client, Clients, Endpoint, Link, Pairing, Session};
 use crate::{
     control_socket,
     metadata::Layout,
     status::{self, Capabilities, Device, Snapshot, State},
+    wire::Mac,
 };
+use serde::{Deserialize, Serialize};
 use std::time::Instant;
 
+// Device IDs belong on the authorized control socket, never in public status.
+// Keep this reply small even with a full radio and long diagnostic histories.
+#[derive(PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct ControllerList {
+    pub read_only: bool,
+    pub global_rumble: bool,
+    pub pairing_seconds: u64,
+    pub restart_seconds: Option<u64>,
+    pub feedback: Option<status::PairingFeedback>,
+    pub controllers: Vec<Controller>,
+}
+
+#[derive(PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Controller {
+    pub id: Mac,
+    pub slot: u8,
+    pub name: String,
+    pub nickname: Option<String>,
+    pub battery: Option<status::Battery>,
+    pub signal_dbm: Option<i8>,
+    pub firmware: Option<String>,
+    pub profile: Option<u8>,
+    pub accessories: Vec<String>,
+    pub layout: Layout,
+    pub led: bool,
+    pub rumble: Option<bool>,
+    pub checking: bool,
+}
+
 impl Endpoint {
+    fn firmware(&self) -> Option<String> {
+        let [a, b, c, d] = self.identity?.firmware();
+        Some(format!("{a}.{b}.{c}.{d}"))
+    }
+
     fn snapshot(&self, slot: u8, index: u8, now: Instant) -> status::Endpoint {
         let pad = self.pad.as_ref();
         status::Endpoint {
@@ -15,10 +51,7 @@ impl Endpoint {
             event_path: pad.and_then(|p| p.event_path.clone()),
             vendor_id: self.identity.map(|i| format!("{:04x}", i.vendor())),
             product_id: self.identity.map(|i| format!("{:04x}", i.product())),
-            firmware: self.identity.map(|i| {
-                let [a, b, c, d] = i.firmware();
-                format!("{a}.{b}.{c}.{d}")
-            }),
+            firmware: self.firmware(),
             battery: self.battery.status(),
             capabilities: pad
                 .map(|pad| &pad.profile)
@@ -40,6 +73,16 @@ impl Endpoint {
                 .as_ref()
                 .map(|_| control_socket::id(slot, index)),
         }
+    }
+}
+
+impl Client {
+    fn accessories(&self) -> impl Iterator<Item = (&u8, &Endpoint)> {
+        // Hello sets the name until reset. A failed uinput bind can clear
+        // identity for retry while headset audio continues to work.
+        self.endpoints
+            .range(1..)
+            .filter(|(_, ep)| !ep.name.is_empty())
     }
 }
 
@@ -92,12 +135,8 @@ impl Clients {
                     endpoint: primary
                         .map(|ep| ep.snapshot(slot, 0, now))
                         .unwrap_or_default(),
-                    // Hello sets the name until reset. A failed uinput bind can clear
-                    // identity for retry while headset audio continues to work.
                     accessories: client
-                        .endpoints
-                        .range(1..)
-                        .filter(|(_, ep)| !ep.name.is_empty())
+                        .accessories()
                         .map(|(&index, ep)| ep.snapshot(slot, index, now))
                         .collect(),
                 }
@@ -106,15 +145,68 @@ impl Clients {
     }
 }
 
+impl Pairing {
+    fn seconds(&self, now: Instant) -> u64 {
+        if !self.accepts(now) {
+            return 0;
+        }
+        let left = self.until.duration_since(now);
+        left.as_secs() + u64::from(left.subsec_nanos() != 0)
+    }
+}
+
 impl<R: super::Wireless> Session<'_, R> {
+    pub(super) fn controllers(&self, now: Instant) -> ControllerList {
+        let controllers = self
+            .clients
+            .0
+            .iter()
+            .filter(|(_, client)| client.connected())
+            .filter_map(|(&slot, client)| {
+                let ep = client.endpoints.get(&0)?;
+                let pad = ep.pad.as_ref()?;
+                let profile = pad.profile;
+                if matches!(
+                    profile.layout,
+                    Layout::Headset | Layout::Chatpad | Layout::Unbound
+                ) {
+                    return None;
+                }
+                let saved = self.bonds.paired().get(&client.mac)?;
+                Some(Controller {
+                    id: client.mac,
+                    slot,
+                    name: ep.name.clone(),
+                    nickname: saved.nickname.clone(),
+                    battery: ep.battery.status(),
+                    signal_dbm: client.rx_stats.dbm(),
+                    firmware: ep.firmware(),
+                    profile: pad.profile_slot(),
+                    accessories: client
+                        .accessories()
+                        .map(|(_, ep)| ep.name.clone())
+                        .collect(),
+                    layout: profile.layout,
+                    led: profile.led,
+                    rumble: (profile.rumble || profile.wheel_force)
+                        .then_some(!saved.rumble_disabled),
+                    checking: ep.check.is_some() || self.trigger_test.owns(slot),
+                })
+            })
+            .collect();
+        ControllerList {
+            read_only: self.read_only,
+            global_rumble: self.bonds.global_rumble,
+            pairing_seconds: self.pair.seconds(now),
+            restart_seconds: self.pair.restart_seconds(now),
+            feedback: self.pair.feedback.clone(),
+            controllers,
+        }
+    }
+
     pub(super) fn snapshot(&self, now: Instant) -> Snapshot {
         let pair = &self.pair;
-        let pairing_seconds = if pair.accepts(now) {
-            let left = pair.until.duration_since(now);
-            left.as_secs() + u64::from(left.subsec_nanos() != 0)
-        } else {
-            0
-        };
+        let pairing_seconds = pair.seconds(now);
         let devices = self.clients.devices(&self.bonds, now);
         let usb = self.r.usb_stats();
         Snapshot {

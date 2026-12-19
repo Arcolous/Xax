@@ -28,6 +28,9 @@ fn adapter_errors_show_only_the_requested_command_before_usb_lookup() {
         &["test-rumble"],
         &["test-rumble", "invalid"],
         &["test-rumble", "1", "--port"],
+        &["power-off"],
+        &["power-off", "0"],
+        &["power-off", "1", "extra"],
         &["rumble"],
         &["rumble", "enable"],
         &["rumble", "off", "--port", "1-2"],
@@ -82,6 +85,21 @@ fn help_is_never_saved_as_a_nickname() {
 }
 
 #[test]
+fn tray_help_does_not_require_a_desktop_session() {
+    let output = Command::new(env!("CARGO_BIN_EXE_xax"))
+        .args(["tray", "--help"])
+        .env_remove("DBUS_SESSION_BUS_ADDRESS")
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    assert!(
+        output
+            .stdout
+            .starts_with(b"Usage: xax tray [show|hide|status]")
+    );
+}
+
+#[test]
 fn status_shows_help_and_validates_slot_filters() {
     let run = |args: &[&str]| {
         Command::new(env!("CARGO_BIN_EXE_xax"))
@@ -121,6 +139,7 @@ fn wireless_commands_are_available_in_the_standard_build() {
     for command in [
         "xax pair --wait",
         "xax status --watch",
+        "xax tray show",
         "xax wifi",
         "xax approve REQUEST",
         "xax deny REQUEST",
@@ -282,6 +301,8 @@ fn linux_status_wifi_cli_routes_controller_commands_to_the_selected_card() -> st
         &["rumble", "off"],
         &["rumble", "1", "on"],
         &["test-rumble", "1"],
+        &["power-off", "1"],
+        &["power-off", "7e0203040506"],
         &["test-triggers"],
         &["approve", "0123456789abcdef"],
         &["deny", "0123456789abcdef"],

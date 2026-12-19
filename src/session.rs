@@ -2,9 +2,11 @@
 mod approval;
 mod channels;
 mod check;
+use check::GamepadAction;
 mod diagnostics;
 pub(crate) mod gamepads;
 mod snapshot;
+pub(crate) use snapshot::{Controller, ControllerList};
 pub(crate) mod wifi;
 use crate::{
     bonds::{Bond, Bonds},
@@ -2050,12 +2052,12 @@ impl<'a, R: Wireless> Session<'a, R> {
             _ if self.read_only
                 && !matches!(
                     request,
-                    "paired" | "test-triggers" | "rumble on" | "rumble off"
+                    "paired" | "controllers" | "test-triggers" | "rumble on" | "rumble off"
                 )
                 && !matches!(
                     request.split_once(' '),
                     Some((
-                        "approve" | "deny" | "chatpad" | "identify" | "test-rumble",
+                        "approve" | "deny" | "chatpad" | "identify" | "test-rumble" | "power-off",
                         _
                     ))
                 ) =>
@@ -2077,6 +2079,9 @@ impl<'a, R: Wireless> Session<'a, R> {
                 } else {
                     Ok("Pairing already stopped.".into())
                 }
+            }
+            "controllers" => {
+                serde_json::to_string(&self.controllers(now)).map_err(io::Error::other)
             }
             "paired" => {
                 let mut devices = Vec::new();
@@ -2144,10 +2149,13 @@ impl<'a, R: Wireless> Session<'a, R> {
                 self.set_chatpad(mac, state == "on")
             }
             _ if let Some(target) = request.strip_prefix("identify ") => {
-                self.controller_check(target, true, now)
+                self.gamepad_action(target, GamepadAction::Identify, now)
             }
             _ if let Some(target) = request.strip_prefix("test-rumble ") => {
-                self.controller_check(target, false, now)
+                self.gamepad_action(target, GamepadAction::TestRumble, now)
+            }
+            _ if let Some(target) = request.strip_prefix("power-off ") => {
+                self.gamepad_action(target, GamepadAction::PowerOff, now)
             }
             _ if let Some((target, state @ ("on" | "off"))) = request
                 .strip_prefix("rumble ")
@@ -5239,6 +5247,102 @@ mod tests {
     }
 
     #[test]
+    fn controller_list_only_includes_ready_primary_controllers() -> io::Result<()> {
+        crate::radio::synthetic_slim::with_original_radio(|radio, writes| {
+            let now = Instant::now();
+            let bonds = Bonds::fixture([[2; 6], [4; 6], [6; 6], [8; 6]]);
+            let mut s = Session::new(radio, false, now, bonds);
+            let profile = metadata::profile(&metadata::SAMPLE, (0, 0), (1, 0)).unwrap();
+            for slot in 1..=4 {
+                let mut client = Client::new([slot * 2; 6], Link::Encrypted);
+                let primary = client.endpoints.entry(0).or_default();
+                let mut pad = Pad::recording(profile);
+                match slot {
+                    1 => primary.start_request = Some(expired_request()),
+                    2 => client.link = Link::open(now),
+                    3 => pad.profile.layout = metadata::Layout::Headset,
+                    _ => primary.name = "Ready".into(),
+                }
+                primary.pad = Some(pad);
+                let accessory = client.endpoints.entry(1).or_default();
+                accessory.pad = Some(Pad::recording(profile));
+                accessory.name = "Chatpad".into();
+                s.clients.0.insert(slot, client);
+            }
+            s.bonds.global_rumble = false;
+            s.read_only = true;
+            writes.try_iter().for_each(drop);
+            let reply = command(&mut s, "controllers")?;
+            let list: ControllerList = serde_json::from_str(reply.strip_prefix("OK ").unwrap())?;
+            assert!(list.read_only && !list.global_rumble);
+            assert_eq!(list.controllers.len(), 1);
+            let controller = &list.controllers[0];
+            assert_eq!(controller.slot, 4);
+            assert_eq!(controller.id, [8; 6]);
+            assert_eq!(controller.name, "Ready");
+            assert_eq!(controller.rumble, Some(true));
+            assert_eq!(controller.accessories, ["Chatpad"]);
+            assert!(!controller.checking);
+            assert!(controller.led);
+            assert!(writes.try_recv().is_err());
+            let public = serde_json::to_value(s.snapshot(now))?;
+            assert!(
+                public["devices"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .all(|d| d.get("id").is_none())
+            );
+            s.clients.0.remove(&4);
+            assert!(s.controllers(now).controllers.is_empty());
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn power_off_requests_one_ready_gamepad_and_keeps_its_pairing() -> io::Result<()> {
+        crate::radio::synthetic_slim::with_original_radio(|radio, writes| {
+            let now = Instant::now();
+            let bonds = Bonds::fixture([[2; 6], [4; 6], [6; 6], [8; 6], [10; 6]]);
+            let mut s = Session::new(radio, false, now, bonds);
+            let profile = metadata::profile(&metadata::SAMPLE, (0, 0), (1, 0)).unwrap();
+            for id in 1..=5 {
+                let mut client = Client::new([2 * id; 6], Link::Encrypted);
+                let ep = client.endpoints.entry(0).or_default();
+                let mut pad = Pad::recording(profile);
+                ep.input_seen = id != 3;
+                if id == 4 {
+                    pad.profile.layout = metadata::Layout::Headset;
+                }
+                ep.pad = Some(pad);
+                if id == 5 {
+                    client.link = Link::open(now);
+                }
+                s.clients.0.insert(id, client);
+            }
+            writes.try_iter().for_each(drop);
+            for invalid in ["3", "4", "5", "6", "2 extra"] {
+                assert!(command(&mut s, &format!("power-off {invalid}"))?.starts_with("ERR "));
+            }
+            assert!(writes.try_recv().is_err());
+            s.read_only = true;
+            assert!(command(&mut s, "power-off 040404040404")?.starts_with("OK Slot 2"));
+            let sent = writes.try_recv().unwrap();
+            assert_eq!(&sent[32..34], &[0x88, 0x42]);
+            assert_eq!(&sent[36..42], &[4; 6]);
+            assert_eq!(&sent[60..65], &gip::packet(5, SYSTEM, 1, &[4]));
+            assert!(s.clients.0[&1].input_ready() && s.clients.0[&2].input_ready());
+            assert!(s.bonds.paired().contains_key(&[4; 6]));
+            // A stale menu click must never power down a replacement in the same slot.
+            let replacement = s.clients.0.remove(&1).unwrap();
+            s.clients.0.insert(2, replacement);
+            assert!(command(&mut s, "power-off 040404040404")?.starts_with("ERR "));
+            assert!(writes.try_recv().is_err());
+            Ok(())
+        })
+    }
+
+    #[test]
     fn controller_checks_target_one_encrypted_gamepad_and_restore_outputs() -> io::Result<()> {
         crate::radio::synthetic_slim::with_original_radio(|radio, writes| {
             let now = Instant::now();
@@ -5254,6 +5358,9 @@ mod tests {
                 assert!(command(&mut s, invalid)?.starts_with("ERR "));
             }
             assert!(command(&mut s, "identify 040404040404")?.starts_with("OK Slot 2"));
+            let pads = s.controllers(now).controllers;
+            assert!(!pads[0].checking && pads[1].checking);
+            assert!(command(&mut s, "power-off 2")?.contains("already in progress"));
             assert!(command(&mut s, "test-rumble 2")?.starts_with("ERR "));
             assert!(s.clients.0[&1].endpoints[&0].check.is_none());
             let sent: Vec<_> = writes.try_iter().collect();

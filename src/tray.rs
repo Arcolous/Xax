@@ -1,0 +1,269 @@
+//! The tray runs as the logged-in user, separately from every radio session.
+mod icon;
+mod menu;
+
+use crate::{
+    control_socket,
+    session::{ControllerList, wifi},
+    usb,
+};
+use futures_lite::StreamExt;
+use ksni::TrayMethods;
+use nix::unistd::Uid;
+use std::{
+    env, fs, io,
+    os::{
+        linux::net::SocketAddrExt,
+        unix::{
+            fs::MetadataExt,
+            net::{SocketAddr, UnixDatagram},
+            process::CommandExt,
+        },
+    },
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc::{self, RecvTimeoutError, SyncSender},
+    },
+    time::{Duration, Instant},
+};
+use tray_zbus::{Connection, Proxy, zvariant::OwnedValue};
+
+const HELP: &str = "Usage: xax tray [show|hide|status]
+
+Run the tray icon in the foreground. It starts automatically at desktop login.
+  show     Enable the icon and start it in this desktop session
+  hide     Hide the icon now and at future logins
+  status   Show your saved preference";
+
+fn preference() -> io::Result<PathBuf> {
+    let config = env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .or_else(|| env::home_dir().map(|home| home.join(".config")))
+        .ok_or_else(|| io::Error::other("no user configuration directory"))?;
+    Ok(config.join("xax/tray-hidden"))
+}
+
+fn hide(path: &Path) -> io::Result<()> {
+    fs::create_dir_all(path.parent().unwrap())?;
+    match fs::File::create_new(path) {
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+pub fn command(args: &[String]) -> io::Result<()> {
+    if matches!(args, [arg] if matches!(arg.as_str(), "--help" | "-h")) {
+        println!("{HELP}");
+        return Ok(());
+    }
+    if Uid::effective().is_root() {
+        return Err(io::Error::other("run xax tray as your desktop user"));
+    }
+    let path = preference()?;
+    match args {
+        [] => run(&path),
+        [arg] if arg == "hide" => {
+            hide(&path)?;
+            println!("Tray icon hidden. Run xax tray show to restore it.");
+            Ok(())
+        }
+        [arg] if arg == "show" => {
+            if let Err(e) = fs::remove_file(&path)
+                && e.kind() != io::ErrorKind::NotFound
+            {
+                return Err(e);
+            }
+            if env::var_os("DBUS_SESSION_BUS_ADDRESS").is_some() {
+                Command::new(env::current_exe()?)
+                    .arg("tray")
+                    .process_group(0)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()?;
+            }
+            println!("Tray icon enabled.");
+            Ok(())
+        }
+        [arg] if arg == "status" => {
+            let state = if path.try_exists()? {
+                "hidden"
+            } else {
+                "enabled"
+            };
+            println!("Tray icon {state}.");
+            Ok(())
+        }
+        _ => Err(io::Error::new(io::ErrorKind::InvalidInput, HELP)),
+    }
+}
+
+#[derive(PartialEq, Eq)]
+struct Adapter {
+    port: String,
+    state: Result<ControllerList, String>,
+}
+
+fn scan() -> io::Result<Vec<Adapter>> {
+    let adapters = usb::adapters()?;
+    let wifi = wifi::automatic_port(&adapters)?;
+    let mut result = Vec::new();
+    for port in wifi.into_iter().chain(adapters.into_iter().map(|a| a.port)) {
+        let state = control_socket::request(control_socket::adapter(&port)?, "controllers")
+            .and_then(|json| Ok(serde_json::from_str(&json)?))
+            .map_err(|e| match e.kind() {
+                io::ErrorKind::ConnectionRefused => "Driver offline".to_owned(),
+                _ => e.to_string(),
+            });
+        result.push(Adapter { port, state });
+    }
+    Ok(result)
+}
+
+#[derive(Clone)]
+enum Action {
+    Control { port: String, request: String },
+    Hide,
+}
+
+#[derive(Default, PartialEq, Eq)]
+struct View {
+    adapters: Vec<Adapter>,
+    error: Option<String>,
+}
+
+impl View {
+    fn count(&self) -> usize {
+        self.adapters
+            .iter()
+            .filter_map(|a| a.state.as_ref().ok())
+            .map(|s| s.controllers.len())
+            .sum()
+    }
+}
+
+struct Tray {
+    view: Arc<View>,
+    icons: Vec<ksni::Icon>,
+    actions: SyncSender<Action>,
+    online: Arc<AtomicBool>,
+}
+
+// The appearance portal is optional. Subscribe before the initial read so a
+// change during login isn't lost, and keep it off the adapter polling loop.
+async fn watch_theme(light: Arc<AtomicBool>) -> tray_zbus::Result<()> {
+    const NAMESPACE: &str = "org.freedesktop.appearance";
+    const KEY: &str = "color-scheme";
+    let bus = Connection::session().await?;
+    let settings = Proxy::new(
+        &bus,
+        "org.freedesktop.portal.Desktop",
+        "/org/freedesktop/portal/desktop",
+        "org.freedesktop.portal.Settings",
+    )
+    .await?;
+    let mut changes = settings
+        .receive_signal_with_args("SettingChanged", &[(0, NAMESPACE), (1, KEY)])
+        .await?;
+    let apply = |value: OwnedValue| {
+        // Only 2 requests a light desktop. The bright shell has a dark
+        // outline so it also works when the desktop has no preference.
+        light.store(u32::try_from(value).ok() == Some(2), Ordering::Relaxed);
+    };
+    if let Ok(value) = settings.call("ReadOne", &(NAMESPACE, KEY)).await {
+        apply(value);
+    }
+    while let Some(message) = changes.next().await {
+        if let Ok((_, _, value)) = message.body().deserialize::<(&str, &str, OwnedValue)>() {
+            apply(value);
+        }
+    }
+    Ok(())
+}
+
+fn run(hidden: &Path) -> io::Result<()> {
+    if hidden.try_exists()? {
+        return Ok(());
+    }
+    // A second launch is harmless. An atomic installer upgrade can start the
+    // new executable while the old instance notices its removal and exits.
+    let exe = fs::File::open("/proc/self/exe")?;
+    let name = format!("xax.tray.{}.{}", Uid::effective(), exe.metadata()?.ino());
+    let _instance = match UnixDatagram::bind_addr(&SocketAddr::from_abstract_name(name)?) {
+        Err(e) if e.kind() == io::ErrorKind::AddrInUse => return Ok(()),
+        result => result?,
+    };
+    let stop = crate::stop_signals()?;
+    let (actions, events) = mpsc::sync_channel(4);
+    let online = Arc::new(AtomicBool::new(true));
+    let mut view = Arc::new(View::default());
+    let mut light = false;
+    let tray = Tray {
+        view: view.clone(),
+        icons: icon::pixmaps(0, light),
+        actions,
+        online: online.clone(),
+    };
+    // Share one D-Bus worker between the tray and desktop appearance signals.
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()?;
+    let theme = Arc::new(AtomicBool::new(light));
+    runtime.spawn(watch_theme(theme.clone()));
+    // The panel can appear after XDG autostart or restart during the session.
+    let handle = runtime
+        .block_on(tray.assume_sni_available(true).spawn())
+        .map_err(io::Error::other)?;
+    let mut failure: Option<(Instant, String)> = None;
+    while !stop.load(Ordering::Relaxed) && !hidden.try_exists()? && exe.metadata()?.nlink() != 0 {
+        if online.load(Ordering::Relaxed) {
+            let next = match scan() {
+                Ok(adapters) => View {
+                    adapters,
+                    error: failure
+                        .as_ref()
+                        .filter(|(until, _)| Instant::now() < *until)
+                        .map(|(_, message)| message.clone()),
+                },
+                Err(e) => View {
+                    adapters: Vec::new(),
+                    error: Some(e.to_string()),
+                },
+            };
+            let next_light = theme.load(Ordering::Relaxed);
+            if next != *view || next_light != light {
+                // Menu-only changes (e.g. signal strength) reuse the pixmaps.
+                let icons = (next.count() != view.count() || light != next_light)
+                    .then(|| icon::pixmaps(next.count(), next_light));
+                light = next_light;
+                view = Arc::new(next);
+                runtime.block_on(handle.update(|tray| {
+                    if let Some(icons) = icons {
+                        tray.icons = icons;
+                    }
+                    tray.view = view.clone();
+                }));
+            }
+        }
+        // Never perform socket I/O on the panel's D-Bus callbacks.
+        let result = match events.recv_timeout(Duration::from_secs(1)) {
+            Ok(Action::Control { port, request }) => {
+                control_socket::request(control_socket::adapter(&port)?, &request).map(drop)
+            }
+            Ok(Action::Hide) => hide(hidden),
+            Err(RecvTimeoutError::Disconnected) => break,
+            Err(RecvTimeoutError::Timeout) => continue,
+        };
+        failure = result
+            .err()
+            .map(|e| (Instant::now() + Duration::from_secs(15), e.to_string()));
+    }
+    runtime.block_on(handle.shutdown());
+    Ok(())
+}

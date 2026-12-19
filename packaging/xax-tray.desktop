@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=Xax
+Comment=Pair and manage wireless controllers
+Icon=input-gaming
+Exec=/usr/local/bin/xax tray
+Terminal=false
