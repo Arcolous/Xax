@@ -1,0 +1,641 @@
+//! Opt-in diagnostics for generic cards. None of these clocks or observations
+//! influence controller deadlines, delivery decisions or retransmissions.
+use super::{Mac, Reply, feedback, frames};
+use nix::{
+    errno::Errno,
+    libc,
+    sys::socket::{self, ControlMessageOwned, MsgFlags},
+};
+use std::{
+    collections::VecDeque,
+    io::{self, IoSliceMut},
+    os::fd::{AsRawFd, OwnedFd},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+
+const WINDOW: usize = 1024;
+const IN_FLIGHT: usize = 32;
+
+struct Samples(VecDeque<Duration>);
+
+impl Samples {
+    fn new() -> Self {
+        Self(VecDeque::with_capacity(WINDOW))
+    }
+
+    fn push(&mut self, delay: Duration) {
+        if self.0.len() == WINDOW {
+            self.0.pop_front();
+        }
+        self.0.push_back(delay);
+    }
+
+    // Only sort after the input loop has stopped.
+    fn summary(&mut self) -> String {
+        let v = self.0.make_contiguous();
+        if v.is_empty() {
+            return "no samples".into();
+        }
+        v.sort_unstable();
+        let percentile = |p: usize| v[(v.len() * p).div_ceil(100) - 1].as_micros();
+        format!(
+            "{} samples · p50 {} µs · p95 {} µs · p99 {} µs",
+            v.len(),
+            percentile(50),
+            percentile(95),
+            percentile(99)
+        )
+    }
+}
+
+// Keep the monitor retry separate from cookie-bearing AP submissions.
+// The small fixed set lets us reserve every sample window before play.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Tx {
+    Pairing,
+    Encryption,
+    Association,
+    Other,
+    Retry,
+    SetupCommand,
+    PlayCommand,
+    SetupNull,
+    PlayNull,
+}
+
+impl Tx {
+    const ALL: [(Self, &'static str); 9] = [
+        (Self::Pairing, "AP pairing"),
+        (Self::Encryption, "AP encryption"),
+        (Self::Association, "AP association"),
+        (Self::Other, "other management"),
+        (Self::Retry, "monitor pairing retry"),
+        (Self::SetupCommand, "setup command"),
+        (Self::PlayCommand, "play command"),
+        (Self::SetupNull, "setup null"),
+        (Self::PlayNull, "play null"),
+    ];
+
+    fn monitor(frame: &[u8], setup: bool) -> Self {
+        match (frame.first(), setup) {
+            (Some(0x70), _) => Self::Retry,
+            (Some(0xc8), true) => Self::SetupNull,
+            (Some(0xc8), false) => Self::PlayNull,
+            (_, true) => Self::SetupCommand,
+            (_, false) => Self::PlayCommand,
+        }
+    }
+
+    fn management(reply: Reply) -> Self {
+        match reply {
+            Reply::Pairing(_) => Self::Pairing,
+            Reply::Encryption => Self::Encryption,
+            Reply::Association | Reply::Reassociation => Self::Association,
+            Reply::Metadata { .. } => Self::Other,
+        }
+    }
+}
+
+struct Flow {
+    accepted: u64,
+    rejected: u64,
+    uncertain: u64,
+    submission: Samples,
+    failure: Samples,
+}
+
+impl Flow {
+    fn new() -> Self {
+        Self {
+            accepted: 0,
+            rejected: 0,
+            uncertain: 0,
+            submission: Samples::new(),
+            failure: Samples::new(),
+        }
+    }
+}
+
+struct Delivery {
+    tracked: u64,
+    acknowledged: u64,
+    negative: u64,
+    ack: Samples,
+    no_ack: Samples,
+}
+
+impl Delivery {
+    fn new() -> Self {
+        Self {
+            tracked: 0,
+            acknowledged: 0,
+            negative: 0,
+            ack: Samples::new(),
+            no_ack: Samples::new(),
+        }
+    }
+
+    fn missing(&self) -> u64 {
+        self.tracked - self.acknowledged - self.negative
+    }
+}
+
+pub(super) struct Timing {
+    mac: Mac,
+    control: Vec<u8>,
+    read: Option<Instant>,
+    pending: VecDeque<(u64, Mac, Tx, Instant)>,
+    queue: Samples,
+    flows: [Flow; Tx::ALL.len()],
+    pairing: Delivery,
+    encryption: Delivery,
+    malformed: u64,
+    read_errors: u64,
+    unmatched: u64,
+    evicted: u64,
+    truncated: u64,
+}
+
+impl Timing {
+    fn new(mac: Mac) -> Self {
+        Self {
+            mac,
+            control: nix::cmsg_space!(libc::timespec),
+            read: None,
+            pending: VecDeque::with_capacity(IN_FLIGHT),
+            queue: Samples::new(),
+            flows: std::array::from_fn(|_| Flow::new()),
+            pairing: Delivery::new(),
+            encryption: Delivery::new(),
+            malformed: 0,
+            read_errors: 0,
+            unmatched: 0,
+            evicted: 0,
+            truncated: 0,
+        }
+    }
+
+    pub fn start(fd: &OwnedFd, mac: Mac) -> Self {
+        if let Err(e) = socket::setsockopt(fd, socket::sockopt::ReceiveTimestampns, &true) {
+            eprintln!("Monitor receive timestamps unavailable ({e})");
+        }
+        Self::new(mac)
+    }
+
+    pub fn receive(&mut self, fd: &OwnedFd, buf: &mut [u8]) -> nix::Result<usize> {
+        self.read = None;
+        let limit = buf.len();
+        let mut iov = [IoSliceMut::new(buf)];
+        let msg = socket::recvmsg::<()>(
+            fd.as_raw_fd(),
+            &mut iov,
+            Some(&mut self.control),
+            MsgFlags::MSG_TRUNC,
+        )?;
+        if msg.bytes > limit {
+            self.truncated += 1;
+        } else if msg.bytes > 0 {
+            self.read = Some(Instant::now());
+            // SCM_TIMESTAMPNS uses the wall clock. Compare only to a wall
+            // clock reading from this receive, and skip missing/future stamps.
+            let now = SystemTime::now();
+            if let Ok(mut cmsgs) = msg.cmsgs()
+                && let Some(stamp) = cmsgs.find_map(|c| match c {
+                    ControlMessageOwned::ScmTimestampns(ts) => Some(ts),
+                    _ => None,
+                })
+                && let Ok(seconds) = u64::try_from(stamp.tv_sec())
+                && (0..1_000_000_000).contains(&stamp.tv_nsec())
+                && let Ok(elapsed) = now.duration_since(UNIX_EPOCH)
+                && let Some(delay) =
+                    elapsed.checked_sub(Duration::new(seconds, stamp.tv_nsec() as u32))
+            {
+                self.queue.push(delay);
+            }
+        }
+        Ok(msg.bytes)
+    }
+
+    pub fn finish_input(&mut self) {
+        self.read = None;
+    }
+
+    fn record(&mut self, kind: Tx, error: Option<&io::Error>, now: Instant) {
+        let flow = &mut self.flows[kind as usize];
+        if let Some(e) = error {
+            // A missing or malformed submission cookie is inconclusive.
+            if matches!(
+                e.kind(),
+                io::ErrorKind::TimedOut | io::ErrorKind::InvalidData
+            ) {
+                flow.uncertain += 1;
+            } else {
+                flow.rejected += 1;
+            }
+            if let Some(read) = self.read {
+                flow.failure.push(now.duration_since(read));
+            }
+        } else {
+            flow.accepted += 1;
+            if let Some(read) = self.read.take() {
+                flow.submission.push(now.duration_since(read));
+            }
+        }
+    }
+
+    pub fn monitor(&mut self, frame: &[u8], setup: bool, result: &io::Result<()>, now: Instant) {
+        self.record(Tx::monitor(frame, setup), result.as_ref().err(), now);
+    }
+
+    pub fn management(&mut self, frame: &[u8], result: &io::Result<u64>, now: Instant) {
+        let reply = frames::tx_reply(frame, self.mac, false);
+        let kind = reply.map_or(Tx::Other, |(_, reply)| Tx::management(reply));
+        self.record(kind, result.as_ref().err(), now);
+        if let (Ok(cookie), Some((peer, _))) = (result, reply) {
+            match kind {
+                Tx::Pairing => self.pairing.tracked += 1,
+                Tx::Encryption => self.encryption.tracked += 1,
+                _ => return,
+            }
+            if self.pending.len() == IN_FLIGHT {
+                self.pending.pop_front();
+                self.evicted += 1;
+            }
+            self.pending.push_back((*cookie, peer, kind, now));
+        }
+    }
+
+    pub fn status(&mut self, result: &io::Result<Option<feedback::Report>>, now: Instant) {
+        let report = match result {
+            Ok(Some(report)) => report,
+            Ok(None) => return,
+            Err(e) => {
+                if e.kind() == io::ErrorKind::InvalidData {
+                    self.malformed += 1;
+                } else {
+                    self.read_errors += 1;
+                }
+                return;
+            }
+        };
+        // The AP can assign a different sequence. Match once by cookie,
+        // peer and reply type, independently of the protocol retry logic.
+        let kind = Tx::management(report.reply);
+        let Some(i) = self.pending.iter().position(|&(cookie, peer, sent, _)| {
+            cookie == report.cookie && peer == report.peer && sent == kind
+        }) else {
+            self.unmatched += 1;
+            return;
+        };
+        let (_, _, _, sent) = self.pending.remove(i).unwrap();
+        let delivery = match kind {
+            Tx::Pairing => &mut self.pairing,
+            Tx::Encryption => &mut self.encryption,
+            _ => return,
+        };
+        let samples = if report.acked {
+            delivery.acknowledged += 1;
+            &mut delivery.ack
+        } else {
+            delivery.negative += 1;
+            &mut delivery.no_ack
+        };
+        samples.push(now.duration_since(sent));
+    }
+
+    pub fn report(&mut self, fd: &OwnedFd, listening: bool) {
+        eprintln!(
+            "Wi-Fi timing · monitor timestamp to read · {} · {} truncated",
+            self.queue.summary(),
+            self.truncated
+        );
+        for (kind, label) in Tx::ALL {
+            let flow = &mut self.flows[kind as usize];
+            if flow.accepted + flow.rejected + flow.uncertain == 0 {
+                continue;
+            }
+            eprintln!(
+                "Wi-Fi TX · {label} · {} accepted · {} rejected · {} unconfirmed · read to first submission · {}",
+                flow.accepted,
+                flow.rejected,
+                flow.uncertain,
+                flow.submission.summary()
+            );
+            if !flow.failure.0.is_empty() {
+                eprintln!(
+                    "Wi-Fi TX · {label} · read to submission error · {}",
+                    flow.failure.summary()
+                );
+            }
+        }
+        if listening {
+            for (label, delivery) in [
+                ("pairing", &mut self.pairing),
+                ("encryption", &mut self.encryption),
+            ] {
+                if delivery.tracked > 0 {
+                    eprintln!(
+                        "Wi-Fi nl80211 · {label} · {} ACKs · {} negative reports · {} without matched status",
+                        delivery.acknowledged,
+                        delivery.negative,
+                        delivery.missing()
+                    );
+                    eprintln!(
+                        "Wi-Fi nl80211 · {label} submission to ACK · {} · to negative report · {}",
+                        delivery.ack.summary(),
+                        delivery.no_ack.summary()
+                    );
+                }
+            }
+            eprintln!(
+                "Wi-Fi nl80211 · {} malformed · {} read errors · {} unmatched reports · {} evicted submissions",
+                self.malformed, self.read_errors, self.unmatched, self.evicted
+            );
+        } else {
+            eprintln!("Wi-Fi nl80211 · management feedback unavailable");
+        }
+        match packet_stats(fd) {
+            Ok(s) => eprintln!(
+                "Wi-Fi monitor · {} packets · {} socket drops",
+                s.tp_packets, s.tp_drops
+            ),
+            Err(e) => eprintln!("Monitor socket counts unavailable ({e})"),
+        }
+    }
+}
+
+// PACKET_STATISTICS resets these socket-local counters. Read once at shutdown.
+fn packet_stats(fd: &OwnedFd) -> io::Result<libc::tpacket_stats> {
+    let mut stats = libc::tpacket_stats {
+        tp_packets: 0,
+        tp_drops: 0,
+    };
+    let mut len = size_of_val(&stats) as libc::socklen_t;
+    // SAFETY: the non-ring packet socket uses tpacket_stats. Both pointers
+    // are writable for the full length of this getsockopt call.
+    Errno::result(unsafe {
+        libc::getsockopt(
+            fd.as_raw_fd(),
+            libc::SOL_PACKET,
+            libc::PACKET_STATISTICS,
+            std::ptr::from_mut(&mut stats).cast(),
+            &mut len,
+        )
+    })?;
+    if len as usize != size_of_val(&stats) {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    Ok(stats)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::wire::{self, tests::AP};
+    use std::os::unix::net::UnixDatagram;
+
+    const PAD: Mac = [2; 6];
+
+    #[test]
+    fn sample_window_retains_the_latest_delays_and_uses_nearest_ranks() {
+        let mut samples = Samples::new();
+        assert_eq!(samples.summary(), "no samples");
+        for us in (1..=WINDOW + 100).rev() {
+            samples.push(Duration::from_micros(us as u64));
+        }
+        assert_eq!(
+            samples.summary(),
+            "1024 samples · p50 512 µs · p95 973 µs · p99 1014 µs"
+        );
+    }
+
+    #[test]
+    fn only_first_success_during_dispatch_counts_as_submission_latency() {
+        let mut timing = Timing::new(AP);
+        let then = Instant::now();
+        timing.read = Some(then);
+        timing.monitor(&[0x88], false, &Ok(()), then + Duration::from_micros(17));
+        timing.monitor(&[0x88], false, &Ok(()), then + Duration::from_micros(29));
+        timing.read = Some(then);
+        timing.finish_input();
+        timing.monitor(&[0x88], false, &Ok(()), then + Duration::from_micros(41));
+        assert_eq!(
+            timing.flows[Tx::PlayCommand as usize].submission.0,
+            [Duration::from_micros(17)]
+        );
+    }
+
+    #[test]
+    fn submission_errors_and_unconfirmed_cookies_never_imply_delivery() {
+        let mut timing = Timing::new(AP);
+        let start = Instant::now();
+        let at = |us| start + Duration::from_micros(us);
+        let busy = || io::Error::from_raw_os_error(libc::ENOBUFS);
+        let pairing = wire::frame(0x70, AP, PAD, &wire::PAIR_RESPONSE);
+        timing.read = Some(start);
+        timing.monitor(&pairing, true, &Err(busy()), at(12));
+        timing.management(&pairing, &Err(io::ErrorKind::TimedOut.into()), at(15));
+        timing.management(&pairing, &Err(io::ErrorKind::InvalidData.into()), at(16));
+        assert_eq!(timing.pairing.tracked, 0);
+        assert!(timing.pending.is_empty());
+        timing.management(&pairing, &Ok(18), at(20));
+        timing.finish_input();
+        let retry = &timing.flows[Tx::Retry as usize];
+        assert_eq!((retry.rejected, retry.uncertain, retry.accepted), (1, 0, 0));
+        assert_eq!(retry.failure.0, [Duration::from_micros(12)]);
+        let flow = &timing.flows[Tx::Pairing as usize];
+        assert_eq!((flow.rejected, flow.uncertain, flow.accepted), (0, 2, 1));
+        assert_eq!(flow.submission.0, [Duration::from_micros(20)]);
+        assert_eq!(timing.pairing.tracked, 1);
+        for (frame, setup, kind) in [
+            (0x88, true, Tx::SetupCommand),
+            (0x88, false, Tx::PlayCommand),
+            (0xc8, true, Tx::SetupNull),
+            (0xc8, false, Tx::PlayNull),
+        ] {
+            timing.read = Some(start);
+            timing.monitor(&[frame], setup, &Ok(()), at(17));
+            let flow = &timing.flows[kind as usize];
+            assert_eq!(flow.accepted, 1);
+            assert_eq!(flow.submission.0, [Duration::from_micros(17)]);
+        }
+    }
+
+    #[test]
+    fn feedback_separates_malformed_unrelated_missing_and_negative_reports() {
+        let mut timing = Timing::new(AP);
+        let start = Instant::now();
+        let now = start + Duration::from_micros(90);
+        let encrypt = wire::frame(0x70, AP, PAD, &wire::ENCRYPT_CONFIRM);
+        let association = wire::frame(0x10, AP, PAD, &wire::ASSOC_RESPONSE);
+        timing.management(&association, &Ok(4), start);
+        for cookie in 5..=7 {
+            timing.management(&encrypt, &Ok(cookie), start);
+        }
+        timing.status(&Ok(None), now);
+        timing.status(&Err(io::ErrorKind::InvalidData.into()), now);
+        timing.status(&Err(io::Error::from_raw_os_error(libc::ENOBUFS)), now);
+        assert_eq!(
+            (timing.malformed, timing.read_errors, timing.unmatched),
+            (1, 1, 0)
+        );
+        assert_eq!(timing.pending.len(), 3);
+        for cookie in [7, 5] {
+            let report = feedback::Report {
+                cookie,
+                peer: PAD,
+                reply: Reply::Encryption,
+                acked: cookie == 5,
+            };
+            timing.status(&Ok(Some(report)), now);
+        }
+        assert_eq!(timing.encryption.ack.0, [Duration::from_micros(90)]);
+        assert_eq!(timing.encryption.no_ack.0, [Duration::from_micros(90)]);
+        assert_eq!(timing.encryption.missing(), 1);
+        assert_eq!(timing.pairing.tracked, 0);
+        assert_eq!(timing.flows[Tx::Association as usize].accepted, 1);
+    }
+
+    #[test]
+    fn feedback_totals_survive_percentile_window_rollover() {
+        let mut timing = Timing::new(AP);
+        let now = Instant::now();
+        let frame = wire::frame(0x70, AP, PAD, &wire::ENCRYPT_CONFIRM);
+        for cookie in 0..=WINDOW as u64 + 1 {
+            timing.management(&frame, &Ok(cookie), now);
+            let report = feedback::Report {
+                cookie,
+                peer: PAD,
+                reply: Reply::Encryption,
+                acked: cookie > 0,
+            };
+            timing.status(&Ok(Some(report)), now);
+        }
+        let delivery = &timing.encryption;
+        assert_eq!(delivery.ack.0.len(), WINDOW);
+        assert_eq!(delivery.acknowledged, WINDOW as u64 + 1);
+        assert_eq!(delivery.negative, 1);
+        assert_eq!(delivery.missing(), 0);
+        assert!(timing.pending.is_empty());
+    }
+
+    #[test]
+    fn feedback_matching_is_bounded_exact_and_single_use() {
+        let mut timing = Timing::new(AP);
+        let then = Instant::now();
+        let now = then + Duration::from_micros(39);
+        let mut frame = wire::frame(0x70, AP, PAD, &wire::PAIR_RESPONSE);
+        for cookie in 0..=IN_FLIGHT as u64 {
+            timing.management(&frame, &Ok(cookie), then);
+        }
+        assert_eq!(timing.pending.len(), IN_FLIGHT);
+        frame[22..24].copy_from_slice(&(32u16 << 4).to_le_bytes());
+        let (peer, reply) = frames::tx_reply(&frame, AP, false).unwrap();
+        let report = feedback::Report {
+            cookie: 1,
+            peer,
+            reply,
+            acked: false,
+        };
+        for bad in [
+            feedback::Report {
+                cookie: 0,
+                ..report
+            }, // evicted
+            feedback::Report {
+                cookie: u64::MAX,
+                ..report
+            },
+            feedback::Report {
+                peer: [4; 6],
+                ..report
+            },
+            feedback::Report {
+                reply: Reply::Encryption,
+                ..report
+            },
+        ] {
+            timing.status(&Ok(Some(bad)), now);
+        }
+        assert!(timing.pairing.no_ack.0.is_empty());
+        timing.status(&Ok(Some(report)), now);
+        timing.status(&Ok(Some(report)), now);
+        assert_eq!(timing.pairing.no_ack.0, [Duration::from_micros(39)]);
+        assert_eq!(timing.evicted, 1);
+        assert_eq!(timing.unmatched, 5);
+        assert_eq!(timing.pairing.missing(), IN_FLIGHT as u64);
+    }
+
+    #[test]
+    #[ignore = "requires an isolated network namespace with only loopback and CAP_NET_RAW"]
+    fn linux_wifi_packet_statistics_and_timestamps_on_loopback() -> io::Result<()> {
+        use crate::session::wifi::{frames::Kind, socket::Socket};
+
+        let interfaces = std::fs::read_to_string("/proc/net/dev")?;
+        let names: Vec<_> = interfaces
+            .lines()
+            .filter_map(|line| line.split_once(':').map(|(name, _)| name.trim()))
+            .collect();
+        assert_eq!(names, ["lo"], "run only in a fresh network namespace");
+        // A new namespace assigns index 1 to lo. Use the real packet filter
+        // and synthetic polls. The Ethernet type lands in radiotap padding.
+        let rx = Socket::monitor_fd(1, AP, true)?;
+        let tx = Socket::monitor_fd(1, AP, true)?;
+        socket::setsockopt(&rx, socket::sockopt::RcvBuf, &4096)?;
+        let mut timing = Timing::start(&rx, AP);
+        let mut poll = vec![0; 24];
+        poll[2] = 24;
+        poll[4..8].copy_from_slice(&0x8000_0001u32.to_le_bytes());
+        poll[12..14].copy_from_slice(&0x88b5u16.to_be_bytes());
+        poll.extend(wire::frame(0x01c8, PAD, AP, &[1, 0]));
+        poll[40..46].copy_from_slice(&AP);
+        for _ in 0..256 {
+            socket::send(tx.as_raw_fd(), &poll, MsgFlags::empty())?;
+        }
+        let mut buf = [0; 4096];
+        let n = timing.receive(&rx, &mut buf)?;
+        assert_eq!(&buf[..n], poll);
+        assert!(matches!(
+            frames::parse(&mut buf[..n], AP, true).unwrap().kind,
+            Kind::Poll { tid: 1, .. }
+        ));
+        assert_eq!(timing.queue.0.len(), 1);
+        let counts = packet_stats(&rx)?;
+        assert!(counts.tp_packets > counts.tp_drops);
+        assert!(counts.tp_drops > 0);
+        assert_eq!(packet_stats(&rx)?.tp_drops, 0);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires Linux Unix datagrams and receive timestamps"]
+    fn linux_wifi_filter_timestamped_receive_preserves_bytes_and_truncation() -> io::Result<()> {
+        let (tx, rx) = UnixDatagram::pair()?;
+        rx.set_nonblocking(true)?;
+        let fd = OwnedFd::from(rx);
+        let mut buf = [0; 32];
+        let mut timing = Timing::new(AP);
+        tx.send(&[7; 32])?;
+        assert_eq!(timing.receive(&fd, &mut buf)?, 32);
+        assert_eq!(buf, [7; 32]);
+        assert!(timing.queue.0.is_empty()); // missing timestamps are never invented
+        let mut timing = Timing::start(&fd, AP);
+        for val in 0..4 {
+            tx.send(&[val; 32])?;
+            assert_eq!(timing.receive(&fd, &mut buf)?, 32);
+            assert_eq!(buf, [val; 32]);
+            assert!(timing.read.is_some());
+        }
+        assert_eq!(timing.queue.0.len(), 4);
+        tx.send(&[1; 33])?;
+        assert_eq!(timing.receive(&fd, &mut buf)?, 33);
+        assert_eq!(timing.truncated, 1);
+        assert!(timing.read.is_none());
+        tx.send(&[])?;
+        assert_eq!(timing.receive(&fd, &mut buf)?, 0);
+        assert_eq!(timing.receive(&fd, &mut buf), Err(Errno::EAGAIN));
+        assert_eq!(timing.queue.0.len(), 4);
+        assert!(timing.read.is_none());
+        Ok(())
+    }
+}

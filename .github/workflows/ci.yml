@@ -38,7 +38,7 @@ jobs:
         run: |
           cargo test --locked
           bash tests/wake-listener.sh --check
-          cargo test --locked linux_wifi_filter -- --ignored
+          cargo test --locked --bin xax -- --ignored linux_wifi_filter linux_wifi_observer
           cargo test --locked linux_status -- --ignored
           cargo test --release --locked
           cargo build --release --locked

@@ -361,16 +361,17 @@ mod tests {
             thread::sleep(Duration::from_secs(1));
         }
         let end = watch.sample(parent).unwrap();
+        println!(
+            "Station RX +{}, monitor RX +{}, beacon counter advancing {}, associated cache updating {}",
+            end.rx.wrapping_sub(start.rx),
+            end.monitor.wrapping_sub(start.monitor),
+            watch.progress.saw_beacons,
+            watch.progress.cache == BeaconCache::Updating
+        );
         assert!(start.peer == end.peer && end.monitor > start.monitor);
         assert!(
             watch.progress.saw_beacons || watch.progress.cache == BeaconCache::Updating,
             "driver provided neither advancing beacon counts nor fresh associated BSS observations"
-        );
-        println!(
-            "Station RX +{}, monitor RX +{}, associated cache updating {}",
-            end.rx - start.rx,
-            end.monitor - start.monitor,
-            watch.progress.cache == BeaconCache::Updating
         );
         Ok(())
     }

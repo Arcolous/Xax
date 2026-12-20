@@ -86,45 +86,59 @@ impl Listener {
         })
     }
 
-    pub fn receive(&self, buf: &mut [u8]) -> Option<Report> {
-        let (n, origin) = socket::recvfrom::<NetlinkAddr>(self.fd.as_raw_fd(), buf).ok()?;
-        if origin?.pid() != 0 {
-            return None;
+    pub fn receive(&self, buf: &mut [u8]) -> io::Result<Option<Report>> {
+        let (n, origin) = match socket::recvfrom::<NetlinkAddr>(self.fd.as_raw_fd(), buf) {
+            Ok(packet) => packet,
+            Err(Errno::EAGAIN | Errno::EINTR) => return Ok(None),
+            Err(e) => return Err(e.into()),
+        };
+        if !origin.is_some_and(|source| source.pid() == 0) {
+            return Ok(None);
         }
         parse(&buf[..n], self.family, self.phy, self.ap, self.mac)
     }
 }
 
-// Only the kernel's complete, unsolicited report for our AP can describe
-// delivery. A missing ACK flag in that report means failure. A truncated
-// report, a missing event or a submission cookie alone proves nothing.
-fn parse(data: &[u8], family: u16, phy: u32, ap: u32, mac: Mac) -> Option<Report> {
-    let (header, attrs) = data.split_first_chunk::<20>()?;
-    if u32::from_ne_bytes(header[..4].try_into().ok()?) as usize != data.len()
-        || header[4..6] != family.to_ne_bytes()
+// Malformed status, unrelated traffic and a negative acknowledgment are
+// different observations. Only the last can ever influence a retry.
+fn parse(data: &[u8], family: u16, phy: u32, ap: u32, mac: Mac) -> io::Result<Option<Report>> {
+    let invalid = io::ErrorKind::InvalidData;
+    let (header, attrs) = data.split_first_chunk::<20>().ok_or(invalid)?;
+    if u32::from_ne_bytes(header[..4].try_into().unwrap()) as usize != data.len() {
+        return Err(invalid.into());
+    }
+    if header[4..6] != family.to_ne_bytes()
         || header[6..16] != [0; 10]
         || header[16] != FRAME_TX_STATUS
     {
-        return None;
+        return Ok(None);
     }
     let [Some(radio), Some(index), Some(frame), Some(cookie), ack] =
-        fields(attrs, [WIPHY, IFINDEX, FRAME_DATA, COOKIE, ACK])?
+        fields(attrs, [WIPHY, IFINDEX, FRAME_DATA, COOKIE, ACK]).ok_or(invalid)?
     else {
-        return None;
+        return Err(invalid.into());
     };
-    if radio != phy.to_ne_bytes() || index != ap.to_ne_bytes() || ack.is_some_and(|v| !v.is_empty())
+    if radio.len() != 4
+        || index.len() != 4
+        || frame.len() < 24
+        || ack.is_some_and(|v| !v.is_empty())
     {
-        return None;
+        return Err(invalid.into());
     }
-    let (peer, reply @ (Reply::Pairing(_) | Reply::Encryption)) = tx_reply(frame, mac)? else {
-        return None;
+    let cookie = u64::from_ne_bytes(cookie.try_into().map_err(|_| invalid)?);
+    if radio != phy.to_ne_bytes() || index != ap.to_ne_bytes() {
+        return Ok(None);
+    }
+    let Some((peer, reply @ (Reply::Pairing(_) | Reply::Encryption))) = tx_reply(frame, mac, false)
+    else {
+        return Ok(None);
     };
-    Some(Report {
+    Ok(Some(Report {
         peer,
-        cookie: u64::from_ne_bytes(cookie.try_into().ok()?),
+        cookie,
         reply,
         acked: ack.is_some(),
-    })
+    }))
 }
 
 #[cfg(test)]
@@ -160,7 +174,7 @@ mod tests {
         frame[22..24].copy_from_slice(&0xbcd0u16.to_le_bytes());
         let read = |data: &[u8]| parse(data, 41, 5, 19, AP);
         let ack = message(&frame, |attrs| attrs.put(ACK, &[]));
-        let report = read(&ack).unwrap();
+        let report = read(&ack).unwrap().unwrap();
         assert_eq!(report.peer, PEER);
         assert_eq!(report.cookie, ID);
         assert!(report.acked);
@@ -173,31 +187,34 @@ mod tests {
             })
         );
         for n in 0..ack.len() {
-            assert_eq!(read(&ack[..n]), None);
+            assert_eq!(
+                read(&ack[..n]).unwrap_err().kind(),
+                io::ErrorKind::InvalidData
+            );
         }
-        assert!(parse(&ack, 42, 5, 19, AP).is_none());
-        assert!(parse(&ack, 41, 6, 19, AP).is_none());
-        assert!(parse(&ack, 41, 5, 20, AP).is_none());
+        assert!(parse(&ack, 42, 5, 19, AP).unwrap().is_none());
+        assert!(parse(&ack, 41, 6, 19, AP).unwrap().is_none());
+        assert!(parse(&ack, 41, 5, 20, AP).unwrap().is_none());
         for i in [6, 8, 12, 16] {
             let mut other = ack.clone();
             other[i] ^= 1;
-            assert!(read(&other).is_none());
+            assert!(read(&other).unwrap().is_none());
         }
         for i in [0, 1, 4, 10, 16, 22, 24] {
             let mut other = frame.clone();
             other[i] ^= 1;
-            assert!(read(&message(&other, |_| {})).is_none());
+            assert!(read(&message(&other, |_| {})).unwrap().is_none());
         }
         for field in [COOKIE, FRAME_DATA, IFINDEX, WIPHY] {
-            assert!(read(&message(&frame, |attrs| attrs.put(field, &[]))).is_none());
+            assert!(read(&message(&frame, |attrs| attrs.put(field, &[]))).is_err());
         }
-        assert!(read(&message(&frame, |attrs| attrs.put(ACK, &[1]))).is_none());
+        assert!(read(&message(&frame, |attrs| attrs.put(ACK, &[1]))).is_err());
         let mut malformed = ack;
         let end = malformed.len() - 4;
         malformed[end..end + 2].copy_from_slice(&5u16.to_ne_bytes());
-        assert!(read(&malformed).is_none());
+        assert!(read(&malformed).is_err());
         let confirm = wire::frame(0x70, AP, PEER, &wire::ENCRYPT_CONFIRM);
-        let miss = read(&message(&confirm, |_| {})).unwrap();
+        let miss = read(&message(&confirm, |_| {})).unwrap().unwrap();
         assert_eq!(miss.reply, Reply::Encryption);
         assert!(!miss.acked);
     }

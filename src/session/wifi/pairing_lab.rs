@@ -36,7 +36,7 @@ struct Fallback {
 impl Fallback {
     fn start(monitor: u32, old: Mac, peer: Mac) -> io::Result<Self> {
         Ok(Self {
-            fd: socket::Socket::monitor_fd(monitor, old)?,
+            fd: socket::Socket::monitor_fd(monitor, old, false)?,
             old,
             peer,
             observed: false,
@@ -59,7 +59,7 @@ impl Fallback {
                 Err(Errno::EAGAIN | Errno::EINTR) => break,
                 Err(e) => return Err(e.into()),
             };
-            if let Some(frame) = frames::parse(&mut buf[..n], self.old)
+            if let Some(frame) = frames::parse(&mut buf[..n], self.old, false)
                 && frame.peer == self.peer
                 && matches!(frame.kind, Kind::Associate { .. } | Kind::Reassociate)
             {
@@ -165,7 +165,7 @@ fn silent_control(
         let Some(n) = radio.io.read(&mut buf, power::POLL)? else {
             continue;
         };
-        let Some(frame) = frames::parse(&mut buf[..n], radio.mac) else {
+        let Some(frame) = frames::parse(&mut buf[..n], radio.mac, radio.io.generic_card()) else {
             continue;
         };
         let waiting = observer.first.is_none();
@@ -255,7 +255,7 @@ fn isolated_enrollment() -> io::Result<()> {
     let invalid = || io::Error::other("select a trial mode or a supported channel");
     let variant = std::env::var("XAX_PAIR_MODE").map_err(|_| invalid())?;
     let reference = variant == "--reference";
-    let timing = variant == "--timing";
+    let timing = matches!(variant.as_str(), "--timing" | "--qos");
     let prepared = variant == "--prepared" || variant == "--restore";
     let dual = reference || timing || matches!(variant.as_str(), "--prepared" | "--observe");
     let adapters = usb::adapters()?;
@@ -285,7 +285,7 @@ fn isolated_enrollment() -> io::Result<()> {
         );
     let mode = match variant.as_str() {
         "--share" | "--monitor-first" | "--silent" | "--new-address" | "--observe"
-        | "--reference" | "--prepared" | "--restore" | "--timing" => Mode::Share,
+        | "--reference" | "--prepared" | "--restore" | "--timing" | "--qos" => Mode::Share,
         ch => Mode::Dedicated(Some(ch.parse().map_err(|_| invalid())?)),
     };
     interface::computer(&name, mode)?;
@@ -338,7 +338,7 @@ fn isolated_enrollment() -> io::Result<()> {
             ));
         }
         if timing {
-            let result = air::timing(plan, passive, &name, &stop);
+            let result = air::timing(plan, passive, &name, &stop, variant == "--qos");
             if let Some(shared) = shared.as_mut() {
                 shared.restore()?;
             }

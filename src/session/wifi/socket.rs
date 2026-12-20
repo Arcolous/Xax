@@ -1,6 +1,6 @@
 //! Nonblocking descriptors for controller traffic and optional TX status. The receive
 //! filter runs before queuing, including when sharing a busy Wi-Fi channel.
-use super::{Air, feedback, interface::Interfaces};
+use super::{Air, feedback, interface::Interfaces, timing::Timing};
 use crate::wire::Mac;
 use nix::{
     errno::Errno,
@@ -9,13 +9,17 @@ use nix::{
     sys::socket::{self, AddressFamily, MsgFlags, SockFlag, SockType},
 };
 use std::{
+    cell::{Cell, RefCell},
     io,
     os::fd::{AsFd, AsRawFd, OwnedFd},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 pub(super) struct Socket {
     fd: OwnedFd,
+    tx: RefCell<Box<[u8; 4096]>>,
+    status_due: Cell<bool>,
+    timing: Option<Box<RefCell<Timing>>>,
     pub interfaces: Interfaces,
 }
 
@@ -24,28 +28,60 @@ pub(super) enum Input {
     Status(feedback::Report),
 }
 
-fn receive_filter(fd: &OwnedFd, mac: Mac) -> io::Result<()> {
-    use libc::{
-        BPF_ABS, BPF_B, BPF_H, BPF_IND, BPF_JEQ, BPF_JMP, BPF_JSET, BPF_K, BPF_LD, BPF_MISC,
-        BPF_RET, BPF_TAX, BPF_W,
-    };
-    let op = |code: u32, k, jf| libc::sock_filter {
+// One datagram per turn keeps timers and commands live. Give the monitor
+// first use of a contested turn, then pay the outstanding status read even
+// if a continuous stream of controller packets keeps the monitor ready.
+fn monitor_turn(status_due: &Cell<bool>, monitor: bool, status: bool) -> bool {
+    let take_monitor = monitor && !(status && status_due.get());
+    status_due.set(take_monitor && status);
+    take_monitor
+}
+
+fn op(code: u32, k: u32, jf: u8) -> libc::sock_filter {
+    libc::sock_filter {
         code: code as u16,
         jt: 0,
         jf,
         k,
+    }
+}
+
+// Classic BPF halfword loads are big endian. Leave the full little-endian
+// radiotap length in X for all subsequent 802.11 field loads.
+pub(super) fn radiotap_filter() -> Vec<libc::sock_filter> {
+    use libc::{
+        BPF_ABS, BPF_ALU, BPF_B, BPF_JGE, BPF_JMP, BPF_K, BPF_LD, BPF_LSH, BPF_MISC, BPF_OR,
+        BPF_RET, BPF_TAX, BPF_X,
     };
-    // X = radiotap length (little endian, restricted to <=255 bytes).
+    vec![
+        op(BPF_LD | BPF_B | BPF_ABS, 3, 0),
+        op(BPF_ALU | BPF_LSH | BPF_K, 8, 0),
+        op(BPF_MISC | BPF_TAX, 0, 0),
+        op(BPF_LD | BPF_B | BPF_ABS, 2, 0),
+        op(BPF_ALU | BPF_OR | BPF_X, 0, 0),
+        libc::sock_filter {
+            jt: 1,
+            ..op(BPF_JMP | BPF_JGE | BPF_K, 8, 0)
+        },
+        op(BPF_RET | BPF_K, 0, 0),
+        op(BPF_MISC | BPF_TAX, 0, 0),
+    ]
+}
+
+fn receive_filter(fd: &OwnedFd, mac: Mac, generic: bool) -> io::Result<()> {
+    use libc::{
+        BPF_ABS, BPF_B, BPF_H, BPF_IND, BPF_JEQ, BPF_JMP, BPF_JSET, BPF_K, BPF_LD, BPF_RET, BPF_W,
+    };
     // Only accept traffic addressed to the Xbox AP, plus kernel TX status
     // for management and identification from that AP.
     let first = u32::from_be_bytes(mac[..4].try_into().unwrap());
     let last = u16::from_be_bytes([mac[4], mac[5]]).into();
     let accept = op(BPF_RET | BPF_K, u32::MAX, 0);
-    let mut filter = [
-        op(BPF_LD | BPF_B | BPF_ABS, 3, 0),
-        op(BPF_JMP | BPF_JEQ | BPF_K, 0, 21),
-        op(BPF_LD | BPF_B | BPF_ABS, 2, 0),
-        op(BPF_MISC | BPF_TAX, 0, 0),
+    let reject = op(BPF_RET | BPF_K, 0, 0);
+    let mut filter = radiotap_filter();
+    filter.extend([
+        // An out-of-bounds load rejects a truncated 802.11 header.
+        op(BPF_LD | BPF_B | BPF_IND, 23, 0),
         op(BPF_LD | BPF_W | BPF_IND, 4, 0),
         op(BPF_JMP | BPF_JEQ | BPF_K, first, 3),
         op(BPF_LD | BPF_H | BPF_IND, 8, 0),
@@ -68,10 +104,32 @@ fn receive_filter(fd: &OwnedFd, mac: Mac) -> io::Result<()> {
             ..op(BPF_JMP | BPF_JSET | BPF_K, 0x40, 0)
         },
         op(BPF_LD | BPF_H | BPF_IND, 26, 0),
-        op(BPF_JMP | BPF_JEQ | BPF_K, 0x0420, 1),
+        op(
+            BPF_JMP | BPF_JEQ | BPF_K,
+            0x0420,
+            if generic { 2 } else { 1 },
+        ),
         accept,
-        op(BPF_RET | BPF_K, 0, 0),
-    ];
+        reject,
+    ]);
+    if generic {
+        // A padded Identify TX copy must advertise FLAGS. The parser
+        // verifies DATAPAD at its aligned offset and the exact MPDU size.
+        filter.extend([
+            op(BPF_LD | BPF_B | BPF_ABS, 4, 0),
+            op(BPF_JMP | BPF_JSET | BPF_K, 2, 5),
+            op(BPF_LD | BPF_H | BPF_IND, 24, 0),
+            op(
+                BPF_JMP | BPF_JEQ | BPF_K,
+                u32::from(super::COMMAND_TID) << 8,
+                3,
+            ),
+            op(BPF_LD | BPF_H | BPF_IND, 28, 0),
+            op(BPF_JMP | BPF_JEQ | BPF_K, 0x0420, 1),
+            accept,
+            reject,
+        ]);
+    }
     attach_filter(fd, &mut filter)
 }
 
@@ -95,7 +153,7 @@ pub(super) fn attach_filter(fd: &OwnedFd, filter: &mut [libc::sock_filter]) -> i
 
 impl Socket {
     pub fn bind(interfaces: Interfaces, mac: Mac) -> io::Result<Self> {
-        let fd = Self::monitor_fd(interfaces.monitor, mac)?;
+        let fd = Self::monitor_fd(interfaces.monitor, mac, interfaces.generic_card)?;
         // Only Xax's monitor socket bypasses software queueing, including
         // the pairing retry. The station's network qdisc stays unchanged.
         let enabled = 1i32;
@@ -109,11 +167,17 @@ impl Socket {
                 size_of_val(&enabled) as _,
             )
         })?;
-        Ok(Self { fd, interfaces })
+        Ok(Self {
+            fd,
+            tx: RefCell::new(Box::new([0; 4096])),
+            status_due: Cell::new(false),
+            timing: None,
+            interfaces,
+        })
     }
 
-    pub(super) fn monitor_fd(monitor: u32, mac: Mac) -> io::Result<OwnedFd> {
-        Self::filtered_fd(monitor, |fd| receive_filter(fd, mac))
+    pub(super) fn monitor_fd(monitor: u32, mac: Mac, generic: bool) -> io::Result<OwnedFd> {
+        Self::filtered_fd(monitor, |fd| receive_filter(fd, mac, generic))
     }
 
     pub(super) fn filtered_fd(
@@ -152,23 +216,44 @@ impl Socket {
         Self::read_fd(&self.fd, buf, timeout)
     }
 
+    pub fn enable_timing(&mut self, mac: Mac) {
+        self.timing = Some(Box::new(RefCell::new(Timing::start(&self.fd, mac))));
+    }
+
+    pub fn report_timing(&mut self) {
+        if let Some(timing) = self.timing.take() {
+            timing
+                .into_inner()
+                .report(&self.fd, self.interfaces.feedback.is_some());
+        }
+    }
+
+    pub fn finish_input(&self) {
+        if let Some(timing) = &self.timing {
+            timing.borrow_mut().finish_input();
+        }
+    }
+
     pub fn read_input(&self, buf: &mut [u8], timeout: Duration) -> io::Result<Option<Input>> {
-        let Some(status) = &self.interfaces.feedback else {
-            return Ok(self.read(buf, timeout)?.map(Input::Monitor));
-        };
-        let mut fds = [
-            PollFd::new(self.fd.as_fd(), PollFlags::POLLIN),
-            PollFd::new(status.fd.as_fd(), PollFlags::POLLIN),
-        ];
-        if !Self::ready(&mut fds, timeout)? {
+        let monitor = PollFd::new(self.fd.as_fd(), PollFlags::POLLIN);
+        if let Some(status) = &self.interfaces.feedback {
+            let mut fds = [monitor, PollFd::new(status.fd.as_fd(), PollFlags::POLLIN)];
+            if !Self::ready(&mut fds, timeout)? {
+                return Ok(None);
+            }
+            let readable =
+                |fd: &PollFd<'_>| fd.revents().is_some_and(|p| p.contains(PollFlags::POLLIN));
+            if !monitor_turn(&self.status_due, readable(&fds[0]), readable(&fds[1])) {
+                let report = status.receive(buf);
+                if let Some(timing) = &self.timing {
+                    timing.borrow_mut().status(&report, Instant::now());
+                }
+                return Ok(report.ok().flatten().map(Input::Status));
+            }
+        } else if !Self::ready(&mut [monitor], timeout)? {
             return Ok(None);
         }
-        // A poll or packet on the monitor always gets the first window.
-        // Read at most one datagram before servicing timers and commands.
-        if fds[0].any().unwrap_or(false) {
-            return Ok(Self::receive(&self.fd, buf)?.map(Input::Monitor));
-        }
-        Ok(status.receive(buf).map(Input::Status))
+        Ok(Self::receive(&self.fd, buf, self.timing.as_deref())?.map(Input::Monitor))
     }
 
     pub(super) fn read_fd(
@@ -180,7 +265,17 @@ impl Socket {
         if !Self::ready(&mut fds, timeout)? {
             return Ok(None);
         }
-        Self::receive(fd, buf)
+        Self::receive(fd, buf, None)
+    }
+
+    fn inject(&self, rt: &[u8], frame: &[u8], setup: bool) -> io::Result<()> {
+        let result = send_monitor(&self.fd, &mut self.tx.borrow_mut(), rt, frame);
+        if let Some(timing) = &self.timing {
+            timing
+                .borrow_mut()
+                .monitor(frame, setup, &result, Instant::now());
+        }
+        result
     }
 
     fn ready(fds: &mut [PollFd<'_>], timeout: Duration) -> io::Result<bool> {
@@ -202,8 +297,16 @@ impl Socket {
         }
     }
 
-    fn receive(fd: &OwnedFd, buf: &mut [u8]) -> io::Result<Option<usize>> {
-        match socket::recv(fd.as_raw_fd(), buf, MsgFlags::MSG_TRUNC) {
+    fn receive(
+        fd: &OwnedFd,
+        buf: &mut [u8],
+        timing: Option<&RefCell<Timing>>,
+    ) -> io::Result<Option<usize>> {
+        let result = match timing {
+            Some(timing) => timing.borrow_mut().receive(fd, buf),
+            None => socket::recv(fd.as_raw_fd(), buf, MsgFlags::MSG_TRUNC),
+        };
+        match result {
             Ok(n) => Ok((n > 0 && n <= buf.len()).then_some(n)),
             Err(Errno::EAGAIN | Errno::EINTR) => Ok(None),
             Err(e) => Err(e.into()),
@@ -226,12 +329,10 @@ fn radiotap(setup: bool) -> &'static [u8] {
 // ordering, but leave ACKs and the AP management sequence to mac80211.
 const PAIR_RADIOTAP: &[u8] = &[0, 0, 12, 0, 4, 0x80, 0, 0, 12, 0, 0x20, 0];
 
-fn send_monitor(fd: &OwnedFd, rt: &[u8], frame: &[u8]) -> io::Result<()> {
-    let mut packet = [0u8; 4096];
-    if frame.len() > packet.len() - rt.len() {
+fn send_monitor(fd: &OwnedFd, packet: &mut [u8; 4096], rt: &[u8], frame: &[u8]) -> io::Result<()> {
+    let Some(data) = packet.get_mut(..rt.len().saturating_add(frame.len())) else {
         return Err(io::Error::other("oversized Xbox frame"));
-    }
-    let data = &mut packet[..rt.len() + frame.len()];
+    };
     data[..rt.len()].copy_from_slice(rt);
     data[rt.len()..].copy_from_slice(frame);
     if socket::send(fd.as_raw_fd(), data, MsgFlags::empty())? != data.len() {
@@ -241,6 +342,10 @@ fn send_monitor(fd: &OwnedFd, rt: &[u8], frame: &[u8]) -> io::Result<()> {
 }
 
 impl Air for Socket {
+    fn generic_card(&self) -> bool {
+        self.interfaces.generic_card
+    }
+
     fn beacon(&self, pairing: bool) -> io::Result<()> {
         self.interfaces.pairing(pairing)
     }
@@ -254,15 +359,21 @@ impl Air for Socket {
     }
 
     fn retry_pairing(&self, frame: &[u8]) -> io::Result<()> {
-        send_monitor(&self.fd, PAIR_RADIOTAP, frame)
+        self.inject(PAIR_RADIOTAP, frame, true)
     }
 
     fn management(&self, frame: &[u8]) -> io::Result<u64> {
-        self.interfaces.management(frame)
+        let result = self.interfaces.management(frame);
+        if let Some(timing) = &self.timing {
+            timing
+                .borrow_mut()
+                .management(frame, &result, Instant::now());
+        }
+        result
     }
 
     fn transmit(&self, frame: &[u8], setup: bool) -> io::Result<()> {
-        send_monitor(&self.fd, radiotap(setup), frame)
+        self.inject(radiotap(setup), frame, setup)
     }
 }
 
@@ -273,6 +384,54 @@ mod tests {
     use std::os::unix::net::UnixDatagram;
 
     #[test]
+    fn contested_reads_start_with_monitor_and_bound_feedback_delay() {
+        let due = Cell::new(false);
+        for _ in 0..1024 {
+            assert!(monitor_turn(&due, true, true));
+            assert!(!monitor_turn(&due, true, true));
+        }
+        assert!(monitor_turn(&due, true, true));
+        assert!(monitor_turn(&due, true, false));
+        assert!(monitor_turn(&due, true, true));
+        assert!(!monitor_turn(&due, false, true));
+        assert!(!monitor_turn(&due, false, true));
+        assert!(monitor_turn(&due, true, true));
+    }
+
+    #[test]
+    #[ignore = "requires Linux Unix datagrams"]
+    fn linux_wifi_filter_monitor_writes_one_exact_datagram_per_submission() -> io::Result<()> {
+        let (tx, rx) = UnixDatagram::pair()?;
+        let tx = OwnedFd::from(tx);
+        rx.set_nonblocking(true)?;
+        let mut scratch = [0xff; 4096];
+        let mut received = [0; 4097];
+        let peer = [2; 6];
+        let setup = wire::frame(0x0288, AP, peer, &[6, 0, 4, 0x20, 3, 0]);
+        let play = wire::frame(0x4288, AP, peer, &[6; 55]);
+        let null = wire::frame(0x02c8, AP, peer, &[0, 0]);
+        let retry = wire::frame(0x70, AP, peer, &wire::PAIR_RESPONSE);
+        let full = vec![0xab; 4096 - radiotap(false).len()];
+        for (rt, frame) in [
+            (radiotap(false), &full),
+            (radiotap(true), &setup),
+            (radiotap(false), &play),
+            (radiotap(false), &null),
+            (PAIR_RADIOTAP, &retry),
+        ] {
+            send_monitor(&tx, &mut scratch, rt, frame)?;
+            let n = rx.recv(&mut received)?;
+            assert_eq!(&received[..n], [rt, frame].concat());
+        }
+        assert!(send_monitor(&tx, &mut scratch, radiotap(false), &[0; 4084]).is_err());
+        assert_eq!(
+            rx.recv(&mut received).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        Ok(())
+    }
+
+    #[test]
     fn pairing_retry_uses_ap_address_and_cannot_acknowledge_itself() {
         use super::super::frames;
         let peer = [0x7e, 0x02, 3, 4, 5, 6];
@@ -281,9 +440,9 @@ mod tests {
         let packet = &mut bytes[..];
         assert_eq!(&packet[..12], &[0, 0, 12, 0, 4, 0x80, 0, 0, 12, 0, 0x20, 0]);
         assert_eq!(&packet[12..], frame);
-        assert!(frames::parse(packet, AP).is_none());
+        assert!(frames::parse(packet, AP, false).is_none());
         packet[10] = 8; // an explicit no-ACK request cannot confirm delivery
-        assert!(frames::parse(packet, AP).is_none());
+        assert!(frames::parse(packet, AP, false).is_none());
     }
 
     #[test]
@@ -298,16 +457,108 @@ mod tests {
 
     #[test]
     #[ignore = "requires Linux Unix datagrams and SO_ATTACH_FILTER"]
+    fn linux_wifi_filter_padded_identify_is_generic_only() -> io::Result<()> {
+        for generic in [false, true] {
+            let (tx, rx) = UnixDatagram::pair()?;
+            rx.set_nonblocking(true)?;
+            let fd = OwnedFd::from(rx);
+            receive_filter(&fd, AP, generic)?;
+            let rx = UnixDatagram::from(fd);
+            for len in [12u16, 512] {
+                let mut data = vec![0; usize::from(len)];
+                data[2..4].copy_from_slice(&len.to_le_bytes());
+                data[4..6].copy_from_slice(&[2, 128]);
+                data[8] = 0x20;
+                data.extend(wire::frame(
+                    0x0288,
+                    AP,
+                    [2; 6],
+                    &[6, 0, 0, 0, 4, 0x20, 1, 0],
+                ));
+                let mut buf = [0; 1024];
+                let offset = usize::from(len);
+                for (index, mask) in [
+                    (4, 2),
+                    (offset + 1, 0x40),
+                    (offset + 10, 1),
+                    (offset + 24, 1),
+                    (offset + 28, 1),
+                    (offset + 29, 1),
+                    (0, 0),
+                ] {
+                    data[index] ^= mask;
+                    tx.send(&data)?;
+                    let received = rx.recv(&mut buf);
+                    if generic && mask == 0 {
+                        let n = received?;
+                        assert_eq!(buf[..n], data);
+                        assert!(super::super::frames::parse(&mut buf[..n], AP, generic).is_some());
+                    } else {
+                        assert_eq!(received.unwrap_err().kind(), io::ErrorKind::WouldBlock);
+                    }
+                    data[index] ^= mask;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires Linux Unix datagrams and SO_ATTACH_FILTER"]
+    fn linux_wifi_filter_uses_both_radiotap_length_bytes() -> io::Result<()> {
+        let (tx, rx) = UnixDatagram::pair()?;
+        rx.set_nonblocking(true)?;
+        let fd = OwnedFd::from(rx);
+        receive_filter(&fd, AP, true)?;
+        let rx = UnixDatagram::from(fd);
+        let check = |data: &[u8], expected: bool| -> io::Result<()> {
+            tx.send(data)?;
+            let mut bytes = [0; 4096];
+            let read = rx.recv(&mut bytes);
+            if expected {
+                assert_eq!(&bytes[..read?], data);
+            } else {
+                assert_eq!(read.unwrap_err().kind(), io::ErrorKind::WouldBlock);
+            }
+            Ok(())
+        };
+        for len in [7u16, 8, 255, 256, 268, 513, 1024] {
+            let offset = usize::from(len);
+            let mut data = vec![0; offset];
+            data[2..4].copy_from_slice(&len.to_le_bytes());
+            data.extend(wire::frame(0x70, [2; 6], AP, &[]));
+            check(&data, len >= 8)?;
+            check(&data[..offset + 23], false)?;
+            data[offset + 4] ^= 1;
+            if len >= 256 {
+                // A matching address at the low-byte offset must not pass.
+                let fake = usize::from(len as u8) + 4;
+                data[fake..fake + 6].copy_from_slice(&AP);
+            }
+            check(&data, false)?;
+            data[2..4].copy_from_slice(&u16::MAX.to_le_bytes());
+            check(&data, false)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires Linux Unix datagrams and SO_ATTACH_FILTER"]
     fn linux_wifi_filter_keeps_only_controller_traffic_and_own_management_status() -> io::Result<()>
     {
         let (tx, rx) = UnixDatagram::pair()?;
         rx.set_nonblocking(true)?;
         let fd = OwnedFd::from(rx);
-        receive_filter(&fd, AP)?;
+        receive_filter(&fd, AP, true)?;
         let rx = UnixDatagram::from(fd);
         let other = [2; 6];
         let reply = wire::frame(0x70, AP, other, &wire::PAIR_RESPONSE);
-        send_monitor(&tx.try_clone()?.into(), PAIR_RADIOTAP, &reply)?;
+        send_monitor(
+            &tx.try_clone()?.into(),
+            &mut [0; 4096],
+            PAIR_RADIOTAP,
+            &reply,
+        )?;
         let mut buffer = [0; 128];
         let n = rx.recv(&mut buffer)?;
         assert_eq!(&buffer[..n], [PAIR_RADIOTAP, &reply].concat());
@@ -322,27 +573,20 @@ mod tests {
             (AP, other, 0x0288, true, true),
             (AP, other, 0x0288, false, false),
         ] {
-            let mut data = vec![
-                0,
-                0,
-                12,
-                0,
-                0,
-                if status { 128 } else { 0 },
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-            ];
-            data.extend(wire::frame(kind, src, dst, &[0, 0, 4, 0x20, 1, 0]));
-            tx.send(&data)?;
-            let read = rx.recv(&mut [0; 128]);
-            if expected {
-                assert_eq!(read?, data.len());
-            } else {
-                assert_eq!(read.unwrap_err().kind(), io::ErrorKind::WouldBlock);
+            for len in [12u16, 512] {
+                let mut data = vec![0; usize::from(len)];
+                data[2..4].copy_from_slice(&len.to_le_bytes());
+                if status {
+                    data[5] = 0x80;
+                }
+                data.extend(wire::frame(kind, src, dst, &[0, 0, 4, 0x20, 1, 0]));
+                tx.send(&data)?;
+                let read = rx.recv(&mut [0; 1024]);
+                if expected {
+                    assert_eq!(read?, data.len());
+                } else {
+                    assert_eq!(read.unwrap_err().kind(), io::ErrorKind::WouldBlock);
+                }
             }
         }
         Ok(())

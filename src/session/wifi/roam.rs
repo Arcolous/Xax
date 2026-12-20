@@ -1,7 +1,7 @@
 //! Scope station settings to a shared session and keep the active connection
 //! through a same-network move from 6 GHz to a compatible 5 GHz access point.
 use super::{
-    interface::{frequency, index, powersave, recent_aps, xbox_channel},
+    interface::{RecentAp, XBOX_BEACON_TU, frequency, index, powersave, recent_aps, xbox_channel},
     nm::{marker, nmcli},
     passive::History,
 };
@@ -143,17 +143,27 @@ fn active(rows: &str) -> Option<Ap<'_>> {
     aps.next().is_none().then_some(current)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Channel {
+    pub channel: u8,
+    pub role: u32,
+    // Role permitted when the destination uses a different beacon interval.
+    pub independent: Option<u32>,
+}
+
 pub(super) struct Target {
     original: String,
     original_mhz: u32,
     destination: String,
     pub channel: u8,
+    pub role: u32,
 }
 
-// Only a real, already-required transition from 6 GHz uses live evidence.
-// A probe inspects NetworkManager's cache without asking for a refresh.
+// A probe can use cached intervals to rule out incompatible APs. Only
+// an actual move requires fresh evidence and can use passive history.
 struct Selection<'a> {
-    recent: &'a dyn Fn(&str, u32) -> bool,
+    recent: &'a dyn Fn(&str, u32) -> Option<RecentAp>,
+    require_recent: bool,
     history: Option<&'a History>,
 }
 
@@ -161,7 +171,7 @@ impl Target {
     fn select(
         rows: &str,
         current: u32,
-        channels: &[u8],
+        channels: &[Channel],
         live: Option<Selection<'_>>,
     ) -> io::Result<Self> {
         let from = active(rows)
@@ -179,27 +189,48 @@ impl Target {
                     .split_whitespace()
                     .all(|s| ap.security.split_whitespace().any(|t| t == s))
         };
-        let channel = |mhz| {
-            channels
-                .iter()
-                .copied()
-                .find(|&c| c >= 36 && frequency(c) == mhz)
-        };
+        let mut mismatched = false;
         let candidates: Vec<_> = rows
             .lines()
             .filter_map(parse)
             .filter(eligible)
-            .filter_map(|ap| Some((channel(ap.mhz)?, ap)))
+            .filter_map(|ap| {
+                let choice = channels
+                    .iter()
+                    .find(|c| c.channel >= 36 && frequency(c.channel) == ap.mhz)?;
+                let observed = live.as_ref().and_then(|s| (s.recent)(ap.bssid, ap.mhz));
+                let role = if observed
+                    .and_then(|o| o.interval)
+                    .is_some_and(|tu| tu != XBOX_BEACON_TU)
+                {
+                    let Some(role) = choice.independent else {
+                        mismatched = true;
+                        return None;
+                    };
+                    role
+                } else {
+                    choice.role
+                };
+                Some((choice.channel, role, ap, observed.is_some()))
+            })
             .collect();
-        let (mut channel, mut to) = candidates.iter().copied()
-            .max_by_key(|(_, ap)| ap.signal)
-            .ok_or_else(|| io::Error::other(
-                "no compatible 5 GHz access point on this network. The 6 GHz connection was left unchanged"
-            ))?;
-        if let Some(Selection { recent, history }) = live {
-            // Decide whether to refresh from the original strongest candidate
-            // alone. A stale preferred channel must never trigger a scan.
-            if !recent(to.bssid, to.mhz) {
+        let (mut channel, mut role, mut to, fresh) = candidates.iter().copied()
+            .max_by_key(|(_, _, ap, _)| ap.signal)
+            .ok_or_else(|| if mismatched {
+                io::Error::new(io::ErrorKind::Unsupported,
+                    "no 5 GHz access point on this network has a compatible beacon interval. The 6 GHz connection was left unchanged")
+            } else {
+                io::Error::other("no compatible 5 GHz access point on this network. The 6 GHz connection was left unchanged")
+            })?;
+        if let Some(Selection {
+            require_recent,
+            history,
+            ..
+        }) = live
+        {
+            // Keep the freshness requirement on the strongest viable AP.
+            // A stale preferred channel must never trigger a scan.
+            if require_recent && !fresh {
                 return Err(io::Error::other(
                     "no recent kernel scan result for the selected 5 GHz access point",
                 ));
@@ -214,16 +245,18 @@ impl Target {
                 };
                 // Keep signal strength decisive outside a five-point margin.
                 // Only a strictly better rating can change the normal choice.
-                if let Some((better, ap)) = candidates
+                if let Some((better, better_role, ap, _)) = candidates
                     .into_iter()
-                    .filter(|(ch, ap)| to.signal - ap.signal <= 5 && rank(*ch) > rank(channel))
-                    .filter(|(_, ap)| recent(ap.bssid, ap.mhz))
-                    .max_by_key(|(ch, ap)| (rank(*ch), ap.signal))
+                    .filter(|(ch, _, ap, fresh)| {
+                        *fresh && to.signal - ap.signal <= 5 && rank(*ch) > rank(channel)
+                    })
+                    .max_by_key(|(ch, _, ap, _)| (rank(*ch), ap.signal))
                 {
                     println!(
                         "Shared channel history favors channel {better} over {channel} for the 5 GHz connection."
                     );
                     channel = better;
+                    role = better_role;
                     to = ap;
                 }
             }
@@ -233,6 +266,7 @@ impl Target {
             original_mhz: current,
             destination: to.bssid.into(),
             channel,
+            role,
         })
     }
 
@@ -240,37 +274,55 @@ impl Target {
         name: &str,
         parent: u32,
         current: u32,
-        channels: &[u8],
+        channels: &[Channel],
         refresh: bool,
         history: Option<&History>,
     ) -> io::Result<Self> {
+        if channels.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "no permitted 5 GHz channel supports sharing. The 6 GHz connection was left unchanged",
+            ));
+        }
         let rows = access_points(name, false)?;
         if !refresh {
-            return Self::select(&rows, current, channels, None);
+            // The read-only probe never requires scan privileges or initiates
+            // a scan. Use cached intervals only when they affect the role.
+            let cache = channels
+                .iter()
+                .any(|c| c.independent != Some(c.role))
+                .then(|| recent_aps(parent).ok())
+                .flatten();
+            return Self::select(
+                &rows,
+                current,
+                channels,
+                cache.as_ref().map(|recent| Selection {
+                    recent,
+                    require_recent: false,
+                    history: None,
+                }),
+            );
         }
-        let recent = recent_aps(parent)?;
-        if let Ok(target) = Self::select(
-            &rows,
-            current,
-            channels,
-            Some(Selection {
-                recent: &recent,
-                history,
-            }),
-        ) {
-            return Ok(target);
+        let choose = |rows: &str, recent: &dyn Fn(&str, u32) -> Option<RecentAp>| {
+            Self::select(
+                rows,
+                current,
+                channels,
+                Some(Selection {
+                    recent,
+                    require_recent: true,
+                    history,
+                }),
+            )
+        };
+        match choose(&rows, &recent_aps(parent)?) {
+            Err(e) if e.kind() != io::ErrorKind::Unsupported => {
+                let rows = access_points(name, true)?;
+                choose(&rows, &recent_aps(parent)?)
+            }
+            result => result,
         }
-        let rows = access_points(name, true)?;
-        let recent = recent_aps(parent)?;
-        Self::select(
-            &rows,
-            current,
-            channels,
-            Some(Selection {
-                recent: &recent,
-                history,
-            }),
-        )
     }
 }
 
@@ -871,7 +923,8 @@ impl SharedConnection {
             return Ok(());
         }
         let recent = || {
-            recent_aps(self.changes.parent).map(|seen| seen(&target.original, target.original_mhz))
+            recent_aps(self.changes.parent)
+                .map(|seen| seen(&target.original, target.original_mhz).is_some())
         };
         if !recent()? {
             // A forced roam to an expired BSS can disconnect an otherwise
@@ -995,6 +1048,17 @@ mod tests {
         Ok(())
     }
 
+    fn choices(channels: &[u8]) -> Vec<Channel> {
+        channels
+            .iter()
+            .map(|&channel| Channel {
+                channel,
+                role: 3,
+                independent: Some(3),
+            })
+            .collect()
+    }
+
     // The SSID bytes include both ':' and non-UTF-8 data.
     const SOURCE: &str = "*:6135 MHz:97:413AFF:WPA3:02:00:00:00:00:01";
     const GOOD: &str = ":5220 MHz:65:413AFF:WPA2 WPA3:02:00:00:00:00:02";
@@ -1006,7 +1070,7 @@ mod tests {
         assert!(marker(name, "shared").is_some());
         assert!(!Path::new("/sys/class/net/wl-card").is_symlink());
         let rows = format!("{SOURCE}\n{GOOD}");
-        let target = Target::select(&rows, 6135, &[6, 44], None)?;
+        let target = Target::select(&rows, 6135, &choices(&[6, 44]), None)?;
         fs::write("/tmp/roam-aps", rows)?;
         fs::write("/tmp/associating", "")?;
         let start = Instant::now();
@@ -1032,8 +1096,8 @@ mod tests {
         let rows = access_points(&name, false)?;
         let ap = active(&rows).ok_or_else(|| io::Error::other("no active access point"))?;
         let recent = recent_aps(parent)?;
-        assert!(recent(ap.bssid, ap.mhz));
-        assert!(!recent(ap.bssid, 0));
+        assert!(recent(ap.bssid, ap.mhz).is_some());
+        assert!(recent(ap.bssid, 0).is_none());
         Ok(())
     }
 
@@ -1084,6 +1148,52 @@ mod tests {
     }
 
     #[test]
+    fn no_permitted_destination_never_queries_or_refreshes_wifi() {
+        for refresh in [false, true] {
+            assert!(
+                Target::find("", 0, 6135, &[], refresh, None)
+                    .is_err_and(|e| e.kind() == io::ErrorKind::Unsupported)
+            );
+        }
+    }
+
+    #[test]
+    fn known_incompatible_beacons_cannot_displace_a_viable_roam_target() {
+        let rows = format!("{SOURCE}\n{GOOD}\n:5180 MHz:60:413AFF:WPA3:02:00:00:00:00:03");
+        let select = |channels: &[Channel], interval, live| {
+            Target::select(
+                &rows,
+                6135,
+                channels,
+                Some(Selection {
+                    recent: &|_, freq| {
+                        Some(RecentAp {
+                            interval: if freq == 5220 { interval } else { Some(100) },
+                        })
+                    },
+                    require_recent: live,
+                    history: None,
+                }),
+            )
+        };
+        for live in [true, false] {
+            let mut channels = choices(&[44, 36]);
+            channels[0].independent = None;
+            assert_eq!(select(&channels, Some(102), live).unwrap().channel, 36);
+            assert_eq!(select(&channels, Some(100), live).unwrap().channel, 44);
+            assert_eq!(select(&channels, None, live).unwrap().channel, 44);
+            assert!(
+                select(&channels[..1], Some(102), live)
+                    .is_err_and(|e| e.kind() == io::ErrorKind::Unsupported)
+            );
+            channels[0].independent = Some(9);
+            let best = select(&channels, Some(102), live).unwrap();
+            assert_eq!((best.channel, best.role), (44, 9));
+            assert_eq!(select(&channels, Some(100), live).unwrap().role, 3);
+        }
+    }
+
+    #[test]
     fn only_roam_to_the_strongest_permitted_5ghz_ap_on_the_same_network() {
         let rows = [
             SOURCE,
@@ -1094,15 +1204,17 @@ mod tests {
             GOOD,
         ]
         .join("\n");
-        let target = Target::select(&rows, 6135, &[1, 36, 40, 44], None).unwrap();
+        let target = Target::select(&rows, 6135, &choices(&[1, 36, 40, 44]), None).unwrap();
         assert_eq!(target.channel, 44);
         assert_eq!(target.original, "02:00:00:00:00:01");
         assert_eq!(target.destination, "02:00:00:00:00:02");
         assert_eq!(
-            Target::select(&rows, 6135, &[36], None).unwrap().channel,
+            Target::select(&rows, 6135, &choices(&[36]), None)
+                .unwrap()
+                .channel,
             36
         );
-        assert!(Target::select(&rows, 6135, &[1, 40], None).is_err());
+        assert!(Target::select(&rows, 6135, &choices(&[1, 40]), None).is_err());
     }
 
     #[test]
@@ -1120,9 +1232,10 @@ mod tests {
             Target::select(
                 rows,
                 6135,
-                &[1, 36, 44],
+                &choices(&[1, 36, 44]),
                 Some(Selection {
-                    recent: &|_, mhz| mhz != stale,
+                    recent: &|_, mhz| (mhz != stale).then(RecentAp::default),
+                    require_recent: true,
                     history: Some(history),
                 }),
             )
@@ -1132,6 +1245,30 @@ mod tests {
         assert_eq!(choose(&close, &history, 0)?, 44);
         history.remember(36, Stable);
         assert_eq!(choose(&close, &history, 0)?, 36);
+        // A change of destination must also carry the role that made it
+        // eligible. History must never promote an incompatible radio.
+        let mut split = choices(&[36, 44]);
+        let select = |channels: &[Channel]| {
+            Target::select(
+                &close,
+                6135,
+                channels,
+                Some(Selection {
+                    recent: &|_, _| {
+                        Some(RecentAp {
+                            interval: Some(102),
+                        })
+                    },
+                    require_recent: true,
+                    history: Some(&history),
+                }),
+            )
+            .map(|t| (t.channel, t.role))
+        };
+        split[0].independent = Some(9);
+        assert_eq!(select(&split)?, (36, 9));
+        split[0].independent = None;
+        assert_eq!(select(&split)?, (44, 3));
         assert_eq!(choose(&close, &history, 5180)?, 44);
         assert!(choose(&close, &history, 5220).is_err());
         for rejected in [
@@ -1150,14 +1287,18 @@ mod tests {
         history.remember(44, Degraded);
         assert_eq!(choose(&close, &history, 0)?, 36);
         // Probes and the normal channel/signal checks are independent of history.
-        assert_eq!(Target::select(&close, 6135, &[36, 44], None)?.channel, 44);
+        assert_eq!(
+            Target::select(&close, 6135, &choices(&[36, 44]), None)?.channel,
+            44
+        );
         assert_eq!(
             Target::select(
                 &close,
                 6135,
-                &[44],
+                &choices(&[44]),
                 Some(Selection {
-                    recent: &|_, _| true,
+                    recent: &|_, _| Some(RecentAp::default()),
+                    require_recent: true,
                     history: Some(&history),
                 })
             )?
@@ -1170,10 +1311,12 @@ mod tests {
     #[test]
     fn missing_ambiguous_or_changed_station_cannot_trigger_a_roam() {
         let rows = format!("{SOURCE}\n{GOOD}");
-        assert!(Target::select(GOOD, 6135, &[44], None).is_err());
-        assert!(Target::select(&format!("{SOURCE}\n{rows}"), 6135, &[44], None).is_err());
-        assert!(Target::select(&rows, 6115, &[44], None).is_err());
-        assert!(Target::select(&rows.replace("6135", "5180"), 5180, &[44], None).is_err());
+        assert!(Target::select(GOOD, 6135, &choices(&[44]), None).is_err());
+        assert!(Target::select(&format!("{SOURCE}\n{rows}"), 6135, &choices(&[44]), None).is_err());
+        assert!(Target::select(&rows, 6115, &choices(&[44]), None).is_err());
+        assert!(
+            Target::select(&rows.replace("6135", "5180"), 5180, &choices(&[44]), None).is_err()
+        );
     }
 
     #[test]
@@ -1187,7 +1330,9 @@ mod tests {
             GOOD.replace("WPA2 WPA3", "--"),
             GOOD.replace("WPA2 WPA3", "WPA30"),
         ] {
-            assert!(Target::select(&format!("{SOURCE}\n{row}"), 6135, &[44], None).is_err());
+            assert!(
+                Target::select(&format!("{SOURCE}\n{row}"), 6135, &choices(&[44]), None).is_err()
+            );
         }
     }
 }

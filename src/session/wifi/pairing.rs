@@ -146,6 +146,9 @@ impl<T: Air> Wifi<T> {
             Support::MonitorFirst => self.delivery.sent == 0,
             _ => false,
         };
+        let mut deferred_refusal = None;
+        let report_refusal =
+            |e| eprintln!("Monitor pairing retry unavailable ({e}). Using AP replies.");
         if monitor && !self.delivery.monitor_tried {
             let frame = wire::frame(0x70, self.mac, peer, &wire::PAIR_RESPONSE);
             match self.io.retry_pairing(&frame) {
@@ -174,12 +177,19 @@ impl<T: Air> Wifi<T> {
                     if self.pairing_support() != Support::Station {
                         self.pairing_support[band(self.channel())] = Support::ApOnly;
                     }
-                    eprintln!("Monitor pairing retry unavailable ({e}). Using AP replies.");
+                    if self.io.generic_card() {
+                        deferred_refusal = Some(e);
+                    } else {
+                        report_refusal(e);
+                    }
                 }
                 Err(e) => return Err(e),
             }
         }
         let sent = self.submit(peer, 0x70, &wire::PAIR_RESPONSE);
+        if let Some(e) = deferred_refusal {
+            report_refusal(e);
+        }
         if !matches!(sent, Ok(Some(_))) && self.delivery.sent == 0 {
             self.release_pairing_peer()?;
         }

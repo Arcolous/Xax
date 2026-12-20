@@ -6,7 +6,7 @@ use nix::{
     sys::socket::{self, AddressFamily, MsgFlags, NetlinkAddr, SockFlag, SockProtocol, SockType},
 };
 use std::{
-    cell::Cell,
+    cell::{Cell, RefCell},
     io,
     os::fd::{AsFd, AsRawFd, OwnedFd},
 };
@@ -42,8 +42,12 @@ pub(super) fn attributes(mut data: &[u8]) -> impl Iterator<Item = (u16, &[u8])> 
     })
 }
 
+pub(super) fn values(data: &[u8], kind: u16) -> impl Iterator<Item = &[u8]> {
+    attributes(data).filter_map(move |(id, value)| (id == kind).then_some(value))
+}
+
 pub(super) fn get(data: &[u8], kind: u16) -> Option<&[u8]> {
-    attributes(data).find(|(id, _)| *id == kind).map(|(_, v)| v)
+    values(data, kind).next()
 }
 
 // For a single record (never a split dump), reject duplicate selected
@@ -85,6 +89,13 @@ enum Reply {
 struct Socket {
     fd: OwnedFd,
     seq: Cell<u32>,
+    buffers: RefCell<Buffers>,
+}
+
+#[derive(Default)]
+struct Buffers {
+    request: Vec<u8>,
+    receive: Vec<u8>,
 }
 
 impl Socket {
@@ -98,6 +109,7 @@ impl Socket {
         Ok(Self {
             fd,
             seq: Cell::new(0),
+            buffers: RefCell::default(),
         })
     }
 
@@ -111,7 +123,14 @@ impl Socket {
         let seq = self.seq.get().wrapping_add(1);
         self.seq.set(seq);
         let len = 16 + header.len() + attrs.bytes().len();
-        let mut bytes = Vec::with_capacity(len);
+        // Requests on this socket are synchronous. Retain the storage across
+        // submissions, including the receive buffer for immediate TX cookies.
+        let Buffers {
+            request: bytes,
+            receive,
+        } = &mut *self.buffers.borrow_mut();
+        bytes.clear();
+        bytes.reserve(len);
         bytes.extend((len as u32).to_ne_bytes());
         bytes.extend(kind.to_ne_bytes());
         let flags = libc::NLM_F_REQUEST
@@ -133,8 +152,11 @@ impl Socket {
         } else {
             (MsgFlags::empty(), 1000u16)
         };
-        socket::sendto(fd, &bytes, &NetlinkAddr::new(0, 0), flags)?;
-        bytes.resize(if reply == Reply::Dump { 65536 } else { 8192 }, 0);
+        socket::sendto(fd, bytes, &NetlinkAddr::new(0, 0), flags)?;
+        let limit = if reply == Reply::Dump { 65536 } else { 8192 };
+        if receive.len() < limit {
+            receive.resize(limit, 0);
+        }
         let mut result = Vec::new();
         loop {
             if poll(
@@ -144,11 +166,11 @@ impl Socket {
             {
                 return Err(io::ErrorKind::TimedOut.into());
             }
-            let (n, origin) = socket::recvfrom::<NetlinkAddr>(fd, &mut bytes)?;
+            let (n, origin) = socket::recvfrom::<NetlinkAddr>(fd, &mut receive[..limit])?;
             if !origin.is_some_and(|a| a.pid() == 0) || n == 0 {
                 return Err(invalid());
             }
-            if parse(&bytes[..n], kind, seq, reply, &mut result)? {
+            if parse(&receive[..n], kind, seq, reply, &mut result)? {
                 return Ok(result);
             }
         }

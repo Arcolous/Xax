@@ -38,48 +38,109 @@ pub(super) enum Kind<'a> {
     Data(&'a [u8; 26], &'a mut [u8]),
 }
 
-pub(super) fn radiotap(rt: &[u8]) -> Option<(u8, Option<i8>, Option<u16>)> {
+pub(super) struct Radiotap {
+    pub flags: u8,
+    pub signal: Option<i8>,
+    pub mhz: Option<u16>,
+    #[cfg(test)]
+    pub tsft: Option<u64>,
+    pub rate: Option<u8>,
+    pub tx: Option<(bool, Option<u8>)>,
+}
+
+pub(super) fn radiotap(rt: &[u8]) -> Option<Radiotap> {
     let bits = u32::from_le_bytes(rt.get(4..8)?.try_into().ok()?);
-    let mut end = 8;
+    let mut end = 8usize;
+    let mut extended_fields = false;
     while rt[end - 1] & 128 != 0 {
+        let word = u32::from_le_bytes(rt.get(end..end + 4)?.try_into().ok()?);
+        extended_fields |= word & 0x7fff_ffff != 0;
         end += 4;
-        rt.get(..end)?;
     }
+    // Offsets are aligned relative to the beginning of radiotap, including
+    // every presence word. Never read past it into the 802.11 header.
+    let mut take = |alignment, size| {
+        let start = end.next_multiple_of(alignment);
+        end = start + size;
+        rt.get(start..end)
+    };
+    #[cfg(test)]
+    let mut tsft = None;
     if bits & 1 != 0 {
-        end = end.next_multiple_of(8) + 8;
-    } // TSFT
-    let mut flags = 0;
-    if bits & 2 != 0 {
-        flags = *rt.get(end)?;
-        end += 1;
+        let _timestamp = take(8, 8)?;
+        #[cfg(test)]
+        {
+            tsft = Some(u64::from_le_bytes(_timestamp.try_into().ok()?));
+        }
     }
-    if bits & 4 != 0 {
-        end += 1;
-    } // rate
+    let flags = if bits & 2 != 0 { take(1, 1)?[0] } else { 0 };
+    if flags & 0x40 != 0 {
+        return None; // BADFCS
+    }
+    let rate = if bits & 4 != 0 {
+        Some(take(1, 1)?[0])
+    } else {
+        None
+    };
     let mhz = if bits & 8 != 0 {
-        let start = end.next_multiple_of(2);
-        end = start + 4; // channel frequency and flags
-        Some(u16::from_le_bytes(
-            rt.get(start..start + 2)?.try_into().ok()?,
-        ))
-        .filter(|&f| f != 0)
+        let channel = take(2, 4)?;
+        Some(u16::from_le_bytes([channel[0], channel[1]])).filter(|&f| f != 0)
     } else {
         None
     };
     if bits & 16 != 0 {
-        end = end.next_multiple_of(2) + 2;
-    } // FHSS
+        take(2, 2)?; // FHSS
+    }
     let signal = if bits & 32 != 0 {
-        Some(*rt.get(end)? as i8).filter(|s| (-127..=-2).contains(s))
+        Some(take(1, 1)?[0] as i8).filter(|s| (-127..=-2).contains(s))
     } else {
         None
     };
-    (end <= rt.len() && flags & 0x40 == 0).then_some((flags, signal, mhz))
+    let tx = if bits & (1 << 15) != 0 {
+        // A delivery report must have a single, unambiguous TX_FLAGS field.
+        // Reject RX_FLAGS, namespace changes and additional field sets.
+        if bits & 0x6000_4000 != 0 || extended_fields {
+            return None;
+        }
+        // Noise, lock quality, attenuation, power, antenna and dB signal/noise.
+        for bit in 6..=13 {
+            if bits & (1 << bit) != 0 {
+                let size = if (7..=9).contains(&bit) { 2 } else { 1 };
+                take(size, size)?;
+            }
+        }
+        let tx_flags = u16::from_le_bytes(take(2, 2)?.try_into().ok()?);
+        // Only FAIL, CTS and RTS describe an ACK-capable status. NOACK,
+        // NOSEQ and ORDER include our own outgoing injection requests.
+        if tx_flags & !7 != 0 {
+            return None;
+        }
+        if bits & (1 << 16) != 0 {
+            take(1, 1)?; // RTS_RETRIES
+        }
+        let retries = if bits & (1 << 17) != 0 {
+            Some(take(1, 1)?[0])
+        } else {
+            None
+        };
+        Some((tx_flags & 1 == 0, retries))
+    } else {
+        None
+    };
+    Some(Radiotap {
+        flags,
+        signal,
+        mhz,
+        #[cfg(test)]
+        tsft,
+        rate,
+        tx,
+    })
 }
 
 // Both monitor copies and nl80211 reports contain the transmitted MPDU.
 // They supply different metadata, but must identify the same reply.
-pub(super) fn tx_reply(mpdu: &[u8], mac: Mac) -> Option<(Mac, Reply)> {
+pub(super) fn tx_reply(mpdu: &[u8], mac: Mac, data_pad: bool) -> Option<(Mac, Reply)> {
     let (header, body) = mpdu.split_first_chunk::<24>()?;
     let peer: Mac = header[4..10].try_into().ok()?;
     if header[10..16] != mac
@@ -107,46 +168,53 @@ pub(super) fn tx_reply(mpdu: &[u8], mac: Mac) -> Option<(Mac, Reply)> {
         }
         0x10 if body == crate::wire::ASSOC_RESPONSE => Reply::Association,
         0x30 if body == crate::wire::ASSOC_RESPONSE => Reply::Reassociation,
-        0x88 if header[1] & 0x43 == 2 && matches!(body, [_, _, 4, 0x20, _, 0]) => Reply::Metadata {
-            sequence,
-            request: body[4],
-        },
+        0x88 if header[1] & 0x43 == 2 => {
+            // Only the 26-byte QoS header needs alignment. Never search
+            // a payload for Identify or infer padding from the length.
+            let request = match (data_pad, body) {
+                (false, [_, _, 4, 0x20, request, 0]) => *request,
+                (true, [super::COMMAND_TID, 0, _, _, 4, 0x20, request, 0])
+                    if header[1] & 0x84 == 0 && sequence & 15 == 0 =>
+                {
+                    *request
+                }
+                _ => return None,
+            };
+            Reply::Metadata { sequence, request }
+        }
         _ => return None,
     };
     Some((peer, reply))
 }
 
-pub(super) fn parse(data: &mut [u8], mac: Mac) -> Option<Incoming<'_>> {
+pub(super) fn parse(data: &mut [u8], mac: Mac, generic_card: bool) -> Option<Incoming<'_>> {
     let &[0, _, lo, hi] = data.first_chunk()? else {
         return None;
     };
     let (rt, mpdu) = data.split_at_mut_checked(usize::from(u16::from_le_bytes([lo, hi])))?;
-    // Linux TX status has only an optional legacy rate before TX_FLAGS.
-    // Never dispatch a status copy as incoming controller input.
-    if rt.get(5)? & 0x80 != 0 {
-        let offset = match u16::from_le_bytes([rt[4], rt[5]]) {
-            0x8000 => 8,
-            0x8004 => 10,
-            _ => return None,
-        };
-        if rt.get(7)? & 0x80 != 0 {
-            return None; // extended presence words would shift the TX fields
-        }
-        let flags = rt.get(offset..offset + 2)?[0];
-        // NOACK cannot prove delivery. NOSEQ and ORDER are requests in
-        // outgoing radiotap headers, never mac80211 delivery feedback.
-        if flags & 0x38 != 0 {
+    let Radiotap {
+        flags,
+        signal,
+        mhz,
+        rate,
+        tx,
+        ..
+    } = radiotap(rt)?;
+    let mpdu = if flags & 0x10 != 0 {
+        mpdu.split_last_chunk_mut::<4>()?.0
+    } else {
+        mpdu
+    };
+    // Never dispatch a monitor status copy as controller input. Keep the
+    // measured MT7922 and receiver status layouts (optional RATE only).
+    if let Some((acked, retries)) = tx {
+        if !generic_card && (rt[4] & !4 != 0 || rt[5] != 0x80 || rt[7] & 0x80 != 0) {
             return None;
         }
-        let acked = flags & 1 == 0;
-        let (peer, mut stage) = tx_reply(mpdu, mac)?;
+        let (peer, mut stage) = tx_reply(mpdu, mac, flags & 0x20 != 0)?;
         if let Reply::Pairing(tx) = &mut stage {
-            // RATE is optional. DATA_RETRIES follows TX_FLAGS and
-            // the optional one-byte RTS_RETRIES field.
-            tx.rate_500kbps = (offset == 10 && rt[8] != 0).then_some(rt[8]);
-            if rt[6] & 2 != 0 {
-                tx.retries = Some(*rt.get(offset + 2 + usize::from(rt[6] & 1))?);
-            }
+            tx.rate_500kbps = rate.filter(|&r| r != 0);
+            tx.retries = retries;
         }
         return Some(Incoming {
             peer,
@@ -155,12 +223,6 @@ pub(super) fn parse(data: &mut [u8], mac: Mac) -> Option<Incoming<'_>> {
             mhz: None,
         });
     }
-    let (flags, signal, mhz) = radiotap(rt)?;
-    let mpdu = if flags & 0x10 != 0 {
-        mpdu.split_last_chunk_mut::<4>()?.0
-    } else {
-        mpdu
-    };
     let header = mpdu.first_chunk::<24>()?;
     let peer: Mac = header[10..16].try_into().ok()?;
     if header[4..10] != mac

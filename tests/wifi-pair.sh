@@ -6,12 +6,12 @@ cd -- "$(dirname -- "$0")/.."
 if [[ $# == 1 && $1 == --check ]]; then
     check=true
 elif [[ $# == 2 && $EUID != 0 && $1 =~ ^[[:alnum:]_][[:alnum:]_.-]{0,14}$ &&
-    $2 =~ ^(--enroll|--share|--restore|--new-address|--observe|--prepared|--reference|--timing|--monitor-first|--silent|1|6|11|36|40|44|48|149|153|157|161|165)$ ]]; then
+    $2 =~ ^(--enroll|--share|--restore|--new-address|--observe|--prepared|--reference|--timing|--qos|--monitor-first|--silent|1|6|11|36|40|44|48|149|153|157|161|165)$ ]]; then
     check=false
     wifi=$1
     mode=$2
 else
-    echo "Usage: bash tests/wifi-pair.sh --check | INTERFACE {--enroll | --share | --restore | --new-address | --observe | --prepared | --reference | --timing | --monitor-first | --silent | CHANNEL}" >&2
+    echo "Usage: bash tests/wifi-pair.sh --check | INTERFACE {--enroll | --share | --restore | --new-address | --observe | --prepared | --reference | --timing | --qos | --monitor-first | --silent | CHANNEL}" >&2
     exit 2
 fi
 if [[ ${mode:-} == --enroll ]]; then
@@ -28,7 +28,9 @@ print(paths[0])')
     trial=session::wifi::pairing_lab::isolated_enrollment
     "$runner" --ignored --list --exact "$trial" | grep -Fxq "$trial: test"
     if $check; then
-        exec "$runner" pairing_retry pairing_station pairing_monitor duplicate_pairing_status explicit_delivery_failures missed_pairing_ pairing_lab:: pairing_feedback encryption_feedback feedback::tests::
+        exec "$runner" pairing_retry pairing_station pairing_monitor duplicate_pairing_status \
+            explicit_delivery_failures missed_pairing_ pairing_lab:: pairing_feedback \
+            encryption_feedback feedback::tests:: timing::tests:: padded_identify generic_ht_vht
     fi
 fi
 if [[ ! -d /sys/class/net/$wifi/phy80211 || -e /run/xax-sleep ]]; then
@@ -40,7 +42,7 @@ unit=$(systemd-escape --template=xax-wifi@.service "$wifi")
 port=wifi:$wifi
 usb_unit=
 node=
-if [[ $mode == --observe || $mode == --prepared || $mode == --reference || $mode == --timing ]]; then
+if [[ $mode == --observe || $mode == --prepared || $mode == --reference || $mode == --timing || $mode == --qos ]]; then
     receivers=()
     for dev in /sys/bus/usb/devices/*; do
         if [[ -r $dev/idVendor && $(< "$dev/idVendor") == 045e && $(< "$dev/idProduct") =~ ^02(e6|fe)$ ]]; then
@@ -84,7 +86,9 @@ if ! systemctl is-active --quiet "$unit"; then
     exit 1
 fi
 idle
-if [[ $mode == --timing ]]; then
+if [[ $mode == --qos ]]; then
+    echo "Leave controllers off. Pairing stays closed. Testing empty replies and Identify frames to the USB monitor only."
+elif [[ $mode == --timing ]]; then
     echo "Leave controllers off. Pairing stays closed. Comparing the USB radio with a reserved address that has no listener."
 else
     echo "Leave controllers off until pairing opens."

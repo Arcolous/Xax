@@ -88,9 +88,25 @@ cargo fmt --check
 | Computer Wi-Fi toggle, same-channel reconnects, scan timing, crash cleanup and systemd links | `bash tests/wifi-toggle.sh` | Bubblewrap with user and network namespaces, systemd utilities, dbus-run-session and Python 3 with D-Bus and GLib bindings |
 | Shared radio checks without hardware | `bash tests/wifi-isolate.sh --check` | Cached Rust dependencies and Python 3 |
 | Wi-Fi compatibility, MT7922 safeguards and simulated driver failures | `bash tests/wifi-hwsim.sh --check` | Cached Rust dependencies. No radio or elevated privileges required. |
+| Linux packet filters, exact monitor writes and kernel receive timestamps | `cargo test --offline --locked --bin xax -- --ignored linux_wifi_filter linux_wifi_observer` | Local Unix datagrams with `SO_ATTACH_FILTER` and `SO_TIMESTAMPNS`. No radio required. |
 | Headset playback, capture and mixing | `bash tests/headset-audio.sh` | PipeWire, pw-cat, pw-link, WirePlumber 0.5+ and dbus-daemon |
 
 ### Simulated Wi-Fi radios
+
+The offline `--check` suite covers split capability reports, per-radio frequency ranges and interface limits, station radio masks, AP and group owner selection, and beacon interval restrictions. It also replays protected input behind a 512-byte radiotap header and checks that a duplicate frame cannot deliver input twice. The separate Linux filter tests exercise the kernel's address checks at the 255-byte boundary and reject truncated frames and false address matches inside the radiotap header.
+
+The suite compares setup, protected command and null frames across generic and reference cards, including a rejected submission. Synthetic HT, VHT and HE headers exercise delivery reports and protected input. Only generic cards accept padded Identify reports. A failed, stale or malformed report must leave the pending retry intact. The tests also check feedback under continuous input, single-use [timing samples](WIFI.md#measure-host-timing-on-other-wi-fi-cards) and cumulative counts after the sample window fills.
+
+The 6 GHz roaming tests put AP and group owner support on different physical radios. They check destination eligibility before signal strength, including stale or conflicting beacon intervals and cases with no permitted 5 GHz destination.
+
+To test real Linux packet sockets without a radio, run the following as a regular user with user namespaces and `ip` available. The test sends synthetic polls on private loopback, deliberately fills a small receive queue and checks timestamps, drop counts and counter reset. It refuses to run with other interfaces present.
+
+```sh
+unshare --user --map-root-user --net bash -ec '
+    ip link set dev lo up
+    cargo test --offline --locked --bin xax -- --ignored linux_wifi_packet_statistics
+'
+```
 
 Inside a **disposable Linux VM** with no wireless hardware, no active NetworkManager and no existing simulator, run `bash tests/wifi-hwsim.sh --vm` as a regular user. The guest needs the build dependencies, Python 3, sudo, `iw`, `ip`, `hostapd`, `timeout`, `modprobe` and the kernel's `mac80211_hwsim` and `dummy` modules. The script builds Xax before using sudo. For a minimal guest, copy both executables into it and run `bash tests/wifi-hwsim.sh --vm PATH_TO_XAX PATH_TO_TEST_BINARY` as root.
 
@@ -164,7 +180,7 @@ Use a controller that has never paired with the selected **receiver address**. A
 
 ### Reproduce the pairing timing checks
 
-Run `bash tests/wifi-pair.sh --check` from the checkout for the software checks. For hardware trials, start with an active, idle Xax Wi-Fi service, a saved controller and all pads off. Unplug all receivers except for the four USB comparisons below. Run one command at a time as your normal user. The script builds the checkout, uses sudo to stop the affected services, records a local log under `target/wifi-pair-*.log` and restarts the installed services on exit. **Sharing can interrupt Wi-Fi.** Keep independent access available.
+Run `bash tests/wifi-pair.sh --check` from the checkout for the software checks. For hardware trials, start with an active, idle Xax Wi-Fi service, a saved controller and all pads off. Unplug all receivers except for the USB comparisons below. Run one command at a time as your normal user. The script builds the checkout, uses sudo to stop the affected services, records a local log under `target/wifi-pair-*.log` and restarts the installed services on exit. **Sharing can interrupt Wi-Fi.** Keep independent access available.
 
 | Command | What to measure |
 | --- | --- |
@@ -193,8 +209,11 @@ Connect exactly one original or slim Xbox dongle online under `mt76x2u`. Start w
 | `bash tests/wifi-pair.sh INTERFACE --prepared` | Same trial with temporary station entries ready before the first request. This and `--restore` use up to eight known addresses. Neither copies credentials. |
 | `bash tests/wifi-pair.sh INTERFACE --reference` | Use the original dongle to pair at its usual address while the computer card listens. The dongle must match the saved profile. |
 | `bash tests/wifi-pair.sh INTERFACE --timing` | Leave controllers off. With pairing closed, compare the USB monitor's own address against a reserved address with no receiver. Measure with and without a matching entry. For USB also check an unrelated entry and its removal. Repeat with a conventional AP if available. |
+| `bash tests/wifi-pair.sh INTERFACE --qos` | Leave controllers off. With pairing closed, send empty QoS replies and synthetic Identify commands only to the USB monitor. Compare submission and observation times at the requested setup and play rates. |
 
-The observer filters management, ACK, RTS and CTS frames for the trial addresses and saved controllers. In `--timing`, the USB radio can automatically acknowledge its own address. Compare with the unanswered address and check the card’s reported ACK status. Neither destination simulates the controller’s receive window.
+The management observer filters management, ACK, RTS and CTS frames for the trial addresses and saved controllers. The kernel passes at most 64 frame bytes after the radiotap header. In `--timing`, the USB radio can automatically acknowledge its own address. Compare with the unanswered address and check the card’s reported ACK status. Neither destination simulates the controller’s receive window.
+
+`--qos` uses a separate filter restricted to short, unprotected QoS frames from the temporary AP to the USB radio. It sends three samples of each frame type at each rate setting (6 Mb/s and HT20 MCS 6), one per observed closed beacon, for at most 12 submissions. It checks sequence, traffic ID and payload and excludes retries. Both times start at the host send call. USB observation includes receiver and host delays. A missing frame class makes the trial inconclusive. This trial cannot verify the actual transmit rate, encrypted delivery or a controller's response.
 
 For enrollment comparisons the observer logs timing, rate, signal, sequence, retries and whether the reply payload matches. No frame bodies or addresses are saved. `Air` times are host observations, including USB batching. Prefer differences between nearby receiver TSFT readings when available. A radio ACK only identifies its destination. The counter includes only ACKs to the AP observed immediately after a matching reply within 1 ms. This correlation alone cannot prove delivery. A monitor can miss frames, especially short ACKs.
 

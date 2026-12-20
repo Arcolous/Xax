@@ -2,6 +2,7 @@
 //! monitor alongside it for Xbox management subtypes and QoS frames.
 //! Only a disconnected, dedicated station can be reserved for Xbox use.
 mod capabilities;
+mod combinations;
 mod evidence;
 mod health;
 #[cfg(test)]
@@ -12,10 +13,11 @@ mod suspend;
 mod wake_lab;
 pub(super) mod wow;
 
-use super::netlink::{self, Attributes, Nl80211, attributes, get, number};
+use super::netlink::{self, Attributes, Nl80211, attributes, get, number, values};
 use super::{nm, pairing, passive, roam, saved};
 use crate::session::ReconnectChannel;
 use crate::wire::{self, Mac};
+use combinations::{Radio, Sharing};
 use std::{
     fs, io,
     path::Path,
@@ -78,7 +80,7 @@ const STATION: u32 = 2;
 const AP: u32 = 3;
 const MONITOR: u32 = 6;
 const P2P_GO: u32 = 9;
-const XBOX_BEACON_TU: u16 = 100;
+pub(super) const XBOX_BEACON_TU: u16 = 100;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub(super) enum Mode {
@@ -120,95 +122,6 @@ fn permitted_channels(phy: &[u8]) -> Vec<u8> {
         .into_iter()
         .filter(|&ch| allowed(phy, ch))
         .collect()
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum Sharing {
-    Unsupported,
-    MatchBeacon,
-    Supported,
-}
-
-// Drivers can put AP and station in one combined limit or separate
-// limits. Software interface types do not consume hardware slots.
-fn sharing_support(phy: &[u8], ap_role: u32, channels: u32) -> Sharing {
-    combination_support(phy, [STATION, ap_role, MONITOR].map(|t| t as u16), channels)
-}
-
-fn combination_support<const N: usize>(phy: &[u8], required: [u16; N], channels: u32) -> Sharing {
-    let software = get(phy, SOFTWARE).unwrap_or_default();
-    let hardware = required.into_iter().filter(|&t| get(software, t).is_none());
-    let count = hardware.clone().count() as u32;
-    // A single hardware interface needs no combination advertisement.
-    if count <= 1 && channels == 1 {
-        return Sharing::Supported;
-    }
-    let mut support = Sharing::Unsupported;
-    'combos: for (_, combo) in attributes(get(phy, COMBINATIONS).unwrap_or_default()) {
-        // NL80211_IFACE_COMB_MAXNUM and NUM_CHANNELS
-        if number(combo, 2).unwrap_or(0) < count || number(combo, 4).unwrap_or(0) < channels {
-            continue;
-        }
-        let mut covered = [false; N];
-        for (_, limit) in attributes(get(combo, 1).unwrap_or_default()) {
-            // NL80211_IFACE_LIMIT_TYPES and MAX
-            let types = get(limit, 2).unwrap_or_default();
-            let used = hardware
-                .clone()
-                .filter(|&t| get(types, t).is_some())
-                .count() as u32;
-            if used > number(limit, 1).unwrap_or(0) {
-                continue 'combos;
-            }
-            for (i, t) in required.iter().enumerate() {
-                covered[i] |= get(types, *t).is_some();
-            }
-        }
-        if required
-            .into_iter()
-            .enumerate()
-            .all(|(i, t)| covered[i] || get(software, t).is_some())
-        {
-            // NL80211_IFACE_COMB_STA_AP_BI_MATCH. A different valid
-            // combination can still allow independent beacon intervals.
-            if get(combo, 3).is_none() {
-                return Sharing::Supported;
-            }
-            support = Sharing::MatchBeacon;
-        }
-    }
-    support
-}
-
-// Management TX permissions are per interface type. Xbox uses association,
-// reassociation, probe, pairing/encryption and disassociation replies.
-fn supports_replies(phy: &[u8], role: u32) -> bool {
-    let Some(types) = get(phy, TX_FRAME_TYPES).and_then(|list| get(list, role as u16)) else {
-        return false;
-    };
-    [0x10_u16, 0x30, 0x50, 0x70, 0xa0].into_iter().all(|frame| {
-        attributes(types).any(|(kind, bytes)| kind == FRAME_TYPE && bytes == frame.to_ne_bytes())
-    })
-}
-
-// Some drivers advertise a separate concurrency mode for Wi-Fi Direct
-// group owners. Prefer it only if the AP combination lacks that capability.
-// Both interfaces still use the station's primary channel during play.
-fn ap_role(mode: Mode, phy: &[u8]) -> u32 {
-    let roles = get(phy, SUPPORTED).unwrap_or_default();
-    if !mode.is_shared() || get(roles, P2P_GO as u16).is_none() || !supports_replies(phy, P2P_GO) {
-        return AP;
-    }
-    let dual_go = sharing_support(phy, P2P_GO, 2) == Sharing::Supported
-        && sharing_support(phy, AP, 2) == Sharing::Unsupported;
-    let missing_ap = get(roles, AP as u16).is_none()
-        || !supports_replies(phy, AP)
-        || sharing_support(phy, AP, 1) == Sharing::Unsupported;
-    if dual_go || (missing_ap && sharing_support(phy, P2P_GO, 1) != Sharing::Unsupported) {
-        P2P_GO
-    } else {
-        AP
-    }
 }
 
 // GET_INTERFACE moves the channel definition into NL80211_ATTR_MLO_LINKS
@@ -352,7 +265,12 @@ fn scan_cache(nl: &Nl80211, parent: u32) -> io::Result<Vec<u8>> {
     nl.dump(GET_SCAN, &attrs)
 }
 
-fn last_seen_ms(results: &[u8], mac: &Mac, mhz: u32, associated: bool) -> Option<u32> {
+fn observations<'a>(
+    results: &'a [u8],
+    mac: &'a Mac,
+    mhz: u32,
+    associated: bool,
+) -> impl Iterator<Item = (u32, &'a [u8])> {
     const BSS: u16 = 47;
     const BSS_BSSID: u16 = 1;
     const BSS_FREQUENCY: u16 = 2;
@@ -360,28 +278,58 @@ fn last_seen_ms(results: &[u8], mac: &Mac, mhz: u32, associated: bool) -> Option
     const ASSOCIATED: u32 = 1;
     const BSS_SEEN_MS_AGO: u16 = 10;
     attributes(results)
-        .filter(|&(kind, row)| {
+        .filter(move |&(kind, row)| {
             kind == BSS
                 && get(row, BSS_BSSID) == Some(mac)
                 && number(row, BSS_FREQUENCY) == Some(mhz)
                 && (!associated || number(row, BSS_STATUS) == Some(ASSOCIATED))
         })
-        .filter_map(|(_, row)| number(row, BSS_SEEN_MS_AGO))
+        .filter_map(|(_, row)| Some((number(row, BSS_SEEN_MS_AGO)?, row)))
+}
+
+fn last_seen_ms(results: &[u8], mac: &Mac, mhz: u32, associated: bool) -> Option<u32> {
+    observations(results, mac, mhz, associated)
+        .map(|(age, _)| age)
         .min()
+}
+
+#[derive(Clone, Copy, Default)]
+pub(super) struct RecentAp {
+    pub interval: Option<u16>,
 }
 
 // NetworkManager can retain a BSSID after cfg80211 expires it. Check the
 // kernel's cache on this exact station before asking the supplicant to roam.
-pub(super) fn recent_aps(parent: u32) -> io::Result<impl Fn(&str, u32) -> bool> {
+pub(super) fn recent_aps(parent: u32) -> io::Result<impl Fn(&str, u32) -> Option<RecentAp>> {
     let results = scan_cache(&Nl80211::open()?, parent)?;
-    Ok(move |bssid: &str, mhz: u32| {
-        unicast_address(bssid).is_ok_and(|mac| seen_recently(&results, &mac, mhz))
-    })
+    Ok(move |bssid: &str, mhz: u32| seen_recently(&results, &unicast_address(bssid).ok()?, mhz))
 }
 
-fn seen_recently(results: &[u8], mac: &Mac, mhz: u32) -> bool {
-    // Allow five seconds of margin on cfg80211's 30-second scan lifetime.
-    last_seen_ms(results, mac, mhz, false).is_some_and(|age| age < 25_000)
+fn seen_recently(results: &[u8], mac: &Mac, mhz: u32) -> Option<RecentAp> {
+    const BSS_BEACON_INTERVAL: u16 = 4;
+    // Only the freshest observation of this exact BSSID and frequency can
+    // supply an interval. Ambiguous or absent values stay unknown.
+    let mut latest = None;
+    for (age, row) in observations(results, mac, mhz, false).filter(|(age, _)| *age < 25_000) {
+        let interval = netlink::fields(row, [BSS_BEACON_INTERVAL])
+            .and_then(|[value]| value)
+            .and_then(|bytes| bytes.try_into().ok())
+            .map(u16::from_ne_bytes)
+            .filter(|&tu| tu != 0);
+        match latest {
+            Some((earlier, _)) if earlier < age => (),
+            Some((t, other)) if t == age && other != interval => latest = Some((age, None)),
+            _ => latest = Some((age, interval)),
+        }
+    }
+    latest.map(|(_, interval)| RecentAp { interval })
+}
+
+fn interface_up(path: &Path) -> io::Result<bool> {
+    let flags = fs::read_to_string(path.join("flags"))?;
+    let flags =
+        u32::from_str_radix(flags.trim().trim_start_matches("0x"), 16).map_err(|_| invalid())?;
+    Ok(flags & nix::libc::IFF_UP as u32 != 0)
 }
 
 fn check_address(mode: Mode, station: &[u8], mac: Mac, path: &Path) -> io::Result<()> {
@@ -390,13 +338,8 @@ fn check_address(mode: Mode, station: &[u8], mac: Mac, path: &Path) -> io::Resul
     }
     // The original receiver can already expose its Xbox BSSID as the
     // factory address. mac80211 only permits sharing it with a down station.
-    if matches!(mode, Mode::Receiver { .. }) {
-        let flags = fs::read_to_string(path.join("flags"))?;
-        let flags = u32::from_str_radix(flags.trim().trim_start_matches("0x"), 16)
-            .map_err(|_| invalid())?;
-        if flags & nix::libc::IFF_UP as u32 == 0 {
-            return Ok(());
-        }
+    if matches!(mode, Mode::Receiver { .. }) && !interface_up(path)? {
+        return Ok(());
     }
     Err(io::Error::other(
         "Wi-Fi address conflict. The Xbox adapter's station must be down",
@@ -562,7 +505,7 @@ fn prefer_channel(scan: &mut [u8], channel: u8) {
 }
 
 impl Mode {
-    fn tx_feedback(self, mt7922: bool) -> bool {
+    fn generic_card(self, mt7922: bool) -> bool {
         // Retain the measured monitor-only path on both reference radios.
         !mt7922 && !matches!(self, Self::Receiver { .. })
     }
@@ -623,7 +566,7 @@ pub(super) struct Plan {
     pub wake: Option<wow::Trigger>,
     ap_role: u32,
     concurrent: bool,
-    tx_feedback: bool,
+    pub(super) generic_card: bool,
 }
 
 fn mt7922(device: &Path) -> bool {
@@ -703,7 +646,7 @@ impl Survey {
             }
         }
         survey.support(mode).check()?;
-        if !probe && survey.busy(&path)? {
+        if !probe && survey.busy(&path, false)? {
             return Err(io::Error::other(
                 "another interface is active on this radio",
             ));
@@ -711,7 +654,7 @@ impl Survey {
         Ok(survey)
     }
 
-    fn busy(&self, path: &Path) -> io::Result<bool> {
+    fn busy(&self, path: &Path, report_slots: bool) -> io::Result<bool> {
         let radio = path.join("phy80211");
         // Check only siblings on the selected hardware. A receiver session
         // has no reason to enumerate the computer's other network devices.
@@ -720,9 +663,15 @@ impl Survey {
             if p.file_name() != path.file_name()
                 && fs::read_to_string(p.join("phy80211/index"))
                     .is_ok_and(|v| v.trim().parse::<u32>() == Ok(self.phy))
-                && fs::read_to_string(p.join("operstate"))?.trim() != "down"
             {
-                return Ok(true);
+                if fs::read_to_string(p.join("operstate"))?.trim() != "down" {
+                    return Ok(true);
+                }
+                if report_slots && interface_up(&p).unwrap_or(false) {
+                    println!(
+                        "Another interface is up without carrier and may occupy a radio slot."
+                    );
+                }
             }
         }
         Ok(false)
@@ -730,49 +679,46 @@ impl Survey {
 
     fn plan(self, name: &str, mode: Mode, probe: bool) -> io::Result<Plan> {
         let path = Path::new("/sys/class/net").join(name);
-        let radio = path.join("phy80211");
         let support = self.support(mode);
-        let Self {
-            nl,
-            phy,
-            parent,
-            station,
-            hardware,
-            mt7922,
-            current,
-            channels,
-        } = self;
+        let radio = self.radio();
+        let (nl, phy, parent) = (&self.nl, self.phy, self.parent);
+        let (hardware, station, current) = (radio.data, radio.station, self.current);
         let mut ap_role = support.role;
-        if ap_role == P2P_GO {
-            println!("Sharing with a Wi-Fi Direct group owner.");
-        }
         // Stable per physical radio even if the desktop randomizes the station address.
-        let permanent = fs::read_to_string(radio.join("macaddress"))?;
+        let permanent = fs::read_to_string(path.join("phy80211/macaddress"))?;
         let mac = if matches!(mode, Mode::Receiver { .. }) {
             receiver_address(permanent.trim())?
         } else {
             let digest = openssl::sha::sha256(permanent.trim().as_bytes());
             [0x62, 0x45, 0xbd, digest[0], digest[1], digest[2]]
         };
-        check_address(mode, &station, mac, &path)?;
-        if mt7922
+        check_address(mode, station, mac, &path)?;
+        if self.mt7922
             && mode == Mode::Share
             && !probe
             && let Some(mhz) = current
-            && health::stalled_before_start(&nl, parent, mhz)
+            && health::stalled_before_start(nl, parent, mhz)
         {
             eprintln!("MT7922 is already transmitting without reception. Leaving Wi-Fi unchanged.");
             return Err(io::Error::other(super::ReceptionStalled));
         }
         // GET_INTERFACE already supplied the station's binary SSID. Without
         // it we can still measure this session, but cannot reuse observations.
-        let history = get(&station, SSID)
+        let history = get(station, SSID)
             .filter(|_| mode == Mode::Share && !probe)
             .and_then(|ssid| passive::History::open(mac, ssid));
-        let roam = if let (Mode::Share, Some(mhz @ 5925..=7125)) = (mode, current) {
-            support.combination.check(&station, || None)?;
-            let target =
-                roam::Target::find(name, parent, mhz, &channels, !probe, history.as_ref())?;
+        let from_6ghz = current.filter(|mhz| mode == Mode::Share && (5925..=7125).contains(mhz));
+        if mode == Mode::Share && from_6ghz.is_none() {
+            ap_role = support.shared_role(radio, || health::station_interval(nl, parent))?;
+            if ap_role != support.role {
+                println!("The Wi-Fi beacon interval rules out AP mode. Using P2P-GO.");
+            }
+        }
+        let roam = if let Some(mhz) = from_6ghz {
+            support.combination.check(station, || None)?;
+            let choices = capabilities::ModeSupport::roam_channels(radio, self.mt7922);
+            let target = roam::Target::find(name, parent, mhz, &choices, !probe, history.as_ref())?;
+            ap_role = target.role;
             if probe {
                 println!(
                     "Sharing would roam from 6 GHz to 5 GHz on this network. Wi-Fi is unchanged."
@@ -780,40 +726,38 @@ impl Survey {
             }
             Some(target)
         } else {
-            if mode == Mode::Share {
-                ap_role = support.shared_role(&hardware, &station, || {
-                    health::station_interval(&nl, parent)
-                })?;
-                if ap_role != support.role {
-                    println!("The Wi-Fi beacon interval rules out AP mode. Using P2P-GO.");
-                }
-            }
             None
         };
+        if ap_role == P2P_GO {
+            println!("Sharing with a Wi-Fi Direct group owner.");
+        }
+        let channels = radio.available(mode, ap_role);
         let channel = match &roam {
             Some(target) => target.channel,
             None => check_channel(mode, current, &channels)?,
         };
+        let scan = mode.scan_order(channels, channel);
+        let concurrent = mode.is_shared() && radio.concurrent(ap_role);
+        let pairing_support = pairing::Support::select(
+            mode,
+            capabilities::basic_rates(hardware),
+            capabilities::station_tx(hardware),
+        );
         Ok(Plan {
-            nl,
+            nl: self.nl,
             name: name.to_owned(),
             history,
             phy,
-            pairing_support: pairing::Support::select(
-                mode,
-                capabilities::basic_rates(&hardware),
-                capabilities::station_tx(&hardware),
-            ),
+            pairing_support,
             parent,
             roam,
             mac,
-            scan: mode.scan_order(channels, channel),
+            scan,
             mode,
             wake: None,
             ap_role,
-            concurrent: mode.is_shared()
-                && sharing_support(&hardware, ap_role, 2) == Sharing::Supported,
-            tx_feedback: mode.tx_feedback(mt7922),
+            concurrent,
+            generic_card: mode.generic_card(self.mt7922),
         })
     }
 }
@@ -821,15 +765,31 @@ impl Survey {
 pub(super) fn probe(name: &str, mode: Mode) -> io::Result<()> {
     let survey = Survey::read(name, mode, true)?;
     let path = Path::new("/sys/class/net").join(name);
+    let generic = mode.generic_card(survey.mt7922);
     if link(&path)? == Link::Blocked {
         println!("Radio blocked. Xax leaves the radio switch unchanged.");
-    } else if survey.busy(&path)? {
+    } else if survey.busy(&path, generic)? {
         println!("Radio already in use. Stop the active session before testing.");
     } else if mode == Mode::Dedicated(None) && survey.current.is_some() {
         println!(
             "Wi-Fi connected. Check the active channel with --share or use a disconnected card."
         );
     } else {
+        // IFF_UP can consume a hardware slot even when operstate is down.
+        // The kernel decides admission. Never lower a managed interface.
+        if generic
+            && matches!(mode, Mode::Dedicated(_))
+            && survey.current.is_none()
+            && interface_up(&path).unwrap_or(false)
+        {
+            let radio = survey.radio();
+            let reason = if radio.support(Mode::Independent, AP, 1) == Sharing::Unsupported {
+                "no advertised slot for it alongside the AP and monitor"
+            } else {
+                "it may still occupy a radio slot"
+            };
+            println!("Disconnected station is up · {reason}.");
+        }
         let mode = if mode == Mode::Share && survey.current.is_none() {
             Mode::Independent
         } else {
@@ -894,16 +854,21 @@ impl Plan {
         }
         // Recheck the chosen role against current capabilities and the
         // destination BSS before creating either temporary interface.
-        let support = capabilities::ModeSupport::for_role(&phy, self.mode, true, self.ap_role);
+        let channels = permitted_channels(&phy);
+        let radio = Radio {
+            data: &phy,
+            station: &station,
+            channels: &channels,
+        };
+        let support = capabilities::ModeSupport::for_role(radio, self.mode, self.ap_role);
         support.check()?;
-        let role = support.shared_role(&phy, &station, || {
-            health::station_interval(&self.nl, self.parent)
-        })?;
+        let role =
+            support.shared_role(radio, || health::station_interval(&self.nl, self.parent))?;
         if role != self.ap_role {
             println!("The new Wi-Fi beacon interval rules out AP mode. Using P2P-GO.");
             self.ap_role = role;
         }
-        self.concurrent = sharing_support(&phy, role, 2) == Sharing::Supported;
+        self.concurrent = radio.concurrent(role);
         Ok(guard)
     }
 
@@ -948,11 +913,17 @@ impl Plan {
                 "conventional AP sharing can freeze MT7922 reception",
             ));
         }
-        capabilities::ModeSupport::read(&phy, Mode::Dedicated(None), !self.scan.is_empty(), false)
-            .check()?;
-        sharing_support(&phy, AP, 1).check(&query(&self.nl, self.parent)?, || {
-            health::station_interval(&self.nl, self.parent)
-        })?;
+        let station = query(&self.nl, self.parent)?;
+        let radio = Radio {
+            data: &phy,
+            station: &station,
+            channels: &self.scan,
+        };
+        let support = capabilities::ModeSupport::for_role(radio, Mode::Share, AP);
+        support.check()?;
+        support
+            .combination
+            .check(&station, || health::station_interval(&self.nl, self.parent))?;
         self.ap_role = AP;
         Ok(())
     }
@@ -1095,8 +1066,13 @@ impl Plan {
         };
         channels.check_parent(&self.nl, self.scan[0])?;
         let interfaces = Interfaces {
-            feedback: if self.tx_feedback {
-                super::feedback::Listener::open(&self.nl, self.phy, ap, self.mac).ok()
+            generic_card: self.generic_card,
+            feedback: if self.generic_card {
+                super::feedback::Listener::open(&self.nl, self.phy, ap, self.mac)
+                    .inspect_err(|e| {
+                        eprintln!("Optional nl80211 management TX status unavailable ({e})")
+                    })
+                    .ok()
             } else {
                 None
             },
@@ -1108,11 +1084,27 @@ impl Plan {
             .channels
             .start_ap(&interfaces.nl, channel, false)?;
         interfaces.check()?;
+        if self.generic_card {
+            let role = if self.ap_role == P2P_GO {
+                "P2P-GO"
+            } else {
+                "AP"
+            };
+            let status = if interfaces.feedback.is_some() {
+                "monitor and nl80211"
+            } else {
+                "monitor only"
+            };
+            println!(
+                "Channel {channel} · {role} and monitor active · listening for TX status via {status}"
+            );
+        }
         Ok(interfaces)
     }
 }
 
 pub(super) struct Interfaces {
+    pub generic_card: bool,
     nl: Nl80211,
     pub feedback: Option<super::feedback::Listener>,
     pub channels: Channels,
@@ -1270,21 +1262,27 @@ impl Channels {
     }
 
     fn verified_channels(&self, nl: &Nl80211, monitor: u32) -> io::Result<Vec<u8>> {
-        self.check(nl)?;
+        let station = self.check(nl)?;
         let info = query(nl, monitor)?;
         if number(&info, WIPHY) != Some(self.phy) || number(&info, IFTYPE) != Some(MONITOR) {
             return Err(invalid());
         }
         let phy = hardware(nl, self.phy)?;
+        let channels = permitted_channels(&phy);
+        let radio = Radio {
+            data: &phy,
+            station: &station,
+            channels: &channels,
+        };
         if self
             .station
             .watch()
             .is_some_and(|w| w.phase() == nm::Phase::Activated)
-            && sharing_support(&phy, self.ap_role, 2) != Sharing::Supported
+            && !radio.concurrent(self.ap_role)
         {
             return Err(super::station_changed());
         }
-        Ok(permitted_channels(&phy))
+        Ok(radio.available(Mode::Independent, self.ap_role))
     }
 
     fn reception_watch(&self) -> io::Result<health::Watch> {
@@ -1785,6 +1783,36 @@ mod tests {
     }
 
     #[test]
+    fn roam_interval_comes_only_from_the_freshest_matching_bss() {
+        let mac = [2; 6];
+        let mut rows = Attributes::default();
+        let add = |rows: &mut Attributes, addr: Mac, freq, age, intervals: &[u16]| {
+            let mut row = Attributes::default();
+            row.put(1, &addr);
+            row.number(2, freq);
+            row.number(10, age);
+            for tu in intervals {
+                row.put(4, &tu.to_ne_bytes());
+            }
+            rows.put(47, row.bytes());
+        };
+        let read = |rows: &Attributes| seen_recently(rows.bytes(), &mac, 5220);
+        add(&mut rows, mac, 5220, 25_000, &[150]);
+        add(&mut rows, mac, 5180, 1, &[160]);
+        add(&mut rows, [4; 6], 5220, 1, &[170]);
+        assert!(read(&rows).is_none());
+        add(&mut rows, mac, 5220, 20, &[102]);
+        add(&mut rows, mac, 5220, 25, &[100]);
+        assert_eq!(read(&rows).unwrap().interval, Some(102));
+        add(&mut rows, mac, 5220, 20, &[100]);
+        assert_eq!(read(&rows).unwrap().interval, None);
+        for (age, values) in [(17, &[0][..]), (13, &[]), (12, &[100, 100])] {
+            add(&mut rows, mac, 5220, age, values);
+            assert_eq!(read(&rows).unwrap().interval, None);
+        }
+    }
+
+    #[test]
     fn a_cached_name_is_insufficient_for_a_return_roam() {
         let mac = unicast_address("02:00:00:00:11:AB").unwrap();
         let mut results = Attributes::default();
@@ -1802,9 +1830,9 @@ mod tests {
         add(&mut results, mac, 6135, Some(31_050));
         add(&mut results, [4; 6], 6135, Some(1));
         add(&mut results, mac, 5805, Some(5));
-        assert!(!seen_recently(results.bytes(), &mac, 6135));
+        assert!(seen_recently(results.bytes(), &mac, 6135).is_none());
         add(&mut results, mac, 6135, Some(24_999));
-        assert!(seen_recently(results.bytes(), &mac, 6135));
+        assert!(seen_recently(results.bytes(), &mac, 6135).is_some());
     }
 
     #[test]
@@ -2118,12 +2146,22 @@ mod tests {
         radio
     }
 
+    pub(super) fn profile(data: &[u8]) -> Radio<'_> {
+        Radio {
+            data,
+            station: &[],
+            channels: &[36],
+        }
+    }
+
     fn sharing(combos: &[&Attributes], software_monitor: bool) -> Sharing {
-        sharing_support(radio(combos, software_monitor).bytes(), AP, 1)
+        profile(radio(combos, software_monitor).bytes()).support(Mode::Share, AP, 1)
     }
 
     #[test]
     fn only_shared_sessions_use_a_distinct_concurrent_group_owner_role() {
+        let ap_role =
+            |mode, data: &[u8]| capabilities::ModeSupport::read(profile(data), mode, false).role;
         let station_ap = combination(&[(1, &[STATION]), (1, &[AP])], 2, 1);
         let go = combination(&[(2, &[STATION, 8]), (1, &[P2P_GO]), (1, &[10])], 3, 2);
         let tx = |missing: Option<u16>| {

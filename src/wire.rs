@@ -19,13 +19,17 @@ pub fn txwi(client: u8, length: usize, beacon: bool) -> [u8; 20] {
     descriptor
 }
 
-pub fn frame(control: u16, source: Mac, destination: Mac, body: &[u8]) -> Vec<u8> {
+pub fn header(control: u16, source: Mac, destination: Mac) -> [u8; WLAN_HEADER] {
     let mut header = [0; WLAN_HEADER];
     header[..2].copy_from_slice(&control.to_le_bytes());
     header[4..10].copy_from_slice(&destination);
     header[10..16].copy_from_slice(&source);
     header[16..22].copy_from_slice(&source); // BSSID of the access point
-    [header.as_slice(), body].concat()
+    header
+}
+
+pub fn frame(control: u16, source: Mac, destination: Mac, body: &[u8]) -> Vec<u8> {
+    [header(control, source, destination).as_slice(), body].concat()
 }
 
 pub fn beacon_frame(mac: Mac, channel: u8, pairing: bool) -> Vec<u8> {

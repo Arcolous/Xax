@@ -1,36 +1,37 @@
 //! Independent, receive-only measurements for the isolated pairing trial.
 //! Never create a second AP or deliver any observed frame to the session.
+mod qos;
+
 use super::*;
 use nix::libc;
 use std::{sync::mpsc, thread};
+
+fn op(code: u32, k: u32, jt: u8, jf: u8) -> libc::sock_filter {
+    libc::sock_filter {
+        code: code as u16,
+        jt,
+        jf,
+        k,
+    }
+}
 
 // Only management, ACK, RTS and CTS frames for the trial BSSID or saved pads.
 // Truncate in the kernel and never persist addresses or packet bodies.
 fn filter(fd: &OwnedFd, mac: Mac, old: Mac, peers: &[Mac]) -> io::Result<()> {
     use libc::{
-        BPF_ABS, BPF_B, BPF_H, BPF_IND, BPF_JEQ, BPF_JMP, BPF_JSET, BPF_K, BPF_LD, BPF_MISC,
-        BPF_RET, BPF_TAX, BPF_W,
-    };
-    let op = |code: u32, k, jt, jf| libc::sock_filter {
-        code: code as u16,
-        jt,
-        jf,
-        k,
+        BPF_A, BPF_ADD, BPF_ALU, BPF_B, BPF_H, BPF_IND, BPF_JEQ, BPF_JMP, BPF_JSET, BPF_K, BPF_LD,
+        BPF_MISC, BPF_RET, BPF_TXA, BPF_W,
     };
     let drop = op(BPF_RET | BPF_K, 0, 0, 0);
-    let mut code = vec![
-        op(BPF_LD | BPF_B | BPF_ABS, 3, 0, 0),
-        op(BPF_JMP | BPF_JEQ | BPF_K, 0, 1, 0),
-        drop,
-        op(BPF_LD | BPF_B | BPF_ABS, 2, 0, 0),
-        op(BPF_MISC | BPF_TAX, 0, 0, 0),
+    let mut code = socket::radiotap_filter();
+    code.extend([
         op(BPF_LD | BPF_B | BPF_IND, 0, 0, 0),
         op(BPF_JMP | BPF_JEQ | BPF_K, 0xd4, 4, 0),
         op(BPF_JMP | BPF_JEQ | BPF_K, 0xb4, 3, 0),
         op(BPF_JMP | BPF_JEQ | BPF_K, 0xc4, 2, 0),
         op(BPF_JMP | BPF_JSET | BPF_K, 0x0c, 0, 1),
         drop,
-    ];
+    ]);
     let mut accept = |offset, addr: Mac| {
         code.extend([
             op(BPF_LD | BPF_W | BPF_IND, offset, 0, 0),
@@ -38,16 +39,20 @@ fn filter(fd: &OwnedFd, mac: Mac, old: Mac, peers: &[Mac]) -> io::Result<()> {
                 BPF_JMP | BPF_JEQ | BPF_K,
                 u32::from_be_bytes(addr[..4].try_into().unwrap()),
                 0,
-                3,
+                5,
             ),
             op(BPF_LD | BPF_H | BPF_IND, offset + 4, 0, 0),
             op(
                 BPF_JMP | BPF_JEQ | BPF_K,
                 u16::from_be_bytes([addr[4], addr[5]]).into(),
                 0,
-                1,
+                3,
             ),
-            op(BPF_RET | BPF_K, 256, 0, 0),
+            // Limit the frame independently of the driver's metadata.
+            // The Xbox beacon is 56 bytes plus an optional four-byte FCS.
+            op(BPF_MISC | BPF_TXA, 0, 0, 0),
+            op(BPF_ALU | BPF_ADD | BPF_K, 64, 0, 0),
+            op(BPF_RET | BPF_A, 0, 0, 0),
         ]);
     };
     accept(4, mac);
@@ -66,7 +71,7 @@ fn filter(fd: &OwnedFd, mac: Mac, old: Mac, peers: &[Mac]) -> io::Result<()> {
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Event {
-    Beacon(bool),
+    Beacon(bool, u8),
     Request,
     Probe,
     Reply(bool),
@@ -92,38 +97,30 @@ struct Sample {
     len: usize,
 }
 
-fn sample(data: &[u8], mac: Mac, old: Mac, peers: &[Mac]) -> Option<Sample> {
+fn observed(data: &[u8]) -> Option<(frames::Radiotap, &[u8])> {
     let &[0, _, lo, hi] = data.first_chunk()? else {
         return None;
     };
     let (rt, body) = data.split_at_checked(usize::from(u16::from_le_bytes([lo, hi])))?;
-    let (flags, signal, _) = frames::radiotap(rt)?;
-    if rt[5] & 0x80 != 0 {
+    let rt = frames::radiotap(rt)?;
+    if rt.tx.is_some() {
         return None; // never trust the observer's own TX status
     }
-    let mut offset = 8usize;
-    while rt.get(offset - 1)? & 128 != 0 {
-        offset += 4;
-    }
-    let tsft = if rt[4] & 1 != 0 {
-        offset = offset.next_multiple_of(8) + 8;
-        Some(u64::from_le_bytes(
-            rt.get(offset - 8..offset)?.try_into().ok()?,
-        ))
-    } else {
-        None
-    };
-    offset += usize::from(rt[4] & 2 != 0);
-    let rate = if rt[4] & 4 != 0 {
-        Some(*rt.get(offset)?)
-    } else {
-        None
-    };
-    let frame = if flags & 16 != 0 {
+    let frame = if rt.flags & 16 != 0 {
         body.split_last_chunk::<4>()?.0
     } else {
         body
     };
+    Some((rt, frame))
+}
+
+fn sample(data: &[u8], mac: Mac, old: Mac, peers: &[Mac]) -> Option<Sample> {
+    let (
+        frames::Radiotap {
+            signal, tsft, rate, ..
+        },
+        frame,
+    ) = observed(data)?;
     let receiver: Mac = frame.get(4..10)?.try_into().ok()?;
     let (event, sequence) = if frame[0] == 0xb4
         && frame.len() == 16
@@ -147,11 +144,23 @@ fn sample(data: &[u8], mac: Mac, old: Mac, peers: &[Mac]) -> Option<Sample> {
         let sender: Mac = hdr[10..16].try_into().ok()?;
         let bssid = &hdr[16..22];
         let from_pad = peers.contains(&sender);
-        let event = if sender == mac && bssid == mac && receiver == [0xff; 6] && hdr[0] == 0x80 {
-            if bytes.get(14..22)? != [221, 16, 0, 0x50, 0xf2, 0x11, 1, 16] {
+        let event = if sender == mac
+            && bssid == mac
+            && receiver == [0xff; 6]
+            && hdr[0] == 0x80
+            && hdr[1] & !8 == 0
+            && hdr[22] & 15 == 0
+        {
+            // Require the complete Xbox vendor element. Unknown pairing
+            // flags or a partial element cannot authorize a timing sample.
+            let (prefix, fields) = bytes.get(14..32)?.split_at(8);
+            if prefix != [221, 16, 0, 0x50, 0xf2, 0x11, 1, 16] {
                 return None;
             }
-            Event::Beacon(*bytes.get(22)? == 1)
+            let &[open @ 0..=1, 0xa5, 0x30, 0x99, channel, ..] = fields else {
+                return None;
+            };
+            Event::Beacon(open == 1, channel)
         } else if from_pad && hdr[0] == 0x40 && (receiver == mac || receiver == [255; 6]) {
             Event::Probe
         } else if old != mac
@@ -257,7 +266,7 @@ impl Observer {
     }
 
     fn read(&mut self) -> io::Result<()> {
-        let mut data = [0; 256];
+        let mut data = [0; 4096];
         let Some(n) = socket::Socket::read_fd(&self.fd, &mut data, Duration::from_millis(30))?
         else {
             return Ok(());
@@ -272,7 +281,7 @@ impl Observer {
             tsft: s.tsft,
         };
         let event = match s.event {
-            Event::Beacon(open) => {
+            Event::Beacon(open, _) => {
                 if self.beacon.replace(open) == Some(open) {
                     return Ok(());
                 }
@@ -366,10 +375,42 @@ impl Observer {
     }
 }
 
+fn observe_until<T>(
+    fd: &OwnedFd,
+    stop: &AtomicBool,
+    deadline: Instant,
+    mut inspect: impl FnMut(&[u8], Instant) -> Option<T>,
+) -> io::Result<Option<T>> {
+    let mut data = [0; 4096];
+    while Instant::now() < deadline {
+        if stop.load(Ordering::Relaxed) || Path::new(power::SLEEP).try_exists()? {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+        let timeout = deadline
+            .saturating_duration_since(Instant::now())
+            .clamp(Duration::from_millis(1), Duration::from_millis(10));
+        if let Some(n) = socket::Socket::read_fd(fd, &mut data, timeout)? {
+            let now = Instant::now();
+            if now <= deadline
+                && let Some(found) = inspect(&data[..n], now)
+            {
+                return Ok(Some(found));
+            }
+        }
+    }
+    Ok(None)
+}
+
 // Compare first transmissions to our own idle USB monitor. No controller
 // addresses, no pairing window, no admission, and at most one submission
 // per beacon. Keep measurements separate from all real pairing evidence.
-pub(super) fn timing(plan: Plan, passive: Plan, name: &str, stop: &AtomicBool) -> io::Result<()> {
+pub(super) fn timing(
+    plan: Plan,
+    passive: Plan,
+    name: &str,
+    stop: &AtomicBool,
+    qos: bool,
+) -> io::Result<()> {
     let channel = plan.scan[0];
     let mac = plan.mac;
     let phy = plan.phy;
@@ -378,6 +419,28 @@ pub(super) fn timing(plan: Plan, passive: Plan, name: &str, stop: &AtomicBool) -
     if target == mac {
         return Err(io::Error::other("test radios have identical addresses"));
     }
+    let result = if qos {
+        let result = qos::measure(plan, &passive, monitor, target, stop);
+        roam::wait_for_removal(phy).and(result)
+    } else {
+        management(plan, monitor, target, name, stop)
+    };
+    let usb_phy = passive.phy;
+    drop(passive);
+    roam::wait_for_removal(usb_phy)?;
+    result
+}
+
+fn management(
+    plan: Plan,
+    monitor: u32,
+    target: Mac,
+    name: &str,
+    stop: &AtomicBool,
+) -> io::Result<()> {
+    let channel = plan.scan[0];
+    let mac = plan.mac;
+    let phy = plan.phy;
     let mut alias = [0; 6];
     openssl::rand::rand_bytes(&mut alias)?;
     alias[0] = (alias[0] & !1) | 2;
@@ -389,24 +452,16 @@ pub(super) fn timing(plan: Plan, passive: Plan, name: &str, stop: &AtomicBool) -
     let rts = Cell::new(0u32);
     let cts = Cell::new(0u32);
     let next = |peer, expect, deadline: Instant| -> io::Result<Option<Instant>> {
-        let mut data = [0; 256];
-        while Instant::now() < deadline {
-            if stop.load(Ordering::Relaxed) || Path::new(power::SLEEP).try_exists()? {
-                return Err(io::ErrorKind::Interrupted.into());
+        observe_until(&fd, stop, deadline, |data, now| {
+            let s = sample(data, mac, mac, &[peer])?;
+            match s.event {
+                Event::Rts => rts.set(rts.get() + 1),
+                Event::Cts => cts.set(cts.get() + 1),
+                e if e == expect && !s.retry => return Some(now),
+                _ => {}
             }
-            if let Some(n) = socket::Socket::read_fd(&fd, &mut data, Duration::from_millis(10))? {
-                let now = Instant::now();
-                if let Some(s) = sample(&data[..n], mac, mac, &[peer]) {
-                    match s.event {
-                        Event::Rts => rts.set(rts.get() + 1),
-                        Event::Cts => cts.set(cts.get() + 1),
-                        e if e == expect && !s.retry => return Ok(Some(now)),
-                        _ => {}
-                    }
-                }
-            }
-        }
-        Ok(None)
+            None
+        })
     };
     let compare = |plan: Plan| -> io::Result<()> {
         let role = if plan.is_go() { "P2P-GO" } else { "AP" };
@@ -424,7 +479,7 @@ pub(super) fn timing(plan: Plan, passive: Plan, name: &str, stop: &AtomicBool) -
             let label = if peer == target { "USB" } else { "unanswered" };
             let frame = wire::frame(0x70, mac, peer, &wire::PAIR_RESPONSE);
             for _ in 0..3 {
-                next(peer, Event::Beacon(false), deadline)?
+                next(peer, Event::Beacon(false, channel), deadline)?
                     .ok_or_else(|| io::Error::other("missing closed beacon"))?;
                 io.interfaces.check()?;
                 thread::sleep(Duration::from_millis(3));
@@ -444,7 +499,7 @@ pub(super) fn timing(plan: Plan, passive: Plan, name: &str, stop: &AtomicBool) -
                             peer: dst,
                             kind: Kind::Sent(Reply::Pairing(_), ok),
                             ..
-                        }) = frames::parse(&mut data[..n], mac)
+                        }) = frames::parse(&mut data[..n], mac, io.generic_card())
                         && dst == peer
                     {
                         ack = Some(ok);
@@ -480,31 +535,24 @@ pub(super) fn timing(plan: Plan, passive: Plan, name: &str, stop: &AtomicBool) -
         io.interfaces.pairing_station(target, false)
     };
     let go = plan.is_go();
-    let result = (|| {
-        let result = compare(plan);
+    let result = compare(plan);
+    roam::wait_for_removal(phy)?;
+    result?;
+    if go {
+        let mut ap = Plan::inspect(name, Mode::Share, true)?;
+        if ap.phy != phy || ap.scan[0] != channel {
+            return Err(io::Error::other("sharing channel changed"));
+        }
+        ap.use_saved(mac)?;
+        if let Err(e) = ap.conventional_ap() {
+            println!("Skipping conventional AP comparison ({e}).");
+            return Ok(());
+        }
+        let result = compare(ap);
         roam::wait_for_removal(phy)?;
         result?;
-        if go {
-            let mut ap = Plan::inspect(name, Mode::Share, true)?;
-            if ap.phy != phy || ap.scan[0] != channel {
-                return Err(io::Error::other("sharing channel changed"));
-            }
-            ap.use_saved(mac)?;
-            if let Err(e) = ap.conventional_ap() {
-                println!("Skipping conventional AP comparison ({e}).");
-                return Ok(());
-            }
-            let result = compare(ap);
-            roam::wait_for_removal(phy)?;
-            result?;
-        }
-        Ok(())
-    })();
-    let usb_phy = passive.phy;
-    drop(fd);
-    drop(passive);
-    roam::wait_for_removal(usb_phy)?;
-    result
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -574,7 +622,14 @@ mod tests {
             (AP, PAD, AP, 0x70, &[0; 11], Event::Reply(false)),
             (PAD, OLD, OLD, 0, &[0; 14], Event::ReturnToOld),
             (PAD, AP, AP, 0, &[0; 14], Event::Association),
-            (AP, [255; 6], AP, 0x80, &beacon[24..], Event::Beacon(true)),
+            (
+                AP,
+                [255; 6],
+                AP,
+                0x80,
+                &beacon[24..],
+                Event::Beacon(true, 161),
+            ),
             (AP, PAD, AP, 0xb4, &[], Event::Rts),
             (PAD, AP, AP, 0xc4, &[], Event::Cts),
             (AP, PAD, AP, 0xd4, &[], Event::AckToPad),
@@ -612,12 +667,26 @@ mod tests {
             ([6; 6], [8; 6], 0x70, false),
             ([6; 6], [255; 6], 0x80, false),
         ] {
-            tx.send(&packet(src, dst, AP, kind, &[0; 11]))?;
-            let n = rx.recv(&mut [0; 256]);
-            if expected {
-                n?;
-            } else {
-                assert_eq!(n.unwrap_err().kind(), io::ErrorKind::WouldBlock);
+            for len in [19u16, 512] {
+                let mut body = [0; 150];
+                body[..2].copy_from_slice(&[0x70, 1]);
+                let beacon = wire::beacon_frame(AP, 161, true);
+                let payload = if kind == 0x80 { &beacon[24..] } else { &body };
+                let bssid = if dst == OLD { OLD } else { AP };
+                let mut data = packet(src, dst, bssid, kind, payload);
+                data.splice(19..19, vec![0; usize::from(len) - 19]);
+                data[2..4].copy_from_slice(&len.to_le_bytes());
+                tx.send(&data)?;
+                let mut bytes = [0; 1024];
+                let n = rx.recv(&mut bytes);
+                if expected {
+                    let n = n?;
+                    assert_eq!(n, data.len().min(usize::from(len) + 64));
+                    assert_eq!(&bytes[..n], &data[..n]);
+                    assert!(sample(&bytes[..n], AP, OLD, &[PAD]).is_some());
+                } else {
+                    assert_eq!(n.unwrap_err().kind(), io::ErrorKind::WouldBlock);
+                }
             }
         }
         Ok(())

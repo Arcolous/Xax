@@ -17,6 +17,7 @@ mod saved;
 mod socket;
 #[cfg(test)]
 mod tests;
+mod timing;
 mod toggle;
 mod wake;
 
@@ -598,6 +599,9 @@ fn run(
     let mut control = control_socket::Server::new(control_socket::adapter(port)?)?;
     let channels = io.interfaces.channels.clone();
     let mut radio = Wifi::new(mac, scan, io);
+    if radio.io.generic_card() && std::env::var("XAX_WIFI_TIMING").as_deref() == Ok("1") {
+        radio.io.enable_timing(mac);
+    }
     radio.shared = shared_radio;
     radio.pairing_support = pairing_support;
     if let Role::Receiver(Some(controls), _) = &role {
@@ -650,6 +654,7 @@ fn run(
             session.confirm_channel(guard);
             result
         });
+    session.r.io.report_timing();
     if shared_mode {
         // The station guard owns the wait if it has settings to restore.
         cleanup
@@ -771,6 +776,7 @@ fn run(
 // The hardware boundary also permits deterministic controller tests with
 // no network devices, permissions or radio transmissions.
 trait Air {
+    fn generic_card(&self) -> bool;
     fn beacon(&self, pairing: bool) -> io::Result<()>;
     fn tune(&self, channel: u8, pairing: bool) -> io::Result<()>;
     fn retry_pairing(&self, frame: &[u8]) -> io::Result<()>;
@@ -872,14 +878,54 @@ const COMMAND_TID: u8 = 6;
 const EMPTY_INTERVAL: Duration = Duration::from_millis(62);
 
 impl Peer {
+    fn new(ap: Mac, peer: Mac) -> Self {
+        let mut null = wire::frame(0x02c8, ap, peer, &[0, 0]);
+        null[2] = 100;
+        Self {
+            mac: peer,
+            last_seen: Instant::now(),
+            sequence: Cell::new(0),
+            polls: 0,
+            last_poll: None,
+            last_setup_seq: [None; 16],
+            start_sent: false,
+            encryption_reply: Cell::new(EncryptionReply::Unsent),
+            setup: true,
+            next_empty: None,
+            skip_empty: false,
+            null: null.try_into().unwrap(),
+            pending: RefCell::new(VecDeque::with_capacity(MAX_PENDING)),
+            stalled: Cell::new(false),
+            key: None,
+        }
+    }
+
+    // Summarize evidence already collected during setup. A successful
+    // submission alone cannot establish that the controller heard us.
+    fn setup_stage(&self) -> &'static str {
+        if self.key.is_some() {
+            "installed link key"
+        } else if self.start_sent {
+            "submitted START"
+        } else if self.last_setup_seq.iter().any(Option::is_some) {
+            "received setup data"
+        } else if self.polls != 0 {
+            "received QoS polls without setup data"
+        } else {
+            "submitted association reply without receiving polls or setup data"
+        }
+    }
+
     fn encode(&self, ap: Mac, secure: bool, data: &[u8]) -> io::Result<Vec<u8>> {
-        let mut frame = wire::frame(
+        // Reserve the whole command once, including the CCMP header and tag.
+        let mut frame = Vec::with_capacity(26 + data.len() + if secure { 16 } else { 0 });
+        frame.extend(wire::header(
             if secure { 0x4288 } else { 0x0288 },
             ap,
             self.mac,
-            &[COMMAND_TID, 0],
-        );
+        ));
         frame[2] = 160;
+        frame.extend([COMMAND_TID, 0]);
         if secure {
             let key = self
                 .key
@@ -1153,7 +1199,7 @@ impl<T: Air> Session<'_, Wifi<T>> {
     }
 
     fn sleep_packet(&mut self, bytes: &mut [u8], now: Instant) -> io::Result<()> {
-        let Some(frame) = frames::parse(bytes, self.r.mac) else {
+        let Some(frame) = frames::parse(bytes, self.r.mac, self.r.io.generic_card()) else {
             return Ok(());
         };
         // Accept only wake windows. Never admit a new station, advance a
@@ -1225,10 +1271,20 @@ impl<T: Air> Session<'_, Wifi<T>> {
                 // Even one accepted CCMP packet proves the pad switched.
                 // Retry only the management reply, leaving discovery intact.
                 if !acked && client.awaiting_metadata() && client.counters.is_none() {
-                    eprintln!(
-                        "Slot {slot} · No acknowledgment for encryption reply. Retrying once."
-                    );
-                    self.r.send(peer, 0x70, &wire::ENCRYPT_CONFIRM)?;
+                    let generic = self.r.io.generic_card();
+                    if !generic {
+                        eprintln!(
+                            "Slot {slot} · No acknowledgment for encryption reply. Retrying once."
+                        );
+                    }
+                    // Keep potentially blocking log writes out of the reply window.
+                    let accepted = self.r.send(peer, 0x70, &wire::ENCRYPT_CONFIRM)?;
+                    if generic {
+                        let outcome = if accepted { "submitted" } else { "unconfirmed" };
+                        eprintln!(
+                            "Slot {slot} · No acknowledgment for encryption reply. One retry {outcome}."
+                        );
+                    }
                 }
                 None
             }
@@ -1338,28 +1394,7 @@ impl<T: Air> Wireless for Wifi<T> {
         if !self.send(peer, 0x10, &wire::ASSOC_RESPONSE)? {
             return Ok(false);
         }
-        let mut null = wire::frame(0x02c8, self.mac, peer, &[0, 0]);
-        null[2] = 100;
-        self.peers.insert(
-            id,
-            Peer {
-                mac: peer,
-                last_seen: Instant::now(),
-                sequence: Cell::new(0),
-                polls: 0,
-                last_poll: None,
-                last_setup_seq: [None; 16],
-                start_sent: false,
-                encryption_reply: Cell::new(EncryptionReply::Unsent),
-                setup: true,
-                next_empty: None,
-                skip_empty: false,
-                null: null.try_into().unwrap(),
-                pending: RefCell::default(),
-                stalled: Cell::new(false),
-                key: None,
-            },
-        );
+        self.peers.insert(id, Peer::new(self.mac, peer));
         Ok(true)
     }
     fn disassociate(&self, peer: Mac) -> io::Result<()> {
@@ -1384,7 +1419,18 @@ impl<T: Air> Wireless for Wifi<T> {
         Ok(())
     }
     fn remove(&mut self, id: u8) -> io::Result<()> {
-        self.peers.remove(&id);
+        if let Some(peer) = self.peers.remove(&id)
+            && self.io.generic_card()
+            && peer.setup
+            && !self.stopping
+        {
+            eprintln!(
+                "Slot {id} · Wi-Fi setup ended on channel {} · {} · {} polls",
+                self.channel(),
+                peer.setup_stage(),
+                peer.polls
+            );
+        }
         Ok(())
     }
     fn received(&mut self, id: u8, at: Instant, data: &[u8]) -> io::Result<()> {
@@ -1555,7 +1601,7 @@ impl<T: Air> Wireless for Wifi<T> {
 
 impl<T: Air> Session<'_, Wifi<T>> {
     fn wifi_packet(&mut self, bytes: &mut [u8], now: Instant) -> io::Result<()> {
-        let Some(frame) = frames::parse(bytes, self.r.mac) else {
+        let Some(frame) = frames::parse(bytes, self.r.mac, self.r.io.generic_card()) else {
             return Ok(());
         };
         self.wifi_frame(frame, None, now)
@@ -1814,7 +1860,9 @@ impl Session<'_, Wifi<socket::Socket>> {
             if guard.button.swap(false, Ordering::Relaxed) {
                 self.handle(Some(Event::Button), now)?;
             }
-            if now >= next_power {
+            let maintenance_due = now >= next_power;
+            let prioritize_input = maintenance_due && self.r.io.generic_card();
+            if maintenance_due {
                 if Path::new(power::SLEEP).is_dir() {
                     self.prepare_sleep()?;
                     let deadline = Instant::now() + Duration::from_secs(2);
@@ -1839,17 +1887,30 @@ impl Session<'_, Wifi<socket::Socket>> {
                 if observe(self, now)? {
                     return Ok(());
                 }
-                self.maintenance(&mut inhibitor, now);
+                if !prioritize_input {
+                    self.maintenance(&mut inhibitor, now);
+                }
                 self.confirm_channel(guard);
                 next_power = now + power::POLL;
             }
-            // No read thread, userspace queue, or batch timer on the input path.
-            match self.r.io.read_input(&mut data, self.poll_timeout(now))? {
+            // On generic cards, give one already queued packet its wake window
+            // before maintenance touches the filesystem or sleep inhibitor.
+            // Never wait for traffic when that work is due.
+            let timeout = if prioritize_input {
+                Duration::ZERO
+            } else {
+                self.poll_timeout(now)
+            };
+            match self.r.io.read_input(&mut data, timeout)? {
                 Some(socket::Input::Monitor(n)) => {
-                    self.wifi_packet(&mut data[..n], Instant::now())?
+                    self.wifi_packet(&mut data[..n], Instant::now())?;
+                    self.r.io.finish_input();
                 }
                 Some(socket::Input::Status(report)) => self.wifi_status(report, Instant::now())?,
                 None => (),
+            }
+            if prioritize_input {
+                self.maintenance(&mut inhibitor, Instant::now());
             }
             self.tick()?;
             let now = Instant::now();

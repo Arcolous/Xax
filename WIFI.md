@@ -147,7 +147,7 @@ Gamepad effects from Linux run in pulses of at most 200 ms. Xax renews sustained
 | Integrated Xbox receivers, `045e:02f9` and `045e:091e` | Simulated USB layout, chip revision and driver-binding checks. | Both models need physical verification. |
 | MediaTek MT7922, `mt7921e`, Fedora 45 | Two saved original Xbox One controllers (`045e:02d1`, firmware 1.1.279.2) delivered encrypted input on dedicated channel 36 and [shared channel 44](#shared-mode-results). One paired in a single sync press twice at a remembered address with an empty profile. It also [paired to a new receiver address](TEST.md#mt7922-fresh-enrollment) on shared channel 161 with no dongle, an empty profile and a controller restart. | Single-pass pairing with an unknown controller, fresh pairing on other channels, sustained downloads while sharing and controller wake from suspend. |
 | Panda Wireless PAU0B, MediaTek MT7610U, `mt76x0u` | One saved Xbox One controller delivered encrypted input on [dedicated channels 36 and 1](TEST.md#panda-pau0b-dedicated-mode) when the disconnected station was down before Xax started. Channel 36 connected on the first attempt. Channel 1 needed three. | With the station up but disconnected, setup repeatedly failed before Hello. Shared operation and new pairing remain untested. |
-| Other manufacturers | Discovery uses Linux wireless capabilities without a vendor allowlist. Tests model the interface limits of Intel `iwlwifi` and Qualcomm Atheros `ath9k`. | Those tests cover the capability check only. Radio setup, controller traffic and latency require live tests. |
+| Other computer cards | Tests model Linux interface limits for MediaTek `mt792x`, Intel `iwlwifi` (MVM and MLD), Realtek `rtw89` and Qualcomm `ath12k`. They also cover drivers that disable monitor mode. | These are capability checks. Radio setup, controller traffic and latency require live tests. |
 
 ### Polling with two controllers
 
@@ -226,6 +226,10 @@ sudo ./target/release/xax wifi test-radio INTERFACE --dedicated
 
 Replace `INTERFACE` with your managed Wi-Fi interface. The read-only probe checks driver capabilities and permitted channels. The active test starts a temporary AP and monitor, transmits closed-pairing beacons for one second, checks the channel and AP address, then releases the interfaces. It does not pair a controller. Start with an idle radio and keep another way to access the machine during testing.
 
+When Linux reports multiple physical radios under one Wi-Fi device, Xax checks each channel against both the device-wide limits and the radio covering that frequency. Shared mode respects the station's radio mask. Channels with missing or ambiguous radio assignments are excluded. The probe lists the channels left for the selected mode. An interface can still occupy a slot while disconnected if its administrative `UP` flag is set. The probe warns about this without changing the flag.
+
+On generic cards, startup reports the interface role and the sources available for transmit status. If a controller disconnects during setup, the log gives the last observed stage and the number of QoS polls. An association reply with zero polls and no setup data means Xax saw no controller traffic of either kind after submitting the reply. Polls alone show that the receive path works for those frames. Only a live controller test can confirm delivery, authentication and encrypted input.
+
 The [udev rules](packaging/80-xax.rules) mark temporary Wi-Fi interfaces named `xax<radio number>ap` as unmanaged when they appear. Xax checks why NetworkManager considers the AP unmanaged. While udev is initializing it, this state can be temporary. For a conventional AP without the rule, Xax requests a runtime reservation and checks it before starting beacons. NetworkManager may omit a Wi-Fi Direct group owner from its device list. With NetworkManager running, Xax verifies the udev reservation against the wireless interface name and kernel index before using that role. Install the current rules before testing from a checkout. The parent station stays managed during sharing. Only dedicated sessions can pause management of a disconnected station.
 
 Xax does not edit saved networks, routing or the regulatory domain. The kernel owns the temporary interfaces through the creating socket and removes them when it closes. No DHCP server, bridging, internet sharing to controllers or ordinary Wi-Fi client admission is configured.
@@ -281,6 +285,8 @@ Xax sends the first reply through the AP. A successful submission means Linux ac
 
 The MT7922 and Xbox receivers use monitor feedback. On other computer cards, Xax also listens for [nl80211 delivery reports](https://codebrowser.dev/linux/linux/net/wireless/nl80211.c.html#20475) for pairing and encryption replies when available. Each report must match the radio, AP, controller, reply and submission cookie. Duplicate or ambiguous failures cannot spend another retry. A missing report leaves delivery unknown.
 
+Some drivers align the payload in their monitor copies of QoS frames. On generic cards, Xax accepts a padded Identify delivery report only when radiotap declares data padding and the frame has the expected command traffic ID and exact length. Only a positive report for the current controller, sequence and Identify request can cancel its queued retry.
+
 After an explicit failure Xax can retry immediately. On a computer card advertising 6 Mb/s on the selected band, it requests that rate once through the existing monitor interface, using the same Xbox address and payload. The [driver can select the actual rate](https://codebrowser.dev/linux/linux/drivers/net/wireless/mediatek/mt76/mt76_connac_mac.c.html#312). If the rate is absent or the interface rejects this option, Xax uses the AP. The read-only probe reports eligibility. It cannot establish that the radio transmits the retry.
 
 Xax reserves the third and final reply for another request from the same controller. After a failed transmission a computer card can advertise pairing again for up to six seconds. Admission stays closed to new candidates. A missing status or a duplicate failure report cannot trigger another attempt.
@@ -330,7 +336,9 @@ On the MT7922 with `mt7921e` ([PCI IDs 14c3:0616 and 14c3:7922](https://codebrow
 
 On other cards, Xax can select a group owner when a conventional AP lacks the required sharing or management capabilities. It also prefers a group owner if only that role offers independent beacon intervals with two channel contexts. If the AP requires a matching beacon interval and the network uses a value other than the Xbox beacon’s 100 TU, Xax checks for a group owner with independent intervals before creating interfaces. The role must support all required management replies and coexist with the station and monitor. Both roles use the original Xbox beacon on the station's primary channel. Dedicated cards and USB receivers always use the conventional AP.
 
-**On 6 GHz**, the service and the `run` and `test-radio` commands in shared mode request a temporary roam to a compatible 5 GHz access point on the same network. This requires NetworkManager, `nmcli`, `busctl` and a running wpa_supplicant with roaming support. The read-only probe uses cached results. If the cache lacks a match, active commands request one scan on the selected Wi-Fi interface. Xax compares permitted candidates with the same SSID bytes and compatible advertised security. [Passive history](#passive-optimization-in-shared-mode) can break a close signal comparison during the move. If none is available, Xax leaves the connection alone. It never creates or edits a network profile, disables the station or changes routes.
+**On 6 GHz**, the service and the `run` and `test-radio` commands in shared mode request a temporary roam to a compatible 5 GHz access point on the same network. This requires NetworkManager, `nmcli`, `busctl` and a running wpa_supplicant with roaming support. The read-only probe uses cached results. Active commands can request one scan on the selected interface if results are missing or stale.
+
+Xax checks which roles each permitted 5 GHz channel supports before comparing signal strength. Candidates must have the same SSID bytes and compatible advertised security. On generic cards a fresh, unambiguous beacon interval can rule out an incompatible access point or identify a suitable group owner role. Xax checks the actual connection again after roaming. [Passive history](#passive-optimization-in-shared-mode) can break a close signal comparison. Without a viable destination, Xax leaves the connection alone. It never creates or edits a network profile, disables the station or changes routes.
 
 Xax waits for authentication to finish before creating the Xbox AP. If the requested move succeeds, Xax restricts the active wpa_supplicant network to the selected 5 GHz access point for the session. A profile locked to a specific access point prevents the move. If Wi-Fi settles on a different compatible 2.4 or 5 GHz channel, the service checks that connection for sharing immediately and leaves it free to roam. Connections already on compatible channels also stay free to roam. The temporary Xbox AP uses no IP networking. Xax suppresses automatic IPv6 link-local address generation on that interface so desktop services do not advertise there.
 
@@ -458,6 +466,23 @@ If a controller drops out, detailed status keeps the previous rates under **Befo
 The history also includes failed startup attempts. Compare `reconnects`, `associated_seconds` and the timestamps of new history entries at the start and end of a test to identify interruptions during play.
 
 Compare one controller with two, then repeat with internet traffic in shared mode. A high polling rate alone cannot establish button-to-input latency.
+
+### Measure host timing on other Wi-Fi cards
+
+For a generic card with a saved controller, leave the service off and start a foreground session with timing enabled. The MT7922 and Xbox adapters ignore this setting.
+
+```sh
+sudo env XAX_WIFI_TIMING=1 ./target/release/xax wifi run INTERFACE --share --saved
+```
+
+Move a stick and try rumble, then stop with Ctrl-C. Xax prints socket packet and drop counts and the median, 95th and 99th percentiles of up to 1,024 recent samples per measurement. It keeps no packet contents in the timing history.
+
+- **Monitor timestamp to read** includes kernel delivery and host scheduling. Missing or future receive timestamps produce no sample.
+- **Monitor read to first submission** measures the first successful send while handling each packet. Commands and empty replies have separate setup and play measurements. AP replies and monitor pairing retries also have their own measurements. Failed attempts have separate timings. Counts distinguish accepted, rejected and unconfirmed sends.
+- **Management submission to nl80211 status** measures when Xax processes matching pairing and encryption reports. Acknowledgments and negative reports have separate totals and timings. The summary also counts submissions without a matching status, including those still pending at shutdown or evicted from the 32-entry tracking queue. Missing feedback leaves delivery unknown.
+- **Receive diagnostics** include truncated monitor frames, malformed nl80211 messages, feedback read errors and unmatched reports. These counts never trigger retries.
+
+Packet and drop counts cover the filtered monitor socket. They cannot detect frames discarded by the firmware. Host submission and status times do not establish when the frame went on air. The [optional USB comparisons](TEST.md#optional-usb-comparisons) let a second radio observe management and QoS traffic. Timing is off by default.
 
 ## Acceptance tests
 
