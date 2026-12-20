@@ -2,7 +2,7 @@
   <img src="assets/xax.svg" alt="Xax" width="312">
 </h1>
 
-`Xax` is a Linux userspace driver for Xbox Wireless Controllers and compatible accessories. The original and slim Xbox USB adapters use the Linux `mt76x2u` driver and the distribution’s MediaTek firmware by default. It supports both the original Xbox Wireless USB adapter and the smaller v2 adapter.
+`Xax` is a Linux userspace driver for Xbox Wireless Controllers and compatible accessories. The driver runs entirely in userspace. By default, the original and slim Xbox Wireless Adapters use your distribution’s MediaTek `mt76x2u` firmware. You can also connect controllers through a compatible Wi-Fi card (experimental).
 
 ## Features
 
@@ -11,12 +11,11 @@ See [hardware compatibility](#hardware-compatibility) for features and test cove
 - **Input and feedback** — Controller buttons, sticks, triggers and rumble, plus input from compatible accessories and force feedback on supported wheels.
 - **LEDs** — Adapter pairing and connection lights, controller startup indicators and adjustable lighting on compatible flight sticks.
 - **Battery** — Four estimated charge levels and charging status on devices that report them.
-- **[Desktop tray](#desktop-tray)** — See the connected controller count, pair controllers, check batteries, test rumble and change Wi-Fi settings.
+- **Desktop tray** — See the connected controller count, pair controllers, check batteries, test rumble and change Wi-Fi settings.
 - **Audio** — Microphone capture, playback and mixer controls for compatible headsets through PipeWire. Physical headset testing is pending.
 - **Power management** — Xax inhibits automatic sleep during controller use. Paired controllers can wake the PC from suspend on supported [Xbox adapters](WIFI.md#wireless-wake).
 - **Share button** — Use the physical Share button on supported controllers.
-
-- **Computer Wi-Fi (experimental)** — [Use a compatible Wi-Fi card](#choose-a-radio) for controllers. This is off by default. An Xbox adapter takes priority when plugged in.
+- **Computer Wi-Fi (experimental)** — [Use a compatible Wi-Fi card](WIFI.md#wi-fi-card-compatibility) for controllers. This is off by default. An Xbox adapter takes priority when plugged in.
 
 ## Install
 

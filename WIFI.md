@@ -2,6 +2,35 @@
 
 The stock Linux wireless backend runs on the original and slim Xbox Wireless Adapters. By default, `xax run` watches for USB receivers. Computer Wi-Fi is optional and disabled by default.
 
+## Wi-Fi card compatibility
+
+**Shared** mode lets you use the same card for Wi-Fi and controllers. **Dedicated** mode reserves the card for controllers. Sharing a card can [interrupt your Wi-Fi connection](#observed-sharing-failures).
+
+### Tested with controllers
+
+The counts show how many controllers worked together in [hardware tests](#hardware-results). Higher counts are untested.
+
+| Wi-Fi card | Shared | Dedicated | Pairing and reconnection |
+| --- | --- | --- | --- |
+| MediaTek MT7922 | 2 controllers | 2 controllers | [First-time pairing](TEST.md#mt7922-fresh-enrollment) in shared mode succeeded after restarting the controller. |
+| Killer Wi-Fi 6 AX1650s | [2 controllers](TEST.md#killer-ax1650s-shared-mode) | [2 controllers](TEST.md#killer-ax1650s-dedicated-mode) | In shared mode, one controller reconnected and the other paired. In dedicated mode, one stayed connected while the other was unpaired and paired again. |
+| Panda Wireless PAU0B (MediaTek MT7610U) | Untested | 1 controller | [Reconnection](TEST.md#panda-pau0b-dedicated-mode) worked only when the Wi-Fi interface was down before Xax started. First-time pairing is untested. |
+
+### Cards that need hardware testing
+
+Xax [simulates how Linux drivers report their capabilities](TEST.md#simulated-wi-fi-radios). The chips below are examples from those driver families. Pairing, reconnection and game input still need testing on each model.
+
+| Chips to test | Linux driver family | What the simulations cover |
+| --- | --- | --- |
+| Intel AX200, AX201, AX210, AX211, BE200, BE201, BE202 | [`iwlwifi`](https://wireless.docs.kernel.org/en/latest/en/users/drivers/iwlwifi.html) | Shared and dedicated modes for MVM and MLD. Separate tests simulate pairing and reconnection. |
+| MediaTek [MT7921](https://github.com/torvalds/linux/blob/master/drivers/net/wireless/mediatek/mt76/mt7921/Kconfig), [MT7925](https://github.com/torvalds/linux/blob/master/drivers/net/wireless/mediatek/mt76/mt7925/Kconfig) | `mt792x` | Xax selects Wi-Fi Direct for sharing and an access point for dedicated use. |
+| Realtek RTL8852AE, RTL8852BE, RTL8852CE, RTL8922AE | [`rtw89`](https://github.com/torvalds/linux/blob/master/drivers/net/wireless/realtek/rtw89/Kconfig) | Xax checks both modes when the driver allows one or two simultaneous channels. |
+| Qualcomm WCN7850 | [`ath12k`](https://wireless.docs.kernel.org/en/latest/en/users/drivers/ath12k.html) | Both modes pass the initial checks. Sharing requires matching beacon intervals. |
+| Qualcomm QCA6390, WCN6855 | [`ath11k`](https://wireless.docs.kernel.org/en/latest/en/users/drivers/ath11k.html) | If the driver lacks monitor mode, Xax rules out both modes. |
+| Atheros AR9280, AR9380 | [`ath9k`](https://wireless.docs.kernel.org/en/latest/en/users/drivers/ath9k.html) | Xax checks whether the driver allows the interfaces needed for sharing. |
+
+Other cards may work. [Check your card](#build-and-check-the-radio) or [set up Wi-Fi in Xax](README.md#choose-a-radio).
+
 ## Receiver isolation
 
 The receiver uses its own USB radio, even if the computer has an active Wi-Fi connection. Install the [udev rules](packaging/80-xax.rules) before plugging it in. NetworkManager combines the radio switches of Wi-Fi devices, including unmanaged interfaces. On Fedora, restoring a saved software block on the Xbox receiver disconnected the computer’s Wi-Fi. The rules now mark only the supported Xbox receivers’ WLAN switches as `xbox-wireless` in udev. Kernel rfkill state, hardware blocks and airplane mode still apply.
@@ -147,8 +176,8 @@ Gamepad effects from Linux run in pulses of at most 200 ms. Xax renews sustained
 | Integrated Xbox receivers, `045e:02f9` and `045e:091e` | Simulated USB layout, chip revision and driver-binding checks. | Both models need physical verification. |
 | MediaTek MT7922, `mt7921e`, Fedora 45 | Two saved original Xbox One controllers (`045e:02d1`, firmware 1.1.279.2) delivered encrypted input on dedicated channel 36 and [shared channel 44](#shared-mode-results). One paired in a single sync press twice at a remembered address with an empty profile. It also [paired to a new receiver address](TEST.md#mt7922-fresh-enrollment) on shared channel 161 with no dongle, an empty profile and a controller restart. | Single-pass pairing with an unknown controller, fresh pairing on other channels, sustained downloads while sharing and controller wake from suspend. |
 | Panda Wireless PAU0B, MediaTek MT7610U, `mt76x0u` | One saved Xbox One controller delivered encrypted input on [dedicated channels 36 and 1](TEST.md#panda-pau0b-dedicated-mode) when the disconnected station was down before Xax started. Channel 36 connected on the first attempt. Channel 1 needed three. | With the station up but disconnected, setup repeatedly failed before Hello. Shared operation and new pairing remain untested. |
-| Killer Wi-Fi 6 AX1650s, Intel `iwlwifi`, Fedora 45 | On [shared channel 161](TEST.md#killer-ax1650s-shared-mode), one saved Xbox One pad reconnected and a second paired on the first reply. Both delivered encrypted input together and reconnected after a service restart. | Dedicated mode, other channels, long sessions and suspend. The driver logged [`Unhandled alg` warnings](#intel-unhandled-alg-warnings). |
-| Other computer cards | Tests model Linux interface limits for MediaTek `mt792x`, Intel `iwlwifi` (MVM and MLD), Realtek `rtw89` and Qualcomm `ath12k`. They also cover drivers that disable monitor mode. | These are capability checks. Radio setup, controller traffic and latency require live tests. |
+| Killer Wi-Fi 6 AX1650s, Intel `iwlwifi` | On Fedora 45 using [shared channel 161](TEST.md#killer-ax1650s-shared-mode), one saved Xbox One pad reconnected and a second paired on the first reply. Both delivered encrypted input together and reconnected after a service restart. In [dedicated mode](TEST.md#killer-ax1650s-dedicated-mode), unpairing and re-pairing one of two controllers left the other connected. | Other shared channels, long sessions and suspend. The driver logged [`Unhandled alg` warnings](#intel-unhandled-alg-warnings) in shared mode. |
+| [Other computer cards](#cards-that-need-hardware-testing) | Simulations cover Linux interface limits and drivers that lack monitor mode. | Radio setup, controller traffic and latency require live tests. |
 
 ### Polling with two controllers
 

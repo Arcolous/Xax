@@ -242,6 +242,10 @@ The [`Unhandled alg` warnings](WIFI.md#intel-unhandled-alg-warnings) carried two
 
 With the AP active, [mac80211](https://codebrowser.dev/linux/linux/net/mac80211/iface.c.html#1435) can run the passive monitor without adding a monitor interface to the driver. The [Intel driver](https://codebrowser.dev/linux/linux/drivers/net/wireless/intel/iwlwifi/mvm/rxmq.c.html#507) still issues the warning and rate-limits messages. Warning counts cannot measure packet loss.
 
+### Killer AX1650s dedicated mode
+
+Two controllers connected to the Killer Wi-Fi 6 AX1650s in dedicated mode. With both connected, we unpaired one controller and paired it again. The other controller stayed connected throughout.
+
 ### Panda PAU0B dedicated mode
 
 On Fedora 45 with kernel `7.3.9-300.fc45.x86_64`, Xax 0.5.1 from the working tree at `2d57dbd` used a Panda Wireless PAU0B (MediaTek MT7610U, USB `0e8d:7610`, `mt76x0u`). One saved Xbox One controller (`045e:02d1`, firmware 1.1.279.2) was expected to reconnect and deliver encrypted input. Ethernet stayed active, the MT7922 stayed offline and pairing stayed closed. The radio-only check passed on channels 36, 161 and 1.
