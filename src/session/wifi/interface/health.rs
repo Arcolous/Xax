@@ -350,7 +350,7 @@ mod tests {
             .is_some_and(|ssid| (1..=32).contains(&ssid.len()) && ssid.iter().any(|&b| b != 0));
         println!("Station provides a network identity for passive history: {identified}");
         let phy = number(&station, WIPHY).unwrap();
-        let mhz = number(&station, FREQ).unwrap();
+        let mhz = number(super::super::station_link(&station)?, FREQ).unwrap();
         let mut watch = Watch::new(&format!("xax{phy}rx"), mhz).unwrap();
         let start = watch
             .sample(parent)

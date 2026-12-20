@@ -40,8 +40,8 @@ const DEL_STATION: u8 = 20;
 const SET_BSS: u8 = 25;
 
 // Stable values from linux/nl80211.h.
-const WIPHY: u16 = 1;
-const IFINDEX: u16 = 3;
+pub(super) const WIPHY: u16 = 1;
+pub(super) const IFINDEX: u16 = 3;
 const IFNAME: u16 = 4;
 const IFTYPE: u16 = 5;
 const MAC: u16 = 6;
@@ -56,7 +56,7 @@ const MONITOR_FLAGS: u16 = 23;
 const SUPPORTED: u16 = 32;
 const BASIC_RATES: u16 = 36;
 const FREQ: u16 = 38;
-const FRAME_DATA: u16 = 51;
+pub(super) const FRAME_DATA: u16 = 51;
 const SSID: u16 = 52;
 const STA_FLAGS2: u16 = 67;
 const PRIVACY: u16 = 70;
@@ -71,6 +71,8 @@ const WIDTH: u16 = 159;
 const STA_CAPABILITY: u16 = 171;
 const SPLIT_WIPHY_DUMP: u16 = 174;
 const SOCKET_OWNER: u16 = 204;
+const MLO_LINKS: u16 = 312;
+const MLO_LINK_ID: u16 = 313;
 
 const STATION: u32 = 2;
 const AP: u32 = 3;
@@ -209,10 +211,52 @@ fn ap_role(mode: Mode, phy: &[u8]) -> u32 {
     }
 }
 
-fn check_shared_width(station: &[u8]) -> io::Result<()> {
+// GET_INTERFACE moves the channel definition into NL80211_ATTR_MLO_LINKS
+// for a multi-link device. A single complete link gives us one unambiguous
+// primary channel. Never pick a link, or treat an unresolved link as idle.
+fn station_link(station: &[u8]) -> io::Result<&[u8]> {
+    let [links, freq, width] =
+        netlink::fields(station, [MLO_LINKS, FREQ, WIDTH]).ok_or_else(invalid)?;
+    let Some(links) = links else {
+        return Ok(station);
+    };
+    let (index, link) = attributes(links).next().ok_or_else(invalid)?;
+    if links.len() != 4 + link.len().next_multiple_of(4) {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "Xbox Wireless needs a single Wi-Fi link to determine the shared channel",
+        ));
+    }
+    let [Some([id]), Some(addr), Some(mhz), Some(link_width)] =
+        netlink::fields(link, [MLO_LINK_ID, MAC, FREQ, WIDTH]).ok_or_else(invalid)?
+    else {
+        return Err(super::station_changed());
+    };
+    if *id >= 15
+        || index != u16::from(*id) + 1
+        || addr.len() != 6
+        || addr[0] & 1 != 0
+        || addr == [0; 6]
+        || mhz.len() != 4
+        || mhz == [0; 4]
+        || link_width.len() != 4
+        || freq.is_some_and(|v| v != mhz)
+        || width.is_some_and(|v| v != link_width)
+    {
+        return Err(invalid());
+    }
+    Ok(link)
+}
+
+fn station_uses(station: &[u8], mac: Mac) -> io::Result<bool> {
+    let link = station_link(station)?;
+    Ok(get(station, MAC) == Some(&mac) || get(link, MAC) == Some(&mac))
+}
+
+fn check_shared_width(link: &[u8]) -> io::Result<()> {
     // nl80211_chan_width values 6..12 describe channels narrower than
     // the Xbox AP. Wider channels can share their primary 20 MHz.
-    if matches!(number(station, WIDTH), Some(6..=12)) {
+    if matches!(number(link, WIDTH), Some(6..=12)) {
         return Err(io::Error::new(
             io::ErrorKind::NetworkDown,
             "Xbox Wireless cannot share a Wi-Fi channel narrower than 20 MHz",
@@ -228,7 +272,7 @@ impl Sharing {
                 "radio does not advertise AP and monitor alongside a station",
             ));
         }
-        check_shared_width(station)?;
+        check_shared_width(station_link(station)?)?;
         // The station's BSS parameters are optional. If unavailable, the
         // kernel still checks the combination when starting the AP.
         if self == Self::MatchBeacon
@@ -280,7 +324,7 @@ fn check_channel(mode: Mode, current: Option<u32>, available: &[u8]) -> io::Resu
     Ok(channel)
 }
 
-fn unicast_address(permanent: &str) -> io::Result<Mac> {
+pub(super) fn unicast_address(permanent: &str) -> io::Result<Mac> {
     let mut parts = permanent.split(':');
     let mut factory = [0; 6];
     for byte in &mut factory {
@@ -341,7 +385,7 @@ fn seen_recently(results: &[u8], mac: &Mac, mhz: u32) -> bool {
 }
 
 fn check_address(mode: Mode, station: &[u8], mac: Mac, path: &Path) -> io::Result<()> {
-    if get(station, MAC) != Some(&mac) {
+    if !station_uses(station, mac)? {
         return Ok(());
     }
     // The original receiver can already expose its Xbox BSSID as the
@@ -475,7 +519,7 @@ fn active_frequency(data: &[u8], path: &Path) -> io::Result<Option<u32>> {
         return Err(io::Error::other("select a managed Wi-Fi interface"));
     }
     let connected = carrier(path)?;
-    let mhz = number(data, FREQ);
+    let mhz = number(station_link(data)?, FREQ);
     if connected && mhz.is_none() {
         return Err(io::Error::other(
             "cannot determine connected Wi-Fi frequency",
@@ -518,6 +562,11 @@ fn prefer_channel(scan: &mut [u8], channel: u8) {
 }
 
 impl Mode {
+    fn tx_feedback(self, mt7922: bool) -> bool {
+        // Retain the measured monitor-only path on both reference radios.
+        !mt7922 && !matches!(self, Self::Receiver { .. })
+    }
+
     pub fn is_shared(self) -> bool {
         matches!(self, Self::Share | Self::Independent)
     }
@@ -567,13 +616,14 @@ pub(super) struct Plan {
     pub phy: u32,
     pub pairing_support: [pairing::Support; 2],
     parent: u32,
-    roam: Option<(roam::Target, Sharing)>,
+    roam: Option<roam::Target>,
     pub mac: Mac,
     pub scan: Vec<u8>,
     pub mode: Mode,
     pub wake: Option<wow::Trigger>,
     ap_role: u32,
     concurrent: bool,
+    tx_feedback: bool,
 }
 
 fn mt7922(device: &Path) -> bool {
@@ -692,8 +742,7 @@ impl Survey {
             current,
             channels,
         } = self;
-        let ap_role = support.role;
-        let sharing = support.combination;
+        let mut ap_role = support.role;
         if ap_role == P2P_GO {
             println!("Sharing with a Wi-Fi Direct group owner.");
         }
@@ -721,7 +770,7 @@ impl Survey {
             .filter(|_| mode == Mode::Share && !probe)
             .and_then(|ssid| passive::History::open(mac, ssid));
         let roam = if let (Mode::Share, Some(mhz @ 5925..=7125)) = (mode, current) {
-            sharing.check(&station, || None)?;
+            support.combination.check(&station, || None)?;
             let target =
                 roam::Target::find(name, parent, mhz, &channels, !probe, history.as_ref())?;
             if probe {
@@ -729,15 +778,20 @@ impl Survey {
                     "Sharing would roam from 6 GHz to 5 GHz on this network. Wi-Fi is unchanged."
                 );
             }
-            Some((target, sharing))
+            Some(target)
         } else {
             if mode == Mode::Share {
-                sharing.check(&station, || health::station_interval(&nl, parent))?;
+                ap_role = support.shared_role(&hardware, &station, || {
+                    health::station_interval(&nl, parent)
+                })?;
+                if ap_role != support.role {
+                    println!("The Wi-Fi beacon interval rules out AP mode. Using P2P-GO.");
+                }
             }
             None
         };
         let channel = match &roam {
-            Some((target, _)) => target.channel,
+            Some(target) => target.channel,
             None => check_channel(mode, current, &channels)?,
         };
         Ok(Plan {
@@ -759,6 +813,7 @@ impl Survey {
             ap_role,
             concurrent: mode.is_shared()
                 && sharing_support(&hardware, ap_role, 2) == Sharing::Supported,
+            tx_feedback: mode.tx_feedback(mt7922),
         })
     }
 }
@@ -807,6 +862,9 @@ impl Plan {
             Err(e) => return Err(e),
         };
         let mut plan = survey.plan(name, mode, false)?;
+        if wake.is_some() && plan.ap_role != AP {
+            return Err(super::station_changed());
+        }
         plan.wake = wake;
         Ok(plan)
     }
@@ -821,25 +879,36 @@ impl Plan {
         if self.mode != Mode::Share {
             return Ok(None);
         }
-        let (target, sharing) = self.roam.take().unzip();
-        let guard = roam::SharedConnection::start(name, self.parent, self.phy, target)?;
-        let Some(sharing) = sharing else {
-            return Ok(guard);
+        let Some(target) = self.roam.take() else {
+            return roam::SharedConnection::start(name, self.parent, self.phy, None);
         };
+        let guard = roam::SharedConnection::start(name, self.parent, self.phy, Some(target))?;
         let channel = self.scan[0];
         let station = query(&self.nl, self.parent)?;
         check_station(&station, Some(frequency(channel)))?;
-        sharing.check(&station, || health::station_interval(&self.nl, self.parent))?;
-        if !allowed(&hardware(&self.nl, self.phy)?, channel) {
+        let phy = hardware(&self.nl, self.phy)?;
+        if !allowed(&phy, channel) {
             return Err(io::Error::other(
                 "Wi-Fi channel is no longer permitted for Xbox Wireless",
             ));
         }
+        // Recheck the chosen role against current capabilities and the
+        // destination BSS before creating either temporary interface.
+        let support = capabilities::ModeSupport::for_role(&phy, self.mode, true, self.ap_role);
+        support.check()?;
+        let role = support.shared_role(&phy, &station, || {
+            health::station_interval(&self.nl, self.parent)
+        })?;
+        if role != self.ap_role {
+            println!("The new Wi-Fi beacon interval rules out AP mode. Using P2P-GO.");
+            self.ap_role = role;
+        }
+        self.concurrent = sharing_support(&phy, role, 2) == Sharing::Supported;
         Ok(guard)
     }
 
     pub fn use_saved(&mut self, mac: Mac) -> io::Result<()> {
-        if get(&query(&self.nl, self.parent)?, MAC) == Some(&mac) {
+        if station_uses(&query(&self.nl, self.parent)?, mac)? {
             return Err(io::Error::other("Wi-Fi address conflict"));
         }
         self.mac = mac;
@@ -1000,7 +1069,7 @@ impl Plan {
             }
             let expected = (self.mode == Mode::Share).then(|| frequency(channel));
             check_station(&station, expected)?;
-            if get(&station, MAC) == Some(&self.mac) {
+            if station_uses(&station, self.mac)? {
                 return Err(io::Error::other("Wi-Fi address conflict during startup"));
             }
         }
@@ -1026,6 +1095,11 @@ impl Plan {
         };
         channels.check_parent(&self.nl, self.scan[0])?;
         let interfaces = Interfaces {
+            feedback: if self.tx_feedback {
+                super::feedback::Listener::open(&self.nl, self.phy, ap, self.mac).ok()
+            } else {
+                None
+            },
             nl: self.nl,
             channels,
             monitor,
@@ -1040,6 +1114,7 @@ impl Plan {
 
 pub(super) struct Interfaces {
     nl: Nl80211,
+    pub feedback: Option<super::feedback::Listener>,
     pub channels: Channels,
     pub monitor: u32,
 }
@@ -1103,11 +1178,12 @@ fn check_station(parent: &[u8], expected: Option<u32>) -> io::Result<()> {
     if number(parent, IFTYPE) != Some(STATION) {
         return Err(io::Error::other("Wi-Fi station interface changed"));
     }
-    if number(parent, FREQ) != expected {
+    let link = station_link(parent)?;
+    if number(link, FREQ) != expected {
         return Err(super::station_changed());
     }
     if expected.is_some() {
-        check_shared_width(parent)?;
+        check_shared_width(link)?;
     }
     Ok(())
 }
@@ -1124,14 +1200,13 @@ impl Channels {
         self.check_watch()?;
         let station = query(nl, self.parent)?;
         if number(&station, WIPHY) != Some(self.phy)
-            || (!matches!(self.station, Station::Exclusive)
-                && get(&station, MAC) == Some(&self.mac))
+            || (!matches!(self.station, Station::Exclusive) && station_uses(&station, self.mac)?)
         {
             return Err(io::Error::other("Wi-Fi station changed while sharing"));
         }
         let expected = match self.station.watch().map(|w| w.phase()) {
             None | Some(nm::Phase::Idle) => None,
-            Some(nm::Phase::Connecting) if number(&station, FREQ).is_none() => None,
+            Some(nm::Phase::Connecting) if number(station_link(&station)?, FREQ).is_none() => None,
             Some(nm::Phase::End) => return Err(super::station_changed()),
             _ => Some(frequency(channel)),
         };
@@ -1512,8 +1587,8 @@ impl Interfaces {
 
     // Management replies belong to the AP. Use its normal transmit path
     // with hardware retries on the current channel. A returned cookie means
-    // submission only. mac80211 reports actual TX status on the monitor.
-    pub fn management(&self, frame: &[u8]) -> io::Result<()> {
+    // submission only. The monitor or a matching TX status reports delivery.
+    pub fn management(&self, frame: &[u8]) -> io::Result<u64> {
         let mut attrs = Attributes::default();
         attrs.number(IFINDEX, self.channels.ap);
         attrs.put(FRAME_DATA, frame);
@@ -1871,6 +1946,89 @@ mod tests {
         let mut data = Attributes::default();
         data.put(WOWLAN_TRIGGERS_SUPPORTED | 0x8000, generic.bytes());
         assert!(wake_support(data.bytes()).contains("no Xbox trigger"));
+    }
+
+    #[test]
+    fn one_mlo_link_uses_its_channel_width_and_both_station_addresses() -> io::Result<()> {
+        let dir = std::env::temp_dir().join(format!("xax-mlo-{}", std::process::id()));
+        fs::create_dir_all(&dir)?;
+        fs::write(dir.join("carrier"), "1\n")?;
+        let mld = [2; 6];
+        let address = [4; 6];
+        let station = |width| {
+            let mut link = Attributes::default();
+            link.put(MLO_LINK_ID, &[3]);
+            link.put(MAC, &address);
+            link.number(FREQ, frequency(161));
+            link.number(WIDTH, width);
+            let mut links = Attributes::default();
+            links.put(0x8004, link.bytes());
+            let mut station = Attributes::default();
+            station.number(IFTYPE, STATION);
+            station.put(MAC, &mld);
+            station.put(0x8000 | MLO_LINKS, links.bytes());
+            station
+        };
+        let wide = station(3);
+        let expected = Some(frequency(161));
+        assert_eq!(active_frequency(wide.bytes(), &dir)?, expected);
+        check_station(wide.bytes(), expected)?;
+        assert!(check_station(wide.bytes(), None).is_err());
+        assert!(check_station(wide.bytes(), Some(frequency(36))).is_err());
+        assert!(check_station(station(6).bytes(), expected).is_err());
+        for mac in [mld, address] {
+            assert!(check_address(Mode::Share, wide.bytes(), mac, &dir).is_err());
+        }
+        check_address(Mode::Share, wide.bytes(), [6; 6], &dir)?;
+        fs::write(dir.join("carrier"), "0\n")?;
+        assert!(active_frequency(wide.bytes(), &dir).is_err());
+        fs::remove_dir_all(dir)
+    }
+
+    #[test]
+    fn ambiguous_mlo_reports_are_neither_idle_nor_safe_to_share() {
+        let mut link = Attributes::default();
+        link.put(MLO_LINK_ID, &[0]);
+        link.put(MAC, &[2; 6]);
+        link.number(FREQ, frequency(36));
+        link.number(WIDTH, 1);
+        let nested = |index, link: &[u8]| {
+            let mut list = Attributes::default();
+            list.put(index, link);
+            list
+        };
+        let list = nested(1, link.bytes());
+        let reject = |links: &[u8], extra: &[(u16, u32)]| {
+            let mut station = Attributes::default();
+            station.number(IFTYPE, STATION);
+            for &(id, value) in extra {
+                station.number(id, value);
+            }
+            station.put(MLO_LINKS, links);
+            assert!(check_station(station.bytes(), None).is_err());
+            assert!(check_station(station.bytes(), Some(frequency(36))).is_err());
+        };
+        for n in 0..list.bytes().len() {
+            reject(&list.bytes()[..n], &[]);
+        }
+        reject(list.bytes(), &[(FREQ, frequency(1))]);
+        reject(list.bytes(), &[(WIDTH, 6)]);
+        reject(list.bytes(), &[(MLO_LINKS, 0)]);
+        reject(nested(2, link.bytes()).bytes(), &[]);
+        reject(
+            nested(1, &link.bytes()[..link.bytes().len() - 8]).bytes(),
+            &[],
+        );
+        let mut second = Attributes::default();
+        second.put(MLO_LINK_ID, &[1]);
+        second.put(MAC, &[4; 6]);
+        second.number(FREQ, frequency(1));
+        second.number(WIDTH, 1);
+        let both = [list.bytes(), nested(2, second.bytes()).bytes()].concat();
+        reject(&both, &[(FREQ, frequency(36))]);
+        reject(&both[..both.len() - 1], &[]);
+        link.number(FREQ, frequency(36));
+        reject(nested(1, link.bytes()).bytes(), &[]);
     }
 
     #[test]

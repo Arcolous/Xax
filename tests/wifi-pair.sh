@@ -28,7 +28,7 @@ print(paths[0])')
     trial=session::wifi::pairing_lab::isolated_enrollment
     "$runner" --ignored --list --exact "$trial" | grep -Fxq "$trial: test"
     if $check; then
-        exec "$runner" pairing_retry pairing_station pairing_monitor duplicate_pairing_status explicit_delivery_failures missed_pairing_ pairing_lab::
+        exec "$runner" pairing_retry pairing_station pairing_monitor duplicate_pairing_status explicit_delivery_failures missed_pairing_ pairing_lab:: pairing_feedback encryption_feedback feedback::tests::
     fi
 fi
 if [[ ! -d /sys/class/net/$wifi/phy80211 || -e /run/xax-sleep ]]; then

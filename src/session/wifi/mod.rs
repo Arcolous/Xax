@@ -2,6 +2,7 @@
 //! The session still authorizes every association and authenticates
 //! the controller before accepting protected GIP or creating Linux devices.
 mod ccmp;
+mod feedback;
 mod frames;
 mod interface;
 mod netlink;
@@ -774,6 +775,7 @@ trait Air {
     fn tune(&self, channel: u8, pairing: bool) -> io::Result<()>;
     fn retry_pairing(&self, frame: &[u8]) -> io::Result<()>;
     fn pairing_station(&self, peer: Mac, add: bool) -> io::Result<()>;
+    fn management(&self, frame: &[u8]) -> io::Result<u64>;
     fn transmit(&self, frame: &[u8], setup: bool) -> io::Result<()>;
 }
 
@@ -796,6 +798,7 @@ struct Peer {
     encryption_reply: Cell<EncryptionReply>,
     setup: bool,
     next_empty: Option<Instant>,
+    skip_empty: bool,
     null: [u8; 26],
     pending: RefCell<VecDeque<Command>>,
     stalled: Cell<bool>,
@@ -805,7 +808,7 @@ struct Peer {
 #[derive(Clone, Copy, PartialEq)]
 enum EncryptionReply {
     Unsent,
-    AwaitingAck,
+    AwaitingAck(u64),
     Closed,
 }
 
@@ -963,7 +966,7 @@ impl Peer {
             .is_some()
         {}
         let mut command = pending.pop_front();
-        if command.is_none() && self.next_empty.is_some_and(|due| now < due) {
+        if command.is_none() && (self.skip_empty || self.next_empty.is_some_and(|due| now < due)) {
             return Ok(());
         }
         let mut null = self.null;
@@ -983,6 +986,19 @@ impl Peer {
                 {
                     self.start_sent = true;
                 }
+                Ok(())
+            }
+            // Only a post-setup empty reply is optional. An explicit
+            // refusal applies to this association, never to queued commands.
+            Err(e)
+                if command.is_none()
+                    && !self.setup
+                    && e.raw_os_error() == Some(nix::libc::EOPNOTSUPP) =>
+            {
+                self.skip_empty = true;
+                eprintln!(
+                    "Wi-Fi driver rejected an empty reply. Skipping these replies for this controller until reconnect."
+                );
                 Ok(())
             }
             // The nonblocking socket can reject a submission under load.
@@ -1050,14 +1066,15 @@ impl<T: Air> Wifi<T> {
     // A management response is specific to this request and channel.
     // Never queue a stale reply or stall other players waiting to retry.
     fn send(&self, peer: Mac, kind: u16, body: &[u8]) -> io::Result<bool> {
-        match self
-            .io
-            .transmit(&wire::frame(kind, self.mac, peer, body), false)
-        {
-            Ok(()) => Ok(true),
+        Ok(self.submit(peer, kind, body)?.is_some())
+    }
+
+    fn submit(&self, peer: Mac, kind: u16, body: &[u8]) -> io::Result<Option<u64>> {
+        match self.io.management(&wire::frame(kind, self.mac, peer, body)) {
+            Ok(cookie) => Ok(Some(cookie)),
             // A missing netlink response leaves submission uncertain. Wait
             // for a fresh request from the pad instead of replaying the frame.
-            Err(e) if tx_rejected(&e) || e.kind() == io::ErrorKind::TimedOut => Ok(false),
+            Err(e) if tx_rejected(&e) || e.kind() == io::ErrorKind::TimedOut => Ok(None),
             Err(e) => {
                 eprintln!("Xbox management reply rejected: {e}");
                 Err(e)
@@ -1152,7 +1169,7 @@ impl<T: Air> Session<'_, Wifi<T>> {
         }
         // receive_wifi already handles QoS polls and verifies CCMP. Data
         // opens a window only after the usual per-TID replay check.
-        if let Some(Event::Gip(id, mac, true, _, _, pn)) = self.receive_wifi(frame, now)?
+        if let Some(Event::Gip(id, mac, true, _, _, pn)) = self.receive_wifi(frame, None, now)?
             && let Some(client) = self.clients.matched(id, mac, now)
             && client.link == super::Link::Encrypted
             && client.fresh(pn)
@@ -1168,6 +1185,7 @@ impl<T: Air> Session<'_, Wifi<T>> {
         Incoming {
             peer, signal, kind, ..
         }: Incoming<'a>,
+        cookie: Option<u64>,
         now: Instant,
     ) -> io::Result<Option<Event<'a>>> {
         let Some((&slot, station)) = self.r.peers.iter_mut().find(|(_, p)| p.mac == peer) else {
@@ -1197,7 +1215,10 @@ impl<T: Air> Session<'_, Wifi<T>> {
                 let Some(client) = self.clients.matched(slot, peer, now) else {
                     return Ok(None);
                 };
-                if station.encryption_reply.get() != EncryptionReply::AwaitingAck {
+                let EncryptionReply::AwaitingAck(pending) = station.encryption_reply.get() else {
+                    return Ok(None);
+                };
+                if cookie.is_some_and(|id| id != pending) {
                     return Ok(None);
                 }
                 station.encryption_reply.set(EncryptionReply::Closed);
@@ -1332,6 +1353,7 @@ impl<T: Air> Wireless for Wifi<T> {
                 encryption_reply: Cell::new(EncryptionReply::Unsent),
                 setup: true,
                 next_empty: None,
+                skip_empty: false,
                 null: null.try_into().unwrap(),
                 pending: RefCell::default(),
                 stalled: Cell::new(false),
@@ -1395,15 +1417,15 @@ impl<T: Air> Wireless for Wifi<T> {
         else {
             return Err(io::Error::other("missing Wi-Fi link key"));
         };
-        if !self.send(peer, 0x70, &wire::ENCRYPT_CONFIRM)? {
+        let Some(cookie) = self.submit(peer, 0x70, &wire::ENCRYPT_CONFIRM)? else {
             return Ok(false);
-        }
+        };
         // A successfully submitted response to a repeated request already
         // replaces the first reply. Never rearm its automatic retry.
         station
             .encryption_reply
             .set(match station.encryption_reply.get() {
-                EncryptionReply::Unsent => EncryptionReply::AwaitingAck,
+                EncryptionReply::Unsent => EncryptionReply::AwaitingAck(cookie),
                 _ => EncryptionReply::Closed,
             });
         // The pad has accepted Security Complete. Retire its cleartext
@@ -1536,6 +1558,28 @@ impl<T: Air> Session<'_, Wifi<T>> {
         let Some(frame) = frames::parse(bytes, self.r.mac) else {
             return Ok(());
         };
+        self.wifi_frame(frame, None, now)
+    }
+
+    fn wifi_status(&mut self, report: feedback::Report, now: Instant) -> io::Result<()> {
+        self.wifi_frame(
+            Incoming {
+                peer: report.peer,
+                signal: None,
+                mhz: None,
+                kind: Kind::Sent(report.reply, report.acked),
+            },
+            Some(report.cookie),
+            now,
+        )
+    }
+
+    fn wifi_frame(
+        &mut self,
+        frame: Incoming<'_>,
+        cookie: Option<u64>,
+        now: Instant,
+    ) -> io::Result<()> {
         // The monitor socket survives AP restarts. A queued request from the
         // previous channel must not reserve an invitation or hold up a scan.
         if self.r.peers.is_empty()
@@ -1590,7 +1634,7 @@ impl<T: Air> Session<'_, Wifi<T>> {
             && self.clients.existing_slot(peer).is_none();
         let event = match frame.kind {
             Kind::Sent(Reply::Pairing(tx), acked) if invited => {
-                return self.pairing_status(peer, tx, acked, now);
+                return self.pairing_status(peer, tx, acked, cookie, now);
             }
             Kind::Sent(stage @ (Reply::Association | Reply::Reassociation), acked)
                 if self.clients.existing_slot(peer).is_some() =>
@@ -1665,7 +1709,7 @@ impl<T: Air> Session<'_, Wifi<T>> {
                 }
                 None
             }
-            _ => self.receive_wifi(frame, now)?,
+            _ => self.receive_wifi(frame, cookie, now)?,
         };
         if let Some(event) = event {
             self.handle(Some(event), now)?;
@@ -1800,8 +1844,12 @@ impl Session<'_, Wifi<socket::Socket>> {
                 next_power = now + power::POLL;
             }
             // No read thread, userspace queue, or batch timer on the input path.
-            if let Some(n) = self.r.io.read(&mut data, self.poll_timeout(now))? {
-                self.wifi_packet(&mut data[..n], Instant::now())?;
+            match self.r.io.read_input(&mut data, self.poll_timeout(now))? {
+                Some(socket::Input::Monitor(n)) => {
+                    self.wifi_packet(&mut data[..n], Instant::now())?
+                }
+                Some(socket::Input::Status(report)) => self.wifi_status(report, Instant::now())?,
+                None => (),
             }
             self.tick()?;
             let now = Instant::now();

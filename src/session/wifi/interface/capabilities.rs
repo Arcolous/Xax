@@ -57,6 +57,10 @@ impl ModeSupport {
         } else {
             ap_role(mode, data)
         };
+        Self::for_role(data, mode, channels, role)
+    }
+
+    pub(super) fn for_role(data: &[u8], mode: Mode, channels: bool, role: u32) -> Self {
         let supported = get(data, SUPPORTED).unwrap_or_default();
         let combination = if mode.is_shared() {
             sharing_support(data, role, 1)
@@ -80,6 +84,28 @@ impl ModeSupport {
             combination,
             channels,
         }
+    }
+
+    // Only switch an AP with a known beacon mismatch. A mandatory GO
+    // (including MT7922 sharing) never falls back to a conventional AP.
+    pub(super) fn shared_role(
+        self,
+        phy: &[u8],
+        station: &[u8],
+        interval: impl FnOnce() -> Option<u16>,
+    ) -> io::Result<u32> {
+        let tu = (self.combination == Sharing::MatchBeacon)
+            .then(interval)
+            .flatten();
+        if self.role == AP && tu.is_some_and(|v| v != XBOX_BEACON_TU) {
+            let go = Self::for_role(phy, Mode::Share, self.channels, P2P_GO);
+            if go.check().is_ok() && go.combination == Sharing::Supported {
+                go.combination.check(station, || None)?;
+                return Ok(P2P_GO);
+            }
+        }
+        self.combination.check(station, || tu)?;
+        Ok(self.role)
     }
 
     fn unavailable(self) -> Option<&'static str> {
@@ -480,6 +506,24 @@ mod tests {
     }
 
     #[test]
+    fn optional_tx_status_preserves_the_mt7922_and_receiver_paths() {
+        for mode in [
+            Mode::Share,
+            Mode::Independent,
+            DEDICATED,
+            Mode::Dedicated(Some(36)),
+        ] {
+            assert!(!mode.tx_feedback(true));
+            assert!(mode.tx_feedback(false));
+        }
+        let receiver = Mode::Receiver {
+            ifindex: 42,
+            resume: None,
+        };
+        assert!(!receiver.tx_feedback(false));
+    }
+
+    #[test]
     fn mt7922_sharing_never_falls_back_to_a_conventional_ap() {
         let combo = combination(&[(1, &[STATION]), (1, &[AP, P2P_GO])], 2, 1);
         let ap = combination(&[(1, &[STATION]), (1, &[AP])], 2, 1);
@@ -580,5 +624,49 @@ mod tests {
                 assert!(loss.eligible(support).is_err());
             }
         }
+    }
+
+    #[test]
+    fn shared_role_can_resolve_a_known_beacon_interval_mismatch_only_with_a_valid_go() {
+        let mut ap = combination(&[(1, &[STATION]), (1, &[AP])], 2, 1);
+        ap.put(3, &[]);
+        let go = combination(&[(1, &[STATION]), (1, &[P2P_GO])], 2, 1);
+        let phy = advertise(
+            radio(&[&ap, &go], true),
+            &[STATION, AP, P2P_GO, MONITOR],
+            None,
+        );
+        let select = |data: &Attributes, mt, tu, station: &[u8]| {
+            let mode = ModeSupport::read(data.bytes(), Mode::Share, true, mt);
+            mode.check()?;
+            mode.shared_role(data.bytes(), station, || tu)
+        };
+        assert_eq!(select(&phy, false, Some(100), &[]).unwrap(), AP);
+        assert_eq!(select(&phy, false, None, &[]).unwrap(), AP);
+        assert_eq!(select(&phy, false, Some(200), &[]).unwrap(), P2P_GO);
+        for tu in [None, Some(100), Some(200)] {
+            assert_eq!(select(&phy, true, tu, &[]).unwrap(), P2P_GO);
+        }
+        let no_tx = advertise_tx(
+            radio(&[&ap, &go], true),
+            &[STATION, AP, P2P_GO, MONITOR],
+            &[AP],
+            None,
+        );
+        assert!(select(&no_tx, false, Some(200), &[]).is_err());
+        let mut narrow = Attributes::default();
+        narrow.number(WIDTH, 6);
+        assert!(select(&phy, false, Some(200), narrow.bytes()).is_err());
+        let mut both = combination(&[(1, &[STATION]), (1, &[AP, P2P_GO])], 2, 1);
+        both.put(3, &[]);
+        let matched = advertise(radio(&[&both], true), &[STATION, AP, P2P_GO, MONITOR], None);
+        assert!(select(&matched, false, Some(200), &[]).is_err());
+        let ap_unrestricted = combination(&[(1, &[STATION]), (1, &[AP])], 2, 1);
+        let no_reverse = advertise(
+            radio(&[&both, &ap_unrestricted], true),
+            &[STATION, AP, P2P_GO, MONITOR],
+            None,
+        );
+        assert!(select(&no_reverse, true, Some(200), &[]).is_err());
     }
 }

@@ -334,6 +334,25 @@ async fn target_frequency(device: &Proxy<'static>) -> tray_zbus::Result<Option<u
 }
 
 impl State {
+    async fn confirm_target(&self, device: &Proxy<'static>, stage: u32) -> bool {
+        let channel = self.live_channel.load(Ordering::Acquire);
+        if channel == 0 {
+            return false;
+        }
+        let target =
+            tokio::time::timeout(Duration::from_millis(150), target_frequency(device)).await;
+        match target {
+            Ok(Ok(Some(mhz))) if mhz == interface::frequency(channel) => return true,
+            Ok(Ok(Some(mhz))) => eprintln!(
+                "Releasing the Xbox AP on channel {channel}. Wi-Fi selected {mhz} MHz in state {stage}."
+            ),
+            _ => eprintln!(
+                "Releasing the Xbox AP. Wi-Fi did not confirm channel {channel} in state {stage}."
+            ),
+        }
+        false
+    }
+
     async fn follow(&self, device: &Proxy<'static>, old: u32, new: u32) -> bool {
         let channel = self.live_channel.load(Ordering::Acquire);
         if !self.concurrent || channel == 0 || u32::from(self.device.load(Ordering::Acquire)) != old
@@ -344,27 +363,14 @@ impl State {
             // Returning an unmanaged station to NetworkManager does not
             // select a network. Keep the controller AP through this step.
             (10, 20 | 30) | (20, 30) => {}
-            // NetworkManager may briefly request saved credentials after
-            // CONFIG and go back to PREPARE on the same activation. Keep
-            // tuning frozen and require the target again at the next CONFIG.
-            (50, 60) | (60, 40) => {}
-            (30, 40) | (40, 50) | (50 | 70 | 80 | 90, 70 | 80 | 90 | 100) if new > old => {
-                // Freeze tuning before reading the target. PREPARE can
-                // precede AP selection. CONFIG must confirm the frequency.
-                if old == 30 {
-                    self.device.store(40, Ordering::Release);
-                }
-                match tokio::time::timeout(Duration::from_millis(150), target_frequency(device))
-                    .await
-                {
-                    Ok(Ok(Some(mhz))) if mhz == interface::frequency(channel) => {}
-                    Ok(Ok(None)) if new == 40 => {}
-                    _ => {
-                        eprintln!(
-                            "Releasing the Xbox AP. Wi-Fi did not confirm channel {channel} in state {new}."
-                        );
-                        return false;
-                    }
+            // Freeze tuning at PREPARE. The AP proposed before association
+            // can be on another band, even through CONFIG and NEED_AUTH.
+            (30, 40) | (40, 50) | (50, 60) | (60, 40) => {}
+            (50 | 70 | 80 | 90, 70 | 80 | 90 | 100) if new > old => {
+                // Check at the first IP stage and every subsequent step,
+                // including a direct jump from CONFIG to ACTIVATED.
+                if !self.confirm_target(device, new).await {
+                    return false;
                 }
             }
             _ => return false,
@@ -497,17 +503,32 @@ impl StationWatch {
                 loop {
                     // Bound re-management and association independently of
                     // the packet loop. No D-Bus method changes station state.
-                    let timeout = match state.device.load(Ordering::Acquire) {
+                    let stage = state.device.load(Ordering::Acquire);
+                    let timeout = match stage {
                         20 | 40 | 60 => Some(Duration::from_secs(1)),
                         50 | 70 | 80 | 90 => Some(Duration::from_secs(8)),
                         _ => None,
                     };
+                    let next = async {
+                        if stage == 50 {
+                            // Give the supplicant up to one second to settle
+                            // on a BSS. A signal ends the wait immediately.
+                            // Only a matching target earns the rest of CONFIG's
+                            // existing deadline. Kernel channel checks continue.
+                            if let Ok(message) =
+                                tokio::time::timeout(Duration::from_secs(1), changes.next()).await
+                            {
+                                return message;
+                            }
+                            if !state.confirm_target(&device, 50).await {
+                                return None;
+                            }
+                        }
+                        changes.next().await
+                    };
                     let message = match timeout {
-                        Some(limit) => tokio::time::timeout(limit, changes.next())
-                            .await
-                            .ok()
-                            .flatten(),
-                        None => changes.next().await,
+                        Some(limit) => tokio::time::timeout(limit, next).await.ok().flatten(),
+                        None => next.await,
                     };
                     let Some(message) = message else { break };
                     let Ok((new, old, _)) = message.body().deserialize::<(u32, u32, u32)>() else {
@@ -874,6 +895,29 @@ mod tests {
             assert_eq!(watch.phase(), Phase::Sharing);
         }
 
+        // A network picker can nominate a different band before the
+        // supplicant associates on the controller's channel. Include the
+        // saved-credential detour seen on the MT7922.
+        for candidate in ["2437", "6135", "-"] {
+            start(&watch, 30)?;
+            emit(&watch, "40 50 60 40 50", candidate, 50)?;
+            assert_eq!(watch.phase(), Phase::Connecting);
+            assert!(watch.resume().is_err());
+            emit(&watch, "70 80 90 100", "5805", 100)?;
+            watch.resume()?;
+            assert_eq!(watch.live_channel(), Some(161));
+        }
+
+        // No state signal during a slow association. Read the current
+        // selection at the deadline, then still verify the final AP.
+        start(&watch, 30)?;
+        emit(&watch, "40 50", "2437", 50)?;
+        fs::write("/tmp/frequency", "5805")?;
+        thread::sleep(Duration::from_millis(1250));
+        assert_eq!(watch.phase(), Phase::Connecting);
+        advance(&watch, 100, "5805", 100)?;
+        watch.resume()?;
+
         // Never constrain association to this channel. Unknown targets,
         // incompatible bands and a late change of candidate all release it.
         for mhz in ["-", "0", "5180", "6135"] {
@@ -883,7 +927,7 @@ mod tests {
             advance(&watch, 50, mhz, END)?;
             assert!(watch.check().is_err());
         }
-        for (new, mhz) in [(70, "5180"), (120, "5805")] {
+        for (new, mhz) in [(70, "5180"), (70, "-"), (100, "6135"), (120, "5805")] {
             let watch = StationWatch::new(true);
             start(&watch, 30)?;
             advance(&watch, 40, "5805", 40)?;

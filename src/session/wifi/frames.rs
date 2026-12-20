@@ -77,6 +77,45 @@ pub(super) fn radiotap(rt: &[u8]) -> Option<(u8, Option<i8>, Option<u16>)> {
     (end <= rt.len() && flags & 0x40 == 0).then_some((flags, signal, mhz))
 }
 
+// Both monitor copies and nl80211 reports contain the transmitted MPDU.
+// They supply different metadata, but must identify the same reply.
+pub(super) fn tx_reply(mpdu: &[u8], mac: Mac) -> Option<(Mac, Reply)> {
+    let (header, body) = mpdu.split_first_chunk::<24>()?;
+    let peer: Mac = header[4..10].try_into().ok()?;
+    if header[10..16] != mac
+        || header[16..22] != mac
+        || peer == mac
+        || peer[0] & 1 != 0
+        || peer == [0; 6]
+    {
+        return None;
+    }
+    let sequence = u16::from_le_bytes([header[22], header[23]]);
+    let reply = match header[0] {
+        0x70 if header[1] & 0xc7 == 0 && sequence & 15 == 0 => {
+            if body == crate::wire::PAIR_RESPONSE {
+                Reply::Pairing(PairingTx {
+                    sequence: sequence >> 4,
+                    rate_500kbps: None,
+                    retries: None,
+                })
+            } else if body == crate::wire::ENCRYPT_CONFIRM {
+                Reply::Encryption
+            } else {
+                return None;
+            }
+        }
+        0x10 if body == crate::wire::ASSOC_RESPONSE => Reply::Association,
+        0x30 if body == crate::wire::ASSOC_RESPONSE => Reply::Reassociation,
+        0x88 if header[1] & 0x43 == 2 && matches!(body, [_, _, 4, 0x20, _, 0]) => Reply::Metadata {
+            sequence,
+            request: body[4],
+        },
+        _ => return None,
+    };
+    Some((peer, reply))
+}
+
 pub(super) fn parse(data: &mut [u8], mac: Mac) -> Option<Incoming<'_>> {
     let &[0, _, lo, hi] = data.first_chunk()? else {
         return None;
@@ -100,41 +139,17 @@ pub(super) fn parse(data: &mut [u8], mac: Mac) -> Option<Incoming<'_>> {
             return None;
         }
         let acked = flags & 1 == 0;
-        let (header, body) = mpdu.split_first_chunk::<24>()?;
-        if header[10..16] != mac || header[16..22] != mac {
-            return None;
+        let (peer, mut stage) = tx_reply(mpdu, mac)?;
+        if let Reply::Pairing(tx) = &mut stage {
+            // RATE is optional. DATA_RETRIES follows TX_FLAGS and
+            // the optional one-byte RTS_RETRIES field.
+            tx.rate_500kbps = (offset == 10 && rt[8] != 0).then_some(rt[8]);
+            if rt[6] & 2 != 0 {
+                tx.retries = Some(*rt.get(offset + 2 + usize::from(rt[6] & 1))?);
+            }
         }
-        let stage = match header[0] {
-            0x70 if body == crate::wire::PAIR_RESPONSE
-                && header[1] & 0xc7 == 0
-                && header[22] & 15 == 0 =>
-            {
-                // RATE is optional. DATA_RETRIES follows TX_FLAGS and
-                // the optional one-byte RTS_RETRIES field.
-                let retries = if rt[6] & 2 != 0 {
-                    Some(*rt.get(offset + 2 + usize::from(rt[6] & 1))?)
-                } else {
-                    None
-                };
-                Reply::Pairing(PairingTx {
-                    sequence: u16::from_le_bytes([header[22], header[23]]) >> 4,
-                    rate_500kbps: (offset == 10 && rt[8] != 0).then_some(rt[8]),
-                    retries,
-                })
-            }
-            0x70 if body == crate::wire::ENCRYPT_CONFIRM => Reply::Encryption,
-            0x10 if body == crate::wire::ASSOC_RESPONSE => Reply::Association,
-            0x30 if body == crate::wire::ASSOC_RESPONSE => Reply::Reassociation,
-            0x88 if header[1] & 0x43 == 2 && matches!(body, [_, _, 4, 0x20, _, 0]) => {
-                Reply::Metadata {
-                    sequence: u16::from_le_bytes([header[22], header[23]]),
-                    request: body[4],
-                }
-            }
-            _ => return None,
-        };
         return Some(Incoming {
-            peer: header[4..10].try_into().ok()?,
+            peer,
             kind: Kind::Sent(stage, acked),
             signal: None,
             mhz: None,
@@ -172,7 +187,9 @@ pub(super) fn parse(data: &mut [u8], mac: Mac) -> Option<Incoming<'_>> {
         (0x20, 0) if mpdu.len() >= 34 => Kind::Reassociate,
         (0xa0, 0) => Kind::Disconnect,
         (0x40, 0) => Kind::Probe,
-        (0xc8, 1) if mpdu.len() == 26 => Kind::Poll {
+        // A driver can include alignment padding after the QoS header,
+        // even for an empty poll. Never consume an unflagged trailer.
+        (0xc8, 1) if mpdu.len() == 26 || (flags & 0x20 != 0 && mpdu.len() == 28) => Kind::Poll {
             tid: mpdu[24] & 15,
             seq: u16::from_le_bytes([header[22], header[23]]) >> 4,
             retry: header[1] & 8 != 0,

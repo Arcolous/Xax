@@ -1,5 +1,5 @@
 //! Small synchronous Linux UAPI client. Large radio capabilities span multiple messages.
-//! Never subscribe to scan, station or traffic notifications.
+//! Keep asynchronous management TX feedback off the request socket.
 use nix::{
     libc,
     poll::{PollFd, PollFlags, poll},
@@ -46,6 +46,22 @@ pub(super) fn get(data: &[u8], kind: u16) -> Option<&[u8]> {
     attributes(data).find(|(id, _)| *id == kind).map(|(_, v)| v)
 }
 
+// For a single record (never a split dump), reject duplicate selected
+// fields and truncated tails. Missing optional attributes stay distinguishable.
+pub(super) fn fields<const N: usize>(data: &[u8], ids: [u16; N]) -> Option<[Option<&[u8]>; N]> {
+    let mut values = [None; N];
+    let mut len = 0;
+    for (kind, value) in attributes(data) {
+        len += 4 + value.len().next_multiple_of(4);
+        if let Some(i) = ids.iter().position(|&id| id == kind)
+            && values[i].replace(value).is_some()
+        {
+            return None;
+        }
+    }
+    (len == data.len()).then_some(values)
+}
+
 pub(super) fn number(data: &[u8], kind: u16) -> Option<u32> {
     Some(u32::from_ne_bytes(get(data, kind)?.try_into().ok()?))
 }
@@ -56,7 +72,7 @@ fn invalid() -> io::Error {
 
 // NL80211_CMD_FRAME and NL80211_ATTR_COOKIE from linux/nl80211.h.
 pub(super) const FRAME: u8 = 59;
-const COOKIE: u16 = 88;
+pub(super) const COOKIE: u16 = 88;
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum Reply {
@@ -187,9 +203,13 @@ fn parse(
             return Err(invalid());
         }
         if reply == Reply::Frame {
-            if h[16] != FRAME || get(&bytes[20..size], COOKIE).is_none_or(|v| v.len() != 8) {
+            let [Some(cookie)] = fields(&bytes[20..size], [COOKIE]).ok_or_else(invalid)? else {
+                return Err(invalid());
+            };
+            if h[16] != FRAME || cookie.len() != 8 {
                 return Err(invalid());
             }
+            result.extend_from_slice(cookie);
             return Ok(true);
         }
         result.extend_from_slice(&bytes[20..size]);
@@ -203,7 +223,17 @@ fn parse(
 
 pub(super) struct Nl80211 {
     socket: Socket,
-    family: u16,
+    pub family: u16,
+    pub mlme: Option<u32>,
+}
+
+// CTRL_ATTR_MCAST_GROUPS contains nested NAME/ID pairs. The group ID
+// is dynamically assigned, independent of the nl80211 family ID.
+fn mlme_group(data: &[u8]) -> Option<u32> {
+    attributes(get(data, libc::CTRL_ATTR_MCAST_GROUPS as u16)?)
+        .find(|(_, group)| get(group, 1) == Some(b"mlme\0"))
+        .and_then(|(_, group)| number(group, 2))
+        .filter(|&id| id != 0)
 }
 
 impl Nl80211 {
@@ -221,7 +251,11 @@ impl Nl80211 {
             .and_then(|b| b.try_into().ok())
             .map(u16::from_ne_bytes)
             .ok_or_else(invalid)?;
-        Ok(Self { socket, family })
+        Ok(Self {
+            socket,
+            family,
+            mlme: mlme_group(&data),
+        })
     }
 
     pub fn query(&self, cmd: u8, attrs: &Attributes) -> io::Result<Vec<u8>> {
@@ -229,10 +263,13 @@ impl Nl80211 {
             .request(self.family, &[cmd, 1, 0, 0], attrs, Reply::Query)
     }
 
-    pub fn submit_frame(&self, attrs: &Attributes) -> io::Result<()> {
-        self.socket
-            .request(self.family, &[FRAME, 1, 0, 0], attrs, Reply::Frame)
-            .map(drop)
+    pub fn submit_frame(&self, attrs: &Attributes) -> io::Result<u64> {
+        let cookie = self
+            .socket
+            .request(self.family, &[FRAME, 1, 0, 0], attrs, Reply::Frame)?;
+        Ok(u64::from_ne_bytes(
+            cookie.try_into().map_err(|_| invalid())?,
+        ))
     }
 
     pub fn dump(&self, cmd: u8, attrs: &Attributes) -> io::Result<Vec<u8>> {
@@ -374,6 +411,21 @@ mod tests {
     }
 
     #[test]
+    fn feedback_group_uses_the_advertised_mlme_id() {
+        let mut groups = Attributes::default();
+        for (i, name) in [(1, b"scan\0"), (2, b"mlme\0")] {
+            let mut group = Attributes::default();
+            group.put(1, name);
+            group.number(2, i * 55);
+            groups.put(i as u16, group.bytes());
+        }
+        let mut family = Attributes::default();
+        assert_eq!(mlme_group(family.bytes()), None);
+        family.put(libc::CTRL_ATTR_MCAST_GROUPS as u16, groups.bytes());
+        assert_eq!(mlme_group(family.bytes()), Some(110));
+    }
+
+    #[test]
     fn frame_submission_needs_a_matching_kernel_cookie() -> io::Result<()> {
         let mut msg = [0; 32];
         msg[..4].copy_from_slice(&32u32.to_ne_bytes());
@@ -382,8 +434,15 @@ mod tests {
         msg[16] = FRAME;
         msg[20..22].copy_from_slice(&12u16.to_ne_bytes());
         msg[22..24].copy_from_slice(&COOKIE.to_ne_bytes());
+        let cookie = 0xdead_beef_0000_0123u64.to_ne_bytes();
+        msg[24..].copy_from_slice(&cookie);
+        let mut result = Vec::new();
+        assert!(parse(&msg, 42, 7, Reply::Frame, &mut result)?);
+        assert_eq!(result, cookie);
         let submitted = |msg: &[u8]| parse(msg, 42, 7, Reply::Frame, &mut Vec::new());
-        assert!(submitted(&msg)?);
+        let mut duplicate = [msg.as_slice(), &msg[20..]].concat();
+        duplicate[..4].copy_from_slice(&44u32.to_ne_bytes());
+        assert!(submitted(&duplicate).is_err());
         for index in [16, 20, 22] {
             let mut bad = msg;
             bad[index] ^= 1;

@@ -1,6 +1,6 @@
-//! One nonblocking descriptor for the controller interface. The receive
+//! Nonblocking descriptors for controller traffic and optional TX status. The receive
 //! filter runs before queuing, including when sharing a busy Wi-Fi channel.
-use super::{Air, interface::Interfaces};
+use super::{Air, feedback, interface::Interfaces};
 use crate::wire::Mac;
 use nix::{
     errno::Errno,
@@ -17,6 +17,11 @@ use std::{
 pub(super) struct Socket {
     fd: OwnedFd,
     pub interfaces: Interfaces,
+}
+
+pub(super) enum Input {
+    Monitor(usize),
+    Status(feedback::Report),
 }
 
 fn receive_filter(fd: &OwnedFd, mac: Mac) -> io::Result<()> {
@@ -147,27 +152,57 @@ impl Socket {
         Self::read_fd(&self.fd, buf, timeout)
     }
 
+    pub fn read_input(&self, buf: &mut [u8], timeout: Duration) -> io::Result<Option<Input>> {
+        let Some(status) = &self.interfaces.feedback else {
+            return Ok(self.read(buf, timeout)?.map(Input::Monitor));
+        };
+        let mut fds = [
+            PollFd::new(self.fd.as_fd(), PollFlags::POLLIN),
+            PollFd::new(status.fd.as_fd(), PollFlags::POLLIN),
+        ];
+        if !Self::ready(&mut fds, timeout)? {
+            return Ok(None);
+        }
+        // A poll or packet on the monitor always gets the first window.
+        // Read at most one datagram before servicing timers and commands.
+        if fds[0].any().unwrap_or(false) {
+            return Ok(Self::receive(&self.fd, buf)?.map(Input::Monitor));
+        }
+        Ok(status.receive(buf).map(Input::Status))
+    }
+
     pub(super) fn read_fd(
         fd: &OwnedFd,
         buf: &mut [u8],
         timeout: Duration,
     ) -> io::Result<Option<usize>> {
         let mut fds = [PollFd::new(fd.as_fd(), PollFlags::POLLIN)];
+        if !Self::ready(&mut fds, timeout)? {
+            return Ok(None);
+        }
+        Self::receive(fd, buf)
+    }
+
+    fn ready(fds: &mut [PollFd<'_>], timeout: Duration) -> io::Result<bool> {
         match poll(
-            &mut fds,
+            fds,
             PollTimeout::try_from(timeout).unwrap_or(PollTimeout::MAX),
         ) {
-            Ok(0) | Err(Errno::EINTR) => return Ok(None),
-            Err(e) => return Err(e.into()),
+            Ok(0) | Err(Errno::EINTR) => Ok(false),
+            Err(e) => Err(e.into()),
             Ok(_)
-                if !fds[0]
-                    .revents()
-                    .is_some_and(|p| p.contains(PollFlags::POLLIN)) =>
+                if fds[0].any().unwrap_or(true)
+                    && !fds[0]
+                        .revents()
+                        .is_some_and(|p| p.contains(PollFlags::POLLIN)) =>
             {
-                return Err(io::Error::other("Xbox Wi-Fi interface stopped"));
+                Err(io::Error::other("Xbox Wi-Fi interface stopped"))
             }
-            Ok(_) => {}
+            Ok(_) => Ok(true),
         }
+    }
+
+    fn receive(fd: &OwnedFd, buf: &mut [u8]) -> io::Result<Option<usize>> {
         match socket::recv(fd.as_raw_fd(), buf, MsgFlags::MSG_TRUNC) {
             Ok(n) => Ok((n > 0 && n <= buf.len()).then_some(n)),
             Err(Errno::EAGAIN | Errno::EINTR) => Ok(None),
@@ -222,10 +257,11 @@ impl Air for Socket {
         send_monitor(&self.fd, PAIR_RADIOTAP, frame)
     }
 
+    fn management(&self, frame: &[u8]) -> io::Result<u64> {
+        self.interfaces.management(frame)
+    }
+
     fn transmit(&self, frame: &[u8], setup: bool) -> io::Result<()> {
-        if frame[0] & 0x0c == 0 {
-            return self.interfaces.management(frame);
-        }
         send_monitor(&self.fd, radiotap(setup), frame)
     }
 }

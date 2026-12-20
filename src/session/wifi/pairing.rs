@@ -62,6 +62,9 @@ pub(super) struct Delivery {
     pub(super) acknowledged: bool,
     associated: bool,
     failures: [u16; ATTEMPTS as usize],
+    cookies: [Option<u64>; ATTEMPTS as usize],
+    monitor_through: u8,
+    awaiting_mirror: Option<u16>,
     failed_at: Option<Instant>,
     retry_until: Option<Instant>,
     window: Option<Instant>,
@@ -82,7 +85,26 @@ impl Delivery {
             .map_or(0, |at| now.saturating_duration_since(at).as_millis())
     }
 
-    fn miss(&mut self, sequence: u16, now: Instant) -> bool {
+    fn take_cookie(&mut self, cookie: u64, acked: bool) -> bool {
+        let Some(i) = self.cookies.iter().position(|&id| id == Some(cookie)) else {
+            return false;
+        };
+        self.cookies[i] = None;
+        // A previous monitor miss might describe any submission up to
+        // that point. A cookie for a later submission is unambiguous.
+        acked || i >= usize::from(self.monitor_through)
+    }
+
+    fn miss(&mut self, sequence: u16, from_cookie: bool, now: Instant) -> bool {
+        // In the opposite order the monitor has no cookie. Until it
+        // mirrors the known failure, a different sequence can be the
+        // same frame with a sequence number assigned by the driver.
+        if !from_cookie && let Some(previous) = self.awaiting_mirror {
+            if previous == sequence {
+                self.awaiting_mirror = None;
+            }
+            return false;
+        }
         // If the driver reuses sequence numbers, prefer incomplete
         // evidence to counting the same failure twice.
         let missed = usize::from(self.missed);
@@ -90,6 +112,11 @@ impl Delivery {
             return false;
         }
         self.failures[missed] = sequence;
+        if from_cookie {
+            self.awaiting_mirror = Some(sequence);
+        } else {
+            self.monitor_through = self.sent;
+        }
         self.missed += 1;
         if self.missed == ATTEMPTS {
             self.failed_at = Some(now);
@@ -152,20 +179,21 @@ impl<T: Air> Wifi<T> {
                 Err(e) => return Err(e),
             }
         }
-        let sent = self.send(peer, 0x70, &wire::PAIR_RESPONSE);
-        if !matches!(sent, Ok(true)) && self.delivery.sent == 0 {
+        let sent = self.submit(peer, 0x70, &wire::PAIR_RESPONSE);
+        if !matches!(sent, Ok(Some(_))) && self.delivery.sent == 0 {
             self.release_pairing_peer()?;
         }
-        let sent = sent?;
-        if sent {
+        if let Some(cookie) = sent? {
+            self.delivery.cookies[usize::from(self.delivery.sent)] = Some(cookie);
             self.delivery.sent += 1;
             if self.delivery.sent == 1 {
                 self.delivery.submitted = Some(Instant::now());
             } else {
                 println!("Wi-Fi pairing retry submitted via AP.");
             }
+            return Ok(true);
         }
-        Ok(sent)
+        Ok(false)
     }
 }
 
@@ -263,9 +291,15 @@ impl<T: Air> Session<'_, Wifi<T>> {
         peer: Mac,
         tx: frames::PairingTx,
         acked: bool,
+        cookie: Option<u64>,
         now: Instant,
     ) -> io::Result<()> {
         if self.r.delivery.finished() {
+            return Ok(());
+        }
+        if let Some(cookie) = cookie
+            && !self.r.delivery.take_cookie(cookie, acked)
+        {
             return Ok(());
         }
         let elapsed = self.r.delivery.elapsed_ms(now);
@@ -277,7 +311,7 @@ impl<T: Air> Session<'_, Wifi<T>> {
             println!(
                 "Pairing ACK · {tx} · {elapsed} ms after first submission. Waiting for association."
             );
-        } else if self.r.delivery.miss(tx.sequence, now) {
+        } else if self.r.delivery.miss(tx.sequence, cookie.is_some(), now) {
             if self.r.delivery.sent == 1 {
                 self.r.pair(peer)?;
             }

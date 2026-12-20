@@ -87,7 +87,14 @@ cargo fmt --check
 | Wi-Fi CLI, pairing and unpairing on an isolated profile | `cargo test --locked linux_status_wifi -- --ignored` | Linux abstract Unix sockets, no physical radio needed |
 | Computer Wi-Fi toggle, same-channel reconnects, scan timing, crash cleanup and systemd links | `bash tests/wifi-toggle.sh` | Bubblewrap with user and network namespaces, systemd utilities, dbus-run-session and Python 3 with D-Bus and GLib bindings |
 | Shared radio checks without hardware | `bash tests/wifi-isolate.sh --check` | Cached Rust dependencies and Python 3 |
+| Wi-Fi compatibility, MT7922 safeguards and simulated driver failures | `bash tests/wifi-hwsim.sh --check` | Cached Rust dependencies. No radio or elevated privileges required. |
 | Headset playback, capture and mixing | `bash tests/headset-audio.sh` | PipeWire, pw-cat, pw-link, WirePlumber 0.5+ and dbus-daemon |
+
+### Simulated Wi-Fi radios
+
+Inside a **disposable Linux VM** with no wireless hardware, no active NetworkManager and no existing simulator, run `bash tests/wifi-hwsim.sh --vm` as a regular user. The guest needs the build dependencies, Python 3, sudo, `iw`, `ip`, `hostapd`, `timeout`, `modprobe` and the kernel's `mac80211_hwsim` and `dummy` modules. The script builds Xax before using sudo. For a minimal guest, copy both executables into it and run `bash tests/wifi-hwsim.sh --vm PATH_TO_XAX PATH_TO_TEST_BINARY` as root.
+
+Two simulated radios exercise dedicated startup, cleanup after a monitor name collision, acknowledged and unacknowledged management transmissions, and shared startup on channel 1. The test checks station identity and carrier continuity and removes the simulator on exit. This covers the Linux interfaces. Physical firmware, controller pairing and input timing still require hardware tests.
 
 ### Check a running shared session
 
@@ -98,6 +105,16 @@ On a connected NetworkManager station, run `XAX_TEST_WIFI=INTERFACE cargo test -
 With the selected card already sharing, run `XAX_TEST_WIFI=INTERFACE cargo test --offline --locked --bin xax -- --ignored linux_wifi_shared_reception --nocapture`. This reads nine seconds of station and Xax monitor counters and checks for advancing beacons or fresh observations of the associated access point. It does not request scans, transmit traffic or change the session. Test connectivity separately using the [Wi-Fi route checks](WIFI.md#checking-the-link).
 
 To check [background scan timing](WIFI.md#background-scans-during-play), start `iw event -t` before turning on a saved controller. Confirm the service logs “Deferred periodic Wi-Fi scans” after input arrives. Observe at least two previous scan intervals with a strong station signal and record scan start and finish times alongside `xax status 1` wake gaps and Wi-Fi-bound gateway replies. Leave the desktop network picker closed. After the last controller disconnects, check for “Restored Wi-Fi background scan timing” and the return of the original cadence. A weak signal or a separate scan request can still trigger a scan. No forced scan, roam or service restart is needed.
+
+### MT7922 reconnect during activation
+
+On Fedora 45 with kernel `7.3.9-300.fc45.x86_64` and NetworkManager 1.58.1, three reconnects released the Xbox AP at `PREPARE` (state 40). Each station association then used the original 5805 MHz channel. The log recorded no candidate frequency at the point of release.
+
+`bash tests/wifi-toggle.sh` reproduces that early release on the old code using a private NetworkManager bus. The simulated station proposes 2437 MHz, 6135 MHz or no AP, requests saved credentials and associates on 5805 MHz. The Xbox session should remain active. A different or unknown frequency at IP configuration or activation must end the session. If configuration lasts a second, Xax checks the current candidate before allowing more time.
+
+With the updated Xax 0.5.1 release build, one saved Xbox One controller (`045e:02d1`, firmware 1.1.279.2) used the MT7922 (`mt7921e`) in shared mode. Ethernet stayed connected. NetworkManager rejoined the saved network without an explicit AP selection and reported 5805 MHz throughout activation. All 171 idle samples stayed encrypted with unchanged AP and monitor indices and no increase in reconnect count. A scan coincided with a 162 ms wake gap. This run checked session continuity only.
+
+During an earlier active trial, controller traffic stopped for two seconds before Wi-Fi reconnected and Xax released the session. The same timeout occurred with Wi-Fi connected throughout. Temporary counters showed no controller data or polls reaching Xax during the gaps. Trials with both 30 ms and 62 ms between empty replies saw timeouts. The cause remains open.
 
 ### Isolate a shared Wi-Fi receive stall
 
@@ -180,6 +197,20 @@ Connect exactly one original or slim Xbox dongle online under `mt76x2u`. Start w
 The observer filters management, ACK, RTS and CTS frames for the trial addresses and saved controllers. In `--timing`, the USB radio can automatically acknowledge its own address. Compare with the unanswered address and check the card’s reported ACK status. Neither destination simulates the controller’s receive window.
 
 For enrollment comparisons the observer logs timing, rate, signal, sequence, retries and whether the reply payload matches. No frame bodies or addresses are saved. `Air` times are host observations, including USB batching. Prefer differences between nearby receiver TSFT readings when available. A radio ACK only identifies its destination. The counter includes only ACKs to the AP observed immediately after a matching reply within 1 ms. This correlation alone cannot prove delivery. A monitor can miss frames, especially short ACKs.
+
+### Panda PAU0B dedicated mode
+
+On Fedora 45 with kernel `7.3.9-300.fc45.x86_64`, Xax 0.5.1 from the working tree at `2d57dbd` used a Panda Wireless PAU0B (MediaTek MT7610U, USB `0e8d:7610`, `mt76x0u`). One saved Xbox One controller (`045e:02d1`, firmware 1.1.279.2) was expected to reconnect and deliver encrypted input. Ethernet stayed active, the MT7922 stayed offline and pairing stayed closed. The radio-only check passed on channels 36, 161 and 1.
+
+The controller tests used `xax wifi run INTERFACE --channel N --saved --wifi-only`. The Panda was disconnected throughout. Check the station's administrative `UP` flag before starting Xax. Both conditions below showed `operstate=down`.
+
+| Panda station at startup | Channel | Controller result |
+| --- | --- | --- |
+| Up | 36, 161, 1 | Repeated association and disassociation before Hello. A diagnostic build on 161 and 1 counted up to 14 repeat association requests per attempt and no accepted polls. |
+| Down | 36 | First association succeeded. Xax delivered 2,218 reports, with zero reconnects at 63 seconds. Idle wake rate was about 124 Hz. |
+| Down | 1 | The first security exchange timed out after 174 of 274 bytes were acknowledged. The second attempt timed out waiting for encrypted metadata. The third delivered 2,216 reports, with zero reconnects at 56 seconds. During stick movement, 1,281 reports in 10.35 seconds gave 123.8 reports/s. |
+
+For the successful runs, we brought only the idle Panda station down before launching the release build. The [Linux driver](https://codebrowser.dev/linux/linux/drivers/net/wireless/mediatek/mt76/mt76x02_util.c.html#303) can change the hardware address when it adds the first interface. This may explain the difference. The trials did not measure hardware acknowledgments or test sharing a live Wi-Fi connection.
 
 ### MT7922 pairing timing
 

@@ -431,7 +431,7 @@ pub(super) fn timing(plan: Plan, passive: Plan, name: &str, stop: &AtomicBool) -
                 rts.set(0);
                 cts.set(0);
                 let start = Instant::now();
-                io.transmit(&frame, false)?;
+                io.management(&frame)?;
                 let submitted = start.elapsed().as_micros();
                 let observed = next(peer, Event::Reply(true), start + Duration::from_millis(60))?
                     .map(|v| v.duration_since(start).as_micros());

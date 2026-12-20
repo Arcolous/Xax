@@ -200,13 +200,14 @@ fn wifi_observe() -> io::Result<()> {
         ap_role,
         mac,
         channel: Arc::new(Mutex::new(channel)),
-        station: if number(&station, FREQ).is_some() {
+        station: if number(station_link(&station)?, FREQ).is_some() {
             Station::shared(name.clone(), Some(monitor), nm::StationWatch::new(false))
         } else {
             Station::Exclusive
         },
     };
     let interfaces = Interfaces {
+        feedback: None,
         nl,
         channels,
         monitor,
