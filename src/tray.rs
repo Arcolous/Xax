@@ -128,12 +128,59 @@ fn scan() -> io::Result<Vec<Adapter>> {
 #[derive(Clone)]
 enum Action {
     Control { port: String, request: String },
+    Wifi(WifiChange),
     Hide,
+}
+
+#[derive(Clone)]
+enum WifiChange {
+    On(String),
+    Off,
+    Mode(wifi::Preference),
+}
+
+impl WifiChange {
+    fn apply(self) -> io::Result<()> {
+        // The desktop stays unprivileged. Only invoke the installed CLI,
+        // never a checkout, PATH lookup or a shell command from the menu.
+        let receipt = fs::read_to_string("/var/lib/xax/installed-files")
+            .map_err(|_| io::Error::other("Install Xax before changing Wi-Fi settings"))?;
+        let binary = receipt
+            .lines()
+            .find(|path| matches!(*path, "/usr/local/bin/xax" | "/var/lib/xax/xax"))
+            .ok_or_else(|| io::Error::other("Missing installed Xax executable"))?;
+        let mut cmd = Command::new("/usr/bin/pkexec");
+        cmd.args(["--disable-internal-agent", binary, "wifi"]);
+        match self {
+            Self::On(name) => cmd.args(["on", &name]),
+            Self::Off => cmd.arg("off"),
+            Self::Mode(mode) => cmd.args(["mode", mode.name()]),
+        };
+        let output = cmd.stdin(Stdio::null()).output().map_err(|e| {
+            io::Error::other(format!("Cannot open Wi-Fi authorization with pkexec: {e}"))
+        })?;
+        match output.status.code() {
+            Some(0) => Ok(()),
+            Some(126) => Err(io::Error::other("Wi-Fi change cancelled")),
+            Some(127) => Err(io::Error::other(
+                "Wi-Fi change needs administrator approval",
+            )),
+            _ => Err(io::Error::other(
+                String::from_utf8_lossy(&output.stderr)
+                    .lines()
+                    .next_back()
+                    .unwrap_or("Wi-Fi change failed. Check xax wifi status")
+                    .to_owned(),
+            )),
+        }
+    }
 }
 
 #[derive(Default, PartialEq, Eq)]
 struct View {
     adapters: Vec<Adapter>,
+    wifi: Option<wifi::Settings>,
+    changing_wifi: bool,
     error: Option<String>,
 }
 
@@ -221,20 +268,36 @@ fn run(hidden: &Path) -> io::Result<()> {
         .block_on(tray.assume_sni_available(true).spawn())
         .map_err(io::Error::other)?;
     let mut failure: Option<(Instant, String)> = None;
+    let mut change: Option<std::thread::JoinHandle<io::Result<()>>> = None;
     while !stop.load(Ordering::Relaxed) && !hidden.try_exists()? && exe.metadata()?.nlink() != 0 {
+        if change.as_ref().is_some_and(|job| job.is_finished()) {
+            let result = change.take().unwrap().join().unwrap_or_else(|_| {
+                Err(io::Error::other(
+                    "Wi-Fi settings worker stopped unexpectedly",
+                ))
+            });
+            failure = result
+                .err()
+                .map(|e| (Instant::now() + Duration::from_secs(15), e.to_string()));
+        }
         if online.load(Ordering::Relaxed) {
-            let next = match scan() {
-                Ok(adapters) => View {
-                    adapters,
-                    error: failure
-                        .as_ref()
-                        .filter(|(until, _)| Instant::now() < *until)
-                        .map(|(_, message)| message.clone()),
-                },
-                Err(e) => View {
-                    adapters: Vec::new(),
-                    error: Some(e.to_string()),
-                },
+            let adapters = scan();
+            let settings = wifi::settings();
+            let next = View {
+                error: failure
+                    .as_ref()
+                    .filter(|(until, _)| Instant::now() < *until)
+                    .map(|(_, message)| message.clone())
+                    .or_else(|| {
+                        adapters
+                            .as_ref()
+                            .err()
+                            .or(settings.as_ref().err())
+                            .map(ToString::to_string)
+                    }),
+                adapters: adapters.unwrap_or_default(),
+                wifi: settings.ok(),
+                changing_wifi: change.is_some(),
             };
             let next_light = theme.load(Ordering::Relaxed);
             if next != *view || next_light != light {
@@ -255,6 +318,14 @@ fn run(hidden: &Path) -> io::Result<()> {
         let result = match events.recv_timeout(Duration::from_secs(1)) {
             Ok(Action::Control { port, request }) => {
                 control_socket::request(control_socket::adapter(&port)?, &request).map(drop)
+            }
+            Ok(Action::Wifi(request)) => {
+                // Keep polling controllers while the desktop prompts for
+                // authorization and systemd releases the previous session.
+                if change.is_none() {
+                    change = Some(std::thread::spawn(move || request.apply()));
+                }
+                continue;
             }
             Ok(Action::Hide) => hide(hidden),
             Err(RecvTimeoutError::Disconnected) => break,

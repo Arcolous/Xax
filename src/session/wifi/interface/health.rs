@@ -1,7 +1,9 @@
 //! A shared radio can still report its channel after all reception stops.
 //! Observe Linux's counters on the guard thread. Never probe the network,
 //! interrupt scans or reset a user's Wi-Fi device.
-use super::{Attributes, IFINDEX, MAC, Mac, Nl80211, attributes, get, number};
+use super::{
+    Attributes, IFINDEX, MAC, Mac, Nl80211, attributes, get, last_seen_ms, number, scan_cache,
+};
 use std::{collections::VecDeque, fs, path::PathBuf};
 
 // linux/nl80211.h, including the nested station info attributes.
@@ -70,12 +72,51 @@ impl Sample {
 const CHECKS: usize = 8;
 const ACTIVE_MONITOR_TIMEOUT_CHECKS: usize = 30;
 const MIN_TX: u32 = 3;
+const STALE_MS: u32 = CHECKS as u32 * 1000;
+
+fn stale_station(nl: &Nl80211, parent: u32, mhz: u32) -> Option<Sample> {
+    let station = Sample::parse(&station_dump(nl, parent)?, parent, 0)?;
+    let cache = scan_cache(nl, parent).ok()?;
+    let age = last_seen_ms(&cache, &station.peer, mhz, true)?;
+    (age >= STALE_MS).then_some(station)
+}
+
+fn still_silent(first: Sample, last: Sample) -> bool {
+    first.peer == last.peer
+        && first.rx == last.rx
+        && first.beacons == last.beacons
+        && last.tx.saturating_sub(first.tx) >= MIN_TX
+}
+
+// An affected station can stay associated after a previous session froze.
+// Check before requesting any scan, roam or additional radio interface.
+// An idle card with firmware beacon filtering is inconclusive.
+pub(super) fn stalled_before_start(nl: &Nl80211, parent: u32, mhz: u32) -> bool {
+    let Some(first) = stale_station(nl, parent, mhz) else {
+        return false;
+    };
+    std::thread::sleep(std::time::Duration::from_secs(2));
+    stale_station(nl, parent, mhz).is_some_and(|last| still_silent(first, last))
+}
+
+// Some drivers omit BEACON_RX but refresh the associated BSS on each
+// beacon. Learn this only from two fresh observations a guard tick apart
+// while the monitor is receiving. An old scan entry alone proves nothing.
+#[derive(Default, PartialEq)]
+enum BeaconCache {
+    #[default]
+    Unknown,
+    Fresh,
+    Updating,
+    Unavailable,
+}
 
 #[derive(Default)]
 struct Progress {
     history: VecDeque<Sample>,
     missing: bool,
     saw_beacons: bool,
+    cache: BeaconCache,
     saw_monitor: bool,
     monitor_received: bool,
     timeout_left: usize,
@@ -84,7 +125,17 @@ struct Progress {
 }
 
 impl Progress {
+    #[cfg(test)]
     fn stalled(&mut self, sample: Option<Sample>, timed_out: bool) -> bool {
+        self.observe(sample, timed_out, |_| None)
+    }
+
+    fn observe(
+        &mut self,
+        sample: Option<Sample>,
+        timed_out: bool,
+        age_ms: impl Fn(&Mac) -> Option<u32>,
+    ) -> bool {
         let Some(now) = sample else {
             // One lost sample is neither reception nor evidence of a stall.
             // Discard stale evidence if telemetry stays unavailable.
@@ -94,6 +145,7 @@ impl Progress {
                 self.suspect = false;
             }
             self.missing = true;
+            self.cache = BeaconCache::Unknown;
             self.timeout_left = 0;
             self.saw_monitor = false;
             return false;
@@ -120,6 +172,9 @@ impl Progress {
             || now.beacons < prev.beacons
             || now.monitor < prev.monitor
             || now.failed < prev.failed;
+        if reset || now.beacons.is_some() {
+            self.cache = BeaconCache::Unknown;
+        }
         if reset {
             self.saw_beacons = false;
         } else if let (Some(old), Some(new)) = (prev.beacons, now.beacons)
@@ -128,6 +183,19 @@ impl Progress {
             self.saw_beacons = true;
         }
         self.saw_monitor = !reset && (self.saw_monitor || now.monitor > prev.monitor);
+        // Only read the cache during calibration or to corroborate a
+        // suspected freeze. Normal input needs no periodic scan dumps.
+        let calibrate = !reset
+            && now.beacons.is_none()
+            && now.monitor > prev.monitor
+            && matches!(self.cache, BeaconCache::Unknown | BeaconCache::Fresh);
+        if calibrate {
+            self.cache = match age_ms(&now.peer) {
+                Some(0..=750) if self.cache == BeaconCache::Fresh => BeaconCache::Updating,
+                Some(0..=750) => BeaconCache::Fresh,
+                _ => BeaconCache::Unavailable,
+            };
+        }
         if reset || now.rx != prev.rx || now.beacons != prev.beacons {
             self.history.clear();
             self.suspect = false;
@@ -169,11 +237,19 @@ impl Progress {
         // Monitor traffic cannot disprove a station failure. Weaker
         // evidence requires silence on both paths for the entire window.
         let both = now.monitor == start.monitor;
+        let timeout = self.timeout_left > 0;
+        let age = if both && (sending || timeout) && self.cache == BeaconCache::Updating {
+            age_ms(&now.peer)
+        } else {
+            None
+        };
+        let stale = age.is_some_and(|ms| ms >= STALE_MS);
         if both && sending {
             self.frozen.get_or_insert(now);
         }
         let stalled = failures.is_some_and(|n| n >= MIN_TX)
-            || (both && sending && (self.saw_beacons || self.timeout_left > 0 || dead_on_start));
+            || (both && sending && (self.saw_beacons || timeout || dead_on_start))
+            || stale;
         let warned = self.suspect;
         self.suspect = (both || self.saw_beacons) && !stalled && (sending || self.suspect);
         if stalled || (self.suspect && !warned) {
@@ -185,10 +261,12 @@ impl Progress {
             } else {
                 " since startup"
             };
-            let beacons = if now.beacons.is_some() {
-                "0"
+            let beacons = if let Some(ms) = age {
+                format!("unavailable, associated AP last seen {ms} ms ago")
+            } else if now.beacons.is_some() {
+                "0".into()
             } else {
-                "unavailable"
+                "unavailable".into()
             };
             eprintln!(
                 "Shared Wi-Fi reception {state} · last {CHECKS} checks · station RX 0, TX {tx}, TX failures {failed}, beacon RX {beacons}, monitor RX {monitor}{since}."
@@ -200,21 +278,26 @@ impl Progress {
 
 pub(super) struct Watch {
     monitor: PathBuf,
+    mhz: u32,
     nl: Nl80211,
     progress: Progress,
 }
 
 impl Watch {
-    pub fn new(name: &str) -> Option<Self> {
-        Some(Self {
+    pub fn new(name: &str, mhz: u32) -> std::io::Result<Self> {
+        Ok(Self {
+            mhz,
             monitor: PathBuf::from("/sys/class/net")
                 .join(name)
                 .join("statistics/rx_packets"),
             // A missing or late statistics reply must never invalidate a
             // subsequent channel check on the main guard socket.
-            nl: Nl80211::open()
-                .inspect_err(|e| eprintln!("Cannot monitor shared Wi-Fi reception: {e}"))
-                .ok()?,
+            nl: Nl80211::open().map_err(|e| {
+                std::io::Error::new(
+                    e.kind(),
+                    format!("cannot monitor shared Wi-Fi reception: {e}"),
+                )
+            })?,
             progress: Progress::default(),
         })
     }
@@ -235,7 +318,12 @@ impl Watch {
 
     pub fn stalled(&mut self, parent: u32, timed_out: bool) -> bool {
         let missing = self.progress.missing;
-        let stalled = self.progress.stalled(self.sample(parent), timed_out);
+        let stalled = self
+            .progress
+            .observe(self.sample(parent), timed_out, |peer| {
+                let results = scan_cache(&self.nl, parent).ok()?;
+                last_seen_ms(&results, peer, self.mhz, true)
+            });
         if self.progress.missing && !missing {
             eprintln!("Shared Wi-Fi counters unavailable. Reception monitoring is paused.");
         }
@@ -246,6 +334,43 @@ impl Watch {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "read counters on a running shared session with XAX_TEST_WIFI set"]
+    fn linux_wifi_shared_reception() -> std::io::Result<()> {
+        use super::super::{FREQ, WIPHY, index, query, valid_name};
+        use std::{io, path::Path, thread, time::Duration};
+        let name = std::env::var("XAX_TEST_WIFI").unwrap_or_default();
+        if !valid_name(&name) {
+            return Err(io::Error::other("set XAX_TEST_WIFI to the shared station"));
+        }
+        let parent = index(&Path::new("/sys/class/net").join(name))?;
+        let station = query(&Nl80211::open()?, parent)?;
+        let phy = number(&station, WIPHY).unwrap();
+        let mhz = number(&station, FREQ).unwrap();
+        let mut watch = Watch::new(&format!("xax{phy}rx"), mhz).unwrap();
+        let start = watch
+            .sample(parent)
+            .expect("missing shared station or monitor");
+        for _ in 0..=CHECKS {
+            assert!(!watch.stalled(parent, false));
+            assert!(!watch.progress.missing);
+            thread::sleep(Duration::from_secs(1));
+        }
+        let end = watch.sample(parent).unwrap();
+        assert!(start.peer == end.peer && end.monitor > start.monitor);
+        assert!(
+            watch.progress.saw_beacons || watch.progress.cache == BeaconCache::Updating,
+            "driver provided neither advancing beacon counts nor fresh associated BSS observations"
+        );
+        println!(
+            "Station RX +{}, monitor RX +{}, associated cache updating {}",
+            end.rx - start.rx,
+            end.monitor - start.monitor,
+            watch.progress.cache == BeaconCache::Updating
+        );
+        Ok(())
+    }
 
     #[test]
     fn station_beacon_interval_is_a_nested_native_u16() {
@@ -486,6 +611,99 @@ mod tests {
         failed: None,
         ..LIVE
     };
+
+    #[test]
+    fn a_preexisting_stale_association_needs_new_tx_and_no_reception() {
+        let stuck = Sample {
+            tx: LIVE.tx + MIN_TX,
+            ..LIVE
+        };
+        assert!(still_silent(LIVE, stuck));
+        for sample in [
+            LIVE,
+            Sample { tx: 0, ..stuck },
+            Sample {
+                rx: LIVE.rx + 1,
+                ..stuck
+            },
+            Sample {
+                beacons: Some(1201),
+                ..stuck
+            },
+            Sample {
+                peer: [6; 6],
+                ..stuck
+            },
+        ] {
+            assert!(!still_silent(LIVE, sample));
+        }
+    }
+
+    fn with_cache() -> (Progress, Sample) {
+        let mut state = Progress::default();
+        let mut sample = SILENT;
+        for n in 0..=3 {
+            sample.monitor += 1;
+            assert!(!state.observe(Some(sample), false, |peer| {
+                assert!(n == 1 || n == 2, "no cache dump during normal play");
+                assert_eq!(peer, &sample.peer);
+                Some(85)
+            }));
+        }
+        assert!(state.cache == BeaconCache::Updating);
+        (state, sample)
+    }
+
+    #[test]
+    fn stale_associated_beacons_cover_a_freeze_without_tx_failures_or_a_pad() {
+        for (tx, timeout, age, expected) in [
+            (58, false, Some(8100), true),
+            (0, true, Some(8000), true),
+            (0, false, Some(8100), false),
+            (58, false, None, false),
+            (58, false, Some(7999), false),
+            (58, false, Some(63), false),
+        ] {
+            let (mut state, mut sample) = with_cache();
+            sample.tx += tx;
+            for n in 1..=CHECKS {
+                let stalled = state.observe(Some(sample), timeout && n == 2, |_| age);
+                assert_eq!(stalled, n == CHECKS && expected);
+            }
+        }
+    }
+
+    #[test]
+    fn a_stale_or_unrelated_scan_is_insufficient_to_stop_sharing() {
+        for reset in [
+            None,
+            Some(Sample {
+                peer: [4; 6],
+                ..SILENT
+            }),
+            Some(SILENT),
+        ] {
+            let (mut state, mut sample) = with_cache();
+            assert!(!state.observe(reset, false, |_| None));
+            sample = reset.unwrap_or(sample);
+            for _ in 0..=CHECKS {
+                sample.tx += 3;
+                assert!(!state.observe(Some(sample), false, |_| Some(10_000)));
+            }
+        }
+        for initial in [None, Some(4000)] {
+            let mut state = Progress::default();
+            let mut sample = SILENT;
+            for _ in 0..4 {
+                sample.monitor += 1;
+                assert!(!state.observe(Some(sample), false, |_| initial));
+            }
+            for _ in 0..=CHECKS {
+                sample.tx += 3;
+                assert!(!state.observe(Some(sample), false, |_| Some(10_000)));
+            }
+        }
+    }
 
     #[test]
     fn a_monitor_silent_since_start_needs_two_independent_tx_windows() {

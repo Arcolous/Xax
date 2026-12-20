@@ -158,7 +158,9 @@ pub fn report(profile: Profile, command: u8, d: &[u8]) -> Option<Vec<InputEvent>
 }
 
 pub(super) const RUMBLE_TICK_MS: u64 = 10;
-const MAX_RUMBLE_MS: u64 = 255 * RUMBLE_TICK_MS;
+// A lost stop packet must not leave the controller running a long (or
+// repeated) effect on its own. Renew sustained rumble halfway through.
+const MAX_RUMBLE_MS: u64 = 200;
 
 struct MotorCycle {
     magnitudes: [u16; 2],
@@ -181,7 +183,7 @@ impl MotorCycle {
         if now < self.next_write? {
             return None;
         }
-        if gain == 0 || self.expired(now) {
+        if gain == 0 || self.magnitudes == [0; 2] || self.expired(now) {
             self.next_write = None;
             return Some(stop_rumble());
         }
@@ -199,7 +201,7 @@ impl MotorCycle {
             length += extra;
             delay -= extra;
             // Merge adjacent pulses before rounding to avoid cumulative drift.
-            if delay == 0 && !length.is_multiple_of(RUMBLE_TICK_MS) {
+            if delay == 0 {
                 length *= u64::from(count);
                 count = 1;
             }
@@ -208,11 +210,10 @@ impl MotorCycle {
         // follow the original Linux deadlines below.
         if now == self.start
             && self.gamepad
-            && (1..=MAX_RUMBLE_MS).contains(&length)
-            && delay <= MAX_RUMBLE_MS
+            && length != 0
+            && (delay + length) * u64::from(count) <= MAX_RUMBLE_MS
             && length.is_multiple_of(RUMBLE_TICK_MS)
             && delay.is_multiple_of(RUMBLE_TICK_MS)
-            && count <= 256
         {
             packet[6] = (length / RUMBLE_TICK_MS) as u8;
             packet[7] = (delay / RUMBLE_TICK_MS) as u8;
@@ -237,9 +238,12 @@ impl MotorCycle {
         let remaining = (length != 0).then(|| delay + length - phase);
         let wait = if self.gamepad {
             let ms = remaining.unwrap_or(u64::MAX);
-            packet[6] = ms.div_ceil(RUMBLE_TICK_MS).min(255) as u8;
-            // Renew a long pulse before its 2.55-second hardware timeout.
-            Some(if ms > MAX_RUMBLE_MS { 2500 } else { ms })
+            packet[6] = ms.min(MAX_RUMBLE_MS).div_ceil(RUMBLE_TICK_MS) as u8;
+            Some(if ms > MAX_RUMBLE_MS {
+                MAX_RUMBLE_MS / 2
+            } else {
+                ms
+            })
         } else {
             remaining
         };
@@ -763,6 +767,22 @@ impl Pad {
         self.process_feedback(enabled, events[..count].iter().copied(), Instant::now())
     }
 
+    // A game can replace a playing effect in place (including uploading
+    // zero magnitudes) without issuing another play or stop event.
+    fn update_playback(&mut self, now: Instant) {
+        if let (Some(cycle), Some(effect)) = (&mut self.cycle, self.effect)
+            && !cycle.expired(now)
+            && (cycle.magnitudes != effect.magnitudes
+                || cycle.replay.delay != effect.delay
+                || cycle.replay.length != effect.length)
+        {
+            cycle.magnitudes = effect.magnitudes;
+            cycle.replay.delay = effect.delay;
+            cycle.replay.length = effect.length;
+            cycle.next_write = Some(now);
+        }
+    }
+
     fn process_feedback(
         &mut self,
         enabled: bool,
@@ -789,6 +809,7 @@ impl Pad {
                         self.wheel.as_mut(),
                         &mut self.effect,
                     )?;
+                    self.update_playback(now);
                 }
                 EventSummary::UInput(ev, UInputCode::UI_FF_ERASE, _) => {
                     let Some(dev) = self.dev.uinput() else {
@@ -1229,9 +1250,8 @@ pub(crate) mod tests {
 
         pad.effect = Some(effect(100, 200));
         assert_eq!(
-            pad.process_feedback(true, [gain(32768), ff(0, 2)], at(4000))?
-                .unwrap()[6..],
-            [20, 10, 1]
+            pad.process_feedback(true, [gain(32768), ff(0, 2)], at(4000))?,
+            Some(stop_rumble())
         );
         assert_eq!(
             pad.process_feedback(true, [gain(65535)], at(4050))?,
@@ -1261,6 +1281,65 @@ pub(crate) mod tests {
         assert!(
             pad.process_feedback(true, [gain(65535)], at(4700))?
                 .is_none()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn gamepad_stops_even_if_the_final_packet_is_lost() -> io::Result<()> {
+        let profile = crate::metadata::profile(&crate::metadata::SAMPLE, (0, 0), (1, 0)).unwrap();
+        let mut pad = Pad::recording(profile);
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let play = |count| InputEvent::new(evdev::EventType::FORCEFEEDBACK.0, 0, count);
+        for (length, count) in [(0, 1), (2550, 1), (100, 100), (u16::MAX, i32::MAX)] {
+            pad.effect = Some(Rumble {
+                magnitudes: [u16::MAX, 0],
+                delay: 0,
+                length,
+            });
+            let first = pad.process_feedback(true, [play(count)], start)?.unwrap();
+            assert_eq!(first[4..], [100, 0, 20, 0, 0]);
+            assert!(pad.process_feedback(true, [], at(99))?.is_none());
+            assert_eq!(pad.process_feedback(true, [], at(100))?, Some(first));
+            // Ignore the stop on the wire. The last pulse expires at 300ms.
+            assert_eq!(
+                pad.process_feedback(true, [play(0)], at(110))?,
+                Some(stop_rumble())
+            );
+            for ms in [200, 300, 2500] {
+                assert!(pad.process_feedback(true, [], at(ms))?.is_none());
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn replacing_a_playing_effect_updates_the_motors_without_restarting() -> io::Result<()> {
+        let profile = crate::metadata::profile(&crate::metadata::SAMPLE, (0, 0), (1, 0)).unwrap();
+        let mut pad = Pad::recording(profile);
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let play = InputEvent::new(evdev::EventType::FORCEFEEDBACK.0, 0, 1);
+        pad.effect = Some(Rumble {
+            magnitudes: [u16::MAX, 0],
+            delay: 0,
+            length: 500,
+        });
+        pad.process_feedback(true, [play], start)?;
+        pad.effect.as_mut().unwrap().magnitudes = [0; 2];
+        pad.update_playback(at(40));
+        assert_eq!(pad.process_feedback(true, [], at(40))?, Some(stop_rumble()));
+        assert!(pad.process_feedback(true, [], at(100))?.is_none());
+        pad.effect.as_mut().unwrap().magnitudes = [0, u16::MAX];
+        pad.update_playback(at(420));
+        assert_eq!(
+            pad.process_feedback(true, [], at(420))?.unwrap()[4..],
+            [0, 100, 8, 0, 0]
+        );
+        assert_eq!(
+            pad.process_feedback(true, [], at(500))?,
+            Some(stop_rumble())
         );
         Ok(())
     }
@@ -1311,18 +1390,21 @@ pub(crate) mod tests {
             gamepad: true,
             next_write: Some(start),
         };
-        let mut native = cycle(2550, 2550, 256);
-        assert_eq!(native.next(start, u16::MAX).unwrap()[6..], [255, 255, 255]);
+        let mut native = cycle(80, 20, 2);
+        assert_eq!(native.next(start, u16::MAX).unwrap()[6..], [8, 2, 1]);
         assert!(native.next(at(100), u16::MAX).is_none());
+        let mut repeated = cycle(2550, 2550, 256);
+        assert_eq!(repeated.next(start, u16::MAX), Some(stop_rumble()));
+        assert_eq!(repeated.next(at(2550), u16::MAX).unwrap()[6..], [20, 0, 0]);
 
         let mut long = cycle(4000, 3000, 2);
         assert_eq!(long.next(start, u16::MAX), Some(stop_rumble()));
         assert!(long.next(at(2999), u16::MAX).is_none());
-        assert_eq!(long.next(at(3000), u16::MAX).unwrap()[6..], [255, 0, 0]);
-        assert_eq!(long.next(at(5500), u16::MAX).unwrap()[6..], [150, 0, 0]);
+        assert_eq!(long.next(at(3000), u16::MAX).unwrap()[6..], [20, 0, 0]);
+        assert_eq!(long.next(at(5500), u16::MAX).unwrap()[6..], [20, 0, 0]);
         assert_eq!(long.next(at(7000), u16::MAX), Some(stop_rumble()));
         // Resume in the middle of the second pulse, then expire on schedule.
-        assert_eq!(long.next(at(13000), u16::MAX).unwrap()[6..], [100, 0, 0]);
+        assert_eq!(long.next(at(13000), u16::MAX).unwrap()[6..], [20, 0, 0]);
         assert_eq!(long.next(at(14000), u16::MAX), Some(stop_rumble()));
         assert!(long.next(at(15000), u16::MAX).is_none());
 
@@ -1331,7 +1413,7 @@ pub(crate) mod tests {
         assert_eq!(repeats.next(at(25700), u16::MAX), Some(stop_rumble()));
         let mut indefinite = cycle(0, 0, 1);
         for ms in [0, 2500, 9000] {
-            assert_eq!(indefinite.next(at(ms), u16::MAX).unwrap()[6..], [255, 0, 0]);
+            assert_eq!(indefinite.next(at(ms), u16::MAX).unwrap()[6..], [20, 0, 0]);
         }
     }
 
@@ -1351,8 +1433,12 @@ pub(crate) mod tests {
             next_write: Some(start),
         };
         // Back-to-back pulses are one continuous 1.1 s effect.
-        assert_eq!(continuous.next(start, u16::MAX).unwrap()[6..], [110, 0, 0]);
+        assert_eq!(continuous.next(start, u16::MAX).unwrap()[6..], [20, 0, 0]);
         assert!(continuous.next(at(11), u16::MAX).is_none());
+        assert_eq!(
+            continuous.next(at(1000), u16::MAX).unwrap()[6..],
+            [10, 0, 0]
+        );
         assert!(continuous.expired(at(1100)));
 
         // Non-representable delays and lengths follow the original timeline,

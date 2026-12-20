@@ -114,6 +114,7 @@ remove_installation() {
     fi
     if [[ $mode == uninstall ]] && owns "$supplement"; then
         systemctl stop 'xax-wifi@*.service'
+        rm -f -- "$state/wifi-dedicated"
         local link
         for link in /{etc,run}/systemd/system/multi-user.target.wants/xax-wifi@?*.service; do
             [[ -L $link ]] || continue

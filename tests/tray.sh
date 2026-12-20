@@ -4,13 +4,27 @@
 set -euo pipefail
 cd -- "$(dirname -- "$0")/.."
 cargo build --locked
+# Simulate authorization only inside the private mount namespace.
+auth=$(mktemp)
+trap 'rm -f -- "$auth"' EXIT
+cat > "$auth" <<'AUTH'
+#!/bin/bash
+set -eu
+[[ $1 == --disable-internal-agent && $2 == /usr/local/bin/xax && $3 == wifi ]]
+shift
+echo "$*" >> /tmp/authorized
+[[ ! -e /tmp/cancel ]] || exit 126
+exec "$@"
+AUTH
+chmod +x "$auth"
 bwrap --unshare-user --uid 1000 --gid 1000 --unshare-net --unshare-pid --die-with-parent \
     --ro-bind / / --proc /proc --dev /dev --tmpfs /sys --tmpfs /run --tmpfs /tmp \
+    --tmpfs /var/lib --tmpfs /usr/local --ro-bind "$auth" /usr/bin/pkexec \
     --tmpfs /etc/systemd/system --ro-bind "$PWD/target/debug/xax" /tmp/build \
     --unsetenv XDG_RUNTIME_DIR --setenv HOME /tmp --setenv XDG_CONFIG_HOME /tmp/config --chdir /tmp \
     -- dbus-run-session -- /usr/bin/python3 - <<'PY'
 import dbus, dbus.service, dbus.mainloop.glib
-import json, shutil, socket, subprocess, threading, time
+import json, os, shutil, socket, subprocess, threading, time
 from gi.repository import GLib
 from pathlib import Path
 
@@ -50,6 +64,31 @@ def wait_for(check):
 def tray(*args):
     return subprocess.check_output(["./xax", "tray", *args], text=True, timeout=4)
 
+# Only this test's fake service updates the isolated enablement links.
+wants = Path("/etc/systemd/system/multi-user.target.wants")
+wants.mkdir()
+Path("/var/lib/xax").mkdir()
+Path("/var/lib/xax/installed-files").write_text("/usr/local/bin/xax\n")
+Path("/usr/local/bin").mkdir()
+Path("/usr/local/bin/xax").symlink_to("/tmp/build")
+systemctl = Path("/usr/local/bin/systemctl")
+systemctl.write_text("""#!/bin/bash
+set -eu
+cd /etc/systemd/system/multi-user.target.wants
+case "$1" in
+  enable) ln -s ../xax-wifi@.service "$3" ;;
+  disable) unlink "$3" ;;
+  is-active) echo active ;;
+  try-restart) test -L "$2" ;;
+  *) exit 1 ;;
+esac
+""")
+systemctl.chmod(0o755)
+os.environ["PATH"] = "/usr/local/bin:/usr/bin"
+station = Path("/sys/class/net/wl0")
+(station / "phy80211/device").mkdir(parents=True)
+(station / "type").write_text("1")
+(station / "carrier").write_text("0")
 usb = Path("/sys/bus/usb/devices")
 usb.mkdir(parents=True)
 shutil.copyfile("build", "xax")
@@ -242,10 +281,42 @@ assert all(full[size] not in (one[size], empty[size]) for size in full)
 icon_changed.clear()
 adapter.rename("/sys/unplugged")
 wait_for(lambda: icon() == empty and icon_changed.is_set())
+# The Wi-Fi submenu works without any active radio or control socket.
+def setting(label, checked):
+    row = layout().get(("Wi-Fi", label))
+    return row and row[1].get("enabled", True) and row[1]["toggle-state"] == checked
+
+assert setting("Enable Wi-Fi mode", 0)
+assert setting("Shared", 1) and setting("Dedicated", 0)
+assert layout()["Wi-Fi", "Dedicated"][1]["toggle-type"] == "radio"
+Path("cancel").touch()
+click("Wi-Fi", "Dedicated")
+wait_for(lambda: ("Wi-Fi change cancelled",) in layout())
+assert setting("Shared", 1)
+Path("cancel").unlink()
+click("Wi-Fi", "Dedicated")
+wait_for(lambda: setting("Dedicated", 1))
+assert setting("Enable Wi-Fi mode", 0)
+click("Wi-Fi", "Enable Wi-Fi mode")
+wait_for(lambda: setting("Enable Wi-Fi mode", 1))
+assert (wants / "xax-wifi@wl0.service").is_symlink()
+click("Wi-Fi", "Shared")
+wait_for(lambda: setting("Shared", 1))
+assert ("Wi-Fi", "Waiting for a Wi-Fi connection") in layout()
+click("Wi-Fi", "Enable Wi-Fi mode")
+wait_for(lambda: setting("Enable Wi-Fi mode", 0))
+assert not list(wants.iterdir())
+shutil.copytree(station, station.parent / "wl1")
+wait_for(lambda: ("Wi-Fi", "Enable Wi-Fi mode on…", "wl0") in layout())
+click("Wi-Fi", "Enable Wi-Fi mode on…", "wl0")
+wait_for(lambda: setting("Enable Wi-Fi mode", 1))
+assert Path("authorized").read_text().splitlines() == [
+    "/usr/local/bin/xax wifi " + request for request in
+    ["mode dedicated", "mode dedicated", "on wl0", "mode shared", "off", "on wl0"]
+]
+(station / "carrier").write_text("1")
+(station.parent / "wl1/carrier").write_text("1")
 # The enabled Wi-Fi card takes over without restarting the tray.
-wants = Path("/etc/systemd/system/multi-user.target.wants")
-wants.mkdir()
-(wants / "xax-wifi@wl0.service").symlink_to("../xax-wifi@.service")
 card = serve("wifi:wl0", dict(second, read_only=True))
 wait_for(lambda: ("Read-only session",) in layout())
 assert ("Start pairing",) not in layout() and ("[2] Other", "Unpair…") not in layout()

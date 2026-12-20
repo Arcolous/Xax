@@ -253,7 +253,9 @@ fn check_channel(mode: Mode, current: Option<u32>, available: &[u8]) -> io::Resu
         (Mode::Dedicated(_), Some(_)) => Err(io::Error::other(
             "Wi-Fi is already in use. Use --share on a compatible channel or choose an idle radio",
         )),
-        (Mode::Share, None) => Err(io::Error::other("--share needs an active Wi-Fi connection")),
+        (Mode::Share, None) => Err(io::Error::other(
+            "shared mode needs an active Wi-Fi connection. Use --dedicated to reserve an idle card",
+        )),
         (Mode::Share, Some(mhz)) => CHANNELS
             .into_iter()
             .find(|&ch| frequency(ch) == mhz)
@@ -291,29 +293,43 @@ fn receiver_address(permanent: &str) -> io::Result<Mac> {
     unicast_address(permanent).map(crate::usb::xbox_address)
 }
 
+// GET_SCAN reads cfg80211's cache. It never requests a scan.
+fn scan_cache(nl: &Nl80211, parent: u32) -> io::Result<Vec<u8>> {
+    const GET_SCAN: u8 = 32;
+    let mut attrs = Attributes::default();
+    attrs.number(IFINDEX, parent);
+    nl.dump(GET_SCAN, &attrs)
+}
+
+fn last_seen_ms(results: &[u8], mac: &Mac, mhz: u32, associated: bool) -> Option<u32> {
+    const BSS: u16 = 47;
+    const BSS_BSSID: u16 = 1;
+    const BSS_FREQUENCY: u16 = 2;
+    const BSS_STATUS: u16 = 9;
+    const ASSOCIATED: u32 = 1;
+    const BSS_SEEN_MS_AGO: u16 = 10;
+    attributes(results)
+        .filter(|&(kind, row)| {
+            kind == BSS
+                && get(row, BSS_BSSID) == Some(mac)
+                && number(row, BSS_FREQUENCY) == Some(mhz)
+                && (!associated || number(row, BSS_STATUS) == Some(ASSOCIATED))
+        })
+        .filter_map(|(_, row)| number(row, BSS_SEEN_MS_AGO))
+        .min()
+}
+
 // NetworkManager can retain a BSSID after cfg80211 expires it. Check the
 // kernel's cache on this exact station before asking the supplicant to roam.
 pub(super) fn recent_ap(parent: u32, bssid: &str, mhz: u32) -> io::Result<bool> {
-    const GET_SCAN: u8 = 32;
     let mac = unicast_address(bssid)?;
-    let mut attrs = Attributes::default();
-    attrs.number(IFINDEX, parent);
-    let results = Nl80211::open()?.dump(GET_SCAN, &attrs)?;
+    let results = scan_cache(&Nl80211::open()?, parent)?;
     Ok(seen_recently(&results, &mac, mhz))
 }
 
 fn seen_recently(results: &[u8], mac: &Mac, mhz: u32) -> bool {
-    const BSS: u16 = 47;
-    const BSS_BSSID: u16 = 1;
-    const BSS_FREQUENCY: u16 = 2;
-    const BSS_SEEN_MS_AGO: u16 = 10;
     // Allow five seconds of margin on cfg80211's 30-second scan lifetime.
-    attributes(results).any(|(kind, row)| {
-        kind == BSS
-            && get(row, BSS_BSSID) == Some(mac)
-            && number(row, BSS_FREQUENCY) == Some(mhz)
-            && number(row, BSS_SEEN_MS_AGO).is_some_and(|age| age < 25_000)
-    })
+    last_seen_ms(results, mac, mhz, false).is_some_and(|age| age < 25_000)
 }
 
 fn check_address(mode: Mode, station: &[u8], mac: Mac, path: &Path) -> io::Result<()> {
@@ -537,6 +553,16 @@ pub(super) struct Plan {
     ap_role: u32,
 }
 
+fn mt7922(device: &Path) -> bool {
+    device
+        .join("driver")
+        .read_link()
+        .is_ok_and(|p| p.ends_with("mt7921e"))
+        && fs::read_to_string(device.join("vendor")).is_ok_and(|id| id.trim() == "0x14c3")
+        && fs::read_to_string(device.join("device"))
+            .is_ok_and(|id| matches!(id.trim(), "0x0616" | "0x7922"))
+}
+
 // A read-only survey is useful even when this radio already has an active
 // session. Only turn it into a startable plan after checking the live link.
 struct Survey {
@@ -545,6 +571,7 @@ struct Survey {
     parent: u32,
     station: Vec<u8>,
     hardware: Vec<u8>,
+    mt7922: bool,
     current: Option<u32>,
     channels: Vec<u8>,
 }
@@ -593,6 +620,7 @@ impl Survey {
             parent,
             station,
             hardware,
+            mt7922: !receiver && mt7922(&radio.join("device")),
             current,
             channels,
         };
@@ -607,7 +635,7 @@ impl Survey {
                 survey.report(driver, mode);
             }
         }
-        capabilities::check(&survey.hardware, mode, !survey.channels.is_empty())?;
+        survey.support(mode).check()?;
         if !probe && survey.busy(&path)? {
             return Err(io::Error::other(
                 "another interface is active on this radio",
@@ -636,17 +664,19 @@ impl Survey {
     fn plan(self, name: &str, mode: Mode, probe: bool) -> io::Result<Plan> {
         let path = Path::new("/sys/class/net").join(name);
         let radio = path.join("phy80211");
+        let support = self.support(mode);
         let Self {
             nl,
             phy,
             parent,
             station,
             hardware,
+            mt7922,
             current,
             mut channels,
         } = self;
-        let ap_role = ap_role(mode, &hardware);
-        let sharing = sharing_support(&hardware, ap_role, 1);
+        let ap_role = support.role;
+        let sharing = support.combination;
         if ap_role == P2P_GO {
             println!("Sharing with a Wi-Fi Direct group owner.");
         }
@@ -659,6 +689,15 @@ impl Survey {
             [0x62, 0x45, 0xbd, digest[0], digest[1], digest[2]]
         };
         check_address(mode, &station, mac, &path)?;
+        if mt7922
+            && mode == Mode::Share
+            && !probe
+            && let Some(mhz) = current
+            && health::stalled_before_start(&nl, parent, mhz)
+        {
+            eprintln!("MT7922 is already transmitting without reception. Leaving Wi-Fi unchanged.");
+            return Err(io::Error::other(super::ReceptionStalled));
+        }
         let roam = if let (Mode::Share, Some(mhz @ 5925..=7125)) = (mode, current) {
             sharing.check(&station, || None)?;
             let target = roam::Target::find(name, parent, mhz, &channels, !probe)?;
@@ -702,6 +741,8 @@ pub(super) fn probe(name: &str, mode: Mode) -> io::Result<()> {
         println!("Radio blocked. Xax leaves the radio switch unchanged.");
     } else if survey.busy(&path)? {
         println!("Radio already in use. Stop the active session before testing.");
+    } else if mode == Mode::Share && survey.current.is_none() {
+        println!("Shared mode needs a Wi-Fi connection. Use --dedicated to check an idle card.");
     } else if mode == Mode::Dedicated(None) && survey.current.is_some() {
         println!(
             "Wi-Fi connected. Check the active channel with --share or use a disconnected card."
@@ -806,7 +847,13 @@ impl Plan {
     #[cfg(test)]
     pub(super) fn conventional_ap(&mut self) -> io::Result<()> {
         let phy = hardware(&self.nl, self.phy)?;
-        capabilities::check(&phy, Mode::Dedicated(None), !self.scan.is_empty())?;
+        if mt7922(&Path::new("/sys/class/ieee80211").join(format!("phy{}/device", self.phy))) {
+            return Err(io::Error::other(
+                "conventional AP sharing can freeze MT7922 reception",
+            ));
+        }
+        capabilities::ModeSupport::read(&phy, Mode::Dedicated(None), !self.scan.is_empty(), false)
+            .check()?;
         sharing_support(&phy, AP, 1).check(&query(&self.nl, self.parent)?, || {
             health::station_interval(&self.nl, self.parent)
         })?;
@@ -910,15 +957,17 @@ impl Plan {
 
     pub fn start(self) -> io::Result<Interfaces> {
         let channel = self.scan[0];
-        if self.mode == Mode::Share {
-            // The station may have roamed while we reserved the profile.
+        if !matches!(self.mode, Mode::Receiver { .. }) {
+            // During profile reservation the station may roam or reconnect.
+            // Recheck before even creating a conventional AP on an idle card.
             let station = query(&self.nl, self.parent)?;
             if number(&station, WIPHY) != Some(self.phy) {
                 return Err(invalid());
             }
-            check_station(&station, Some(frequency(channel)))?;
+            let expected = (self.mode == Mode::Share).then(|| frequency(channel));
+            check_station(&station, expected)?;
             if get(&station, MAC) == Some(&self.mac) {
-                return Err(io::Error::other("Wi-Fi address conflict after roaming"));
+                return Err(io::Error::other("Wi-Fi address conflict during startup"));
             }
         }
         let ap = self
@@ -1027,11 +1076,15 @@ impl Channels {
             ..Guard::default()
         };
         let nl = Nl80211::open()?;
+        let mut health = self
+            .shared_monitor
+            .as_deref()
+            .map(|name| health::Watch::new(name, frequency(*self.channel.lock().unwrap())))
+            .transpose()?;
         thread::scope(|scope| {
             let (done, rx) = mpsc::channel::<()>();
             let guard = &guard;
             let watcher = scope.spawn(move || {
-                let mut health = self.shared_monitor.as_deref().and_then(health::Watch::new);
                 let result = self.watch(&nl, &mut role, &rx, guard, saved, health.as_mut());
                 if let Some(shared) = shared {
                     shared.session_ended(
@@ -1253,6 +1306,46 @@ mod tests {
     }
 
     #[test]
+    fn cache_health_needs_the_associated_peer_on_the_expected_frequency() {
+        let mut results = Attributes::default();
+        let mac = [2; 6];
+        for (addr, mhz, status, age) in [
+            (mac, 5805, 0, 1),
+            ([4; 6], 5805, 1, 2),
+            (mac, 6135, 1, 3),
+            (mac, 5805, 1, 8412),
+        ] {
+            let mut row = Attributes::default();
+            row.put(1, &addr);
+            row.number(2, mhz);
+            row.number(9, status);
+            row.number(10, age);
+            results.put(47 | 0x8000, row.bytes());
+        }
+        assert_eq!(last_seen_ms(results.bytes(), &mac, 5805, true), Some(8412));
+        assert_eq!(last_seen_ms(results.bytes(), &mac, 5220, true), None);
+        assert_eq!(last_seen_ms(results.bytes(), &mac, 5805, false), Some(1));
+    }
+
+    #[test]
+    fn mt7922_guard_matches_only_the_affected_pci_devices() -> io::Result<()> {
+        let path = std::env::temp_dir().join(format!("xax-card-{}", std::process::id()));
+        fs::create_dir(&path)?;
+        std::os::unix::fs::symlink("../../drivers/mt7921e", path.join("driver"))?;
+        for (vendor, card, guarded) in [
+            ("0x14c3", "0x0616", true),
+            ("0x14c3", "0x7922", true),
+            ("0x14c3", "0x7961", false),
+            ("0x1234", "0x0616", false),
+        ] {
+            fs::write(path.join("vendor"), format!("{vendor}\n"))?;
+            fs::write(path.join("device"), format!("{card}\n"))?;
+            assert_eq!(mt7922(&path), guarded);
+        }
+        fs::remove_dir_all(path)
+    }
+
+    #[test]
     fn a_cached_name_is_insufficient_for_a_return_roam() {
         let mac = unicast_address("02:00:00:00:11:AB").unwrap();
         let mut results = Attributes::default();
@@ -1415,6 +1508,17 @@ mod tests {
         let mut data = Attributes::default();
         data.put(WOWLAN_TRIGGERS_SUPPORTED | 0x8000, generic.bytes());
         assert!(wake_support(data.bytes()).contains("no Xbox trigger"));
+    }
+
+    #[test]
+    fn a_station_reconnecting_during_setup_cannot_be_reserved_as_dedicated() {
+        let mut station = Attributes::default();
+        station.number(IFTYPE, STATION);
+        check_station(station.bytes(), None).unwrap();
+        station.number(FREQ, frequency(36));
+        assert!(check_station(station.bytes(), None).is_err());
+        assert!(check_station(station.bytes(), Some(frequency(44))).is_err());
+        check_station(station.bytes(), Some(frequency(36))).unwrap();
     }
 
     #[test]

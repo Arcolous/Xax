@@ -11,7 +11,7 @@ bwrap --unshare-user --uid 0 --gid 0 --unshare-pid --die-with-parent \
 # Xax invokes nmcli by absolute path. Supply it even on hosts without NetworkManager.
 export PATH=/tmp/bin:/usr/bin:/tmp/tools
 ln -s /tmp/tools/{bash,systemctl} /usr/bin/
-mkdir -p bin /sys/bus/usb/devices /sys/class/net /etc/systemd/system
+mkdir -p bin /var/lib/xax /sys/bus/usb/devices /sys/class/net /etc/systemd/system
 install -m0644 src/packaging/{xax-wifi@.service,xax-gamepads.service} /etc/systemd/system/
 touch /etc/systemd/system/multi-user.target
 ln -s /tmp/src/target/debug/xax bin/xax
@@ -33,6 +33,8 @@ set -eu
 echo "$*" >> /tmp/log
 case $1 in
     is-active) echo "${service_state:-active}" ;;
+    try-restart)
+        [[ $# == 2 && $2 == xax-wifi@*.service && -z ${fail_switch:-} ]] ;;
     show) [[ $2 == -p && $3 == ExecMainStatus && $4 == --value ]]; echo 69 ;;
     enable|disable)
         [[ $2 == --now && $3 == xax-wifi@*.service ]]
@@ -46,6 +48,11 @@ cat > /usr/bin/nmcli <<'EOF'
 case "$*" in
     '--wait 4 --colors no -g GENERAL.STATE device show wl-card') cat /tmp/nm-state ;;
     '--wait 4 --colors no -g GENERAL.CON-PATH device show wl-card')
+        if [[ -e /tmp/fail-once ]]; then
+            unlink /tmp/fail-once
+            if [[ -e /tmp/replace ]]; then echo "/org/freedesktop/NetworkManager/ActiveConnection/99" > /tmp/activation; fi
+            exit 1
+        fi
         [[ -z ${nm_error:-} ]] || exit "$nm_error"
         cat /tmp/activation ;;
     '--wait 4 --colors no device set wl-card managed reset') echo reset >> /tmp/nm-changes ;;
@@ -53,6 +60,10 @@ case "$*" in
 esac
 EOF
 chmod +x /usr/bin/nmcli
+test "$(xax wifi mode)" = shared
+xax wifi mode dedicated
+test "$(xax wifi mode)" = dedicated
+xax wifi mode shared
 xax wifi > overview
 xax wifi status > status
 grep -q 'is off' status
@@ -102,6 +113,22 @@ mv "$usb" /tmp/receiver
 xax probe | grep -F 'wifi:wl-card'
 xax status --json | grep -F '"port":"wifi:wl-card"'
 xax wifi status | grep -F 'Wi-Fi connected'
+echo 0 > /sys/class/net/wl-card/carrier
+xax wifi status | grep -F 'waiting for a Wi-Fi connection'
+echo 1 > /sys/class/net/wl-card/carrier
+if fail_switch=yes xax wifi mode dedicated; then exit 1; fi
+test "$(xax wifi mode)" = shared
+xax wifi mode dedicated
+xax wifi status | grep -F 'waiting for Wi-Fi to disconnect'
+xax wifi mode dedicated
+test "$(grep -c '^try-restart xax-wifi@' log)" = 2
+xax wifi off
+test "$(xax wifi mode)" = dedicated
+xax wifi on wl-card 2>warning | grep 'dedicated'
+grep -q 'Dedicated mode waits' warning
+xax wifi mode shared
+test "$(xax wifi mode)" = shared
+test ! -e nm-changes
 service_state=failed xax wifi status | grep -F 'stopped after Wi-Fi reception stalled'
 mkdir /sys/class/net/wl-card/phy80211/rfkill0
 echo 1 > /sys/class/net/wl-card/phy80211/rfkill0/soft
@@ -188,6 +215,17 @@ xax wifi restore wl-card
 test ! -e "$RUNTIME_DIRECTORY/shared"
 [[ $(< unpinned) == release ]]
 rm unpinned
+# A transient query failure can recover, but a replacement activation
+# while retrying must never inherit the old cleanup.
+touch fail-once
+shared_restore
+[[ $(< unpinned) == release ]]
+rm unpinned
+touch fail-once replace
+shared_restore
+test ! -e unpinned
+rm replace
+echo "$active" > activation
 # An NM outage must not strand the original supplicant network on 5 GHz.
 # Other query failures cannot establish ownership.
 if nm_error=1 shared_restore; then exit 1; fi

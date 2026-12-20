@@ -359,6 +359,20 @@ impl Changes {
     // return roam. The original supplicant object and power setting can
     // still be released independently on the same card.
     fn release(&self, name: &str) -> io::Result<bool> {
+        match self.release_once(name) {
+            Ok(unchanged) => Ok(unchanged),
+            Err(e) => {
+                // NM and the supplicant can briefly lose the station as
+                // firmware recovers. Recheck ownership on the retry. Never
+                // force a return roam across a gap in that evidence.
+                eprintln!("Retrying shared Wi-Fi cleanup after an error: {e}");
+                thread::sleep(Duration::from_millis(250));
+                self.release_once(name).map(|_| false)
+            }
+        }
+    }
+
+    fn release_once(&self, name: &str) -> io::Result<bool> {
         if !self.same_card(name)? {
             return Ok(false);
         }

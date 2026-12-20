@@ -38,19 +38,25 @@ pub(super) fn basic_rates(data: &[u8]) -> [bool; 2] {
 }
 
 #[derive(Clone, Copy)]
-struct ModeSupport {
-    role: u32,
+pub(super) struct ModeSupport {
+    pub(super) role: u32,
     advertised: bool,
     monitor: bool,
     replies: bool,
-    combination: Sharing,
+    pub(super) combination: Sharing,
     commands: bool,
     channels: bool,
 }
 
 impl ModeSupport {
-    fn read(data: &[u8], mode: Mode, channels: bool) -> Self {
-        let role = ap_role(mode, data);
+    pub(super) fn read(data: &[u8], mode: Mode, channels: bool, require_go: bool) -> Self {
+        // Conventional AP + station can freeze MT7922 reception, even
+        // without controllers. Validate the GO role or refuse sharing.
+        let role = if mode == Mode::Share && require_go {
+            P2P_GO
+        } else {
+            ap_role(mode, data)
+        };
         let supported = get(data, SUPPORTED).unwrap_or_default();
         let combination = if mode == Mode::Share {
             sharing_support(data, role, 1)
@@ -77,7 +83,9 @@ impl ModeSupport {
     }
 
     fn unavailable(self) -> Option<&'static str> {
-        if !self.advertised {
+        if self.role == P2P_GO && !self.advertised {
+            Some("missing Wi-Fi Direct group owner required for safe sharing")
+        } else if !self.advertised {
             Some("missing access point mode")
         } else if !self.monitor {
             Some("missing monitor mode")
@@ -106,13 +114,13 @@ impl ModeSupport {
         };
         format!("Available ({role}{limit})")
     }
-}
 
-pub(super) fn check(data: &[u8], mode: Mode, channels: bool) -> io::Result<()> {
-    if let Some(reason) = ModeSupport::read(data, mode, channels).unavailable() {
-        return Err(io::Error::new(io::ErrorKind::Unsupported, reason));
+    pub(super) fn check(self) -> io::Result<()> {
+        match self.unavailable() {
+            Some(reason) => Err(io::Error::new(io::ErrorKind::Unsupported, reason)),
+            None => Ok(()),
+        }
     }
-    Ok(())
 }
 
 #[derive(Clone, Copy)]
@@ -171,6 +179,10 @@ fn association(driver: &str) -> &'static str {
 }
 
 impl Survey {
+    pub(super) fn support(&self, mode: Mode) -> ModeSupport {
+        ModeSupport::read(&self.hardware, mode, !self.channels.is_empty(), self.mt7922)
+    }
+
     fn wake(&self, mode: Mode) -> Wake {
         Wake::read(
             &self.hardware,
@@ -205,8 +217,13 @@ impl Survey {
     pub(super) fn report(&self, driver: &str, mode: Mode) {
         let data = &self.hardware;
         let channels = &self.channels;
-        let dedicated = ModeSupport::read(data, Mode::Dedicated(None), !channels.is_empty());
-        let shared = ModeSupport::read(data, Mode::Share, !channels.is_empty());
+        let dedicated = self.support(Mode::Dedicated(None));
+        let shared = self.support(Mode::Share);
+        if self.mt7922 {
+            println!(
+                "  MT7922           Shared mode requires P2P-GO to avoid conventional AP reception stalls"
+            );
+        }
         let selected = if mode == Mode::Share {
             shared
         } else {
@@ -274,7 +291,7 @@ impl Survey {
         if matches!(mode, Mode::Receiver { .. }) {
             return Err(invalid());
         }
-        let support = ModeSupport::read(&self.hardware, mode, !self.channels.is_empty());
+        let support = self.support(mode);
         let trigger = self.wake_trigger(mode, self.wake(mode), support)?;
         if !wow::idle(&self.nl, self.phy)? {
             return Err(io::Error::other(
@@ -399,8 +416,14 @@ mod tests {
     fn software_monitor_saves_a_slot_but_cannot_supply_a_missing_mode() {
         let roles = &[STATION, AP, MONITOR];
         let phy = advertise(radio(&[], true), roles, None);
-        check(phy.bytes(), DEDICATED, true).unwrap();
-        assert!(check(phy.bytes(), Mode::Share, true).is_err());
+        ModeSupport::read(phy.bytes(), DEDICATED, true, false)
+            .check()
+            .unwrap();
+        assert!(
+            ModeSupport::read(phy.bytes(), Mode::Share, true, false)
+                .check()
+                .is_err()
+        );
         for (phy, channels) in [
             (phy, false),
             (advertise(radio(&[], true), &[STATION, AP], None), true),
@@ -408,8 +431,8 @@ mod tests {
             (advertise(radio(&[], true), roles, Some(0x70)), true),
             (advertise(radio(&[], false), roles, None), true),
         ] {
-            let support = ModeSupport::read(phy.bytes(), DEDICATED, channels);
-            let error = check(phy.bytes(), DEDICATED, channels).unwrap_err();
+            let support = ModeSupport::read(phy.bytes(), DEDICATED, channels, false);
+            let error = support.check().unwrap_err();
             assert_eq!(error.kind(), io::ErrorKind::Unsupported);
             assert_eq!(error.to_string(), WAKE.eligible(support).unwrap_err());
         }
@@ -429,9 +452,40 @@ mod tests {
                 }
             }
             assert_eq!(
-                check(phy.bytes(), DEDICATED, true).is_ok(),
+                ModeSupport::read(phy.bytes(), DEDICATED, true, false)
+                    .check()
+                    .is_ok(),
                 missing.is_none()
             );
+        }
+    }
+
+    #[test]
+    fn mt7922_sharing_never_falls_back_to_a_conventional_ap() {
+        let combo = combination(&[(1, &[STATION]), (1, &[AP, P2P_GO])], 2, 1);
+        let ap = combination(&[(1, &[STATION]), (1, &[AP])], 2, 1);
+        let roles = &[STATION, AP, P2P_GO, MONITOR];
+        let phy = advertise(radio(&[&combo], true), roles, None);
+        let shared = ModeSupport::read(phy.bytes(), Mode::Share, true, true);
+        assert_eq!(shared.role, P2P_GO);
+        shared.check().unwrap();
+        assert_eq!(
+            ModeSupport::read(phy.bytes(), Mode::Share, true, false).role,
+            AP
+        );
+        for phy in [
+            advertise(radio(&[&combo], true), &[STATION, AP, MONITOR], None),
+            advertise_tx(radio(&[&combo], true), roles, &[AP], None),
+            advertise(radio(&[&ap], true), roles, None),
+        ] {
+            assert!(
+                ModeSupport::read(phy.bytes(), Mode::Share, true, true)
+                    .check()
+                    .is_err()
+            );
+            ModeSupport::read(phy.bytes(), DEDICATED, true, true)
+                .check()
+                .unwrap();
         }
     }
 
@@ -445,15 +499,21 @@ mod tests {
             None,
         );
         assert_eq!(ap_role(Mode::Share, go_only.bytes()), P2P_GO);
-        check(go_only.bytes(), Mode::Share, true).unwrap();
-        assert!(check(go_only.bytes(), DEDICATED, true).is_err());
+        ModeSupport::read(go_only.bytes(), Mode::Share, true, false)
+            .check()
+            .unwrap();
+        assert!(
+            ModeSupport::read(go_only.bytes(), DEDICATED, true, false)
+                .check()
+                .is_err()
+        );
     }
 
     #[test]
     fn dedicated_wake_needs_hardware_and_a_trigger_independent_of_driver_hints() {
         let combo = combination(&[(2, &[AP, MONITOR])], 2, 1);
         let phy = advertise(radio(&[&combo], false), &[STATION, AP, MONITOR], None);
-        let ap = ModeSupport::read(phy.bytes(), DEDICATED, true);
+        let ap = ModeSupport::read(phy.bytes(), DEDICATED, true, false);
         let mut wake = WAKE;
         assert_eq!(wake.eligible(ap), Ok(Magic));
         wake.hardware = None;
@@ -480,8 +540,8 @@ mod tests {
         for role in [P2P_GO, AP] {
             let combo = combination(&[(2, &[STATION, role])], 2, 1);
             let phy = advertise(radio(&[&combo], true), &[STATION, role, MONITOR], None);
-            check(phy.bytes(), Mode::Share, true).unwrap();
-            let support = ModeSupport::read(phy.bytes(), Mode::Share, true);
+            let support = ModeSupport::read(phy.bytes(), Mode::Share, true, false);
+            support.check().unwrap();
             assert_eq!(support.role, role);
             assert_eq!(wake.eligible(support).is_ok(), role == AP);
             if role == AP {

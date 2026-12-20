@@ -1,4 +1,4 @@
-use super::{Action, Tray};
+use super::{Action, Tray, WifiChange, wifi};
 use crate::{
     metadata::Layout,
     session::{Controller, ControllerList},
@@ -6,7 +6,7 @@ use crate::{
 };
 use ksni::{
     Category, Icon, MenuItem, ToolTip,
-    menu::{CheckmarkItem, StandardItem, SubMenu},
+    menu::{CheckmarkItem, RadioGroup, RadioItem, StandardItem, SubMenu},
 };
 use std::sync::atomic::Ordering;
 
@@ -55,7 +55,10 @@ fn rumble(port: &str, target: Option<&str>, checked: bool, editable: bool) -> It
         Some(id) => ("Controller rumble", format!("rumble {id} {state}")),
         None => ("Global rumble", format!("rumble {state}")),
     };
-    let action = control(port, request);
+    checkbox(label, checked, editable, control(port, request))
+}
+
+fn checkbox(label: &str, checked: bool, editable: bool, action: Action) -> Item {
     CheckmarkItem {
         label: label.into(),
         checked,
@@ -66,6 +69,75 @@ fn rumble(port: &str, target: Option<&str>, checked: bool, editable: bool) -> It
         ..Default::default()
     }
     .into()
+}
+
+fn wifi_menu(settings: &wifi::Settings, busy: bool, usb: bool) -> Item {
+    use wifi::Preference::{Dedicated, Shared};
+    let mut rows = Vec::new();
+    if let Some(name) = &settings.card {
+        rows.push(checkbox(
+            "Enable Wi-Fi mode",
+            true,
+            !busy,
+            Action::Wifi(WifiChange::Off),
+        ));
+        rows.push(info(format!("Card  ·  {name}")));
+        if usb {
+            rows.push(info("Standby while a receiver is connected"));
+        } else if let Some(reason) = settings.waiting {
+            rows.push(info(format!("Waiting for {reason}")));
+        }
+    } else {
+        match settings.available.as_slice() {
+            [] => rows.push(info("No computer Wi-Fi card detected")),
+            [name] => {
+                rows.push(checkbox(
+                    "Enable Wi-Fi mode",
+                    false,
+                    !busy,
+                    Action::Wifi(WifiChange::On(name.clone())),
+                ));
+                rows.push(info(format!("Card  ·  {name}")));
+            }
+            names => rows.push(submenu(
+                "Enable Wi-Fi mode on…".into(),
+                names
+                    .iter()
+                    .map(|name| button(name, Action::Wifi(WifiChange::On(name.clone())), !busy))
+                    .collect(),
+            )),
+        }
+    }
+    if busy {
+        rows.push(info("Applying Wi-Fi settings…"));
+    }
+    rows.push(Item::Separator);
+    let selected = usize::from(settings.mode == Dedicated);
+    rows.push(
+        RadioGroup {
+            selected,
+            options: ["Shared", "Dedicated"]
+                .into_iter()
+                .map(|label| RadioItem {
+                    label: label.into(),
+                    enabled: !busy,
+                    ..Default::default()
+                })
+                .collect(),
+            select: Box::new(move |tray: &mut Tray, index| {
+                if index != selected {
+                    let mode = if index == 0 { Shared } else { Dedicated };
+                    let _ = tray.actions.try_send(Action::Wifi(WifiChange::Mode(mode)));
+                }
+            }),
+        }
+        .into(),
+    );
+    rows.push(info(match settings.mode {
+        Shared => "Shares your connection and may interrupt Wi-Fi",
+        Dedicated => "Uses an idle card and may pause auto-connect",
+    }));
+    submenu("Wi-Fi".into(), rows)
 }
 
 fn details(pad: &Controller) -> Item {
@@ -254,12 +326,28 @@ impl ksni::Tray for Tray {
                         items.push(controller(port, state, pad));
                     }
                 }
-                Err(error) => items.push(info(format!("{radio}  ·  {error}"))),
+                Err(error) => {
+                    if port.starts_with("wifi:")
+                        && let Some(reason) = self.view.wifi.as_ref().and_then(|s| s.waiting)
+                    {
+                        items.push(info(format!("{radio}  ·  Waiting for {reason}")));
+                    } else {
+                        items.push(info(format!("{radio}  ·  {error}")));
+                    }
+                }
             }
         }
         items.push(Item::Separator);
         if let Some((port, enabled)) = global {
             items.push(rumble(port, None, enabled, true));
+        }
+        if let Some(settings) = &self.view.wifi {
+            let usb = self
+                .view
+                .adapters
+                .iter()
+                .any(|a| !a.port.starts_with("wifi:"));
+            items.push(wifi_menu(settings, self.view.changing_wifi, usb));
         }
         items.push(button("Hide tray icon", Action::Hide, true));
         items

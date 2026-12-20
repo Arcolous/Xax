@@ -11,7 +11,7 @@ See [hardware compatibility](#hardware-compatibility) for features and test cove
 - **Input and feedback** — Controller buttons, sticks, triggers and rumble, plus input from compatible accessories and force feedback on supported wheels.
 - **LEDs** — Adapter pairing and connection lights, controller startup indicators and adjustable lighting on compatible flight sticks.
 - **Battery** — Four estimated charge levels and charging status on devices that report them.
-- **[Desktop tray](#desktop-tray)** — See the connected controller count, pair controllers, check batteries and test rumble from the panel.
+- **[Desktop tray](#desktop-tray)** — See the connected controller count, pair controllers, check batteries, test rumble and change Wi-Fi settings.
 - **Audio** — Microphone capture, playback and mixer controls for compatible headsets through PipeWire. Physical headset testing is pending.
 - **Power management** — Xax inhibits automatic sleep during controller use. Paired controllers can wake the PC from suspend on supported [Xbox adapters](WIFI.md#wireless-wake).
 - **Share button** — Use the physical Share button on supported controllers.
@@ -120,7 +120,7 @@ Run the commands for your distribution from the Xax directory. `--skip-deps` ski
 
 ```sh
 sudo dnf install gcc glibc-devel pkgconf-pkg-config openssl-devel ca-certificates \
-    mt7xxx-firmware pipewire-utils libnotify util-linux-core systemd systemd-udev
+    mt7xxx-firmware pipewire-utils libnotify polkit util-linux-core systemd systemd-udev
 command -v curl >/dev/null || sudo dnf install curl
 ./install.sh --skip-deps
 ```
@@ -132,11 +132,11 @@ On Ubuntu 26.04 and later, install `linux-firmware-mediatek`. On earlier release
 ```sh
 sudo apt update
 sudo apt install build-essential pkg-config libssl-dev ca-certificates curl \
-    pipewire-bin libnotify-bin util-linux systemd udev
+    pipewire-bin libnotify-bin pkexec util-linux systemd udev
 ./install.sh --skip-deps
 ```
 
-On other distributions, install a C toolchain, `pkg-config`, OpenSSL development headers, CA certificates, `curl`, `flock`, systemd (including `libsystemd.so.0`) and udev. Install `pw-cat` for headset audio and `notify-send` with `--action` support for desktop approvals. Then run `./install.sh`.
+On other distributions, install a C toolchain, `pkg-config`, OpenSSL development headers, CA certificates, `curl`, `flock`, systemd (including `libsystemd.so.0`) and udev. Install `pw-cat` for headset audio, `notify-send` with `--action` support for desktop approvals and [`pkexec`](https://polkit.pages.freedesktop.org/polkit/pkexec.1.html) for tray Wi-Fi settings. Then run `./install.sh`.
 
 ### Choose a radio
 
@@ -147,18 +147,23 @@ On other distributions, install a C toolchain, `pkg-config`, OpenSSL development
 | Show Wi-Fi options and the current setting | `xax wifi` |
 | Use your Wi-Fi card when no dongle is connected | `sudo xax wifi on` |
 | Choose a specific card if several are available | `sudo xax wifi on INTERFACE` |
-| Check the saved choice and service state | `xax wifi status` |
+| Check the saved mode and service state | `xax wifi mode` and `xax wifi status` |
+| Share an active connection (default) | `sudo xax wifi mode shared` |
+| Reserve a disconnected card | `sudo xax wifi mode dedicated` |
 | Stop and disable the computer-card service | `sudo xax wifi off` |
 | Keep a card with its own profile selected for a foreground session | `sudo xax wifi run INTERFACE --wifi-only` |
 | Use direct USB for one explicitly selected receiver model | `./install.sh --usb-firmware /path/to/02e6.bin` |
 
 The [optional Wi-Fi service](WIFI.md#dongle-priority) is off by default. Run `sudo xax wifi on` to enable it across reboots. [First pairing without a dongle](TEST.md#fresh-pairing-without-a-dongle) is experimental, even on cards that reconnect saved controllers reliably. With no receiver attached, `xax probe`, `xax status` and controller commands automatically use the enabled card. Plugging in an Xbox receiver gives it priority.
 
-On 6 GHz, Xax can [temporarily move to 5 GHz](WIFI.md#internet-on-the-same-radio) on the same network and hold that access point during play. Sharing can temporarily disable Wi-Fi power saving, increasing battery use. Xax leaves saved network profiles unchanged.
+**Shared** is the default when using a computer card. The service waits for a connection at boot and after a disconnect. Wi-Fi can reconnect automatically. On 6 GHz, Xax can [temporarily move to 5 GHz](WIFI.md#internet-on-the-same-radio) on the same network and hold that access point during play. Sharing can temporarily disable Wi-Fi power saving, increasing battery use. Xax leaves saved network profiles unchanged.
 
-**Sharing can interrupt Wi-Fi, even after Xax exits.** If Xax detects a [receive stall](WIFI.md#checking-the-link), it stops and leaves recovery to the network manager. On a card that starts disconnected, NetworkManager and nmcli 1.58 or newer pause scans and automatic connections until a receiver takes over or you turn the service off.
+**Sharing can interrupt Wi-Fi, even after Xax exits.** If Xax detects a [receive stall](WIFI.md#checking-the-link), it stops and leaves recovery to the network manager.
 
-Replace `INTERFACE` with your Wi-Fi card’s name. Stop the service before starting a manual session on that card. For manual sessions, add `--port wifi:INTERFACE` to controller commands.
+**Dedicated** waits for an idle card. Xax leaves existing Wi-Fi connections alone. While using the card, Xax pauses scans and automatic connections if NetworkManager and `nmcli` both support it (1.58 or later). Use another interface for internet access.
+
+Replace `INTERFACE` with your Wi-Fi card’s name. Stop the service before starting a manual session on that card. Manual commands default to sharing. Use `--dedicated` to select an idle card, or `--channel N` to choose its channel. For manual sessions, add `--port wifi:INTERFACE` to controller commands.
+
 
 ### Pairing and service management
 

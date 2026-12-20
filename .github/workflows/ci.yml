@@ -96,7 +96,7 @@ jobs:
       - name: Test installers and SteamOS migrations in a disposable filesystem
         run: |
           sudo apt-get update
-          sudo apt-get install -y bubblewrap rsync libssl-dev pkg-config dbus-daemon python3-dbus python3-gi
+          sudo apt-get install -y bubblewrap rsync libssl-dev pkg-config dbus-daemon python3-dbus python3-gi pkexec
           sudo mkdir -p /usr/lib/firmware
           bash tests/dependencies.sh
           bash tests/toolchain.sh

@@ -386,6 +386,7 @@ if grep -Fq "$wifi_unit" /tmp/systemctl-log; then exit 1; fi
 [[ $(/usr/local/bin/xax) == two && ! -e $managed && ! -e $state/usb-02e6.bin ]]
 [[ ! -e $trust ]]
 mkdir -p /{etc,run}/systemd/system/multi-user.target.wants
+touch "$state/wifi-dedicated"
 ln -s "$supplement" /etc/systemd/system/multi-user.target.wants/xax-wifi@wlan7.service
 ln -s "$supplement" /run/systemd/system/multi-user.target.wants/xax-wifi@wlan8.service
 ./uninstall.sh

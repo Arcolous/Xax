@@ -9,6 +9,26 @@ use crate::{
 };
 use std::cell::RefCell;
 
+#[test]
+fn sharing_is_the_default_and_dedicated_options_stay_explicit() {
+    assert_eq!(card_mode(None, None, false), Some(Mode::Share));
+    assert_eq!(
+        card_mode(Some(Preference::Shared), None, false),
+        Some(Mode::Share)
+    );
+    assert_eq!(
+        card_mode(Some(Preference::Dedicated), None, false),
+        Some(Mode::Dedicated(None))
+    );
+    assert_eq!(card_mode(None, None, true), Some(Mode::Dedicated(None)));
+    assert_eq!(
+        card_mode(None, Some(36), false),
+        Some(Mode::Dedicated(Some(36)))
+    );
+    assert_eq!(card_mode(Some(Preference::Shared), Some(36), false), None);
+    assert_eq!(card_mode(Some(Preference::Shared), None, true), None);
+}
+
 #[derive(Default)]
 struct Recording {
     last_setup: Cell<bool>,
@@ -3846,6 +3866,45 @@ fn rejected_submissions_do_not_consume_pairing_attempts() -> io::Result<()> {
     s.wifi_packet(&mut request, Instant::now())?;
     assert_eq!(s.r.delivery.sent, 2);
     assert_eq!(s.pair.until, until);
+    Ok(())
+}
+
+#[test]
+fn pending_rumble_uses_the_latest_levels_and_never_replays_an_expired_pulse() -> io::Result<()> {
+    let mut radio = Wifi::new(AP, vec![36], Recording::default());
+    let mut s = Session::new(&mut radio, false, Instant::now(), Bonds::fixture([FIRST]));
+    connect(&mut s, 1, FIRST, 1)?;
+    s.r.io.frames.borrow_mut().clear();
+    let play = |endpoint, seq| gip::packet(9, endpoint, seq, &[0, 15, 0, 0, 60, 30, 20, 0, 0]);
+    let stop = gip::packet(9, 0, 7, &crate::gamepad::stop_rumble());
+    let other = play(1, 1);
+    let system = gip::packet(5, SYSTEM, 3, &[1]);
+    s.r.gip(1, FIRST, true, &play(0, 1))?;
+    s.r.io.error.set(Some(nix::libc::ENOBUFS));
+    poll(&mut s, FIRST)?;
+    s.r.gip(1, FIRST, true, &other)?;
+    s.r.gip(1, FIRST, true, &system)?;
+    for seq in 1..=MAX_PENDING + 1 {
+        s.r.gip(1, FIRST, true, &play(0, seq as u8))?;
+    }
+    s.r.gip(1, FIRST, true, &stop)?;
+    assert!(!s.r.peers[&1].stalled.get());
+    assert_eq!(s.r.peers[&1].pending.borrow().len(), 3);
+    let now = Instant::now();
+    let later = now + Duration::from_secs(1);
+    for (time, expected) in [(now, other), (now, system), (later, stop)] {
+        s.r.peers.get_mut(&1).unwrap().respond(&s.r.io, time)?;
+        let mut sent = s.r.io.frames.borrow_mut().pop().unwrap();
+        let (header, body) = sent.split_first_chunk_mut::<26>().unwrap();
+        assert_eq!(
+            ccmp::Key::new(&[1; 16], 1)?.open(header, body).unwrap().1,
+            expected
+        );
+    }
+    s.r.gip(1, FIRST, true, &play(0, 8))?;
+    s.r.peers.get_mut(&1).unwrap().respond(&s.r.io, later)?;
+    assert!(s.r.peers[&1].pending.borrow().is_empty());
+    assert!(s.r.io.frames.borrow().iter().all(|frame| frame[0] == 0xc8));
     Ok(())
 }
 

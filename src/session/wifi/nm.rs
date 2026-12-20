@@ -181,17 +181,14 @@ pub(super) enum Action {
     Leave,
     Wait,
     Pause,
-    Share,
 }
 
-// Once the station has a connection, a later carrier loss belongs to
-// NetworkManager. This remains true through a failed roam or dongle handoff.
-// Only a new service run can borrow the disconnected station again.
+// NetworkManager owns a disconnected station, including during startup,
+// after a failed roam and when returning from a dongle handoff.
 #[derive(Default)]
 pub(super) enum Sharing {
     #[default]
-    Available,
-    Connected,
+    Ready,
     Failed(Option<(u32, u64)>),
 }
 
@@ -209,10 +206,8 @@ impl Sharing {
         link: Link,
         connection: impl FnOnce() -> io::Result<(u32, u64)>,
     ) -> io::Result<bool> {
-        match link {
-            Link::Blocked => return Ok(false),
-            Link::Disconnected => return Ok(matches!(self, Self::Available)),
-            Link::Connected => {}
+        if link != Link::Connected {
+            return Ok(false);
         }
         if let Self::Failed(previous) = self {
             // If we lost the station during cleanup we have no baseline
@@ -224,7 +219,7 @@ impl Sharing {
                 return Ok(false);
             }
         }
-        *self = Self::Connected;
+        *self = Self::Ready;
         Ok(true)
     }
 
@@ -242,8 +237,7 @@ fn action(
     disconnected: impl FnOnce() -> io::Result<Action>,
 ) -> io::Result<Action> {
     match (link, state) {
-        (Link::Connected, 10 | 100) => Ok(Action::Share),
-        (Link::Disconnected, 10) => Ok(Action::Leave),
+        (Link::Connected, 10 | 100) | (Link::Disconnected, 10) => Ok(Action::Leave),
         (Link::Disconnected, 30) => disconnected(),
         _ => Ok(Action::Wait),
     }
@@ -456,14 +450,14 @@ mod tests {
     }
 
     #[test]
-    fn dropped_shared_connection_never_becomes_a_dedicated_card() -> io::Result<()> {
+    fn automatic_sharing_never_reserves_a_disconnected_card() -> io::Result<()> {
         let mut sharing = Sharing::default();
         let never = || panic!("no link counter needed");
-        assert!(sharing.eligible(Link::Disconnected, never)?);
+        assert!(!sharing.eligible(Link::Disconnected, never)?);
         assert!(sharing.eligible(Link::Connected, never)?);
         // A carrier drop can happen before the guard returns, while the
         // receiver has priority, or after a failed attempt to return to 6 GHz.
-        for state in [Sharing::Connected, Sharing::Failed(Some((3, 34)))] {
+        for state in [Sharing::Ready, Sharing::Failed(Some((3, 34)))] {
             sharing = state;
             assert!(!sharing.eligible(Link::Blocked, never)?);
             assert!(!sharing.eligible(Link::Disconnected, never)?);
@@ -505,7 +499,7 @@ mod tests {
         for state in [0, 10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120] {
             assert_eq!(action(Link::Blocked, state, never).unwrap(), Action::Wait);
             let expected = if matches!(state, 10 | 100) {
-                Action::Share
+                Action::Leave
             } else {
                 Action::Wait
             };

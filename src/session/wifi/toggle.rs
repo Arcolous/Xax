@@ -1,4 +1,4 @@
-//! The installed template's enablement links are the only saved preference.
+//! Systemd enablement selects the station. The mode survives turning Wi-Fi off.
 //! list-unit-files lists templates, not necessarily their enabled instances.
 use super::{interface, usb};
 use std::{collections::BTreeSet, fs, io, path::Path, process::Command, sync::Mutex};
@@ -6,6 +6,94 @@ use std::{collections::BTreeSet, fs, io, path::Path, process::Command, sync::Mut
 const TEMPLATE: &str = "--template=xax-wifi@.service";
 const SYSTEM: &str = "/etc/systemd/system";
 const RUNTIME: &str = "/run/systemd/system";
+const DEDICATED: &str = "/var/lib/xax/wifi-dedicated";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Preference {
+    Shared,
+    Dedicated,
+}
+
+impl Preference {
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::Shared => "shared",
+            Self::Dedicated => "dedicated",
+        }
+    }
+
+    fn save(self) -> io::Result<()> {
+        match self {
+            Self::Dedicated => {
+                fs::File::create_new(DEDICATED)?;
+            }
+            Self::Shared => fs::remove_file(DEDICATED)?,
+        }
+        Ok(())
+    }
+}
+
+pub(super) fn preference() -> io::Result<Preference> {
+    Ok(if Path::new(DEDICATED).try_exists()? {
+        Preference::Dedicated
+    } else {
+        Preference::Shared
+    })
+}
+
+pub(super) fn set_mode(mode: Preference) -> io::Result<()> {
+    let old = preference()?;
+    if mode != old {
+        let units = enabled()?;
+        if units.len() > 1 {
+            return Err(io::Error::other(
+                "multiple Wi-Fi services enabled. Run xax wifi off first",
+            ));
+        }
+        mode.save()?;
+        // Never start an inactive service, especially one stopped by the
+        // reception guard. A running service releases its old radio first.
+        if let Some(unit) = units.first()
+            && let Err(e) = change("try-restart", unit, false)
+        {
+            old.save()?;
+            return Err(e);
+        }
+    }
+    println!("Wi-Fi mode is {}.", mode.name());
+    Ok(())
+}
+
+#[derive(PartialEq, Eq)]
+pub(crate) struct Settings {
+    pub card: Option<String>,
+    pub available: Vec<String>,
+    pub mode: Preference,
+    pub waiting: Option<&'static str>,
+}
+
+fn waiting(link: interface::Link, mode: Preference) -> Option<&'static str> {
+    match (link, mode) {
+        (interface::Link::Blocked, _) => Some("the radio to be unblocked"),
+        (interface::Link::Disconnected, Preference::Shared) => Some("a Wi-Fi connection"),
+        (interface::Link::Connected, Preference::Dedicated) => Some("Wi-Fi to disconnect"),
+        _ => None,
+    }
+}
+
+pub(crate) fn settings() -> io::Result<Settings> {
+    let card = selected_card()?;
+    let mode = preference()?;
+    Ok(Settings {
+        available: if card.is_none() { cards()? } else { Vec::new() },
+        waiting: card.as_deref().and_then(|name| {
+            let link = interface::link(&Path::new("/sys/class/net").join(name)).ok()?;
+            waiting(link, mode)
+        }),
+        card,
+        mode,
+    })
+}
 
 fn configured(roots: &[&str]) -> io::Result<BTreeSet<String>> {
     let mut units = BTreeSet::new();
@@ -41,6 +129,10 @@ pub(crate) fn automatic_port(adapters: &[usb::Adapter]) -> io::Result<Option<Str
     if crate::watch::dongle_present(adapters) {
         return Ok(None);
     }
+    Ok(selected_card()?.map(|name| format!("wifi:{name}")))
+}
+
+fn selected_card() -> io::Result<Option<String>> {
     let units = enabled()?;
     let Some(unit) = units.first() else {
         return Ok(None);
@@ -54,18 +146,17 @@ pub(crate) fn automatic_port(adapters: &[usb::Adapter]) -> io::Result<Option<Str
     // systemd-escape every second for an unchanged tray or status watch.
     static DECODED: Mutex<Option<(String, String)>> = Mutex::new(None);
     let mut decoded = DECODED.lock().unwrap();
-    if let Some((previous, port)) = &*decoded
+    if let Some((previous, name)) = &*decoded
         && previous == unit
     {
-        return Ok(Some(port.clone()));
+        return Ok(Some(name.clone()));
     }
     let name = escape(&["--unescape", TEMPLATE, unit])?;
     if !interface::valid_name(&name) {
         return Err(io::Error::other("invalid Xax Wi-Fi service interface"));
     }
-    let port = format!("wifi:{name}");
-    *decoded = Some((unit.clone(), port.clone()));
-    Ok(Some(port))
+    *decoded = Some((unit.clone(), name.clone()));
+    Ok(Some(name))
 }
 
 fn escape(args: &[&str]) -> io::Result<String> {
@@ -81,7 +172,11 @@ fn escape(args: &[&str]) -> io::Result<String> {
 
 fn change(action: &str, unit: &str, runtime: bool) -> io::Result<()> {
     let mut cmd = Command::new("systemctl");
-    cmd.args([action, "--now", unit]);
+    cmd.arg(action);
+    if matches!(action, "enable" | "disable") {
+        cmd.arg("--now");
+    }
+    cmd.arg(unit);
     if runtime {
         cmd.arg("--runtime");
     }
@@ -102,10 +197,9 @@ adapter gives it priority. Games keep their gamepads for 30 seconds
 while controllers reconnect. Card wake is off by default. Check experimental
 wake support with xax wifi probe INTERFACE.
 
-Xax shares a compatible connection or uses the disconnected card.
-Sharing may interrupt Wi-Fi and can temporarily move a 6 GHz connection
-to 5 GHz on the same network. NetworkManager 1.58+ pauses scans and
-automatic connections on a disconnected card while Xax uses it.
+Xax waits for a Wi-Fi connection and shares it by default. Sharing may
+interrupt Wi-Fi and can temporarily move a 6 GHz connection to 5 GHz on
+the same network. Use --dedicated to reserve an idle card manually.
 
   xax pair --wait              Pair a controller without a dongle
   xax paired                   List saved controllers
@@ -114,6 +208,8 @@ automatic connections on a disconnected card while Xax uses it.
   sudo xax wifi on             Enable automatic switching across reboots
   sudo xax wifi on INTERFACE   Choose a card if you have more than one
   sudo xax wifi off            Disable automatic switching
+  sudo xax wifi mode dedicated Wait for an idle card and reserve it
+  sudo xax wifi mode shared    Wait for Wi-Fi and share it (default)
   xax wifi status              Show the current setting and service state
   xax wifi --help              See manual options, including --wifi-only"
     );
@@ -126,6 +222,7 @@ pub(super) fn status() -> io::Result<()> {
         println!("Supplemental Wi-Fi is off. Xax uses Xbox adapters by default.");
         return Ok(());
     }
+    let mode = preference()?;
     for unit in units {
         let name = escape(&["--unescape", TEMPLATE, &unit])?;
         let out = Command::new("systemctl")
@@ -157,32 +254,23 @@ pub(super) fn status() -> io::Result<()> {
                 "standby, Xbox receiver preferred".to_owned()
             }
             "active" => {
-                let station = Path::new("/sys/class/net").join(&name);
-                match (
-                    super::status::read(&format!("wifi:{name}")),
-                    interface::link(&station),
-                ) {
-                    (Ok(snapshot), link) => {
-                        ready = true;
-                        let mode = if matches!(link, Ok(interface::Link::Connected)) {
-                            "shared"
-                        } else {
-                            "dedicated"
-                        };
-                        let pairing = if snapshot.pairing {
-                            ", pairing open"
-                        } else {
-                            ""
-                        };
-                        format!("{mode}, {} connected{pairing}", snapshot.connected)
-                    }
-                    (_, Ok(interface::Link::Blocked)) => {
-                        "waiting for the radio to be unblocked".into()
-                    }
-                    (_, Ok(interface::Link::Connected)) => {
+                if let Ok(snapshot) = super::status::read(&format!("wifi:{name}")) {
+                    ready = true;
+                    let pairing = if snapshot.pairing {
+                        ", pairing open"
+                    } else {
+                        ""
+                    };
+                    format!("{}, {} connected{pairing}", mode.name(), snapshot.connected)
+                } else {
+                    let link = interface::link(&Path::new("/sys/class/net").join(&name)).ok();
+                    if let Some(reason) = link.and_then(|link| waiting(link, mode)) {
+                        format!("{}, waiting for {reason}", mode.name())
+                    } else if link == Some(interface::Link::Connected) {
                         "Wi-Fi connected, sharing not ready".into()
+                    } else {
+                        "waiting for the card or starting".into()
                     }
-                    _ => "waiting for the card or starting".into(),
                 }
             }
             other => other.to_owned(),
@@ -221,6 +309,32 @@ fn select(mut names: Vec<String>) -> io::Result<String> {
     }
 }
 
+// Never offer an Xbox AP from a running manual session as the station.
+fn temporary(name: &str) -> bool {
+    name.strip_prefix("xax")
+        .and_then(|rest| rest.strip_suffix("ap"))
+        .is_some_and(|n| n.parse::<u32>().is_ok())
+}
+
+fn cards() -> io::Result<Vec<String>> {
+    let mut names = Vec::new();
+    for entry in fs::read_dir("/sys/class/net")? {
+        let entry = entry?;
+        let file = entry.file_name();
+        if let Some(name) = file.to_str()
+            && interface::valid_name(name)
+            && entry.path().join("phy80211").is_dir()
+            && !temporary(name)
+            && fs::read_to_string(entry.path().join("type"))?.trim() == "1"
+            && interface::computer(name, interface::Mode::Share).is_ok()
+        {
+            names.push(name.to_owned());
+        }
+    }
+    names.sort();
+    Ok(names)
+}
+
 pub(super) fn on(requested: Option<&str>) -> io::Result<()> {
     let units = enabled()?;
     let name = if let Some(name) = requested {
@@ -228,35 +342,29 @@ pub(super) fn on(requested: Option<&str>) -> io::Result<()> {
     } else if let Some(unit) = units.first() {
         escape(&["--unescape", TEMPLATE, unit])?
     } else {
-        let mut names = Vec::new();
-        for entry in fs::read_dir("/sys/class/net")? {
-            let entry = entry?;
-            let file = entry.file_name();
-            if let Some(name) = file.to_str()
-                && interface::valid_name(name)
-                && entry.path().join("phy80211").is_dir()
-                && fs::read_to_string(entry.path().join("type"))?.trim() == "1"
-                && interface::computer(name, interface::Mode::Dedicated(None)).is_ok()
-            {
-                names.push(name.to_owned());
-            }
-        }
-        select(names)?
+        select(cards()?)?
     };
     if !interface::valid_name(&name) {
         return Err(io::Error::other("invalid Wi-Fi interface"));
     }
-    interface::computer(&name, interface::Mode::Dedicated(None))?;
+    interface::computer(&name, interface::Mode::Share)?;
     let unit = escape(&[TEMPLATE, &name])?;
     if units.iter().any(|u| u != &unit) {
         return Err(io::Error::other(
             "another card is enabled. Run xax wifi off before changing cards",
         ));
     }
+    let warning = match preference()? {
+        Preference::Shared => {
+            "Sharing can interrupt Wi-Fi and temporarily move 6 GHz to 5 GHz on the same network.\nXax waits for Wi-Fi when disconnected and leaves automatic connections enabled."
+        }
+        Preference::Dedicated => {
+            "Dedicated mode waits for a disconnected card. NetworkManager 1.58+ pauses scans and automatic connections while Xax uses it."
+        }
+    };
     eprintln!(
         "Warning: Xax will use {name} across reboots when no dongle is connected.\n\
-         Sharing can interrupt Wi-Fi and temporarily move 6 GHz to 5 GHz on the same network.\n\
-         On a disconnected card, NetworkManager 1.58+ pauses scans and automatic connections.\n\
+         {warning}\n\
          Xax keeps gamepads available for 30 seconds during a switch.\n\
          Use xax pair --wait to pair without a dongle. Changes apply to the selected profile.\n\
          Disable with sudo xax wifi off."

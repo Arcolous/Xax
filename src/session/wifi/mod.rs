@@ -34,25 +34,27 @@ use std::{
     },
     time::{Duration, Instant},
 };
-pub(crate) use toggle::automatic_port;
+pub(crate) use toggle::{Preference, Settings, automatic_port, settings};
 
 const HELP: &str = "Optional computer Wi-Fi for Xbox Wireless
 Usage: xax wifi [status]
        xax wifi on [INTERFACE]
        xax wifi off
-       xax wifi probe INTERFACE [--channel N | --share]
-       xax wifi test-radio INTERFACE [--channel N | --share]
-       xax wifi test-wake INTERFACE [[--channel N] [--pause-nm] | --share]
-       xax wifi run INTERFACE --auto [--wake]
-       xax wifi run INTERFACE [[--channel N] [--pause-nm] | --share]
+       xax wifi mode [shared | dedicated]
+       xax wifi probe INTERFACE [--share | --dedicated [--channel N]]
+       xax wifi test-radio INTERFACE [--share | --dedicated [--channel N]]
+       xax wifi test-wake INTERFACE [--share | --dedicated [--channel N] [--pause-nm]]
+       xax wifi run INTERFACE --auto [--share | --dedicated] [--wake]
+       xax wifi run INTERFACE [--share | --dedicated [--channel N] [--pause-nm]]
                               [--pair | --saved] [--wifi-only] [--wake]
 
 Automatic switching
   Run xax wifi for setup instructions or xax wifi status for a quick check.
   sudo xax wifi on enables the service across reboots. Dongles take priority.
-  When unblocked, the card shares a compatible Wi-Fi connection or uses an
-  idle radio. NetworkManager 1.58+ pauses scans and automatic connections
-  on the disconnected card until released. Disable with sudo xax wifi off.
+  Shared mode is the default. Xax waits for an unblocked card with a Wi-Fi
+  connection and leaves automatic connections enabled while waiting.
+  Save a different mode with sudo xax wifi mode dedicated. The service waits
+  for a disconnected card in dedicated mode. Disable with sudo xax wifi off.
   If reception stalls, Xax stops and leaves the station to the network manager.
   Check Wi-Fi before retrying with sudo xax wifi on.
   Games keep their gamepads for 30 seconds during a switch.
@@ -70,14 +72,15 @@ Manual sessions
                Requires the Xax systemd sleep hook. Other traffic can wake the PC.
                No Wi-Fi Direct or temporary 6 GHz roam. Off by default.
 
-  --auto       Run the automatic service in the foreground
+  --auto       Run the automatic service in the foreground using the saved mode
   --wifi-only  Keep using the card even when a dongle is plugged in
-  --saved      Use one saved adapter profile read-only. On an idle card,
-               automatic switching pauses network scans as described above.
+  --saved      Use one saved adapter profile read-only
   --pair       Open pairing once using the card’s own profile
-  --channel N  Override channel selection on a disconnected card
-  --pause-nm   Pause NetworkManager scans on an idle card (requires 1.58+)
-  --share      Share an active Wi-Fi connection. On 6 GHz, run and test-radio
+  --dedicated  Reserve a disconnected card. With --auto or --saved and dongle
+               priority, NetworkManager 1.58+ pauses scans and auto-connect.
+  --channel N  Select a dedicated channel (implies --dedicated)
+  --pause-nm   Require paused scans (implies --dedicated, requires NM 1.58+)
+  --share      Share the active connection. On 6 GHz, run and test-radio
                request a temporary roam to 5 GHz on the same network using
                NetworkManager and wpa_supplicant. Xax holds the selected AP
                during sharing and pauses station power saving where supported.
@@ -87,7 +90,7 @@ Manual sessions
   last working channel if permitted. Otherwise Xax prefers 5 GHz, then 2.4 GHz.
   Only one radio can use a saved profile at a time. Check connected devices
   with xax status --port wifi:INTERFACE. Sharing can disrupt Wi-Fi even after
-  Xax exits. Keep another connection available when using --share.";
+  Xax exits. Keep another connection available when sharing.";
 
 // Unlike a rejected channel or a connection change, a confirmed receive
 // stall can persist after the Xbox interfaces are gone. Never restart into it.
@@ -112,12 +115,31 @@ pub(crate) fn port(value: &str) -> bool {
         .is_some_and(interface::valid_name)
 }
 
+fn card_mode(request: Option<Preference>, channel: Option<u8>, pause: bool) -> Option<Mode> {
+    match (request, channel, pause) {
+        (None | Some(Preference::Shared), None, false) => Some(Mode::Share),
+        (Some(Preference::Shared), ..) => None,
+        _ => Some(Mode::Dedicated(channel)),
+    }
+}
+
 pub(crate) fn command(args: &[String]) -> io::Result<()> {
     let invalid = || io::Error::new(io::ErrorKind::InvalidInput, HELP);
     match args {
         [] => return toggle::overview(),
         [cmd] if cmd == "status" => return toggle::status(),
         [cmd] if cmd == "off" => return toggle::off(),
+        [cmd] if cmd == "mode" => {
+            println!("{}", toggle::preference()?.name());
+            return Ok(());
+        }
+        [cmd, mode] if cmd == "mode" => {
+            return toggle::set_mode(match mode.as_str() {
+                "shared" => Preference::Shared,
+                "dedicated" => Preference::Dedicated,
+                _ => return Err(invalid()),
+            });
+        }
         [cmd] if cmd == "on" => return toggle::on(None),
         [cmd, name] if cmd == "on" && interface::valid_name(name) => return toggle::on(Some(name)),
         [cmd, name] if cmd == "restore" && interface::valid_name(name) => {
@@ -148,7 +170,7 @@ pub(crate) fn command(args: &[String]) -> io::Result<()> {
     } else {
         Start::Normal
     };
-    let (mut pause, mut fixed, mut mode) = (false, false, None);
+    let (mut pause, mut fixed, mut request, mut channel) = (false, false, None, None);
     let mut flags = flags.iter();
     let running = action == "run";
     while let Some(flag) = flags.next() {
@@ -159,30 +181,31 @@ pub(crate) fn command(args: &[String]) -> io::Result<()> {
             "--pause-nm" if (running || testing) && !pause => pause = true,
             "--pair" if running && start == Start::Normal => start = Start::Pair,
             "--saved" if running && start == Start::Normal => start = Start::Saved,
-            "--share" if mode.is_none() => mode = Some(Mode::Share),
-            "--channel" if mode.is_none() => {
+            "--share" if request.is_none() => request = Some(Preference::Shared),
+            "--dedicated" if request.is_none() => request = Some(Preference::Dedicated),
+            "--channel" if channel.is_none() => {
                 let ch = flags
                     .next()
                     .ok_or_else(invalid)?
                     .parse()
                     .map_err(|_| invalid())?;
-                mode = Some(Mode::Dedicated(Some(ch)));
+                channel = Some(ch);
             }
             _ => return Err(invalid()),
         }
     }
     let automatic = start == Start::Automatic;
-    if automatic && (mode.is_some() || fixed || pause) {
+    if automatic && (channel.is_some() || fixed || pause) {
         return Err(invalid());
     }
-    let mode = mode.unwrap_or(Mode::Dedicated(None));
-    if pause && mode == Mode::Share {
-        return Err(invalid());
+    if automatic && request.is_none() {
+        request = Some(toggle::preference()?);
     }
+    let mode = card_mode(request, channel, pause).ok_or_else(invalid)?;
     if action == "probe" {
         return interface::probe(name, mode);
     }
-    if mode == Mode::Share || automatic {
+    if mode == Mode::Share {
         eprintln!(
             "Sharing can interrupt Wi-Fi even after Xax exits. Keep another connection available."
         );
@@ -211,6 +234,7 @@ pub(crate) fn command(args: &[String]) -> io::Result<()> {
             return Ok(());
         }
         let mac = plan.mac;
+        let phy = plan.phy;
         let io = socket::Socket::bind(plan.start()?, mac)?;
         io.beacon(false)?;
         std::thread::sleep(Duration::from_secs(1));
@@ -218,6 +242,8 @@ pub(crate) fn command(args: &[String]) -> io::Result<()> {
         drop(io);
         if let Some(mut shared) = shared {
             shared.restore()?;
+        } else {
+            roam::wait_for_removal(phy)?;
         }
         println!("Radio test passed. Controller connections were not tested.");
         return Ok(());
@@ -232,7 +258,7 @@ pub(crate) fn command(args: &[String]) -> io::Result<()> {
         if Path::new(power::SLEEP).is_dir() {
             return Ok(());
         }
-        let scans = if automatic {
+        let scans = if automatic && mode == Mode::Share {
             // A transient sysfs or NetworkManager error must not restart
             // the service and turn a recovering link into an idle card.
             sharing.next(&station, name).unwrap_or_else(|e| {
@@ -255,8 +281,8 @@ pub(crate) fn command(args: &[String]) -> io::Result<()> {
         };
         if scans == nm::Action::Wait {
             if !waiting {
-                let condition = if automatic {
-                    "an unblocked radio and a stable Wi-Fi state"
+                let condition = if mode == Mode::Share {
+                    "a Wi-Fi connection"
                 } else {
                     "a disconnected, unblocked radio"
                 };
@@ -266,16 +292,11 @@ pub(crate) fn command(args: &[String]) -> io::Result<()> {
             return Ok(());
         }
         waiting = false;
-        let selected = if scans == nm::Action::Share {
-            Mode::Share
-        } else {
-            mode
-        };
         let role = if fixed { Role::Fixed } else { Role::Supplement };
         let plan = if wake {
-            Plan::with_wake(name, selected, automatic)
+            Plan::with_wake(name, mode, automatic)
         } else {
-            Plan::inspect(name, selected, false)
+            Plan::inspect(name, mode, false)
         };
         match plan.and_then(|plan| {
             run(
@@ -300,7 +321,7 @@ pub(crate) fn command(args: &[String]) -> io::Result<()> {
             {
                 return Ok(());
             }
-            Err(e) if automatic && selected == Mode::Share => {
+            Err(e) if automatic && mode == Mode::Share => {
                 eprintln!(
                     "Cannot share {name}: {e}. Waiting for a new Wi-Fi connection. To retry, turn Xax Wi-Fi off and on."
                 );
@@ -420,17 +441,17 @@ pub(crate) fn receiver(
 
 // Closing the owner socket only schedules removal. SharedConnection
 // already waits when it has station settings to restore.
-struct SleepCleanup {
+struct InterfaceCleanup {
     phy: u32,
     wait: bool,
 }
 
-impl Drop for SleepCleanup {
+impl Drop for InterfaceCleanup {
     fn drop(&mut self) {
         if (self.wait || Path::new(power::SLEEP).is_dir())
             && let Err(e) = roam::wait_for_removal(self.phy)
         {
-            eprintln!("Wi-Fi cleanup before sleep: {e}");
+            eprintln!("Wi-Fi interface cleanup: {e}");
         }
     }
 }
@@ -460,6 +481,7 @@ fn run(
     let mut active = None;
     let mut paused;
     let mut shared;
+    let mut cleanup;
     let _reservation = control_socket::reserve(plan.mac)?;
     if matches!(role, Role::Supplement) && crate::watch::dongle_present(&usb::adapters()?) {
         return Ok(None);
@@ -512,8 +534,10 @@ fn run(
     let pairing_support = plan.pairing_support();
     let trigger = plan.wake;
     let phy = plan.phy;
-    let mut cleanup = (shared.is_none() && !matches!(role, Role::Receiver(..)))
-        .then(|| SleepCleanup { phy, wait: false });
+    cleanup = (shared.is_none() && !matches!(role, Role::Receiver(..))).then(|| InterfaceCleanup {
+        phy,
+        wait: shared_radio,
+    });
     let io = socket::Socket::bind(plan.start()?, mac)?;
     paused = pause.then(|| io.interfaces.pause_nm(name)).transpose()?;
     // The status socket already reserves this port. Only accept commands
@@ -614,7 +638,7 @@ fn run(
                 connection.prepare_wake()?;
             }
             cleanup
-                .get_or_insert_with(|| SleepCleanup { phy, wait: false })
+                .get_or_insert_with(|| InterfaceCleanup { phy, wait: false })
                 .wait = true;
             interfaces.sleep(trigger, &mut active, stop, supplement, trial.is_some())
         })();
@@ -715,11 +739,15 @@ struct Command {
     kind: CommandKind,
 }
 
-// Retire obsolete setup traffic without inspecting or reordering sealed commands.
+// Retire obsolete work without inspecting or reordering queued frames.
 #[derive(PartialEq)]
 enum CommandKind {
     Discovery,
     IdentifyRetry(u8),
+    Rumble {
+        endpoint: u8,
+        expires: Option<Instant>,
+    },
     SetupAck {
         command: u8,
         sequence: u8,
@@ -849,7 +877,17 @@ impl Peer {
 
     fn respond(&mut self, io: &impl Air, now: Instant) -> io::Result<()> {
         self.last_seen = now;
-        let mut command = self.pending.get_mut().pop_front();
+        let pending = self.pending.get_mut();
+        // Short hardware-timed effects may have no explicit stop. Do not
+        // start them after their entire playback interval has elapsed.
+        while pending
+            .pop_front_if(|command| {
+                matches!(command.kind,
+            CommandKind::Rumble { expires: Some(end), .. } if now >= end)
+            })
+            .is_some()
+        {}
+        let mut command = pending.pop_front();
         if command.is_none() && self.next_empty.is_some_and(|due| now < due) {
             return Ok(());
         }
@@ -1287,6 +1325,31 @@ impl<T: Air> Wireless for Wifi<T> {
         }
         let identify = matches!(data, [4, SYSTEM, _, 0]);
         let kind = match *data {
+            // A full gamepad motor update replaces all earlier levels,
+            // including a failed submission still awaiting a wake window.
+            // A stop never expires. Other endpoints keep their own output.
+            [
+                9,
+                endpoint @ 0..=15,
+                _,
+                9,
+                0,
+                15,
+                _,
+                _,
+                _,
+                _,
+                length,
+                delay,
+                repeats,
+            ] if secure => {
+                pending.retain(|cmd| !matches!(cmd.kind, CommandKind::Rumble { endpoint: other, .. } if other == endpoint));
+                let expires = (length != 0).then(|| {
+                    let ticks = (u64::from(length) + u64::from(delay)) * (1 + u64::from(repeats));
+                    Instant::now() + Duration::from_millis(ticks * crate::gamepad::RUMBLE_TICK_MS)
+                });
+                CommandKind::Rumble { endpoint, expires }
+            }
             [
                 1,
                 SYSTEM,
