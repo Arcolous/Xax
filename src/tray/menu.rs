@@ -276,7 +276,11 @@ impl ksni::Tray for Tray {
     }
 
     fn icon_pixmap(&self) -> Vec<Icon> {
-        self.icons.clone()
+        if self.led_on {
+            self.icons.lit.clone()
+        } else {
+            self.icons.unlit.clone()
+        }
     }
 
     fn tool_tip(&self) -> ToolTip {

@@ -20,15 +20,21 @@ const DIGITS: [&str; 10] = [
     "M.4 8.65 1.85 7.15Q2.5 8.05 3.45 8.05Q4.9 8.05 4.95 5.65Q4.2 6.4 2.95 6.4C1.15 6.4 0 5.2 0 3.35C0 1.5 1.4 0 3.45 0C5.9 0 7 1.75 7 4.8C7 7.85 5.75 10 3.3 10Q1.45 10 .4 8.65ZM3.45 1.9A1.38 1.38 0 1 0 3.45 4.66A1.38 1.38 0 1 0 3.45 1.9Z",
 ];
 
-pub(super) fn pixmaps(count: usize, light: bool) -> Vec<Icon> {
-    let digits = count.min(999).to_string();
-    [16, 20, 22, 24, 28, 32, 40, 48, 64]
-        .into_iter()
-        .map(|size| render(size, &digits, light))
-        .collect()
+pub(super) struct Pixmaps {
+    pub lit: Vec<Icon>,
+    pub unlit: Vec<Icon>,
 }
 
-fn render(size: i32, digits: &str, light: bool) -> Icon {
+pub(super) fn pixmaps(count: usize, light: bool) -> Pixmaps {
+    let digits = count.min(999).to_string();
+    let (lit, unlit) = [16, 20, 22, 24, 28, 32, 40, 48, 64]
+        .into_iter()
+        .map(|size| render(size, &digits, light))
+        .unzip();
+    Pixmaps { lit, unlit }
+}
+
+fn render(size: i32, digits: &str, light: bool) -> (Icon, Icon) {
     let mut icon = Icon {
         width: size,
         height: size,
@@ -104,7 +110,17 @@ fn render(size: i32, digits: &str, light: bool) -> Icon {
         Mask::new(&label).style(Fill::EvenOdd),
         Some(0x092b23),
     );
-    icon
+
+    // Keep the dark rim visible on both shells. Only the center changes
+    // between frames, so flashing never redraws the controller or badge.
+    let mut led = Vec::<Command>::new();
+    led.add_circle([16., 10.], 2.6);
+    paint(&mut icon, &mut Mask::new(&led), Some(0x092b23));
+    let unlit = icon.clone();
+    led.clear();
+    led.add_circle([16., 10.], 1.85);
+    paint(&mut icon, &mut Mask::new(&led), Some(green));
+    (icon, unlit)
 }
 
 // ksni expects straight-alpha ARGB in network byte order. Composite the
@@ -151,7 +167,7 @@ mod tests {
         for light in [false, true] {
             let mut seen = HashSet::new();
             for n in (0..=16).chain([32, 99, 100, 999]) {
-                for icon in pixmaps(n, light) {
+                for icon in pixmaps(n, light).lit {
                     let size = icon.width;
                     let (pixels, remainder) = icon.data.as_chunks::<4>();
                     assert!(remainder.is_empty());
@@ -165,8 +181,22 @@ mod tests {
     }
 
     #[test]
+    fn flashing_only_changes_the_light_at_every_size() {
+        for light in [false, true] {
+            let frames = pixmaps(999, light);
+            for (on, off) in frames.lit.iter().zip(&frames.unlit) {
+                let size = on.width as usize;
+                let center = (size * 10 / 32 * size + size / 2) * 4;
+                assert!(on.data[center + 2] > off.data[center + 2], "{size}px");
+                let below = (size * 12).div_ceil(32) * size * 4;
+                assert_eq!(on.data[below..], off.data[below..], "{size}px");
+            }
+        }
+    }
+
+    #[test]
     fn orbit_eight_has_two_open_counters() {
-        let icon = render(64, "8", false);
+        let (icon, _) = render(64, "8", false);
         let pixel = |y: usize| {
             let at = (y * 64 + 47) * 4;
             &icon.data[at..at + 4]

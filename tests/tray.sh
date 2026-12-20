@@ -127,19 +127,25 @@ def icon():
     return {int(w): bytes(pixels) for w, _, pixels in images}
 
 def shell():
-    offset = (10 * 32 + 15) * 4
+    offset = (10 * 32 + 12) * 4
     return icon()[32][offset:offset+4]
+
+def led(images):
+    offset = (10 * 32 + 15) * 4
+    return images[32][offset:offset+4]
 
 # The portal starts in light mode. Its live signals must update the icon
 # independently of the driver, without re-registering the item.
 wait_for(lambda: shell() == bytes.fromhex("ff253349"))
 empty_light = icon()
+assert led(empty_light) == bytes.fromhex("ff26d575")
 # Panels rely on NewIcon even when they read the pixmap during an update.
 icon_changed = threading.Event()
 item.connect_to_signal("NewIcon", icon_changed.set, dbus_interface=sni)
 portal.SettingChanged(appearance, "color-scheme", dbus.UInt32(1))
 wait_for(lambda: shell() == bytes.fromhex("fff0f6ff") and icon_changed.is_set())
 empty = icon()
+assert led(empty) == bytes.fromhex("ff53f594")
 assert all(empty[size] != empty_light[size] for size in empty)
 icon_changed.clear()
 assert ("Xax  ·  No adapter detected",) in layout()
@@ -176,10 +182,18 @@ click("Start pairing")
 wait_for(lambda: requests == ["pair"])
 state["pairing_seconds"] = 29
 wait_for(lambda: ("Stop pairing  ·  29s left",) in layout())
+# The light must keep flashing even when the driver snapshot is unchanged.
+wait_for(lambda: led(icon()) == bytes.fromhex("ff092b23") and icon_changed.is_set())
+icon_changed.clear()
+wait_for(lambda: icon() == empty and icon_changed.is_set())
+icon_changed.clear()
+wait_for(lambda: led(icon()) == bytes.fromhex("ff092b23") and icon_changed.is_set())
 click("Stop pairing  ·  29s left")
 wait_for(lambda: requests[-1] == "pair --stop")
 state.update(pairing_seconds=0, feedback={"state": "verifying"}, restart_seconds=17)
 wait_for(lambda: ("Cancel pairing",) in layout())
+assert icon() == empty
+icon_changed.clear()
 click("Cancel pairing")
 wait_for(lambda: requests.count("pair --stop") == 2)
 

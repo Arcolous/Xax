@@ -192,11 +192,18 @@ impl View {
             .map(|s| s.controllers.len())
             .sum()
     }
+
+    fn pairing(&self) -> bool {
+        self.adapters
+            .iter()
+            .any(|a| a.state.as_ref().is_ok_and(|s| s.pairing_seconds > 0))
+    }
 }
 
 struct Tray {
     view: Arc<View>,
-    icons: Vec<ksni::Icon>,
+    icons: icon::Pixmaps,
+    led_on: bool,
     actions: SyncSender<Action>,
     online: Arc<AtomicBool>,
 }
@@ -253,6 +260,7 @@ fn run(hidden: &Path) -> io::Result<()> {
     let tray = Tray {
         view: view.clone(),
         icons: icon::pixmaps(0, light),
+        led_on: true,
         actions,
         online: online.clone(),
     };
@@ -280,6 +288,7 @@ fn run(hidden: &Path) -> io::Result<()> {
                 .err()
                 .map(|e| (Instant::now() + Duration::from_secs(15), e.to_string()));
         }
+        let mut pairing = false;
         if online.load(Ordering::Relaxed) {
             let adapters = scan();
             let settings = wifi::settings();
@@ -300,7 +309,8 @@ fn run(hidden: &Path) -> io::Result<()> {
                 changing_wifi: change.is_some(),
             };
             let next_light = theme.load(Ordering::Relaxed);
-            if next != *view || next_light != light {
+            pairing = next.pairing();
+            if pairing || next != *view || next_light != light {
                 // Menu-only changes (e.g. signal strength) reuse the pixmaps.
                 let icons = (next.count() != view.count() || light != next_light)
                     .then(|| icon::pixmaps(next.count(), next_light));
@@ -310,12 +320,26 @@ fn run(hidden: &Path) -> io::Result<()> {
                     if let Some(icons) = icons {
                         tray.icons = icons;
                     }
+                    tray.led_on = !pairing;
                     tray.view = view.clone();
                 }));
             }
         }
+        // Match the receiver's 500 ms blink without polling adapters faster.
+        // Restore the light even if a menu action interrupts the first half.
+        let poll = Duration::from_secs(1);
+        let event = if pairing {
+            let first = events.recv_timeout(poll / 2);
+            runtime.block_on(handle.update(|tray| tray.led_on = true));
+            match first {
+                Err(RecvTimeoutError::Timeout) => events.recv_timeout(poll / 2),
+                event => event,
+            }
+        } else {
+            events.recv_timeout(poll)
+        };
         // Never perform socket I/O on the panel's D-Bus callbacks.
-        let result = match events.recv_timeout(Duration::from_secs(1)) {
+        let result = match event {
             Ok(Action::Control { port, request }) => {
                 control_socket::request(control_socket::adapter(&port)?, &request).map(drop)
             }
