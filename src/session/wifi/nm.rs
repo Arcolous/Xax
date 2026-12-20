@@ -1,18 +1,28 @@
 //! Reserve the temporary AP and optionally a disconnected station during a run.
 //! No saved connection or permanent managed setting is changed.
 use super::{
-    interface::{self, Link},
+    interface::{self, Link, Mode},
     netlink,
 };
+use futures_lite::{StreamExt, future};
 use std::{
     fs, io,
     io::Write,
     os::unix::process::CommandExt,
     path::{Path, PathBuf},
     process::Command,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU8, Ordering},
+    },
     thread,
     time::{Duration, Instant},
 };
+use tray_zbus::{Proxy, fdo, zvariant::OwnedObjectPath};
+
+fn network_manager_present() -> bool {
+    Path::new("/run/NetworkManager/devices").is_dir()
+}
 
 pub(super) fn nmcli(args: &[&str]) -> io::Result<String> {
     let result = Command::new("/usr/bin/nmcli")
@@ -133,7 +143,7 @@ fn reserved_by_udev(properties: &str, name: &str, idx: u32) -> bool {
 }
 
 pub(super) fn claim_ap(name: &str, idx: u32, group_owner: bool) -> io::Result<()> {
-    if !Path::new("/run/NetworkManager/devices").is_dir() {
+    if !network_manager_present() {
         return Ok(());
     }
     let path = Path::new("/sys/class/net").join(name);
@@ -183,22 +193,37 @@ pub(super) enum Action {
     Pause,
 }
 
-// NetworkManager owns a disconnected station, including during startup,
-// after a failed roam and when returning from a dongle handoff.
+// Suppress repeated setup failures only on the link that failed. A change
+// in either direction gives the other shared-mode session a fresh start.
 #[derive(Default)]
 pub(super) enum Sharing {
     #[default]
     Ready,
-    Failed(Option<(u32, u64)>),
+    Failed(Link, Option<(u32, u64)>),
 }
 
 impl Sharing {
-    pub fn next(&mut self, station: &Path, name: &str) -> io::Result<Action> {
+    pub fn next(&mut self, station: &Path, name: &str) -> io::Result<Option<Mode>> {
         let link = interface::link(station)?;
         if !self.eligible(link, || interface::connection(station))? {
-            return Ok(Action::Wait);
+            return Ok(None);
         }
-        automatic(name, link)
+        Self::select(link, device_state(name)?, started)
+    }
+
+    fn select(
+        link: Link,
+        state: u32,
+        started: impl FnOnce() -> io::Result<bool>,
+    ) -> io::Result<Option<Mode>> {
+        // Carrier alone cannot distinguish an idle card from an activation.
+        // Give boot-time auto-connect priority before starting any beacons.
+        Ok(match (link, state) {
+            (Link::Connected, 10 | 100) => Some(Mode::Share),
+            (Link::Disconnected, 10) => Some(Mode::Independent),
+            (Link::Disconnected, 30) if started()? => Some(Mode::Independent),
+            _ => None,
+        })
     }
 
     fn eligible(
@@ -206,12 +231,14 @@ impl Sharing {
         link: Link,
         connection: impl FnOnce() -> io::Result<(u32, u64)>,
     ) -> io::Result<bool> {
-        if link != Link::Connected {
+        if link == Link::Blocked {
             return Ok(false);
         }
-        if let Self::Failed(previous) = self {
+        if let Self::Failed(failed, previous) = self
+            && *failed == link
+        {
             // If we lost the station during cleanup we have no baseline
-            // for a safe retry. Leave the radio alone until restarted.
+            // for a safe retry. Wait for a different link state.
             let Some(previous) = previous else {
                 return Ok(false);
             };
@@ -223,23 +250,11 @@ impl Sharing {
         Ok(true)
     }
 
-    pub fn failed(&mut self, station: &Path) {
+    pub fn failed(&mut self, station: &Path, attempted: Link) {
         let link = interface::connection(station).inspect_err(|e| {
             eprintln!("Cannot track the Wi-Fi connection for automatic retry: {e}");
         });
-        *self = Self::Failed(link.ok());
-    }
-}
-
-fn action(
-    link: Link,
-    state: u32,
-    disconnected: impl FnOnce() -> io::Result<Action>,
-) -> io::Result<Action> {
-    match (link, state) {
-        (Link::Connected, 10 | 100) | (Link::Disconnected, 10) => Ok(Action::Leave),
-        (Link::Disconnected, 30) => disconnected(),
-        _ => Ok(Action::Wait),
+        *self = Self::Failed(attempted, link.ok());
     }
 }
 
@@ -254,28 +269,291 @@ fn reset_available() -> io::Result<bool> {
             .is_some_and(supports_reset))
 }
 
-pub(super) fn automatic(name: &str, link: Link) -> io::Result<Action> {
-    if link == Link::Blocked {
-        return Ok(Action::Wait);
-    }
-    let state = if Path::new("/run/NetworkManager/devices").is_dir() {
+fn device_state(name: &str) -> io::Result<u32> {
+    if network_manager_present() {
         match state(name) {
-            Err(e) if e.kind() == io::ErrorKind::NotConnected => 10,
-            result => result?,
+            Err(e) if e.kind() == io::ErrorKind::NotConnected => Ok(10),
+            result => result,
         }
     } else {
-        10 // unmanaged
-    };
-    // A connecting card can spend several seconds without carrier. Poll
-    // only its state until it is actually available to reserve.
-    action(link, state, || {
-        if !reset_available()? {
-            Ok(Action::Leave)
-        } else if nmcli(&["-g", "STARTUP", "general", "status"])? == "started" {
-            Ok(Action::Pause)
-        } else {
-            Ok(Action::Wait)
+        Ok(10) // unmanaged
+    }
+}
+
+fn started() -> io::Result<bool> {
+    Ok(nmcli(&["-g", "STARTUP", "general", "status"])? == "started")
+}
+
+// Watch the station before creating an independent AP. Only a radio with
+// a second channel context can let NetworkManager associate freely while
+// we keep a live controller on the existing channel.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Phase {
+    Sharing,
+    Idle,
+    Connecting,
+    Activated,
+    End,
+}
+
+const SHARING: u8 = 0;
+const END: u8 = u8::MAX;
+
+#[derive(Default)]
+struct State {
+    // NetworkManager device state during independent use and activation.
+    device: AtomicU8,
+    live_channel: AtomicU8,
+    concurrent: bool,
+}
+
+// Use the device's current selection, never a saved network, an earlier
+// scan result or the previous activation. Read both properties afresh from
+// the same NetworkManager owner that sent StateChanged.
+async fn target_frequency(device: &Proxy<'static>) -> tray_zbus::Result<Option<u32>> {
+    use tray_zbus::proxy::{Builder, CacheProperties};
+    let base = Builder::<Proxy<'_>>::new(device.connection())
+        .destination(device.destination().clone())?
+        .cache_properties(CacheProperties::No);
+    let wifi = base
+        .clone()
+        .path(device.path().clone())?
+        .interface("org.freedesktop.NetworkManager.Device.Wireless")?
+        .build()
+        .await?;
+    let ap: OwnedObjectPath = wifi.get_property("ActiveAccessPoint").await?;
+    if ap.as_str() == "/" {
+        return Ok(None);
+    }
+    let access = base
+        .path(ap)?
+        .interface("org.freedesktop.NetworkManager.AccessPoint")?
+        .build()
+        .await?;
+    access.get_property::<u32>("Frequency").await.map(Some)
+}
+
+impl State {
+    async fn follow(&self, device: &Proxy<'static>, old: u32, new: u32) -> bool {
+        let channel = self.live_channel.load(Ordering::Acquire);
+        if !self.concurrent || channel == 0 || u32::from(self.device.load(Ordering::Acquire)) != old
+        {
+            return false;
         }
+        match (old, new) {
+            // Returning an unmanaged station to NetworkManager does not
+            // select a network. Keep the controller AP through this step.
+            (10, 20 | 30) | (20, 30) => {}
+            // NetworkManager may briefly request saved credentials after
+            // CONFIG and go back to PREPARE on the same activation. Keep
+            // tuning frozen and require the target again at the next CONFIG.
+            (50, 60) | (60, 40) => {}
+            (30, 40) | (40, 50) | (50 | 70 | 80 | 90, 70 | 80 | 90 | 100) if new > old => {
+                // Freeze tuning before reading the target. PREPARE can
+                // precede AP selection. CONFIG must confirm the frequency.
+                if old == 30 {
+                    self.device.store(40, Ordering::Release);
+                }
+                match tokio::time::timeout(Duration::from_millis(150), target_frequency(device))
+                    .await
+                {
+                    Ok(Ok(Some(mhz))) if mhz == interface::frequency(channel) => {}
+                    Ok(Ok(None)) if new == 40 => {}
+                    _ => {
+                        eprintln!(
+                            "Releasing the Xbox AP. Wi-Fi did not confirm channel {channel} in state {new}."
+                        );
+                        return false;
+                    }
+                }
+            }
+            _ => return false,
+        }
+        self.device.store(new as u8, Ordering::Release);
+        self.live_channel.load(Ordering::Acquire) == channel
+    }
+}
+
+pub(super) struct StationWatch {
+    state: Arc<State>,
+    runtime: Mutex<Option<tokio::runtime::Runtime>>,
+}
+
+impl StationWatch {
+    pub fn new(concurrent: bool) -> Self {
+        Self {
+            state: Arc::new(State {
+                concurrent,
+                ..State::default()
+            }),
+            runtime: Mutex::default(),
+        }
+    }
+
+    pub fn controller(&self, channel: Option<u8>) {
+        self.state
+            .live_channel
+            .store(channel.unwrap_or(0), Ordering::Release);
+    }
+
+    pub fn live_channel(&self) -> Option<u8> {
+        match self.state.live_channel.load(Ordering::Acquire) {
+            0 => None,
+            channel => Some(channel),
+        }
+    }
+
+    pub fn phase(&self) -> Phase {
+        match self.state.device.load(Ordering::Acquire) {
+            SHARING => Phase::Sharing,
+            10 | 30 => Phase::Idle,
+            _ if self.live_channel().is_none() => Phase::End,
+            20 | 40 | 50 | 60 | 70 | 80 | 90 => Phase::Connecting,
+            100 => Phase::Activated,
+            _ => Phase::End,
+        }
+    }
+
+    pub fn start(&self, name: &str) -> io::Result<()> {
+        // At boot the bus can be ready before NetworkManager registers.
+        let mut runtime = self.runtime.lock().unwrap();
+        if self.phase() != Phase::Sharing {
+            return Err(super::station_changed());
+        }
+        if network_manager_present() || Path::new("/run/dbus/system_bus_socket").exists() {
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(1)
+                .enable_all()
+                .build()?;
+            let idle = rt
+                .block_on(async {
+                    tokio::time::timeout(
+                        Duration::from_secs(4),
+                        Self::subscribe(name, self.state.clone()),
+                    )
+                    .await
+                })
+                .map_err(|_| io::ErrorKind::TimedOut)?
+                .map_err(io::Error::other)?;
+            if !idle {
+                return Err(super::station_changed());
+            }
+            *runtime = Some(rt);
+        } else {
+            self.state.device.store(10, Ordering::Release);
+        }
+        Ok(())
+    }
+
+    // Only after both the manager and kernel confirm the same channel.
+    pub fn resume(&self) -> io::Result<()> {
+        let mut runtime = self.runtime.lock().unwrap();
+        if self.phase() != Phase::Activated {
+            return Err(super::station_changed());
+        }
+        // Stop the old subscription before another disconnect can arm one.
+        runtime.take();
+        self.state
+            .device
+            .compare_exchange(100, SHARING, Ordering::AcqRel, Ordering::Acquire)
+            .map_err(|_| super::station_changed())?;
+        Ok(())
+    }
+
+    async fn subscribe(name: &str, state: Arc<State>) -> tray_zbus::Result<bool> {
+        const NM: &str = "org.freedesktop.NetworkManager";
+        let bus = tray_zbus::Connection::system().await?;
+        let dbus = fdo::DBusProxy::new(&bus).await?;
+        let mut owner = dbus
+            .receive_name_owner_changed_with_args(&[(0, NM)])
+            .await?;
+        // Never activate NetworkManager or address a replacement daemon.
+        let service = match dbus.get_name_owner(NM.try_into()?).await {
+            Ok(service) => service,
+            Err(fdo::Error::NameHasNoOwner(_)) => {
+                state.device.store(10, Ordering::Release);
+                tokio::spawn(async move {
+                    owner.next().await;
+                    state.device.store(END, Ordering::Release);
+                });
+                return Ok(true);
+            }
+            Err(e) => return Err(e.into()),
+        };
+        let manager =
+            Proxy::new(&bus, service.clone(), "/org/freedesktop/NetworkManager", NM).await?;
+        let path: OwnedObjectPath = manager.call("GetDeviceByIpIface", &name).await?;
+        let device =
+            Proxy::new(&bus, service, path, "org.freedesktop.NetworkManager.Device").await?;
+        let mut changes = device.receive_signal("StateChanged").await?;
+        let current: u32 = device.get_property("State").await?;
+        if current != 10 && (current != 30 || manager.get_property::<bool>("Startup").await?) {
+            return Ok(false);
+        }
+        state.device.store(current as u8, Ordering::Release);
+        tokio::spawn(async move {
+            let follow = async {
+                let mut requested_auth = false;
+                loop {
+                    // Bound re-management and association independently of
+                    // the packet loop. No D-Bus method changes station state.
+                    let timeout = match state.device.load(Ordering::Acquire) {
+                        20 | 40 | 60 => Some(Duration::from_secs(1)),
+                        50 | 70 | 80 | 90 => Some(Duration::from_secs(8)),
+                        _ => None,
+                    };
+                    let message = match timeout {
+                        Some(limit) => tokio::time::timeout(limit, changes.next())
+                            .await
+                            .ok()
+                            .flatten(),
+                        None => changes.next().await,
+                    };
+                    let Some(message) = message else { break };
+                    let Ok((new, old, _)) = message.body().deserialize::<(u32, u32, u32)>() else {
+                        break;
+                    };
+                    // A second request means credentials were not accepted.
+                    // Leave any interactive authentication to NetworkManager.
+                    if new == 60 && std::mem::replace(&mut requested_auth, true) {
+                        break;
+                    }
+                    if !state.follow(&device, old, new).await {
+                        break;
+                    }
+                }
+            };
+            future::or(follow, async {
+                owner.next().await;
+            })
+            .await;
+            state.device.store(END, Ordering::Release);
+        });
+        Ok(true)
+    }
+
+    pub fn check(&self) -> io::Result<()> {
+        let phase = self.phase();
+        if phase == Phase::End
+            || (phase == Phase::Idle
+                && self.runtime.lock().unwrap().is_none()
+                && network_manager_present())
+        {
+            return Err(super::station_changed());
+        }
+        Ok(())
+    }
+}
+
+pub(super) fn dedicated(name: &str, link: Link) -> io::Result<Action> {
+    if link != Link::Disconnected {
+        return Ok(Action::Wait);
+    }
+    Ok(match device_state(name)? {
+        10 => Action::Leave,
+        30 if !reset_available()? => Action::Leave,
+        30 if started()? => Action::Pause,
+        _ => Action::Wait,
     })
 }
 
@@ -450,61 +728,247 @@ mod tests {
     }
 
     #[test]
-    fn automatic_sharing_never_reserves_a_disconnected_card() -> io::Result<()> {
-        let mut sharing = Sharing::default();
+    fn shared_failures_only_suppress_the_same_link() -> io::Result<()> {
         let never = || panic!("no link counter needed");
-        assert!(!sharing.eligible(Link::Disconnected, never)?);
-        assert!(sharing.eligible(Link::Connected, never)?);
-        // A carrier drop can happen before the guard returns, while the
-        // receiver has priority, or after a failed attempt to return to 6 GHz.
-        for state in [Sharing::Ready, Sharing::Failed(Some((3, 34)))] {
-            sharing = state;
+        for (link, other) in [
+            (Link::Connected, Link::Disconnected),
+            (Link::Disconnected, Link::Connected),
+        ] {
+            let mut sharing = Sharing::default();
+            assert!(sharing.eligible(link, never)?);
+            sharing = Sharing::Failed(link, Some((3, 34)));
             assert!(!sharing.eligible(Link::Blocked, never)?);
-            assert!(!sharing.eligible(Link::Disconnected, never)?);
-            assert!(sharing.eligible(Link::Connected, || Ok((3, 36)))?);
-            assert!(!sharing.eligible(Link::Disconnected, never)?);
+            assert!(
+                sharing
+                    .eligible(link, || Err(io::ErrorKind::NotFound.into()))
+                    .is_err()
+            );
+            assert!(!sharing.eligible(link, || Ok((3, 34)))?);
+            assert!(sharing.eligible(link, || Ok((3, 36)))?);
+            sharing = Sharing::Failed(link, Some((3, 34)));
+            assert!(sharing.eligible(link, || Ok((4, 34)))?);
+            sharing = Sharing::Failed(link, None);
+            assert!(!sharing.eligible(link, never)?);
+            assert!(sharing.eligible(other, never)?);
+            assert!(sharing.eligible(link, never)?);
         }
-        sharing = Sharing::Failed(Some((3, 34)));
-        assert!(
-            sharing
-                .eligible(Link::Connected, || Err(io::ErrorKind::NotFound.into()))
-                .is_err()
-        );
-        assert!(!sharing.eligible(Link::Disconnected, never)?);
-        assert!(!sharing.eligible(Link::Connected, || Ok((3, 34)))?);
-        assert!(sharing.eligible(Link::Connected, || Ok((4, 34)))?);
-        sharing = Sharing::Failed(None);
-        assert!(!sharing.eligible(Link::Connected, never)?);
-        assert!(!sharing.eligible(Link::Disconnected, never)?);
         Ok(())
     }
 
     #[test]
-    fn automatic_pause_only_borrows_a_disconnected_managed_station() {
-        let never = || panic!("only a disconnected card can be reserved");
-        assert_eq!(
-            action(Link::Disconnected, 10, never).unwrap(),
-            Action::Leave
-        );
-        for state in [0, 20, 40, 50, 60, 70, 80, 90, 100, 110, 120] {
-            assert_eq!(
-                action(Link::Disconnected, state, never).unwrap(),
-                Action::Wait
-            );
-        }
-        assert_eq!(
-            action(Link::Disconnected, 30, || Ok(Action::Pause)).unwrap(),
-            Action::Pause
-        );
+    fn activation_has_priority_even_before_carrier() -> io::Result<()> {
+        let never = || panic!("only a managed idle card needs a startup check");
         for state in [0, 10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120] {
-            assert_eq!(action(Link::Blocked, state, never).unwrap(), Action::Wait);
-            let expected = if matches!(state, 10 | 100) {
-                Action::Leave
-            } else {
-                Action::Wait
-            };
-            assert_eq!(action(Link::Connected, state, never).unwrap(), expected);
+            assert_eq!(Sharing::select(Link::Blocked, state, never)?, None);
+            assert_eq!(
+                Sharing::select(Link::Connected, state, never)?,
+                matches!(state, 10 | 100).then_some(Mode::Share)
+            );
+            if state != 30 {
+                assert_eq!(
+                    Sharing::select(Link::Disconnected, state, never)?,
+                    (state == 10).then_some(Mode::Independent)
+                );
+            }
         }
+        assert_eq!(Sharing::select(Link::Disconnected, 30, || Ok(false))?, None);
+        assert_eq!(
+            Sharing::select(Link::Disconnected, 30, || Ok(true))?,
+            Some(Mode::Independent)
+        );
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires XAX_TEST_WIFI on a connected NetworkManager station, read-only"]
+    fn linux_wifi_activation_priority() -> io::Result<()> {
+        let name = std::env::var("XAX_TEST_WIFI").unwrap_or_default();
+        if !interface::valid_name(&name) {
+            return Err(io::Error::other("set XAX_TEST_WIFI to the station name"));
+        }
+        let station = Path::new("/sys/class/net").join(&name);
+        assert_eq!(Sharing::default().next(&station, &name)?, Some(Mode::Share));
+        let mhz = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?
+            .block_on(async {
+                let bus = tray_zbus::Connection::system().await?;
+                let service = "org.freedesktop.NetworkManager";
+                let manager =
+                    Proxy::new(&bus, service, "/org/freedesktop/NetworkManager", service).await?;
+                let path: OwnedObjectPath = manager.call("GetDeviceByIpIface", &name).await?;
+                let device =
+                    Proxy::new(&bus, service, path, "org.freedesktop.NetworkManager.Device")
+                        .await?;
+                target_frequency(&device).await
+            })
+            .map_err(io::Error::other)?;
+        assert!(mhz.is_some_and(|f| f > 0));
+        println!("NetworkManager active AP frequency {mhz:?} MHz");
+        // Mimic a stale disconnected plan. Only inspect the D-Bus guard,
+        // without opening an AP or changing the running connection.
+        match StationWatch::new(true).start(&name) {
+            Err(e) if super::super::is_station_change(&e) => Ok(()),
+            Err(e) => Err(e),
+            Ok(_) => Err(io::Error::other("active station accepted independent use")),
+        }
+    }
+
+    #[test]
+    #[ignore = "requires the private NetworkManager bus and station in tests/wifi-toggle.sh"]
+    fn live_same_channel_reconnect() -> io::Result<()> {
+        assert_eq!(std::env::var("XAX_TEST_PRIVATE_NM").as_deref(), Ok("1"));
+        let name = "wl-card";
+        fs::write("/tmp/startup", "started")?;
+        let start = |watch: &StationWatch, idle: u8| -> io::Result<()> {
+            fs::write("/tmp/nm-state", idle.to_string())?;
+            watch.start(name)?;
+            watch.controller(Some(161));
+            assert_eq!(watch.phase(), Phase::Idle);
+            Ok(())
+        };
+        let emit =
+            |watch: &StationWatch, states: &str, mhz: &str, expected: u8| -> io::Result<()> {
+                fs::write("/tmp/frequency", mhz)?;
+                fs::write("/tmp/next", states)?;
+                fs::rename("/tmp/next", "/tmp/transition")?;
+                let deadline = Instant::now() + Duration::from_secs(2);
+                while Path::new("/tmp/transition").exists()
+                    || watch.state.device.load(Ordering::Acquire) != expected
+                {
+                    assert!(
+                        Instant::now() < deadline,
+                        "states {states} on {mhz} remained {:?}",
+                        watch.phase()
+                    );
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Ok(())
+            };
+
+        let advance = |watch: &StationWatch, new: u8, mhz: &str, expected: u8| {
+            emit(watch, &new.to_string(), mhz, expected)
+        };
+
+        let watch = StationWatch::new(true);
+        for idle in [10, 30] {
+            start(&watch, idle)?;
+            if idle == 10 {
+                advance(&watch, 20, "-", 20)?;
+                advance(&watch, 30, "-", 30)?;
+            }
+            advance(&watch, 40, "-", 40)?;
+            assert_eq!(watch.phase(), Phase::Connecting);
+            assert!(watch.resume().is_err());
+            if idle == 10 {
+                // Actual MT7922 auto-connect sequence. NetworkManager
+                // retrieves stored credentials in under a millisecond.
+                emit(&watch, "50 60 40 50 70 80 90 100", "5805", 100)?;
+            } else {
+                for new in [50, 70, 80, 90, 100] {
+                    advance(&watch, new, "5805", new)?;
+                }
+            }
+            assert_eq!(watch.phase(), Phase::Activated);
+            watch.resume()?;
+            assert_eq!(watch.phase(), Phase::Sharing);
+        }
+
+        // Never constrain association to this channel. Unknown targets,
+        // incompatible bands and a late change of candidate all release it.
+        for mhz in ["-", "0", "5180", "6135"] {
+            let watch = StationWatch::new(true);
+            start(&watch, 30)?;
+            advance(&watch, 40, "-", 40)?;
+            advance(&watch, 50, mhz, END)?;
+            assert!(watch.check().is_err());
+        }
+        for (new, mhz) in [(70, "5180"), (120, "5805")] {
+            let watch = StationWatch::new(true);
+            start(&watch, 30)?;
+            advance(&watch, 40, "5805", 40)?;
+            advance(&watch, 50, "5805", 50)?;
+            advance(&watch, new, mhz, END)?;
+        }
+        for (states, mhz) in [("40 50", "5180"), ("40 50 60", "5805"), ("120", "5805")] {
+            let watch = StationWatch::new(true);
+            start(&watch, 30)?;
+            emit(&watch, "40 50 60", "5805", 60)?;
+            assert_eq!(watch.phase(), Phase::Connecting);
+            emit(&watch, states, mhz, END)?;
+        }
+        // A credential prompt with no response must release promptly.
+        let waiting = StationWatch::new(true);
+        start(&waiting, 30)?;
+        emit(&waiting, "40 50 60", "5805", END)?;
+        drop(waiting);
+        start(&watch, 30)?;
+        advance(&watch, 40, "5805", 40)?;
+        advance(&watch, 50, "5805", 50)?;
+        watch.controller(None);
+        assert!(watch.check().is_err());
+        drop(watch);
+
+        let single = StationWatch::new(false);
+        start(&single, 30)?;
+        advance(&single, 40, "5805", END)?;
+        assert!(!Path::new("/tmp/nm-changes").exists());
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires the private NetworkManager bus and station in tests/wifi-toggle.sh"]
+    fn shared_auto_connect() -> io::Result<()> {
+        assert_eq!(
+            std::env::var_os("XAX_TEST_PRIVATE_NM").as_deref(),
+            Some(std::ffi::OsStr::new("1"))
+        );
+        let name = "wl-card";
+        let station = Path::new("/sys/class/net/wl-card");
+        let mut sharing = Sharing::default();
+        let next = |carrier: &str, state: &str, sharing: &mut Sharing| {
+            fs::write(station.join("carrier"), carrier)?;
+            fs::write("/tmp/nm-state", state)?;
+            sharing.next(station, name)
+        };
+        assert_eq!(next("0", "30", &mut sharing)?, None);
+        assert_eq!(dedicated(name, Link::Disconnected)?, Action::Wait);
+        fs::write("/tmp/startup", "started")?;
+        assert_eq!(next("0", "30", &mut sharing)?, Some(Mode::Independent));
+        assert_eq!(dedicated(name, Link::Disconnected)?, Action::Pause);
+        assert_eq!(dedicated(name, Link::Connected)?, Action::Wait);
+        let watch = StationWatch::new(true);
+        watch.start(name)?;
+        let yield_on = |watch: &StationWatch, event: &str| -> io::Result<()> {
+            watch.check()?;
+            fs::write(event, "")?;
+            let limit = Instant::now() + Duration::from_secs(2);
+            while watch.phase() != Phase::End && Instant::now() < limit {
+                thread::sleep(Duration::from_millis(5));
+            }
+            assert!(watch.check().is_err());
+            Ok(())
+        };
+        yield_on(&watch, "/tmp/activate")?;
+        assert_eq!(interface::link(station)?, Link::Disconnected);
+        assert_eq!(sharing.next(station, name)?, None);
+        assert!(StationWatch::new(true).start(name).is_err());
+        drop(watch);
+        // An unsuccessful activation can return to idle without carrier.
+        assert_eq!(next("0", "30", &mut sharing)?, Some(Mode::Independent));
+        StationWatch::new(true).start(name)?;
+        assert_eq!(next("1", "70", &mut sharing)?, None);
+        assert_eq!(next("1", "100", &mut sharing)?, Some(Mode::Share));
+        assert_eq!(next("0", "110", &mut sharing)?, None);
+        assert_eq!(next("0", "30", &mut sharing)?, Some(Mode::Independent));
+        let watch = StationWatch::new(true);
+        watch.start(name)?;
+        yield_on(&watch, "/tmp/stop-manager")?;
+        assert_eq!(next("0", "10", &mut sharing)?, Some(Mode::Independent));
+        assert_eq!(dedicated(name, Link::Disconnected)?, Action::Leave);
+        StationWatch::new(true).start(name)?;
+        assert!(!Path::new("/tmp/nm-changes").exists());
+        Ok(())
     }
 
     #[test]

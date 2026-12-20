@@ -52,6 +52,13 @@ cat > /usr/bin/nmcli <<'EOF'
 #!/bin/bash
 case "$*" in
     '--wait 4 --colors no -g GENERAL.STATE device show wl-card') cat /tmp/nm-state ;;
+    '--wait 4 --colors no -g STARTUP general status') cat /tmp/startup ;;
+    '--wait 4 --colors no -g VERSION general status') echo 1.58.1 ;;
+    '--wait 4 --colors no --version') echo 'nmcli tool, version 1.58.1' ;;
+    '--wait 4 --colors no -g 802-11-wireless.bssid connection show apath /org/freedesktop/NetworkManager/ActiveConnection/8')
+        [[ -f /tmp/roam-aps ]] || exit 99 ;;
+    '--wait 4 --colors no -t -e no -f IN-USE,FREQ,SIGNAL,SSID-HEX,SECURITY,BSSID device wifi list ifname wl-card --rescan no')
+        cat /tmp/roam-aps ;;
     '--wait 4 --colors no -g GENERAL.CON-PATH device show wl-card')
         if [[ -e /tmp/fail-once ]]; then
             unlink /tmp/fail-once
@@ -77,6 +84,7 @@ grep -Fxf status overview
 grep -q 'sudo xax wifi on' overview
 grep -q 'sudo xax wifi off' overview
 grep -q '30 seconds' overview
+grep -q '60 seconds' overview
 grep -q 'xax wifi --help' overview
 test ! -e log
 usb=/sys/bus/usb/devices/1-2
@@ -101,6 +109,7 @@ grep -q 'Warning.*wl-card' warning
 grep -q 'xax pair --wait' warning
 grep -q '6 GHz to 5 GHz' warning
 grep -q '30 seconds' warning
+grep -q '60 seconds' warning
 xax wifi > overview
 grep 'on for wl-card' overview
 grep -q 'sudo xax wifi off' overview
@@ -119,7 +128,104 @@ xax probe | grep -F 'wifi:wl-card'
 xax status --json | grep -F '"port":"wifi:wl-card"'
 xax wifi status | grep -F 'Wi-Fi connected'
 echo 0 > /sys/class/net/wl-card/carrier
-xax wifi status | grep -F 'waiting for a Wi-Fi connection'
+echo 23 > /sys/class/net/wl-card/ifindex
+xax wifi status | grep -F 'Wi-Fi disconnected, independent session not ready'
+# Use a private system bus. The fake station begins activation with carrier
+# still down, before the radio can accept a managed connection.
+mkdir -p /run/NetworkManager/devices
+echo 'root:x:0:0:root:/tmp:/bin/bash' > /etc/passwd
+echo starting > startup
+env -u XDG_RUNTIME_DIR dbus-run-session --dbus-daemon=/tmp/tools/dbus-daemon -- /tmp/tools/python3 - <<'PY'
+import dbus, dbus.service, dbus.mainloop.glib
+import os, subprocess
+from pathlib import Path
+from gi.repository import GLib
+
+dbus.mainloop.glib.DBusGMainLoop(set_as_default=True)
+bus = dbus.SessionBus()
+nm = "org.freedesktop.NetworkManager"
+root = "/org/freedesktop/NetworkManager"
+device = root + "/Devices/23"
+owner = dbus.service.BusName(nm, bus)
+
+class Manager(dbus.service.Object):
+    @dbus.service.method(dbus.PROPERTIES_IFACE, "s", "a{sv}")
+    def GetAll(self, interface):
+        assert interface == nm
+        return {"Startup": dbus.Boolean(Path("startup").read_text().strip() != "started")}
+
+    @dbus.service.method(dbus.PROPERTIES_IFACE, "ss", "v")
+    def Get(self, interface, name):
+        return self.GetAll(interface)[name]
+
+    @dbus.service.method(nm, "s", "o")
+    def GetDeviceByIpIface(self, name):
+        assert name == "wl-card"
+        return device
+
+ap_path = root + "/AccessPoint/4"
+class AccessPoint(dbus.service.Object):
+    @dbus.service.method(dbus.PROPERTIES_IFACE, "s", "a{sv}")
+    def GetAll(self, interface):
+        assert interface == nm + ".AccessPoint"
+        return {"Frequency": dbus.UInt32(Path("frequency").read_text().strip())}
+
+    @dbus.service.method(dbus.PROPERTIES_IFACE, "ss", "v")
+    def Get(self, interface, name):
+        return self.GetAll(interface)[name]
+
+class Station(dbus.service.Object):
+    @dbus.service.method(dbus.PROPERTIES_IFACE, "s", "a{sv}")
+    def GetAll(self, interface):
+        if interface == nm + ".Device.Wireless":
+            known = Path("frequency").read_text().strip() != "-"
+            return {"ActiveAccessPoint": dbus.ObjectPath(ap_path if known else "/")}
+        assert interface == nm + ".Device"
+        return {"State": dbus.UInt32(Path("nm-state").read_text().strip())}
+
+    @dbus.service.method(dbus.PROPERTIES_IFACE, "ss", "v")
+    def Get(self, interface, name):
+        return self.GetAll(interface)[name]
+
+    @dbus.service.signal(nm + ".Device", "uuu")
+    def StateChanged(self, new, old, reason):
+        pass
+
+manager = Manager(bus, root)
+station = Station(bus, device)
+ap = AccessPoint(bus, ap_path)
+os.environ["DBUS_SYSTEM_BUS_ADDRESS"] = os.environ["DBUS_SESSION_BUS_ADDRESS"]
+os.environ["XAX_TEST_PRIVATE_NM"] = "1"
+loop = GLib.MainLoop()
+def step():
+    if process.poll() is not None:
+        loop.quit()
+        return False
+    if Path("transition").exists():
+        old = int(Path("nm-state").read_text())
+        for new in map(int, Path("transition").read_text().split()):
+            Path("nm-state").write_text(str(new))
+            station.StateChanged(new, old, 0)
+            old = new
+        Path("transition").unlink()
+    if Path("activate").exists():
+        Path("activate").unlink()
+        Path("nm-state").write_text("40")
+        station.StateChanged(40, 30, 0)
+    if Path("stop-manager").exists():
+        Path("stop-manager").unlink()
+        bus.release_name(nm)
+    return True
+for case in ["interface::tests::live_ap_yields_to_activation",
+             "nm::tests::live_same_channel_reconnect", "nm::tests::shared_auto_connect"]:
+    test = "session::wifi::" + case
+    Path("startup").write_text("starting")
+    process = subprocess.Popen(["./scan-test", "--ignored", "--exact", test])
+    GLib.timeout_add(10, step)
+    loop.run()
+    assert process.wait() == 0 and Path("startup").read_text() == "started"
+PY
+rmdir /run/NetworkManager/devices /run/NetworkManager
 echo 1 > /sys/class/net/wl-card/carrier
 if fail_switch=yes xax wifi mode dedicated; then exit 1; fi
 test "$(xax wifi mode)" = shared
@@ -143,7 +249,6 @@ if xax status --json | grep -F '"port":"wifi:wl-card"'; then exit 1; fi
 # Simulate ExecStopPost after the service died while holding this station.
 export RUNTIME_DIRECTORY=/run/xax-wifi-wl-card
 mkdir -m 0700 "$RUNTIME_DIRECTORY"
-echo 23 > /sys/class/net/wl-card/ifindex
 echo 5 > /sys/class/net/wl-card/phy80211/index
 # The shared stop hook must only release the original network. Never
 # request a return roam, read credentials, or edit a NetworkManager profile.
@@ -160,6 +265,18 @@ case "$*" in
     "get-property :1.8 $interface fi.w1.wpa_supplicant1.Interface CurrentNetwork")
         [[ ! -e /tmp/no-current ]] || exit 1
         echo "o \"$current\"" ;;
+    "call :1.8 $interface fi.w1.wpa_supplicant1.Interface Roam s 02:00:00:00:00:02")
+        [[ -f /tmp/roam-aps ]] || exit 99
+        echo requested >> /tmp/roams
+        echo '*:2437 MHz:93:413AFF:WPA3:02:00:00:00:00:03' > /tmp/roam-aps ;;
+    "get-property :1.8 $interface fi.w1.wpa_supplicant1.Interface State")
+        if [[ -e /tmp/associating ]]; then
+            unlink /tmp/associating
+            echo 's "associating"'
+        else
+            echo 's "completed"' >> /tmp/completions
+            echo 's "completed"'
+        fi ;;
     "get-property :1.8 $interface fi.w1.wpa_supplicant1.Interface Networks")
         [[ -n ${networks:-} ]] || exit 1
         echo "$networks" ;;
@@ -192,6 +309,16 @@ echo simple:30:-65:300 > bgscan
 trial=session::wifi::roam::tests::shared_scan_lifecycle
 ./scan-test --list --ignored --exact "$trial" | grep -Fxq "$trial: test"
 ./scan-test --ignored --exact "$trial"
+echo "$active" > activation
+# A 6 GHz roam can settle on channel 6 while the carrier stays up.
+# Replan there without a second request, forced scan, pin or return roam.
+trial=session::wifi::roam::tests::shared_roam_lands_on_another_channel
+./scan-test --list --ignored --exact "$trial" | grep -Fxq "$trial: test"
+./scan-test --ignored --exact "$trial"
+[[ $(< roams) == requested && -s completions && ! -e associating ]]
+test ! -e "$RUNTIME_DIRECTORY/shared"
+test ! -e nm-changes
+unlink roam-aps
 # Recover a direct session without changing its BSSID, and never overwrite
 # a replacement scan policy, supplicant object, or NetworkManager activation.
 scan_restore() {

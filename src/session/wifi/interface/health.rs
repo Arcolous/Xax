@@ -678,6 +678,18 @@ mod tests {
 
     #[test]
     fn a_stale_or_unrelated_scan_is_insufficient_to_stop_sharing() {
+        // After a same-channel MT7922 reconnect the associated BSS entry
+        // aged for minutes while the monitor and station still received.
+        let (mut state, mut sample) = with_cache();
+        for tick in 1..=300 {
+            sample.monitor += 1;
+            sample.tx += 1;
+            if tick % 10 == 0 {
+                sample.rx += 1;
+            }
+            assert!(!state.observe(Some(sample), false, |_| Some(tick * 1000)));
+            assert!(state.frozen.is_none());
+        }
         for reset in [
             None,
             Some(Sample {

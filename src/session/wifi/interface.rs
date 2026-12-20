@@ -13,7 +13,7 @@ mod wake_lab;
 pub(super) mod wow;
 
 use super::netlink::{self, Attributes, Nl80211, attributes, get, number};
-use super::{pairing, passive, roam, saved};
+use super::{nm, pairing, passive, roam, saved};
 use crate::session::ReconnectChannel;
 use crate::wire::{self, Mac};
 use std::{
@@ -83,6 +83,8 @@ pub(super) enum Mode {
     Dedicated(Option<u8>),
     Receiver { ifindex: u32, resume: Option<u8> },
     Share,
+    // Disconnected phase of shared mode. The station stays managed.
+    Independent,
 }
 
 // Try both bands early instead of crossing nine 5 GHz channels before
@@ -92,6 +94,10 @@ const CHANNELS: [u8; 12] = [36, 1, 40, 6, 44, 11, 48, 149, 153, 157, 161, 165];
 pub(super) fn frequency(channel: u8) -> u32 {
     let base = if channel <= 11 { 2407 } else { 5000 };
     base + 5 * u32::from(channel)
+}
+
+pub(super) fn xbox_channel(mhz: u32) -> Option<u8> {
+    CHANNELS.into_iter().find(|&ch| frequency(ch) == mhz)
 }
 
 fn allowed(phy: &[u8], channel: u8) -> bool {
@@ -105,6 +111,13 @@ fn allowed(phy: &[u8], channel: u8) -> bool {
                     && [2, 3, 5, 16].iter().all(|&flag| get(entry, flag).is_none())
             })
         })
+}
+
+fn permitted_channels(phy: &[u8]) -> Vec<u8> {
+    CHANNELS
+        .into_iter()
+        .filter(|&ch| allowed(phy, ch))
+        .collect()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -181,8 +194,7 @@ fn supports_replies(phy: &[u8], role: u32) -> bool {
 // Both interfaces still use the station's primary channel during play.
 fn ap_role(mode: Mode, phy: &[u8]) -> u32 {
     let roles = get(phy, SUPPORTED).unwrap_or_default();
-    if mode != Mode::Share || get(roles, P2P_GO as u16).is_none() || !supports_replies(phy, P2P_GO)
-    {
+    if !mode.is_shared() || get(roles, P2P_GO as u16).is_none() || !supports_replies(phy, P2P_GO) {
         return AP;
     }
     let dual_go = sharing_support(phy, P2P_GO, 2) == Sharing::Supported
@@ -244,7 +256,7 @@ fn check_channel(mode: Mode, current: Option<u32>, available: &[u8]) -> io::Resu
         (Mode::Receiver { .. }, Some(_)) => Err(io::Error::other(
             "Xbox adapter is being used for Wi-Fi. Leave the station disconnected",
         )),
-        (Mode::Dedicated(None), None) => preferred(None),
+        (Mode::Dedicated(None) | Mode::Independent, None) => preferred(None),
         (Mode::Dedicated(Some(ch)), None) if CHANNELS.contains(&ch) => Ok(ch),
         (Mode::Dedicated(_), None) => Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -253,17 +265,12 @@ fn check_channel(mode: Mode, current: Option<u32>, available: &[u8]) -> io::Resu
         (Mode::Dedicated(_), Some(_)) => Err(io::Error::other(
             "Wi-Fi is already in use. Use --share on a compatible channel or choose an idle radio",
         )),
-        (Mode::Share, None) => Err(io::Error::other(
-            "shared mode needs an active Wi-Fi connection. Use --dedicated to reserve an idle card",
-        )),
-        (Mode::Share, Some(mhz)) => CHANNELS
-            .into_iter()
-            .find(|&ch| frequency(ch) == mhz)
-            .ok_or_else(|| {
-                io::Error::other(format!(
-                    "cannot share {mhz} MHz with Xbox Wireless. No channel change requested"
-                ))
-            }),
+        (Mode::Share, None) | (Mode::Independent, Some(_)) => Err(super::station_changed()),
+        (Mode::Share, Some(mhz)) => xbox_channel(mhz).ok_or_else(|| {
+            io::Error::other(format!(
+                "cannot share {mhz} MHz with Xbox Wireless. No channel change requested"
+            ))
+        }),
     }?;
     if !available.contains(&channel) {
         return Err(io::Error::other(format!(
@@ -511,8 +518,15 @@ fn prefer_channel(scan: &mut [u8], channel: u8) {
 }
 
 impl Mode {
+    pub fn is_shared(self) -> bool {
+        matches!(self, Self::Share | Self::Independent)
+    }
+
     pub fn automatic_channels(self) -> bool {
-        matches!(self, Self::Receiver { .. } | Self::Dedicated(None))
+        matches!(
+            self,
+            Self::Receiver { .. } | Self::Dedicated(None) | Self::Independent
+        )
     }
 
     // Restrict the plan before exposing it to pairing, reconnect or optimization.
@@ -548,6 +562,7 @@ impl Mode {
 
 pub(super) struct Plan {
     nl: Nl80211,
+    name: String,
     pub history: Option<passive::History>,
     pub phy: u32,
     pub pairing_support: [pairing::Support; 2],
@@ -558,6 +573,7 @@ pub(super) struct Plan {
     pub mode: Mode,
     pub wake: Option<wow::Trigger>,
     ap_role: u32,
+    concurrent: bool,
 }
 
 fn mt7922(device: &Path) -> bool {
@@ -614,10 +630,7 @@ impl Survey {
         }
         let current = active_frequency(&station, &path)?;
         let hardware = hardware(&nl, phy)?;
-        let channels = CHANNELS
-            .into_iter()
-            .filter(|&c| allowed(&hardware, c))
-            .collect();
+        let channels = permitted_channels(&hardware);
         let survey = Self {
             nl,
             phy,
@@ -729,6 +742,7 @@ impl Survey {
         };
         Ok(Plan {
             nl,
+            name: name.to_owned(),
             history,
             phy,
             pairing_support: pairing::Support::select(
@@ -743,6 +757,8 @@ impl Survey {
             mode,
             wake: None,
             ap_role,
+            concurrent: mode.is_shared()
+                && sharing_support(&hardware, ap_role, 2) == Sharing::Supported,
         })
     }
 }
@@ -754,13 +770,16 @@ pub(super) fn probe(name: &str, mode: Mode) -> io::Result<()> {
         println!("Radio blocked. Xax leaves the radio switch unchanged.");
     } else if survey.busy(&path)? {
         println!("Radio already in use. Stop the active session before testing.");
-    } else if mode == Mode::Share && survey.current.is_none() {
-        println!("Shared mode needs a Wi-Fi connection. Use --dedicated to check an idle card.");
     } else if mode == Mode::Dedicated(None) && survey.current.is_some() {
         println!(
             "Wi-Fi connected. Check the active channel with --share or use a disconnected card."
         );
     } else {
+        let mode = if mode == Mode::Share && survey.current.is_none() {
+            Mode::Independent
+        } else {
+            mode
+        };
         let plan = survey.plan(name, mode, true)?;
         println!(
             "Channel {} is available. Use test-radio to check the card.",
@@ -794,10 +813,11 @@ impl Plan {
 
     // Reserve the saved Xbox identity and validate its bonds before touching
     // Wi-Fi. The caller keeps the shared connection guard until both interfaces are gone.
-    pub fn prepare_share<'a>(
-        &mut self,
-        name: &'a str,
-    ) -> io::Result<Option<roam::SharedConnection<'a>>> {
+    pub fn prepare_share(&mut self, name: &str) -> io::Result<Option<roam::SharedConnection>> {
+        if self.mode.is_shared() {
+            // A dongle handoff may have left a pending station cleanup.
+            roam::restore_service(name)?;
+        }
         if self.mode != Mode::Share {
             return Ok(None);
         }
@@ -964,6 +984,13 @@ impl Plan {
 
     pub fn start(self) -> io::Result<Interfaces> {
         let channel = self.scan[0];
+        let monitor_name = format!("xax{}rx", self.phy);
+        let watch = nm::StationWatch::new(self.concurrent);
+        if self.mode == Mode::Independent {
+            watch.start(&self.name)?;
+            watch.check()?;
+            println!("Wi-Fi disconnected. Serving controllers independently until Wi-Fi connects.");
+        }
         if !matches!(self.mode, Mode::Receiver { .. }) {
             // During profile reservation the station may roam or reconnect.
             // Recheck before even creating a conventional AP on an idle card.
@@ -980,14 +1007,18 @@ impl Plan {
         let ap = self
             .create(self.ap_role, &format!("xax{}ap", self.phy), Some(&self.mac))
             .map_err(|e| io::Error::other(format!("cannot add temporary Xbox AP: {e}")))?;
-        let monitor_name = format!("xax{}rx", self.phy);
         let monitor = self
             .create(MONITOR, &monitor_name, None)
             .map_err(|e| io::Error::other(format!("cannot add companion monitor: {e}")))?;
+        let station = if self.mode.is_shared() {
+            Station::shared(self.name, Some(monitor), watch)
+        } else {
+            Station::Exclusive
+        };
         let channels = Channels {
             parent: self.parent,
             phy: self.phy,
-            shared_monitor: (self.mode == Mode::Share).then_some(monitor_name),
+            station,
             ap,
             ap_role: self.ap_role,
             mac: self.mac,
@@ -1013,12 +1044,54 @@ pub(super) struct Interfaces {
     pub monitor: u32,
 }
 
+#[derive(Clone, Default)]
+enum Station {
+    #[default]
+    Exclusive,
+    Shared {
+        name: String,
+        monitor: Option<u32>,
+        watch: Arc<nm::StationWatch>,
+    },
+}
+
+impl Station {
+    fn shared(name: String, monitor: Option<u32>, watch: nm::StationWatch) -> Self {
+        Self::Shared {
+            name,
+            monitor,
+            watch: Arc::new(watch),
+        }
+    }
+
+    fn watch(&self) -> Option<&Arc<nm::StationWatch>> {
+        match self {
+            Self::Shared { watch, .. } => Some(watch),
+            Self::Exclusive => None,
+        }
+    }
+
+    fn sharing(&self) -> bool {
+        self.watch()
+            .is_some_and(|w| w.phase() == nm::Phase::Sharing)
+    }
+
+    fn can_tune(&self) -> io::Result<()> {
+        if let Some(watch) = self.watch() {
+            watch.check()?;
+            if watch.phase() != nm::Phase::Idle {
+                return Err(super::station_changed());
+            }
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone)]
 pub(super) struct Channels {
     parent: u32,
     phy: u32,
-    // Only shared sessions watch for loss of reception on both interfaces.
-    shared_monitor: Option<String>,
+    station: Station,
     ap: u32,
     ap_role: u32,
     mac: Mac,
@@ -1027,10 +1100,11 @@ pub(super) struct Channels {
 }
 
 fn check_station(parent: &[u8], expected: Option<u32>) -> io::Result<()> {
-    if number(parent, IFTYPE) != Some(STATION) || number(parent, FREQ) != expected {
-        return Err(io::Error::other(
-            "Wi-Fi connection changed. Stopping Xbox Wi-Fi instead of retuning the network",
-        ));
+    if number(parent, IFTYPE) != Some(STATION) {
+        return Err(io::Error::other("Wi-Fi station interface changed"));
+    }
+    if number(parent, FREQ) != expected {
+        return Err(super::station_changed());
     }
     if expected.is_some() {
         check_shared_width(parent)?;
@@ -1039,14 +1113,28 @@ fn check_station(parent: &[u8], expected: Option<u32>) -> io::Result<()> {
 }
 
 impl Channels {
+    pub(super) fn check_watch(&self) -> io::Result<()> {
+        if let Some(watch) = self.station.watch() {
+            watch.check()?;
+        }
+        Ok(())
+    }
+
     fn check_parent(&self, nl: &Nl80211, channel: u8) -> io::Result<Vec<u8>> {
-        let expected = self.shared_monitor.as_ref().map(|_| frequency(channel));
+        self.check_watch()?;
         let station = query(nl, self.parent)?;
         if number(&station, WIPHY) != Some(self.phy)
-            || (expected.is_some() && get(&station, MAC) == Some(&self.mac))
+            || (!matches!(self.station, Station::Exclusive)
+                && get(&station, MAC) == Some(&self.mac))
         {
             return Err(io::Error::other("Wi-Fi station changed while sharing"));
         }
+        let expected = match self.station.watch().map(|w| w.phase()) {
+            None | Some(nm::Phase::Idle) => None,
+            Some(nm::Phase::Connecting) if number(&station, FREQ).is_none() => None,
+            Some(nm::Phase::End) => return Err(super::station_changed()),
+            _ => Some(frequency(channel)),
+        };
         check_station(&station, expected)?;
         Ok(station)
     }
@@ -1075,47 +1163,178 @@ impl Channels {
         Ok(())
     }
 
+    // Only continue on a real, idle disconnect. Never move the AP to
+    // follow a roam, or keep it up on a channel no longer allowed for TX.
+    fn keep_ap(&self, verify: impl FnOnce(u32) -> io::Result<Vec<u8>>) -> io::Result<Vec<u8>> {
+        let Station::Shared {
+            name,
+            monitor: Some(monitor),
+            watch,
+        } = &self.station
+        else {
+            return Err(super::station_changed());
+        };
+        let path = Path::new("/sys/class/net").join(name);
+        if index(&path)? != self.parent
+            || link(&path)? != Link::Disconnected
+            || Path::new(crate::power::SLEEP).is_dir()
+        {
+            return Err(super::station_changed());
+        }
+        // Subscribe before rechecking the radio. The packet loop sees
+        // activation immediately, even during the remaining driver checks.
+        watch.start(name)?;
+        self.check_watch()?;
+        let available = verify(*monitor)?;
+        let channel = *self.channel.lock().unwrap();
+        if !available.contains(&channel) || link(&path)? != Link::Disconnected {
+            return Err(super::station_changed());
+        }
+        self.check_watch()?;
+        Ok(Mode::Independent.scan_order(available, channel))
+    }
+
+    fn verified_channels(&self, nl: &Nl80211, monitor: u32) -> io::Result<Vec<u8>> {
+        self.check(nl)?;
+        let info = query(nl, monitor)?;
+        if number(&info, WIPHY) != Some(self.phy) || number(&info, IFTYPE) != Some(MONITOR) {
+            return Err(invalid());
+        }
+        let phy = hardware(nl, self.phy)?;
+        if self
+            .station
+            .watch()
+            .is_some_and(|w| w.phase() == nm::Phase::Activated)
+            && sharing_support(&phy, self.ap_role, 2) != Sharing::Supported
+        {
+            return Err(super::station_changed());
+        }
+        Ok(permitted_channels(&phy))
+    }
+
+    fn reception_watch(&self) -> io::Result<health::Watch> {
+        let channel = *self.channel.lock().unwrap();
+        health::Watch::new(&format!("xax{}rx", self.phy), frequency(channel))
+    }
+
+    // Do not translate a normal roam, a blocked card or a confirmed
+    // reception fault into independent operation.
+    fn check_reception(
+        &self,
+        nl: &Nl80211,
+        guard: &Guard,
+        health: &mut Option<health::Watch>,
+        shared: &mut Option<roam::SharedConnection>,
+        playing: &mut bool,
+    ) -> io::Result<Vec<u8>> {
+        let station = match self.check(nl) {
+            Err(change)
+                if super::is_station_change(&change)
+                    && guard
+                        .watch
+                        .as_ref()
+                        .is_some_and(|w| w.live_channel().is_some())
+                    && health.as_ref().is_some_and(|w| !w.suppress_return()) =>
+            {
+                let scan = self
+                    .keep_ap(|monitor| self.verified_channels(nl, monitor))
+                    .map_err(|reason| {
+                        if !super::is_station_change(&reason) {
+                            eprintln!("Cannot keep the controller AP: {reason}");
+                        }
+                        change
+                    })?;
+                if let Some(connection) = shared {
+                    connection.disconnected()?;
+                    *shared = None;
+                }
+                *health = None;
+                let station = self.check(nl)?;
+                println!(
+                    "Wi-Fi disconnected. Keeping controllers on channel {}.",
+                    scan[0]
+                );
+                guard.transition(Transition::Independent(scan));
+                return Ok(station);
+            }
+            other => other?,
+        };
+        if let Station::Shared {
+            name,
+            monitor: Some(monitor),
+            watch,
+        } = &self.station
+            && watch.phase() == nm::Phase::Activated
+        {
+            let path = Path::new("/sys/class/net").join(name);
+            let channel = *self.channel.lock().unwrap();
+            if watch.live_channel() != Some(channel)
+                || Path::new(crate::power::SLEEP).is_dir()
+                || index(&path)? != self.parent
+                || link(&path)? != Link::Connected
+                || !self.verified_channels(nl, *monitor)?.contains(&channel)
+            {
+                return Err(super::station_changed());
+            }
+            // The AP, monitor and all peers stay in place. Only attach
+            // station settings after association and IP setup have finished.
+            *health = Some(self.reception_watch()?);
+            *shared = roam::SharedConnection::start(name, self.parent, self.phy, None)?;
+            let station = self.check(nl)?;
+            watch.resume()?;
+            *playing = false;
+            guard.controller_timeout.store(false, Ordering::Relaxed);
+            guard.transition(Transition::Shared);
+            println!("Wi-Fi reconnected. Keeping controllers on channel {channel}.");
+            return Ok(station);
+        }
+        let Some(watch) = health else {
+            return Ok(station);
+        };
+        if watch.stalled(
+            self.parent,
+            guard.controller_timeout.swap(false, Ordering::Relaxed),
+        ) {
+            return Err(io::Error::other(super::ReceptionStalled));
+        }
+        let active = guard.playing.load(Ordering::Relaxed);
+        if active != *playing {
+            *playing = active;
+            if let Some(connection) = shared
+                && let Err(e) = connection.set_playing(active)
+            {
+                eprintln!("Cannot update Wi-Fi background scan timing: {e}");
+            }
+        }
+        Ok(station)
+    }
+
     // A slow network driver must never block input delivery while we check
     // for roaming or interface changes. A separate netlink socket is read-only.
     pub fn guard(
         self,
         mut role: super::Role<'_>,
         saved: Option<saved::Writer>,
-        mut shared: Option<&mut roam::SharedConnection<'_>>,
+        shared: &mut Option<roam::SharedConnection>,
         run: impl FnOnce(&Guard) -> io::Result<()>,
     ) -> io::Result<()> {
-        let guard = Guard::default();
+        let guard = Guard::new(self.station.watch().cloned());
         let nl = Nl80211::open()?;
-        let mut health = self
-            .shared_monitor
-            .as_deref()
-            .map(|name| health::Watch::new(name, frequency(*self.channel.lock().unwrap())))
-            .transpose()?;
+        let mut health = if self.station.sharing() {
+            Some(self.reception_watch()?)
+        } else {
+            None
+        };
         thread::scope(|scope| {
             let (done, rx) = mpsc::channel::<()>();
             let guard = &guard;
             let watcher = scope.spawn(move || {
                 let mut playing = false;
-                let result = self.watch(&nl, &mut role, &rx, guard, saved, || {
-                    if let Some(watch) = &mut health
-                        && watch.stalled(
-                            self.parent,
-                            guard.controller_timeout.swap(false, Ordering::Relaxed),
-                        )
-                    {
-                        return Err(io::Error::other(super::ReceptionStalled));
-                    }
-                    let active = guard.playing.load(Ordering::Relaxed);
-                    if active != playing {
-                        playing = active;
-                        if let Some(shared) = &mut shared
-                            && let Err(e) = shared.set_playing(active)
-                        {
-                            eprintln!("Cannot update Wi-Fi background scan timing: {e}");
-                        }
-                    }
-                    Ok(())
-                });
+                let result = self
+                    .watch(&mut role, &rx, guard, saved, || {
+                        self.check_reception(&nl, guard, &mut health, shared, &mut playing)
+                    })
+                    .and_then(|()| self.check_watch());
                 if let Some(shared) = shared {
                     shared.session_ended(
                         &result,
@@ -1133,12 +1352,11 @@ impl Channels {
 
     fn watch(
         &self,
-        nl: &Nl80211,
         role: &mut super::Role<'_>,
         rx: &mpsc::Receiver<()>,
         guard: &Guard,
         mut saved: Option<saved::Writer>,
-        mut check_reception: impl FnMut() -> io::Result<()>,
+        mut check_reception: impl FnMut() -> io::Result<Vec<u8>>,
     ) -> io::Result<()> {
         use super::Role;
         let mut discovery = crate::watch::Discovery::default();
@@ -1150,8 +1368,12 @@ impl Channels {
                 Role::Receiver(None, _) | Role::Fixed => Duration::from_secs(1),
             };
             let event = rx.recv_timeout(interval);
-            if let Some(saved::Writer::Channel(hint)) = &mut saved {
-                hint.remember(guard.confirmed_channel.load(Ordering::Relaxed));
+            if !self.station.sharing()
+                && let Some(writer) = &mut saved
+            {
+                writer
+                    .channel
+                    .remember(guard.confirmed_channel.load(Ordering::Relaxed));
             }
             if !matches!(event, Err(mpsc::RecvTimeoutError::Timeout)) {
                 return Ok(());
@@ -1178,19 +1400,28 @@ impl Channels {
             // NetworkManager can disconnect the shared station during
             // suspend. Let the session finish powering down its controllers
             // instead of aborting the drain on an expected carrier loss.
-            if self.shared_monitor.is_some() && Path::new(crate::power::SLEEP).is_dir() {
+            if self.station.sharing() && Path::new(crate::power::SLEEP).is_dir() {
                 continue;
             }
-            let station = self.check(nl)?;
-            check_reception()?;
-            if let Some(saved::Writer::Shared(history)) = &mut saved {
-                if get(&station, SSID) != Some(history.ssid()) {
+            let sharing = self.station.sharing();
+            let station = check_reception()?;
+            if !sharing
+                && self.station.sharing()
+                && let Some(writer) = &mut saved
+            {
+                writer.history =
+                    get(&station, SSID).and_then(|ssid| passive::History::open(writer.radio, ssid));
+            }
+            if let Some(writer) = &mut saved
+                && let Some(network) = &mut writer.history
+            {
+                if !self.station.sharing() || get(&station, SSID) != Some(network.ssid()) {
                     // A replacement network can use the same primary channel.
                     // Never attribute its measurements to the original network.
-                    saved = None;
+                    writer.history = None;
                 } else if let Some(quality) = guard.passive_quality() {
                     let channel = *self.channel.lock().unwrap();
-                    history.remember(channel, quality);
+                    network.remember(channel, quality);
                 }
             }
             check_at = Instant::now() + Duration::from_secs(1);
@@ -1198,9 +1429,16 @@ impl Channels {
     }
 }
 
+pub(super) enum Transition {
+    Independent(Vec<u8>),
+    Shared,
+}
+
 #[derive(Default)]
 pub(super) struct Guard {
-    pub end: AtomicBool,
+    pub watch: Option<Arc<nm::StationWatch>>,
+    end: AtomicBool,
+    transition: Mutex<Option<Transition>>,
     pub button: AtomicBool,
     pub controller_timeout: AtomicBool,
     pub playing: AtomicBool,
@@ -1209,6 +1447,31 @@ pub(super) struct Guard {
 }
 
 impl Guard {
+    pub fn new(watch: Option<Arc<nm::StationWatch>>) -> Self {
+        Self {
+            watch,
+            ..Self::default()
+        }
+    }
+
+    pub fn transition(&self, next: Transition) {
+        self.quality.store(0, Ordering::Relaxed);
+        self.confirmed_channel.store(0, Ordering::Relaxed);
+        *self.transition.lock().unwrap() = Some(next);
+    }
+
+    pub fn take_transition(&self) -> Option<Transition> {
+        self.transition.lock().unwrap().take()
+    }
+
+    pub fn ended(&self) -> bool {
+        self.end.load(Ordering::Relaxed)
+            || self
+                .watch
+                .as_ref()
+                .is_some_and(|w| w.phase() == nm::Phase::End)
+    }
+
     pub(super) fn passive_quality(&self) -> Option<crate::status::ChannelQuality> {
         use crate::status::ChannelQuality::{Degraded, Stable};
         match self.quality.load(Ordering::Relaxed) {
@@ -1221,7 +1484,7 @@ impl Guard {
 
 impl Interfaces {
     pub fn pause_nm<'a>(&self, name: &'a str) -> io::Result<super::nm::Pause<'a>> {
-        if self.channels.shared_monitor.is_some() {
+        if !matches!(self.channels.station, Station::Exclusive) {
             return Err(io::Error::other("Cannot pause a shared station"));
         }
         self.check()?;
@@ -1263,7 +1526,9 @@ impl Interfaces {
         self.channels.check_parent(&self.nl, *channel)?;
         let mut attrs = Attributes::default();
         attrs.number(IFINDEX, self.channels.ap);
+        self.channels.station.can_tune()?;
         self.nl.apply(STOP_AP, &attrs)?;
+        self.channels.station.can_tune()?;
         self.channels.start_ap(&self.nl, next, pairing)?;
         // A scan stop starts only once the driver reports the requested AP.
         self.channels.check_ap(&self.nl, next)?;
@@ -1279,6 +1544,7 @@ impl Interfaces {
 
 impl Channels {
     fn start_ap(&self, nl: &Nl80211, channel: u8, pairing: bool) -> io::Result<()> {
+        self.check_watch()?;
         self.beacon(nl, channel, pairing, true).map_err(|e| {
             io::Error::other(format!(
                 "radio rejected Xbox beacon on channel {channel}: {e}"
@@ -1331,6 +1597,57 @@ fn station_attrs(ap: u32, target: Mac, aid: Option<u16>) -> Attributes {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires the private NetworkManager bus and station in tests/wifi-toggle.sh"]
+    fn live_ap_yields_to_activation() -> io::Result<()> {
+        assert_eq!(std::env::var("XAX_TEST_PRIVATE_NM").as_deref(), Ok("1"));
+        let station = Path::new("/sys/class/net/wl-card");
+        let radio = || Channels {
+            parent: 23,
+            phy: 5,
+            station: Station::shared("wl-card".into(), Some(25), nm::StationWatch::new(true)),
+            ap: 24,
+            ap_role: P2P_GO,
+            mac: [2; 6],
+            channel: Arc::new(Mutex::new(161)),
+        };
+        fs::write("/tmp/nm-state", "30")?;
+        assert!(radio().keep_ap(|_| unreachable!()).is_err());
+        fs::write("/tmp/startup", "started")?;
+        fs::write(station.join("carrier"), "1")?;
+        assert!(radio().keep_ap(|_| unreachable!()).is_err());
+        fs::write(station.join("carrier"), "0")?;
+        // The AP must still exist and its current channel must remain legal.
+        assert!(radio().keep_ap(|_| Err(invalid())).is_err());
+        assert!(radio().keep_ap(|_| Ok(vec![36, 1])).is_err());
+        let channels = radio();
+        let guard = Guard::new(channels.station.watch().cloned());
+        assert!(channels.station.sharing());
+        assert!(channels.station.can_tune().is_err());
+        let scan = channels.keep_ap(|monitor| {
+            assert_eq!(monitor, 25);
+            assert!(channels.station.can_tune().is_ok());
+            Ok(vec![36, 1, 161])
+        })?;
+        assert_eq!(scan, [161, 36, 1]);
+        assert!(!guard.ended());
+        fs::write("/tmp/activate", "")?;
+        let limit = Instant::now() + Duration::from_secs(2);
+        while !guard.ended() && Instant::now() < limit {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(guard.ended());
+        assert!(
+            channels
+                .check_watch()
+                .as_ref()
+                .is_err_and(super::super::is_station_change)
+        );
+        assert_eq!(link(station)?, Link::Disconnected);
+        assert!(radio().keep_ap(|_| unreachable!()).is_err());
+        Ok(())
+    }
 
     #[test]
     fn pairing_station_keeps_the_port_closed_and_deletes_only_one_peer() {
@@ -1416,7 +1733,7 @@ mod tests {
     }
 
     #[test]
-    fn receivers_and_unpinned_dedicated_cards_scan_only_permitted_channels() {
+    fn receivers_and_disconnected_cards_scan_only_permitted_channels() {
         let allowed = CHANNELS
             .into_iter()
             .filter(|c| [1, 11, 36, 44, 161].contains(c))
@@ -1425,7 +1742,9 @@ mod tests {
             ifindex: 9,
             resume: None,
         };
-        for mode in [receiver, Mode::Dedicated(None)] {
+        for mode in [receiver, Mode::Dedicated(None), Mode::Independent] {
+            assert_eq!(check_channel(mode, None, &allowed).unwrap(), 36);
+            assert!(check_channel(mode, Some(frequency(44)), &allowed).is_err());
             assert_eq!(mode.scan_order(allowed.clone(), 36), [36, 1, 44, 11, 161]);
         }
         for mode in [Mode::Share, Mode::Dedicated(Some(44))] {

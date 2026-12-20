@@ -109,14 +109,14 @@ impl Trial<'_> {
             .then(|| plan.create(plan.ap_role, &format!("xax{}ap", plan.phy), Some(&plan.mac)))
             .transpose()?;
         let observe = matches!(phase, Phase::Monitor | Phase::Both);
-        if observe {
-            plan.create(MONITOR, &monitor, None)?;
-        }
+        let rx = observe
+            .then(|| plan.create(MONITOR, &monitor, None))
+            .transpose()?;
         let channels = ap.map(|ap| Channels {
             parent: plan.parent,
             phy: plan.phy,
             ap_role: plan.ap_role,
-            shared_monitor: Some(monitor.clone()),
+            station: Station::shared(plan.name.clone(), rx, nm::StationWatch::new(false)),
             ap,
             mac: plan.mac,
             channel: Arc::new(Mutex::new(self.channel)),

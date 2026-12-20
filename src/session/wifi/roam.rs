@@ -1,7 +1,7 @@
 //! Scope station settings to a shared session and keep the active connection
 //! through a same-network move from 6 GHz to a compatible 5 GHz access point.
 use super::{
-    interface::{frequency, index, powersave, recent_aps},
+    interface::{frequency, index, powersave, recent_aps, xbox_channel},
     nm::{marker, nmcli},
     passive::History,
 };
@@ -435,11 +435,11 @@ fn activation(name: &str) -> io::Result<Option<String>> {
     Ok(Some(path))
 }
 
-fn current(name: &str, parent: u32) -> io::Result<Option<String>> {
+fn station_aps(name: &str, parent: u32) -> io::Result<String> {
     if index(&Path::new("/sys/class/net").join(name))? != parent {
         return Err(io::Error::other("Wi-Fi station identity changed"));
     }
-    Ok(active(&access_points(name, false)?).map(|ap| ap.bssid.to_owned()))
+    access_points(name, false)
 }
 
 // Only record the settings that need releasing. A crashed service must
@@ -593,27 +593,32 @@ pub(super) fn restore_service(name: &str) -> io::Result<()> {
     removed
 }
 
-pub(super) struct SharedConnection<'a> {
-    name: &'a str,
+pub(super) struct SharedConnection {
+    name: String,
     changes: Changes,
     target: Option<Target>,
     armed: bool,
     restore_on_exit: bool,
 }
 
-impl<'a> SharedConnection<'a> {
+impl SharedConnection {
     pub fn start(
-        name: &'a str,
+        name: &str,
         parent: u32,
         phy: u32,
         target: Option<Target>,
     ) -> io::Result<Option<Self>> {
-        // A previous session may have failed to clean up on dongle handoff.
-        // Do not overwrite its recovery record while the watcher stays up.
-        restore_service(name)?;
+        // Only cold startup can wait for temporary interfaces to disappear.
+        if let Some(path) = marker(name, "shared")
+            && path.try_exists()?
+        {
+            return Err(io::Error::other(
+                "previous Wi-Fi settings still need restoration",
+            ));
+        }
         // Direct sharing also works without NetworkManager. Only change
         // station settings when we can identify the active connection.
-        let active = match activation(name) {
+        let activation_path = match activation(name) {
             Ok(Some(value)) => value,
             _ if target.is_none() => return Ok(None),
             Ok(None) => {
@@ -630,7 +635,7 @@ impl<'a> SharedConnection<'a> {
                 "connection",
                 "show",
                 "apath",
-                &active,
+                &activation_path,
             ])?;
             if !fixed.is_empty() {
                 return Err(io::Error::other(
@@ -638,8 +643,8 @@ impl<'a> SharedConnection<'a> {
                 ));
             }
             let network = Network::active(name)?;
-            if current(name, parent)?.as_deref() != Some(&to.original)
-                || activation(name)?.as_ref() != Some(&active)
+            if active(&station_aps(name, parent)?).is_none_or(|ap| ap.bssid != to.original)
+                || activation(name)?.as_ref() != Some(&activation_path)
             {
                 return Err(io::Error::other("Wi-Fi changed before sharing could start"));
             }
@@ -648,11 +653,11 @@ impl<'a> SharedConnection<'a> {
             None
         };
         let mut guard = SharedConnection {
-            name,
+            name: name.to_owned(),
             changes: Changes {
                 parent,
                 phy,
-                activation: active,
+                activation: activation_path,
                 network,
                 bgscan: None,
                 power_save: false,
@@ -666,7 +671,14 @@ impl<'a> SharedConnection<'a> {
                 "Sharing Wi-Fi on 5 GHz using the existing network connection (channel {}).",
                 to.channel
             );
-            guard.move_to(network, &to.destination)?;
+            if let Err(error) = guard.move_to(network, &to.destination) {
+                if super::is_station_change(&error) {
+                    // No overrides were applied. Leave the AP chosen by
+                    // NetworkManager alone, including during Drop.
+                    guard.target = None;
+                }
+                return Err(error);
+            }
         }
         // Drivers without station power-saving control need no override.
         guard.changes.power_save = match powersave::enabled(parent, phy) {
@@ -682,7 +694,7 @@ impl<'a> SharedConnection<'a> {
         }
         if let (Some(to), Some(network)) = (&guard.target, &guard.changes.network)
             && (!network.matches(false)?
-                || current(name, parent)?.as_deref() != Some(&to.destination))
+                || active(&station_aps(name, parent)?).is_none_or(|ap| ap.bssid != to.destination))
         {
             return Err(io::Error::other("Wi-Fi changed after roaming"));
         }
@@ -702,29 +714,29 @@ impl<'a> SharedConnection<'a> {
     // Called on the watcher thread, only when the first controller becomes
     // ready or the last one leaves. Never change a saved network profile.
     pub fn set_playing(&mut self, playing: bool) -> io::Result<()> {
-        if playing == self.changes.bgscan.is_some() || !self.changes.same_station(self.name)? {
+        if playing == self.changes.bgscan.is_some() || !self.changes.same_station(&self.name)? {
             return Ok(());
         }
         if !playing {
             self.changes.restore_scans()?;
             self.changes.bgscan = None;
-            return self.changes.record(self.name);
+            return self.changes.record(&self.name);
         }
 
         let network = match &self.changes.network {
             Some(pinned) => pinned.clone(),
-            None => Network::active(self.name)?,
+            None => Network::active(&self.name)?,
         };
         if !network.has_scan(NORMAL_SCAN)?
             || !network.matches(false)?
-            || !self.changes.same_station(self.name)?
+            || !self.changes.same_station(&self.name)?
         {
             return Ok(());
         }
         // Arm crash recovery before the write. Even a timed-out D-Bus
         // request can have reached the supplicant.
         self.changes.bgscan = Some(network);
-        if let Err(e) = self.changes.record(self.name) {
+        if let Err(e) = self.changes.record(&self.name) {
             self.changes.bgscan = None;
             return Err(e);
         }
@@ -750,7 +762,17 @@ impl<'a> SharedConnection<'a> {
         let deadline = Instant::now() + Duration::from_secs(8);
         while Instant::now() < deadline {
             thread::sleep(Duration::from_millis(100));
-            if current(self.name, self.changes.parent)?.as_deref() == Some(bssid)
+            let rows = station_aps(&self.name, self.changes.parent)?;
+            let Some(ap) = active(&rows) else { continue };
+            // Only a startup roam may yield to another compatible AP.
+            // A return roam must still reach the exact original BSSID.
+            let alternate = self.target.as_ref().is_some_and(|target| {
+                bssid == target.destination
+                    && ap.bssid != bssid
+                    && ap.bssid != target.original
+                    && xbox_channel(ap.mhz).is_some()
+            });
+            if (ap.bssid == bssid || alternate)
                 && busctl(&[
                     "get-property",
                     &network.owner,
@@ -759,7 +781,16 @@ impl<'a> SharedConnection<'a> {
                     "State",
                 ])? == r#"s "completed""#
             {
-                if !self.changes.same_station(self.name)? || !network.matches(false)? {
+                if alternate {
+                    // Recheck activation, hardware permissions and the
+                    // station's actual channel through normal shared setup.
+                    println!(
+                        "Wi-Fi settled on {} MHz. Checking that connection for sharing.",
+                        ap.mhz
+                    );
+                    return Err(super::station_changed());
+                }
+                if !self.changes.same_station(&self.name)? || !network.matches(false)? {
                     return Err(io::Error::other("Wi-Fi connection changed during roam"));
                 }
                 return Ok(());
@@ -772,8 +803,26 @@ impl<'a> SharedConnection<'a> {
     }
 
     pub fn session_ended(&mut self, result: &io::Result<()>, suppress_return: bool) {
-        self.restore_on_exit =
-            !suppress_return && !result.as_ref().is_err_and(super::reception_stalled);
+        self.restore_on_exit = !suppress_return
+            && !result
+                .as_ref()
+                .is_err_and(|e| super::reception_stalled(e) || super::is_station_change(e));
+    }
+
+    fn release_settings(&mut self) -> io::Result<bool> {
+        let unchanged = self.changes.release(&self.name)?;
+        if let Some(path) = marker(&self.name, "shared") {
+            fs::remove_file(path)?;
+        }
+        self.armed = false;
+        Ok(unchanged)
+    }
+
+    // The station is gone but the controller AP still belongs to this
+    // session. Undo only our temporary settings, without a return roam.
+    pub fn disconnected(&mut self) -> io::Result<()> {
+        self.target = None;
+        self.release_settings().map(drop)
     }
 
     // A wake session keeps the AP, so it cannot wait for its removal.
@@ -785,14 +834,8 @@ impl<'a> SharedConnection<'a> {
                 "cannot keep a temporary roam during suspend",
             ));
         }
-        if self.armed {
-            if !self.changes.release(self.name)? {
-                return Err(io::Error::other("Wi-Fi connection changed before suspend"));
-            }
-            if let Some(path) = marker(self.name, "shared") {
-                fs::remove_file(path)?;
-            }
-            self.armed = false;
+        if self.armed && !self.release_settings()? {
+            return Err(io::Error::other("Wi-Fi connection changed before suspend"));
         }
         Ok(())
     }
@@ -807,13 +850,8 @@ impl<'a> SharedConnection<'a> {
         // Always undo our overrides, even if removal timed out. Never
         // request another roam while an interface might still be active.
         let removed = wait_for_removal(self.changes.phy);
-        if std::mem::take(&mut self.armed) {
-            if !self.changes.release(self.name)? {
-                self.restore_on_exit = false;
-            }
-            if let Some(path) = marker(self.name, "shared") {
-                fs::remove_file(path)?;
-            }
+        if std::mem::take(&mut self.armed) && !self.release_settings()? {
+            self.restore_on_exit = false;
         }
         removed?;
         let (Some(target), Some(network)) = (target, &self.changes.network) else {
@@ -824,9 +862,10 @@ impl<'a> SharedConnection<'a> {
         }
         let unchanged = || -> io::Result<bool> {
             Ok(!Path::new(crate::power::SLEEP).try_exists()?
-                && self.changes.same_station(self.name)?
+                && self.changes.same_station(&self.name)?
                 && network.matches(false)?
-                && current(self.name, self.changes.parent)?.as_deref() == Some(&target.destination))
+                && active(&station_aps(&self.name, self.changes.parent)?)
+                    .is_some_and(|ap| ap.bssid == target.destination))
         };
         if !unchanged()? {
             return Ok(());
@@ -838,7 +877,7 @@ impl<'a> SharedConnection<'a> {
             // A forced roam to an expired BSS can disconnect an otherwise
             // healthy station. All Xbox interfaces and overrides are gone
             // before refreshing, and a scan can itself change the station.
-            access_points(self.name, true)?;
+            access_points(&self.name, true)?;
             if !unchanged()? {
                 return Ok(());
             }
@@ -855,7 +894,7 @@ impl<'a> SharedConnection<'a> {
     }
 }
 
-impl Drop for SharedConnection<'_> {
+impl Drop for SharedConnection {
     fn drop(&mut self) {
         if let Err(e) = self.restore() {
             eprintln!("Cannot restore the original Wi-Fi settings: {e}");
@@ -923,12 +962,63 @@ mod tests {
         shared.prepare_wake()?;
         assert!(network.has_scan(NORMAL_SCAN)?);
         assert!(!file.try_exists()?);
+        // Losing carrier must restore the scan interval even though the
+        // controller AP and monitor remain live and no activation exists.
+        let mut shared = SharedConnection::start(name, 23, 5, None)?.unwrap();
+        shared.set_playing(true)?;
+        fs::write("/tmp/activation", "")?;
+        for path in ["/sys/class/net/xax5ap", "/sys/class/net/xax5rx"] {
+            fs::create_dir(path)?;
+        }
+        shared.disconnected()?;
+        assert!(network.has_scan(NORMAL_SCAN)?);
+        assert!(!file.try_exists()?);
+        assert!(!shared.armed);
+        drop(shared);
+        // A matching reconnect must acquire the new activation's settings
+        // without waiting for the controller interfaces or pinning a BSSID.
+        let activation = "/org/freedesktop/NetworkManager/ActiveConnection/9";
+        fs::write("/tmp/activation", activation)?;
+        let mut shared = SharedConnection::start(name, 23, 5, None)?.unwrap();
+        shared.set_playing(true)?;
+        let changes: Changes = serde_json::from_slice(&fs::read(&file)?)?;
+        assert_eq!(changes.activation, activation);
+        assert!(changes.network.is_none());
+        assert!(network.has_scan(PLAY_SCAN)?);
+        shared.disconnected()?;
+        assert!(network.has_scan(NORMAL_SCAN)?);
+        assert!(!file.try_exists()?);
+        fs::write("/tmp/activation", "")?;
+        for path in ["/sys/class/net/xax5ap", "/sys/class/net/xax5rx"] {
+            fs::remove_dir(path)?;
+        }
         Ok(())
     }
 
     // The SSID bytes include both ':' and non-UTF-8 data.
     const SOURCE: &str = "*:6135 MHz:97:413AFF:WPA3:02:00:00:00:00:01";
     const GOOD: &str = ":5220 MHz:65:413AFF:WPA2 WPA3:02:00:00:00:00:02";
+
+    #[test]
+    #[ignore = "requires the isolated station and simulated supplicant in tests/wifi-toggle.sh"]
+    fn shared_roam_lands_on_another_channel() -> io::Result<()> {
+        let name = "wl-card";
+        assert!(marker(name, "shared").is_some());
+        assert!(!Path::new("/sys/class/net/wl-card").is_symlink());
+        let rows = format!("{SOURCE}\n{GOOD}");
+        let target = Target::select(&rows, 6135, &[6, 44], None)?;
+        fs::write("/tmp/roam-aps", rows)?;
+        fs::write("/tmp/associating", "")?;
+        let start = Instant::now();
+        let result = SharedConnection::start(name, 23, 5, Some(target));
+        assert!(result.as_ref().is_err_and(super::super::is_station_change));
+        assert!(start.elapsed() < Duration::from_secs(4));
+        assert_eq!(
+            xbox_channel(active(&station_aps(name, 23)?).unwrap().mhz),
+            Some(6)
+        );
+        Ok(())
+    }
 
     #[test]
     #[ignore = "requires XAX_TEST_WIFI with a recently seen NetworkManager access point"]
@@ -968,7 +1058,7 @@ mod tests {
     #[test]
     fn a_receive_stall_skips_roaming_and_prevents_service_restart() {
         let mut guard = SharedConnection {
-            name: "test",
+            name: "test".into(),
             changes: Changes {
                 parent: 3,
                 phy: 0,

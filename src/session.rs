@@ -703,7 +703,7 @@ impl Endpoint {
         // A failed protected discovery can be retried within the original
         // grace period. Only the neutral input device survives a reset.
         let returning = if route.index == 0 && self.protected {
-            PausedPad::take(self, Instant::now())
+            PausedPad::take(self, Instant::now(), gamepads::GRACE)
         } else {
             None
         };
@@ -1778,7 +1778,7 @@ struct PausedPad {
 }
 
 impl PausedPad {
-    fn take(ep: &mut Endpoint, now: Instant) -> Option<Box<Self>> {
+    fn take(ep: &mut Endpoint, now: Instant, grace: Duration) -> Option<Box<Self>> {
         if ep.returning.is_some() {
             return ep.returning.take().filter(|p| now < p.until);
         }
@@ -1788,7 +1788,7 @@ impl PausedPad {
         // Keep those devices, but don't reserve a new, silent gamepad.
         let until = match ep.reserved_until {
             Some(until) => until,
-            None if ep.input_seen || pad.last_activity().is_some() => now + gamepads::GRACE,
+            None if ep.input_seen || pad.last_activity().is_some() => now + grace,
             None => return None,
         };
         if now >= until || pad.profile.layout != metadata::Layout::Gamepad {
@@ -2510,7 +2510,7 @@ impl<'a, R: Wireless> Session<'a, R> {
             let pad = client
                 .endpoints
                 .get_mut(&0)
-                .and_then(|ep| PausedPad::take(ep, Instant::now()));
+                .and_then(|ep| PausedPad::take(ep, Instant::now(), gamepads::GRACE));
             if retirement.is_none() || pad.is_some() {
                 self.reconnects.lost(client.mac, id, pad);
             }
@@ -2835,7 +2835,7 @@ pub fn run(
         }
         // Release held controls before waiting for pending USB reads to end.
         if port.is_some() {
-            session.park_gamepads(session.r.mac);
+            session.park_gamepads(session.r.mac, gamepads::GRACE);
         }
         result
     });

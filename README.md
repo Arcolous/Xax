@@ -148,7 +148,7 @@ On other distributions, install a C toolchain, `pkg-config`, OpenSSL development
 | Use your Wi-Fi card when no dongle is connected | `sudo xax wifi on` |
 | Choose a specific card if several are available | `sudo xax wifi on INTERFACE` |
 | Check the saved mode and service state | `xax wifi mode` and `xax wifi status` |
-| Share an active connection (default) | `sudo xax wifi mode shared` |
+| Use the card with or without a Wi-Fi connection (default) | `sudo xax wifi mode shared` |
 | Reserve a disconnected card | `sudo xax wifi mode dedicated` |
 | Stop and disable the computer-card service | `sudo xax wifi off` |
 | Keep a card with its own profile selected for a foreground session | `sudo xax wifi run INTERFACE --wifi-only` |
@@ -156,7 +156,9 @@ On other distributions, install a C toolchain, `pkg-config`, OpenSSL development
 
 The [optional Wi-Fi service](WIFI.md#dongle-priority) is off by default. Run `sudo xax wifi on` to enable it across reboots. [First pairing without a dongle](TEST.md#fresh-pairing-without-a-dongle) is experimental, even on cards that reconnect saved controllers reliably. With no receiver attached, `xax probe`, `xax status` and controller commands automatically use the enabled card. Plugging in an Xbox receiver gives it priority.
 
-**Shared** is the default when using a computer card. The service waits for a connection at boot and after a disconnect. Xbox Wireless stays on the network’s channel. [Passive optimization](WIFI.md#passive-optimization-in-shared-mode) learns from controller traffic without requesting network scans. During play, Xax can [defer five-minute background scans](WIFI.md#background-scans-during-play) while keeping weak-signal scans available. Wi-Fi can reconnect automatically. On 6 GHz, Xax can [temporarily move to 5 GHz](WIFI.md#internet-on-the-same-radio) on the same network and hold that access point during play. Sharing can temporarily disable Wi-Fi power saving, increasing battery use. Xax leaves saved network profiles unchanged.
+**Shared** is the default when using a computer card. With Wi-Fi enabled and disconnected, Xax [runs independently](WIFI.md#shared-mode-without-a-connection) and leaves automatic connections enabled. On compatible radios, Xax keeps active controllers on their channel when Wi-Fi drops and when NetworkManager reconnects on that same channel. Wi-Fi auto-connect takes priority. Scans and channel changes can still interrupt input. Xax keeps the Linux gamepad open for up to 60 seconds while the controller reconnects.
+
+While connected, [passive optimization](WIFI.md#passive-optimization-in-shared-mode) learns from controller traffic without requesting network scans. During play, Xax can [defer five-minute background scans](WIFI.md#background-scans-during-play) while keeping weak-signal scans available. Wi-Fi can reconnect automatically. On 6 GHz, Xax can [temporarily move to 5 GHz](WIFI.md#internet-on-the-same-radio) on the same network and hold that access point during play. Sharing can temporarily disable Wi-Fi power saving, increasing battery use. Xax leaves saved network profiles unchanged.
 
 **Sharing can interrupt Wi-Fi, even after Xax exits.** If Xax detects a [receive stall](WIFI.md#checking-the-link), it stops and leaves recovery to the network manager.
 

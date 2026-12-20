@@ -177,7 +177,7 @@ impl Trial {
         println!(
             "Xbox AP still present on channel {channel}. Waiting 45 seconds for fresh encrypted input."
         );
-        channels.guard(Role::Supplement, None, None, |guard| {
+        channels.guard(Role::Supplement, None, &mut None, |guard| {
             session.listen(stop, guard, None, &mut status, |s, now| {
                 self.observe(s, now)
             })

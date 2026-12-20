@@ -52,13 +52,14 @@ Usage: xax wifi [status]
 Automatic switching
   Run xax wifi for setup instructions or xax wifi status for a quick check.
   sudo xax wifi on enables the service across reboots. Dongles take priority.
-  Shared mode is the default. Xax waits for an unblocked card with a Wi-Fi
-  connection and leaves automatic connections enabled while waiting.
+  Shared mode is the default. An unblocked card works independently when
+  disconnected and shares Wi-Fi when connected. Auto-connect stays enabled.
   Save a different mode with sudo xax wifi mode dedicated. The service waits
   for a disconnected card in dedicated mode. Disable with sudo xax wifi off.
   If reception stalls, Xax stops and leaves the station to the network manager.
   Check Wi-Fi before retrying with sudo xax wifi on.
-  Games keep their gamepads for 30 seconds during a switch.
+  Games keep their gamepads for up to 60 seconds during Wi-Fi transitions
+  and 30 seconds during receiver switches.
   Use xax pair --wait, xax paired and xax unpair SLOT without a dongle.
   Changes apply to the selected profile, including when the adapter returns.
 
@@ -81,15 +82,16 @@ Manual sessions
                priority, NetworkManager 1.58+ pauses scans and auto-connect.
   --channel N  Lock the card to one channel (implies --dedicated)
   --pause-nm   Require paused scans (implies --dedicated, requires NM 1.58+)
-  --share      Share the active connection. On 6 GHz, run and test-radio
+  --share      Use the card independently until Wi-Fi connects, then share
+               the active connection. On 6 GHz, run and test-radio
                request a temporary roam to 5 GHz on the same network using
                NetworkManager and wpa_supplicant. Xax holds the selected AP
                during sharing and pauses station power saving where supported.
                Probe only reads the cache.
 
-  Dedicated mode scans permitted Xbox channels for pairing and reconnects.
-  After repeated link problems, it can try a better channel once everyone
-  disconnects. Shared mode measures link quality on the network’s channel.
+  Disconnected cards scan permitted Xbox channels for pairing and reconnects.
+  After repeated link problems, Xax can try a better channel once everyone
+  disconnects. While connected, Xax measures quality on the network’s channel.
   It uses history only when a 6 GHz connection already needs a 5 GHz move.
   Use xax status SLOT to see channel changes or passive measurements.
   Only one radio can use a saved profile at a time. Check connected devices
@@ -111,6 +113,27 @@ impl std::error::Error for ReceptionStalled {}
 
 pub(crate) fn reception_stalled(error: &io::Error) -> bool {
     error.get_ref().is_some_and(|e| e.is::<ReceptionStalled>())
+}
+
+// An expected change of station state starts a new plan. It must never
+// suppress the new connection as a failed attempt to share it.
+#[derive(Debug)]
+struct StationChanged;
+
+impl std::fmt::Display for StationChanged {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Wi-Fi connection changed. Rechecking the station")
+    }
+}
+
+impl std::error::Error for StationChanged {}
+
+fn station_changed() -> io::Error {
+    io::Error::other(StationChanged)
+}
+
+fn is_station_change(error: &io::Error) -> bool {
+    error.get_ref().is_some_and(|e| e.is::<StationChanged>())
 }
 
 pub(crate) fn port(value: &str) -> bool {
@@ -229,6 +252,14 @@ pub(crate) fn command(args: &[String]) -> io::Result<()> {
         return wake::test(name, mode, pause, &stop);
     }
     if !running {
+        let mode = if mode == Mode::Share {
+            let station = Path::new("/sys/class/net").join(name);
+            nm::Sharing::default()
+                .next(&station, name)?
+                .ok_or_else(|| io::Error::other("Wi-Fi is blocked or changing state"))?
+        } else {
+            mode
+        };
         let mut plan = Plan::inspect(name, mode, false)?;
         if stop.load(Ordering::Relaxed) {
             return Ok(());
@@ -241,7 +272,10 @@ pub(crate) fn command(args: &[String]) -> io::Result<()> {
         let phy = plan.phy;
         let io = socket::Socket::bind(plan.start()?, mac)?;
         io.beacon(false)?;
-        std::thread::sleep(Duration::from_secs(1));
+        for _ in 0..10 {
+            std::thread::sleep(power::POLL);
+            io.interfaces.channels.check_watch()?;
+        }
         io.interfaces.check()?;
         drop(io);
         if let Some(mut shared) = shared {
@@ -262,31 +296,33 @@ pub(crate) fn command(args: &[String]) -> io::Result<()> {
         if Path::new(power::SLEEP).is_dir() {
             return Ok(());
         }
-        let scans = if automatic && mode == Mode::Share {
-            // A transient sysfs or NetworkManager error must not restart
-            // the service and turn a recovering link into an idle card.
-            sharing.next(&station, name).unwrap_or_else(|e| {
-                if !waiting {
-                    eprintln!("Cannot check Wi-Fi on {name}: {e}");
+        let (session_mode, pause) = if mode == Mode::Share {
+            let selected = match sharing.next(&station, name) {
+                Err(e) if automatic => {
+                    if !waiting {
+                        eprintln!("Cannot check Wi-Fi on {name}: {e}");
+                    }
+                    None
                 }
-                nm::Action::Wait
-            })
+                result => result?,
+            };
+            (selected, false)
         } else if supplement {
-            if interface::link(&station)? == interface::Link::Disconnected {
-                nm::automatic(name, interface::Link::Disconnected)?
-            } else {
-                nm::Action::Wait
+            match nm::dedicated(name, interface::link(&station)?)? {
+                nm::Action::Wait => (None, false),
+                nm::Action::Pause => (Some(mode), true),
+                nm::Action::Leave => (Some(mode), false),
             }
-        } else if pause {
-            nm::require_reset()?;
-            nm::Action::Pause
         } else {
-            nm::Action::Leave
+            if pause {
+                nm::require_reset()?;
+            }
+            (Some(mode), pause)
         };
-        if scans == nm::Action::Wait {
+        let Some(session_mode) = session_mode else {
             if !waiting {
                 let condition = if mode == Mode::Share {
-                    "a Wi-Fi connection"
+                    "Wi-Fi to be unblocked and settle"
                 } else {
                     "a disconnected, unblocked radio"
                 };
@@ -294,28 +330,21 @@ pub(crate) fn command(args: &[String]) -> io::Result<()> {
                 waiting = true;
             }
             return Ok(());
-        }
+        };
         waiting = false;
         let role = if fixed { Role::Fixed } else { Role::Supplement };
         let plan = if wake {
-            Plan::with_wake(name, mode, automatic)
+            Plan::with_wake(name, session_mode, automatic)
         } else {
-            Plan::inspect(name, mode, false)
+            Plan::inspect(name, session_mode, false)
         };
-        match plan.and_then(|plan| {
-            run(
-                plan,
-                name,
-                &port,
-                start,
-                scans == nm::Action::Pause,
-                &stop,
-                role,
-            )
-        }) {
+        match plan.and_then(|plan| run(plan, name, &port, start, pause, &stop, role)) {
             // Handle a confirmed stall before a concurrent carrier change
             // can hide it. Exit without a systemd restart or a second roam.
             Err(e) if reception_stalled(&e) => return Err(e),
+            Err(e) if mode == Mode::Share && is_station_change(&e) => {
+                println!("{e}.");
+            }
             // A dongle can arrive after the last scan and reserve this
             // profile during card setup. Yield without killing the watcher.
             Err(e)
@@ -325,19 +354,34 @@ pub(crate) fn command(args: &[String]) -> io::Result<()> {
             {
                 return Ok(());
             }
-            Err(e) if automatic && mode == Mode::Share => {
-                eprintln!(
-                    "Cannot share {name}: {e}. Waiting for a new Wi-Fi connection. To retry, turn Xax Wi-Fi off and on."
-                );
-                sharing.failed(&station);
-                return Ok(());
+            Err(e) if mode == Mode::Share => {
+                let attempted = if session_mode == Mode::Independent {
+                    interface::Link::Disconnected
+                } else {
+                    interface::Link::Connected
+                };
+                if !interface::link(&station).is_ok_and(|now| now != attempted) {
+                    if !automatic {
+                        return Err(e);
+                    }
+                    eprintln!(
+                        "Cannot use {name}: {e}. Waiting for a Wi-Fi link change. To retry, turn Xax Wi-Fi off and on."
+                    );
+                    sharing.failed(&station, attempted);
+                    return Ok(());
+                }
             }
             // A station can start connecting during dedicated setup.
             Err(e) if supplement => {
                 let link = interface::link(&station)?;
+                let expected = if pause {
+                    nm::Action::Pause
+                } else {
+                    nm::Action::Leave
+                };
                 if link != interface::Link::Disconnected
                     || (e.kind() == io::ErrorKind::ResourceBusy
-                        && nm::automatic(name, link)? != scans)
+                        && nm::dedicated(name, link)? != expected)
                 {
                     return Ok(());
                 }
@@ -518,13 +562,19 @@ fn run(
     let (saved, reconnect) =
         saved::Channel::prepare(plan.mode, start, &mut plan.scan, &bonds, native, mac);
     let saved = match plan.mode {
-        Mode::Share if !start.read_only() => plan.history.take().map(saved::Writer::Shared),
-        _ => saved.map(saved::Writer::Channel),
-    };
+        Mode::Share if !start.read_only() => Some(saved::Channel::load(&bonds, native)),
+        _ => saved,
+    }
+    .map(|channel| saved::Writer {
+        channel,
+        radio: native,
+        history: plan.history.take(),
+    });
     let mut status = status::Server::bind(port)?;
     let channel = plan.scan[0];
     let scan = plan.scan.clone();
     let shared_radio = plan.mode == Mode::Share;
+    let shared_mode = plan.mode.is_shared();
     let cancelled = || stop.load(Ordering::Relaxed) || Path::new(power::SLEEP).is_dir();
     if cancelled() {
         return Ok(None);
@@ -538,7 +588,7 @@ fn run(
     let phy = plan.phy;
     cleanup = (shared.is_none() && !matches!(role, Role::Receiver(..))).then(|| InterfaceCleanup {
         phy,
-        wait: shared_radio,
+        wait: shared_mode,
     });
     let io = socket::Socket::bind(plan.start()?, mac)?;
     paused = pause.then(|| io.interfaces.pause_nm(name)).transpose()?;
@@ -588,7 +638,7 @@ fn run(
     }
     let supplement = matches!(role, Role::Supplement);
     let result =
-        channels.guard(role, saved, shared.as_mut(), |guard| {
+        channels.guard(role, saved, &mut shared, |guard| {
             let result = session.listen(stop, guard, Some(&mut control), &mut status, |s, now| {
                 match &mut trial {
                     Some(test) => test.observe(s, now),
@@ -599,6 +649,12 @@ fn run(
             session.confirm_channel(guard);
             result
         });
+    if shared_mode {
+        // The station guard owns the wait if it has settings to restore.
+        cleanup
+            .get_or_insert_with(|| InterfaceCleanup { phy, wait: false })
+            .wait = shared.is_none();
+    }
     if let Some(peer) = session.pair.waiter.take() {
         control_socket::reply(
             peer,
@@ -618,7 +674,18 @@ fn run(
         }
     }
     if trial.is_none() {
-        session.park_gamepads(mac);
+        let transition = shared_mode
+            && !sleeping
+            && !stop.load(Ordering::Relaxed)
+            && result.as_ref().is_err_and(is_station_change);
+        session.park_gamepads(
+            mac,
+            if transition {
+                super::gamepads::WIFI_HANDOFF
+            } else {
+                super::gamepads::GRACE
+            },
+        );
     }
     if let Some(trigger) = trigger {
         result?;
@@ -1001,6 +1068,32 @@ impl<T: Air> Wifi<T> {
 
 impl<T: Air> Session<'_, Wifi<T>> {
     fn confirm_channel(&mut self, guard: &interface::Guard) {
+        if let Some(next) = guard.take_transition() {
+            // The AP stayed up. Keep the peers, keys and sequence numbers.
+            // Only offline operation may select a different channel later.
+            let channel = self.r.channel();
+            self.r.selected = 0;
+            match next {
+                interface::Transition::Independent(scan) => {
+                    debug_assert_eq!(scan.first(), Some(&channel));
+                    self.r.shared = false;
+                    self.optimizer = (scan.len() > 1).then(super::channels::Optimizer::default);
+                    self.r.scan = scan;
+                    self.passive = None;
+                }
+                interface::Transition::Shared => {
+                    self.r.shared = true;
+                    self.r.scan = vec![channel];
+                    self.optimizer = None;
+                    self.passive = Some(Default::default());
+                }
+            }
+        }
+        if let Some(watch) = &guard.watch {
+            let live = (!self.r.shared || self.passive.is_some())
+                && self.clients.0.values().any(super::Client::connected);
+            watch.controller(live.then(|| self.r.channel()));
+        }
         if let Some(passive) = &self.passive {
             guard.playing.store(
                 !self.read_only && self.clients.0.values().any(super::Client::input_ready),
@@ -1672,7 +1765,7 @@ impl Session<'_, Wifi<socket::Socket>> {
         let mut inhibitor = power::Inhibitor::default();
         let mut next_power = Instant::now();
         let mut data = [0; 4096];
-        while !stop.load(Ordering::Relaxed) && !guard.end.load(Ordering::Relaxed) {
+        while !stop.load(Ordering::Relaxed) && !guard.ended() {
             let now = Instant::now();
             if guard.button.swap(false, Ordering::Relaxed) {
                 self.handle(Some(Event::Button), now)?;
@@ -1682,7 +1775,7 @@ impl Session<'_, Wifi<socket::Socket>> {
                     self.prepare_sleep()?;
                     let deadline = Instant::now() + Duration::from_secs(2);
                     while !stop.load(Ordering::Relaxed)
-                        && !guard.end.load(Ordering::Relaxed)
+                        && !guard.ended()
                         && Instant::now() < deadline
                         && self
                             .r

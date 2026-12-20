@@ -149,10 +149,7 @@ fn silent_control(
     );
     let deadline = Instant::now() + Duration::from_secs(60);
     let result = (|| loop {
-        if stop.load(Ordering::Relaxed)
-            || guard.end.load(Ordering::Relaxed)
-            || Path::new(power::SLEEP).try_exists()?
-        {
+        if stop.load(Ordering::Relaxed) || guard.ended() || Path::new(power::SLEEP).try_exists()? {
             return Err(io::ErrorKind::Interrupted.into());
         }
         match observer.first {
@@ -369,8 +366,8 @@ fn isolated_enrollment() -> io::Result<()> {
         support = pairing::Support::MonitorFirst;
     }
     let io = socket::Socket::bind(plan.start()?, mac)?;
-    paused = if mode != Mode::Share
-        && nm::automatic(&name, interface::Link::Disconnected)? == nm::Action::Pause
+    paused = if matches!(mode, Mode::Dedicated(_))
+        && nm::dedicated(&name, interface::Link::Disconnected)? == nm::Action::Pause
     {
         Some(io.interfaces.pause_nm(&name)?)
     } else {
@@ -452,7 +449,7 @@ fn isolated_enrollment() -> io::Result<()> {
             Ok(passed)
         })
     };
-    let trial = || channels.guard(role, None, shared.as_mut(), run);
+    let trial = || channels.guard(role, None, &mut shared, run);
     let result = match observer {
         Some(observer) => observer.record(trial),
         None => trial(),

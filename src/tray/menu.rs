@@ -133,10 +133,13 @@ fn wifi_menu(settings: &wifi::Settings, busy: bool, usb: bool) -> Item {
         }
         .into(),
     );
-    rows.push(info(match settings.mode {
-        Shared => "Shares your connection and may interrupt Wi-Fi",
-        Dedicated => "Uses an idle card and may pause auto-connect",
-    }));
+    match settings.mode {
+        Shared => {
+            rows.push(info("Works offline and keeps auto-connect enabled"));
+            rows.push(info("Sharing a connection may interrupt Wi-Fi"));
+        }
+        Dedicated => rows.push(info("Uses an idle card and may pause auto-connect")),
+    }
     submenu("Wi-Fi".into(), rows)
 }
 

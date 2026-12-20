@@ -22,7 +22,7 @@ pub(in crate::session) fn switch(
     to: &mut Session<impl Wireless>,
 ) -> io::Result<()> {
     let mut store = Store::default();
-    let parked = from.release_pads()?;
+    let parked = from.release_pads(GRACE)?;
     assert!(!parked.is_empty());
     assert!(round_trip(radio, &parked, &mut store)?.is_empty());
     drop(parked);
@@ -84,9 +84,73 @@ fn usb_departure_during_sleep_preparation_keeps_the_gamepad() -> io::Result<()> 
         s.power_off_clients(&rx)?;
         assert!(s.clients.0.is_empty());
         assert!(reader.recv(&mut [0; 2048])? > 0);
-        let pads = s.release_pads()?;
+        let pads = s.release_pads(GRACE)?;
         assert_eq!(pads.len(), 1);
         assert_eq!(pads[0].player.mac, mac);
+        Ok(())
+    })
+}
+
+#[test]
+fn wifi_handoff_holds_neutral_devices_for_one_minute_without_renewal() -> io::Result<()> {
+    use crate::session::{Endpoint, Event, Link};
+    with_original_radio(|radio, _| {
+        let mac = [2; 6];
+        let mut s = Session::new(radio, false, Instant::now(), Bonds::fixture([mac]));
+        for (grace, seconds) in [(GRACE, 30), (WIFI_HANDOFF, 60)] {
+            s.handle(Some(Event::Associate(mac)), Instant::now())?;
+            let client = s.clients.0.get_mut(&1).unwrap();
+            let (device, reader) = held(mac, 0)?;
+            reader.set_nonblocking(true)?;
+            client.link = Link::Encrypted;
+            client.endpoints.insert(
+                0,
+                Endpoint {
+                    identity: Some(device.player.identity),
+                    protected: true,
+                    input_seen: true,
+                    pad: Some(device.pad),
+                    ..Endpoint::default()
+                },
+            );
+            let start = clock()?;
+            let pads = s.release_pads(grace)?;
+            let end = clock()?;
+            assert_eq!(pads.len(), 1);
+            assert!(reader.recv(&mut [0; 2048])? > 0);
+            let deadline = pads[0].player.expires;
+            let ns = seconds * 1_000_000_000;
+            assert!((start + ns..=end + ns).contains(&deadline));
+            assert!(
+                pads[0]
+                    .player
+                    .remaining(deadline - 60_000_000_001)
+                    .is_none()
+            );
+            let mut store = Store::default();
+            let profile = [0x62; 6];
+            round_trip(profile, &pads, &mut store)?;
+            drop(pads);
+            store.service(start + 35_000_000_000);
+            let returned = round_trip(profile, &[], &mut store)?;
+            assert_eq!(returned.len(), usize::from(grace == WIFI_HANDOFF));
+            if grace == WIFI_HANDOFF {
+                s.accept_pads(returned)?;
+                let paused = s.reconnects.0.pop_front().unwrap().pad.unwrap();
+                let ep = s
+                    .clients
+                    .0
+                    .get_mut(&1)
+                    .unwrap()
+                    .endpoints
+                    .get_mut(&0)
+                    .unwrap();
+                ep.returning = Some(paused);
+                let again = s.release_pads(WIFI_HANDOFF)?;
+                assert!(again[0].player.expires <= deadline);
+            }
+            s.remove(1, "handoff test")?;
+        }
         Ok(())
     })
 }
@@ -206,7 +270,7 @@ fn handoff_drops_stale_bonds_renames_and_expired_devices() -> io::Result<()> {
         s.accept_pads(vec![valid])?;
         let original = s.reconnects.0[0].pad.as_ref().unwrap().until;
         assert!(original <= Instant::now() + Duration::from_secs(15));
-        let parked = s.release_pads()?;
+        let parked = s.release_pads(WIFI_HANDOFF)?;
         assert_eq!(parked.len(), 1);
         assert!(parked[0].player.expires <= deadline);
         Ok(())

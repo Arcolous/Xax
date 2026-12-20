@@ -8,9 +8,10 @@ use std::{
     path::{Path, PathBuf},
 };
 
-pub(super) enum Writer {
-    Channel(Channel),
-    Shared(passive::History),
+pub(super) struct Writer {
+    pub radio: Mac,
+    pub channel: Channel,
+    pub history: Option<passive::History>,
 }
 
 // A tuning hint is disposable. Keep it separate from controller credentials

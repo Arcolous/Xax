@@ -52,13 +52,13 @@ impl ModeSupport {
     pub(super) fn read(data: &[u8], mode: Mode, channels: bool, require_go: bool) -> Self {
         // Conventional AP + station can freeze MT7922 reception, even
         // without controllers. Validate the GO role or refuse sharing.
-        let role = if mode == Mode::Share && require_go {
+        let role = if mode.is_shared() && require_go {
             P2P_GO
         } else {
             ap_role(mode, data)
         };
         let supported = get(data, SUPPORTED).unwrap_or_default();
-        let combination = if mode == Mode::Share {
+        let combination = if mode.is_shared() {
             sharing_support(data, role, 1)
         } else {
             combination_support(data, [role as u16, MONITOR as u16], 1)
@@ -139,7 +139,7 @@ impl Wake {
                 .and_then(|device| power::wake_policy(&device))
                 .ok()
                 .flatten(),
-            shared: mode == Mode::Share,
+            shared: mode.is_shared(),
             roaming,
         }
     }
@@ -200,6 +200,12 @@ impl Survey {
         wake: Wake,
         support: ModeSupport,
     ) -> io::Result<wow::Trigger> {
+        if mode.is_shared() && self.current.is_none() {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "shared wake requires an active Wi-Fi connection",
+            ));
+        }
         let trigger = wake
             .eligible(support)
             .map_err(|reason| io::Error::new(io::ErrorKind::Unsupported, reason))?;
@@ -225,11 +231,7 @@ impl Survey {
                 "  MT7922           Shared mode requires P2P-GO to avoid conventional AP reception stalls"
             );
         }
-        let selected = if mode == Mode::Share {
-            shared
-        } else {
-            dedicated
-        };
+        let selected = if mode.is_shared() { shared } else { dedicated };
         println!(
             "  AP {} · monitor {} · AP management TX {} · Xbox channels {channels:?}",
             dedicated.advertised, dedicated.monitor, dedicated.replies
@@ -238,7 +240,12 @@ impl Survey {
         println!("  Shared mode       {}", shared.describe());
         if selected.unavailable().is_none() {
             let policy = match mode {
-                Mode::Share => "Fixed to the Wi-Fi connection · passive optimization",
+                Mode::Share if self.current.is_some() => {
+                    "Fixed to the Wi-Fi connection · passive optimization"
+                }
+                Mode::Share | Mode::Independent => {
+                    "Independent while disconnected · Wi-Fi auto-connect stays enabled"
+                }
                 Mode::Dedicated(Some(_)) => "Fixed by --channel",
                 _ if channels.len() == 1 => "One permitted Xbox channel",
                 _ => "Automatic scanning and optimization",
@@ -478,9 +485,11 @@ mod tests {
         let ap = combination(&[(1, &[STATION]), (1, &[AP])], 2, 1);
         let roles = &[STATION, AP, P2P_GO, MONITOR];
         let phy = advertise(radio(&[&combo], true), roles, None);
-        let shared = ModeSupport::read(phy.bytes(), Mode::Share, true, true);
-        assert_eq!(shared.role, P2P_GO);
-        shared.check().unwrap();
+        for mode in [Mode::Share, Mode::Independent] {
+            let shared = ModeSupport::read(phy.bytes(), mode, true, true);
+            assert_eq!(shared.role, P2P_GO);
+            shared.check().unwrap();
+        }
         assert_eq!(
             ModeSupport::read(phy.bytes(), Mode::Share, true, false).role,
             AP
@@ -490,11 +499,13 @@ mod tests {
             advertise_tx(radio(&[&combo], true), roles, &[AP], None),
             advertise(radio(&[&ap], true), roles, None),
         ] {
-            assert!(
-                ModeSupport::read(phy.bytes(), Mode::Share, true, true)
-                    .check()
-                    .is_err()
-            );
+            for mode in [Mode::Share, Mode::Independent] {
+                assert!(
+                    ModeSupport::read(phy.bytes(), mode, true, true)
+                        .check()
+                        .is_err()
+                );
+            }
             ModeSupport::read(phy.bytes(), DEDICATED, true, true)
                 .check()
                 .unwrap();

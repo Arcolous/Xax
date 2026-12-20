@@ -20,8 +20,8 @@ foreign-types = "0.3.2"
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 signal-hook = { version = "0.4.6", default-features = false }
-tokio = { version = "1.54.1", features = ["rt-multi-thread"] }
-# Share ksni's D-Bus stack. The notification test uses the v6 service API.
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "time"] }
+# Share ksni's D-Bus stack with the tray and the NetworkManager listener.
 tray-zbus = { package = "zbus", version = "5.19.0", default-features = false, features = ["tokio"] }
 zeno = "0.3.3"
 zeroize = "1.9.2"

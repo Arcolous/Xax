@@ -25,6 +25,7 @@ use std::{
 };
 
 pub(super) const GRACE: Duration = Duration::from_secs(30);
+pub(super) const WIFI_HANDOFF: Duration = Duration::from_secs(60);
 const DIRECTORY: &str = "/run/xax-gamepads";
 
 #[derive(Serialize, Deserialize)]
@@ -41,7 +42,7 @@ struct Player {
 impl Player {
     fn remaining(&self, now: i64) -> Option<Duration> {
         let ns = self.expires.saturating_sub(now);
-        (1..=GRACE.as_nanos() as i64)
+        (1..=WIFI_HANDOFF.as_nanos() as i64)
             .contains(&ns)
             .then(|| Duration::from_nanos(ns as u64))
     }
@@ -57,7 +58,7 @@ fn clock() -> io::Result<i64> {
 }
 
 impl<R: Wireless> Session<'_, R> {
-    fn release_pads(&mut self) -> io::Result<Vec<Held>> {
+    fn release_pads(&mut self, grace: Duration) -> io::Result<Vec<Held>> {
         // Sample the two clocks in opposite order on receipt. Time spent
         // converting or moving a handle can only shorten its remaining life.
         let epoch = clock()?;
@@ -67,7 +68,7 @@ impl<R: Wireless> Session<'_, R> {
         for (&slot, client) in &mut self.clients.0 {
             if client.link == super::Link::Encrypted
                 && let Some(ep) = client.endpoints.get_mut(&0)
-                && let Some(pad) = PausedPad::take(ep, now)
+                && let Some(pad) = PausedPad::take(ep, now, grace)
             {
                 self.reconnects.lost(client.mac, slot, Some(pad));
             }
@@ -129,8 +130,8 @@ impl<R: Wireless> Session<'_, R> {
         }
     }
 
-    pub(super) fn park_gamepads(&mut self, radio: Mac) {
-        if let Err(e) = self.release_pads().and_then(|pads| {
+    pub(super) fn park_gamepads(&mut self, radio: Mac, grace: Duration) {
+        if let Err(e) = self.release_pads(grace).and_then(|pads| {
             if !pads.is_empty() {
                 exchange(radio, &pads)?;
             }

@@ -275,12 +275,20 @@ fn dedicated_pairing_scan_releases_the_hint_and_uses_the_new_bands_rates() -> io
 
 #[test]
 fn dedicated_scan_learns_on_the_card_without_changing_the_borrowed_profile() -> io::Result<()> {
+    check_card_scan(Mode::Dedicated(None))
+}
+
+#[test]
+fn disconnected_shared_scan_learns_without_changing_the_borrowed_profile() -> io::Result<()> {
+    check_card_scan(Mode::Independent)
+}
+
+fn check_card_scan(mode: Mode) -> io::Result<()> {
     use std::fs;
     let mut salt = [0; 8];
     openssl::rand::rand_bytes(&mut salt)?;
     let dir = std::env::temp_dir().join(format!("xax-scan-{}", crate::hex(&salt)));
     let card = [0x62, 0x45, 0xbd, 4, 5, 6];
-    let mode = Mode::Dedicated(None);
     let mut bonds = Bonds::load(&dir, AP)?;
     let now = Instant::now();
     bonds.invite(FIRST, now);
@@ -320,6 +328,18 @@ fn dedicated_scan_learns_on_the_card_without_changing_the_borrowed_profile() -> 
     assert_eq!(saved::Channel::load(&s.bonds, AP).last, Some(6));
     assert_eq!(fs::read(&profile)?, before);
     assert_eq!(saved::automatic(&dir, card)?, AP);
+    // Once the station connects its channel takes priority over both hints.
+    let mut connected = Mode::Share.scan_order(vec![36, 6, 161], 161);
+    let (writer, first) = saved::Channel::prepare(
+        Mode::Share,
+        Start::Automatic,
+        &mut connected,
+        &s.bonds,
+        card,
+        AP,
+    );
+    assert!(writer.is_none() && first.is_none());
+    assert_eq!(connected, [161]);
     for start in [Start::Automatic, Start::Saved, Start::TestWake] {
         let mut scan = mode.scan_order(vec![36, 1, 6], 36);
         let (writer, first) = saved::Channel::prepare(mode, start, &mut scan, &s.bonds, card, AP);
@@ -1608,6 +1628,86 @@ fn shared_scan_timing_tracks_ready_controllers_only() -> io::Result<()> {
     s.remove(2, "controller reported inactive status")?;
     assert!(!playing(&mut s));
     assert!(s.r.io.changes.borrow().is_empty());
+    Ok(())
+}
+
+#[test]
+fn same_channel_reconnect_keeps_live_controllers_and_only_scans_offline() -> io::Result<()> {
+    let mut radio = Wifi::new(AP, vec![161], Recording::default());
+    radio.shared = true;
+    let mut s = Session::new(
+        &mut radio,
+        false,
+        Instant::now(),
+        Bonds::fixture([FIRST, SECOND]),
+    );
+    s.passive = Some(Default::default());
+    s.pair.close();
+    let watch = std::sync::Arc::new(nm::StationWatch::new(true));
+    let guard = interface::Guard::new(Some(watch.clone()));
+    for (slot, mac) in [(1, FIRST), (2, SECOND)] {
+        connect(&mut s, slot, mac, slot)?;
+    }
+    s.confirm_channel(&guard);
+    assert!(guard.playing.load(Ordering::Relaxed));
+    assert_eq!(watch.live_channel(), Some(161));
+    let associations = s.r.io.stations.borrow().clone();
+    let beacons = s.r.io.beacons.borrow().clone();
+    guard.transition(interface::Transition::Independent(
+        Mode::Independent.scan_order(vec![36, 1, 161], 161),
+    ));
+    s.confirm_channel(&guard);
+    assert_eq!(s.r.scan, [161, 36, 1]);
+    assert!(!s.r.shared && s.passive.is_none() && s.optimizer.is_some());
+    assert_eq!(guard.confirmed_channel.load(Ordering::Relaxed), 161);
+    assert!(s.pair.next_scan.is_none());
+    for (slot, mac) in [(1, FIRST), (2, SECOND)] {
+        let last = s.r.peers[&slot].last_seen;
+        let now = last + Duration::from_millis(8);
+        let input = gip::packet(0x20, 0, 2, &[0; 14]);
+        s.wifi_packet(&mut encrypted(mac, slot, 2, &input), now)?;
+        assert_eq!(s.r.peers[&slot].last_seen, last);
+        s.wifi_packet(&mut encrypted(mac, slot, 3, &input), now)?;
+        assert_eq!(s.r.peers[&slot].last_seen, now);
+        assert!(s.clients.0[&slot].input_ready());
+    }
+    for pn in 4..=5 {
+        guard.transition(interface::Transition::Shared);
+        s.confirm_channel(&guard);
+        assert!(s.r.shared && s.passive.is_some() && s.optimizer.is_none());
+        assert_eq!(s.r.scan, [161]);
+        assert_eq!(watch.live_channel(), Some(161));
+        assert_eq!(guard.confirmed_channel.load(Ordering::Relaxed), 0);
+        assert!(s.pair.next_scan.is_none());
+        for (slot, mac) in [(1, FIRST), (2, SECOND)] {
+            let last = s.r.peers[&slot].last_seen;
+            let now = last + Duration::from_millis(8);
+            let input = gip::packet(0x20, 0, pn, &[0; 14]);
+            s.wifi_packet(&mut encrypted(mac, slot, u64::from(pn - 1), &input), now)?;
+            assert_eq!(s.r.peers[&slot].last_seen, last);
+            s.wifi_packet(&mut encrypted(mac, slot, u64::from(pn), &input), now)?;
+            assert_eq!(s.r.peers[&slot].last_seen, now);
+            assert!(s.clients.0[&slot].input_ready());
+        }
+        guard.transition(interface::Transition::Independent(vec![161, 36, 1]));
+        s.confirm_channel(&guard);
+        assert!(!s.r.shared && s.passive.is_none() && s.optimizer.is_some());
+    }
+    assert_eq!(*s.r.io.stations.borrow(), associations);
+    assert_eq!(*s.r.io.beacons.borrow(), beacons);
+    assert!(s.r.io.changes.borrow().is_empty());
+    s.remove(2, "controller reported inactive status")?;
+    for attempt in 0..2 {
+        if attempt == 1 {
+            connect(&mut s, 1, FIRST, 4)?;
+        }
+        s.confirm_channel(&guard);
+        assert!(s.expire_wifi(s.r.peers[&1].last_seen + Duration::from_secs(2))?);
+    }
+    s.confirm_channel(&guard);
+    assert_eq!(watch.live_channel(), None);
+    assert_eq!(*s.r.io.changes.borrow(), [(36, false)]);
+    assert!(s.pair.reconnecting);
     Ok(())
 }
 

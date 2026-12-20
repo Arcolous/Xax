@@ -75,7 +75,6 @@ pub(crate) struct Settings {
 fn waiting(link: interface::Link, mode: Preference) -> Option<&'static str> {
     match (link, mode) {
         (interface::Link::Blocked, _) => Some("the radio to be unblocked"),
-        (interface::Link::Disconnected, Preference::Shared) => Some("a Wi-Fi connection"),
         (interface::Link::Connected, Preference::Dedicated) => Some("Wi-Fi to disconnect"),
         _ => None,
     }
@@ -193,11 +192,12 @@ pub(super) fn overview() -> io::Result<()> {
     println!(
         "
 Xax can use your Wi-Fi card without an Xbox adapter. Plugging in an
-adapter gives it priority. Games keep their gamepads for 30 seconds
-while controllers reconnect. Card wake is off by default. Check experimental
-wake support with xax wifi probe INTERFACE.
+adapter gives it priority. Games keep their gamepads for up to 30 seconds
+when switching adapters and 60 seconds during shared Wi-Fi transitions.
+Card wake is off by default. Check support with xax wifi probe INTERFACE.
 
-Xax waits for a Wi-Fi connection and shares it by default. Sharing may
+Shared mode works independently while disconnected and leaves automatic
+connections enabled. Xax shares Wi-Fi when it connects. Sharing may
 interrupt Wi-Fi and can temporarily move a 6 GHz connection to 5 GHz on
 the same network. Use --dedicated to reserve an idle card manually.
 
@@ -209,7 +209,7 @@ the same network. Use --dedicated to reserve an idle card manually.
   sudo xax wifi on INTERFACE   Choose a card if you have more than one
   sudo xax wifi off            Disable automatic switching
   sudo xax wifi mode dedicated Wait for an idle card and reserve it
-  sudo xax wifi mode shared    Wait for Wi-Fi and share it (default)
+  sudo xax wifi mode shared    Use the card with or without Wi-Fi (default)
   xax wifi status              Show the current setting and service state
   xax wifi --help              See manual options, including --wifi-only"
     );
@@ -261,13 +261,22 @@ pub(super) fn status() -> io::Result<()> {
                     } else {
                         ""
                     };
-                    format!("{}, {} connected{pairing}", mode.name(), snapshot.connected)
+                    let role = if mode == Preference::Shared && snapshot.passive_channel.is_none() {
+                        "shared, independent while disconnected"
+                    } else {
+                        mode.name()
+                    };
+                    format!("{role}, {} connected{pairing}", snapshot.connected)
                 } else {
                     let link = interface::link(&Path::new("/sys/class/net").join(&name)).ok();
                     if let Some(reason) = link.and_then(|link| waiting(link, mode)) {
                         format!("{}, waiting for {reason}", mode.name())
                     } else if link == Some(interface::Link::Connected) {
                         "Wi-Fi connected, sharing not ready".into()
+                    } else if mode == Preference::Shared
+                        && link == Some(interface::Link::Disconnected)
+                    {
+                        "Wi-Fi disconnected, independent session not ready".into()
                     } else {
                         "waiting for the card or starting".into()
                     }
@@ -356,7 +365,7 @@ pub(super) fn on(requested: Option<&str>) -> io::Result<()> {
     }
     let warning = match preference()? {
         Preference::Shared => {
-            "Sharing can interrupt Wi-Fi and temporarily move 6 GHz to 5 GHz on the same network.\nXax waits for Wi-Fi when disconnected and leaves automatic connections enabled."
+            "Sharing can interrupt Wi-Fi and temporarily move 6 GHz to 5 GHz on the same network.\nXax works independently when disconnected and leaves automatic connections enabled.\nGames keep their gamepads for up to 60 seconds during Wi-Fi transitions."
         }
         Preference::Dedicated => {
             "Dedicated mode waits for a disconnected card. NetworkManager 1.58+ pauses scans and automatic connections while Xax uses it."
@@ -365,7 +374,7 @@ pub(super) fn on(requested: Option<&str>) -> io::Result<()> {
     eprintln!(
         "Warning: Xax will use {name} across reboots when no dongle is connected.\n\
          {warning}\n\
-         Xax keeps gamepads available for 30 seconds during a switch.\n\
+         Xax keeps gamepads available for up to 30 seconds when switching adapters.\n\
          Use xax pair --wait to pair without a dongle. Changes apply to the selected profile.\n\
          Disable with sudo xax wifi off."
     );
