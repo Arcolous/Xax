@@ -1,0 +1,157 @@
+//! Select one policy when the radio is discovered. Vendor modules only
+//! consume the device identity and the advertised capabilities. They never
+//! open a socket, probe a card by transmitting, or run on the packet path.
+//!
+//! To add a hardware exception, register a disjoint rule in CARD_RULES and
+//! test both the target and a nearby non-match. Keep channel, role and
+//! live link validation in interface, including the checks after a roam.
+mod device;
+mod intel;
+mod mediatek;
+mod qualcomm;
+
+use std::fmt;
+
+#[cfg(test)]
+pub(super) use mediatek::queues;
+#[cfg(all(test, xax_wake_lab))]
+pub(super) use mediatek::require_mt7922;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub(super) enum Bus {
+    Pci,
+    Usb,
+}
+
+#[derive(Default)]
+pub(super) struct Device {
+    pub driver: Option<String>,
+    pub bus: Option<Bus>,
+    pub vendor: Option<String>,
+    pub product: Option<String>,
+}
+
+// These are independent observations. A driver may advertise AP power
+// save without allowing userspace to install a station, or vice versa.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(super) struct TxCapabilities {
+    pub new_station: bool,
+    pub ap_uapsd: bool,
+    pub basic_rates: [bool; 2],
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum SharedRole {
+    Automatic,
+    RequireGroupOwner(&'static str),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum ReceptionCheck {
+    Standard,
+    BeforeSharing(&'static str),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum ControllerDelivery {
+    HostManaged,
+    DriverUapsd,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum Feedback {
+    MonitorOnly,
+    TryNl80211,
+}
+
+// The socket filter and frame decoder must agree on allowed TX reports.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum MonitorLayout {
+    Reference,
+    Extended,
+}
+
+// An observation for the probe only. Wake eligibility is based on the
+// actual interface role, advertised triggers and hardware wake policy.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum WakeHint {
+    AssociationEvents,
+    NoKnownTrigger,
+    Unknown,
+}
+
+impl fmt::Display for WakeHint {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::AssociationEvents => "Expected (driver requests AP association events)",
+            Self::NoKnownTrigger => "Experimental (no known AP association wake trigger)",
+            Self::Unknown => "Experimental (driver behavior unknown)",
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct RadioPolicy {
+    pub wake_hint: WakeHint,
+    pub shared_role: SharedRole,
+    pub reception: ReceptionCheck,
+    pub delivery: ControllerDelivery,
+    pub feedback: Feedback,
+    pub monitor: MonitorLayout,
+    pub diagnostics: bool,
+    pub prioritize_input: bool,
+}
+
+impl RadioPolicy {
+    // Both reference radios have measured monitor layouts and reply timing.
+    pub const REFERENCE: Self = Self {
+        wake_hint: WakeHint::Unknown,
+        shared_role: SharedRole::Automatic,
+        reception: ReceptionCheck::Standard,
+        delivery: ControllerDelivery::HostManaged,
+        feedback: Feedback::MonitorOnly,
+        monitor: MonitorLayout::Reference,
+        diagnostics: false,
+        prioritize_input: false,
+    };
+
+    pub const CARD: Self = Self {
+        wake_hint: WakeHint::Unknown,
+        shared_role: SharedRole::Automatic,
+        reception: ReceptionCheck::Standard,
+        delivery: ControllerDelivery::HostManaged,
+        feedback: Feedback::TryNl80211,
+        monitor: MonitorLayout::Extended,
+        diagnostics: true,
+        prioritize_input: true,
+    };
+}
+
+// Driver binding is authoritative. A USB or PCI vendor ID alone cannot
+// establish how the active Linux driver handles a controller.
+type CardRule = fn(&Device, TxCapabilities) -> Option<RadioPolicy>;
+const CARD_RULES: &[CardRule] = &[intel::policy, mediatek::policy, qualcomm::policy];
+
+impl Device {
+    pub fn card_policy(&self, tx: TxCapabilities) -> RadioPolicy {
+        CARD_RULES
+            .iter()
+            .find_map(|rule| rule(self, tx))
+            .unwrap_or(RadioPolicy::CARD)
+    }
+
+    // USB discovery has already verified the receiver identity. A failed
+    // binding check must abort discovery, even for a supported card driver.
+    pub fn receiver_policy(&self, ifindex: u32, expected: u32) -> std::io::Result<RadioPolicy> {
+        if ifindex != expected || self.driver.as_deref() != Some(mediatek::RECEIVER_DRIVER) {
+            return Err(std::io::Error::other(
+                "Xbox adapter interface changed during discovery",
+            ));
+        }
+        Ok(RadioPolicy::REFERENCE)
+    }
+}
+
+#[cfg(test)]
+pub(super) mod tests;

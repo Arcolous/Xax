@@ -1,6 +1,7 @@
 //! Accept only Xbox traffic addressed to the temporary local BSSID.
 //! Linux supplies a variable-length radiotap header, sometimes with FCS and
 //! alignment padding. No radio-specific receive descriptor reaches Session.
+use super::hardware::MonitorLayout;
 use crate::wire::Mac;
 
 // Each ignored frame has a single first reason. No addresses, payloads or
@@ -312,7 +313,7 @@ pub(super) fn tx_reply(mpdu: &[u8], mac: Mac, data_pad: bool) -> Option<(Mac, Re
 pub(super) fn parse(
     data: &mut [u8],
     mac: Mac,
-    generic_card: bool,
+    layout: MonitorLayout,
 ) -> Result<Incoming<'_>, Rejection> {
     let &[0, _, lo, hi] = data.first_chunk().ok_or(Rejection::Radiotap)? else {
         return Err(Rejection::Radiotap);
@@ -338,7 +339,9 @@ pub(super) fn parse(
     // Never dispatch a monitor status copy as controller input. Keep the
     // measured MT7922 and receiver status layouts (optional RATE only).
     if let Some((acked, retries)) = tx {
-        if !generic_card && (rt[4] & !4 != 0 || rt[5] != 0x80 || rt[7] & 0x80 != 0) {
+        if layout == MonitorLayout::Reference
+            && (rt[4] & !4 != 0 || rt[5] != 0x80 || rt[7] & 0x80 != 0)
+        {
             return Err(Rejection::TxCopy);
         }
         let (peer, mut stage) = tx_reply(mpdu, mac, flags & 0x20 != 0).ok_or(Rejection::TxCopy)?;

@@ -2,6 +2,7 @@
 //! A magic packet is a control for beacon retention, never an Xbox trigger.
 use super::super::wow::{configured, with_flags};
 use super::*;
+use crate::session::wifi::hardware::require_mt7922;
 
 // linux/nl80211.h
 const WOWLAN_TRIGGERS: u16 = 117;
@@ -95,22 +96,6 @@ impl Trigger {
     }
 }
 
-fn require_mt7922(device: &Path) -> io::Result<()> {
-    if !fs::read_link(device.join("driver"))?.ends_with("mt7921e")
-        || !fs::read_to_string(device.join("uevent"))?
-            .lines()
-            .any(|line| {
-                matches!(
-                    line,
-                    "PCI_ID=14C3:0616" | "PCI_ID=14C3:7922" | "PCI_ID=0B48:7922"
-                )
-            })
-    {
-        return Err(io::Error::other("this trial requires an MT7922 on mt7921e"));
-    }
-    Ok(())
-}
-
 pub(super) fn with_trigger<T>(
     nl: &Nl80211,
     phy: u32,
@@ -131,6 +116,8 @@ fn pattern_trial_remains_specific_to_mt7922() -> io::Result<()> {
     assert!(require_mt7922(&device).is_err());
     fs::remove_file(&driver)?;
     std::os::unix::fs::symlink("mt7921e", &driver)?;
+    require_mt7922(&device)?;
+    fs::write(&uevent, "PCI_ID=0B48:7922\n")?;
     require_mt7922(&device)?;
     fs::write(&uevent, "PCI_ID=14C3:7961\n")?;
     assert!(require_mt7922(&device).is_err());

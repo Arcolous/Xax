@@ -135,7 +135,11 @@ for ((i = 0; i < 100; ++i)); do
     sleep 0.05
 done
 grep -q AP-ENABLED "$dir/router.log" || { cat "$dir/router.log"; exit 1; }
-XAX_HWSIM="$station" XAX_HWSIM_ROUTER="$router" timeout 15 "$3" --ignored --exact "$trial" --nocapture
+iw dev "$router" interface add sim-peer type monitor
+ip link set sim-peer up
+XAX_HWSIM="$station" XAX_HWSIM_ROUTER="$router" XAX_HWSIM_PEER=sim-peer \
+    timeout 15 "$3" --ignored --exact "$trial" --nocapture
+iw dev sim-peer del
 check_parent
 ip link set "$station" up
 timeout 15 iw dev "$station" connect -w xax-hwsim 2412

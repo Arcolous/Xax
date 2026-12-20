@@ -31,7 +31,8 @@ print(paths[0])')
         exec "$runner" pairing_retry pairing_station pairing_monitor duplicate_pairing_status \
             explicit_delivery_failures missed_pairing_ pairing_lab:: pairing_feedback \
             encryption_feedback feedback::tests:: timing::tests:: padded_identify generic_ht_vht \
-            monitor_rejections rejected_data_does interface::report:: report_applies_each netlink::extack::
+            monitor_rejections rejected_data_does interface::report:: report_applies_each netlink::extack:: \
+            session::wifi::hardware:: session::wifi::tests::uapsd:: intel_controller_delivery intel_report
     fi
 fi
 if [[ ! -d /sys/class/net/$wifi/phy80211 || -e /run/xax-sleep ]]; then

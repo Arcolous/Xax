@@ -4,9 +4,37 @@ use super::*;
 use capabilities::ModeSupport;
 use serde_json::{Value, json};
 
-fn hex_id(path: &Path, file: &str) -> Option<String> {
-    let contents = fs::read_to_string(path.join(file)).ok()?;
-    let value = contents.trim().trim_start_matches("0x");
+pub(in crate::session::wifi) fn report(name: &str) -> io::Result<()> {
+    // No station changes, scan requests, profile access or admission checks.
+    // A card that cannot start is precisely when this report is useful.
+    computer(name, Mode::Dedicated(None))?;
+    let path = Path::new("/sys/class/net").join(name);
+    let parent = index(&path)?;
+    let nl = Nl80211::open()?;
+    let station = query(&nl, parent)?;
+    if number(&station, IFTYPE) != Some(STATION) {
+        return Err(io::Error::other("select a managed Wi-Fi interface"));
+    }
+    let phy = number(&station, WIPHY).ok_or_else(invalid)?;
+    let data = hardware(&nl, phy)?;
+    let radio = Radio {
+        data: &data,
+        station: &station,
+        channels: &permitted_channels(&data),
+    };
+    let device = path.join("phy80211/device").canonicalize()?;
+    let capabilities = build(radio, &device);
+    if index(&path)? != parent
+        || fs::read_to_string(path.join("phy80211/index"))?.trim() != phy.to_string()
+    {
+        return Err(super::super::station_changed());
+    }
+    println!("{capabilities}");
+    Ok(())
+}
+
+fn hex_id(id: Option<&str>) -> Option<String> {
+    let value = id?.trim_start_matches("0x");
     (value.len() == 4 && value.bytes().all(|b| b.is_ascii_hexdigit()))
         .then(|| value.to_ascii_lowercase())
 }
@@ -19,32 +47,24 @@ fn version(contents: &str) -> Option<&str> {
     .then_some(version)
 }
 
-fn hardware_id(device: &Path) -> Value {
-    // USB interface attributes and the product IDs live one level apart.
-    let bus = device.join("subsystem").read_link().ok();
-    let ids = match bus
-        .as_deref()
-        .and_then(Path::file_name)
-        .and_then(|n| n.to_str())
-    {
-        Some("pci") => Some(("pci", device, "vendor", "device")),
-        Some("usb") => device.parent().map(|p| ("usb", p, "idVendor", "idProduct")),
-        _ => None,
-    };
-    let Some((bus, path, vendor, model)) = ids else {
+fn hardware_id(device: &Device) -> Value {
+    let Some(bus) = device.bus else {
         return Value::Null;
     };
-    json!({"bus":bus, "vendor":hex_id(path, vendor), "product":hex_id(path, model)})
+    json!({"bus":bus, "vendor":hex_id(device.vendor.as_deref()), "product":hex_id(device.product.as_deref())})
 }
 
-fn role(radio: Radio<'_>, mode: Mode, role: u32, mt7922: bool) -> Value {
+fn role(radio: Radio<'_>, mode: Mode, role: u32, sharing: SharedRole) -> Value {
     let support = ModeSupport::for_role(radio, mode, role);
-    let reason = if mt7922 && mode.is_shared() && role == AP {
-        Some("MT7922 sharing requires P2P-GO")
+    let reason = if let SharedRole::RequireGroupOwner(model) = sharing
+        && mode.is_shared()
+        && role == AP
+    {
+        Some(format!("{model} sharing requires P2P-GO"))
     } else if role == P2P_GO && !radio.advertises(P2P_GO) {
-        Some("missing Wi-Fi Direct group owner")
+        Some("missing Wi-Fi Direct group owner".to_owned())
     } else {
-        support.unavailable()
+        support.unavailable().map(str::to_owned)
     };
     let mut channels = Vec::new();
     let mut matching = Vec::new();
@@ -67,20 +87,18 @@ fn role(radio: Radio<'_>, mode: Mode, role: u32, mt7922: bool) -> Value {
     json!({"unavailable": reason, "channels": channels, "requires_matching_beacon": matching})
 }
 
-pub(super) fn build(radio: Radio<'_>, device: &Path, mt7922: bool) -> Value {
-    let link = device.join("driver").read_link().ok();
-    let driver = link
-        .as_deref()
-        .and_then(Path::file_name)
-        .and_then(|n| n.to_str())
-        .filter(|s| {
-            s.len() <= 48
-                && s.bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
-        });
+pub(super) fn build(radio: Radio<'_>, device: &Path) -> Value {
+    let identity = Device::read(device);
+    let tx = capabilities::tx_capabilities(radio.data);
+    let policy = identity.card_policy(tx);
+    let driver = identity.driver.as_deref().filter(|s| {
+        s.len() <= 48
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+    });
     let kernel = fs::read_to_string("/proc/sys/kernel/osrelease").ok();
     let firmware = fs::read_to_string(device.join("firmware_version")).ok();
-    let [low, high] = capabilities::basic_rates(radio.data);
+    let [low, high] = tx.basic_rates;
     // Evaluate the station slot and radio mask across permitted channels
     // without recording the active frequency or asking to roam.
     json!({
@@ -89,16 +107,17 @@ pub(super) fn build(radio: Radio<'_>, device: &Path, mt7922: bool) -> Value {
         "xax": env!("CARGO_PKG_VERSION"),
         "kernel": kernel.as_deref().and_then(version),
         "driver": driver,
-        "hardware": hardware_id(device),
+        "hardware": hardware_id(&identity),
         "firmware": firmware.as_deref().and_then(version),
         "multiple_radios": radio.multi(),
         "monitor": radio.advertises(MONITOR),
         "software_monitor": values(radio.data, SOFTWARE).any(|s| get(s, MONITOR as u16).is_some()),
-        "new_station": capabilities::station_tx(radio.data),
+        "new_station": tx.new_station,
+        "controller_uapsd": policy.delivery == ControllerDelivery::DriverUapsd,
         "basic_6mbps": {"2.4GHz":low,"5GHz":high},
-        "dedicated_ap": role(radio, Mode::Dedicated(None), AP, mt7922),
-        "shared_ap": role(radio, Mode::Independent, AP, mt7922),
-        "shared_go": role(radio, Mode::Independent, P2P_GO, mt7922),
+        "dedicated_ap": role(radio, Mode::Dedicated(None), AP, policy.shared_role),
+        "shared_ap": role(radio, Mode::Independent, AP, policy.shared_role),
+        "shared_go": role(radio, Mode::Independent, P2P_GO, policy.shared_role),
     })
 }
 
@@ -138,7 +157,7 @@ mod tests {
             station: station.bytes(),
             ..profile(phy.bytes())
         };
-        let report = build(view, &device, false);
+        let report = build(view, &device);
         assert_eq!(report["driver"], "rtw89_8852ce");
         assert_eq!(
             report["hardware"],
@@ -150,7 +169,22 @@ mod tests {
         for secret in ["private", "5180", "01:02:03:", "[1,2,3,4,5,6]"] {
             assert!(!report.to_string().contains(secret));
         }
-        let guarded = build(view, &device, true);
+        let pci = dir.join("pci");
+        fs::create_dir(&pci)?;
+        std::os::unix::fs::symlink("../../bus/pci", pci.join("subsystem"))?;
+        std::os::unix::fs::symlink("../../drivers/mt7921e", pci.join("driver"))?;
+        fs::write(pci.join("vendor"), "0x14c3\n")?;
+        fs::write(pci.join("device"), "0x0616\n")?;
+        let guarded = build(view, &pci);
+        assert_eq!(
+            guarded["hardware"],
+            json!({"bus":"pci","vendor":"14c3","product":"0616"})
+        );
+        assert_eq!(guarded["controller_uapsd"], false);
+        assert_eq!(
+            guarded["shared_ap"]["unavailable"],
+            "MT7922 sharing requires P2P-GO"
+        );
         assert_eq!(guarded["shared_ap"]["channels"], json!([]));
         assert_eq!(guarded["shared_go"]["channels"], json!([36]));
         assert_eq!(guarded["dedicated_ap"], report["dedicated_ap"]);
@@ -160,7 +194,7 @@ mod tests {
     #[test]
     fn unsupported_cards_and_absent_identifiers_are_reportable() {
         let phy = advertise(radio(&[], true), &[STATION, AP], None);
-        let report = build(profile(phy.bytes()), Path::new("/nonexistent"), false);
+        let report = build(profile(phy.bytes()), Path::new("/nonexistent"));
         assert!(report["hardware"].is_null());
         assert!(report["firmware"].is_null());
         assert!(report["driver"].is_null());

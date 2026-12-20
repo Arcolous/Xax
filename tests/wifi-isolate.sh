@@ -16,7 +16,7 @@ print(paths[0])')
 lab=session::wifi::interface::isolation::shared_radio_roles
 "$runner" --list --ignored --exact "$lab" | grep -Fx "$lab: test" >/dev/null
 if [[ $1 == --check ]]; then
-    exec "$runner" session::wifi::interface:: session::wifi::roam:: session::wifi::nm::
+    exec "$runner" session::wifi::hardware:: session::wifi::interface:: session::wifi::roam:: session::wifi::nm::
 fi
 if [[ ! -d /sys/class/net/$1/phy80211 ]]; then
     echo "Expected a Wi-Fi station" >&2

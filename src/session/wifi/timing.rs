@@ -617,7 +617,7 @@ mod tests {
     #[test]
     #[ignore = "requires an isolated network namespace with only loopback and CAP_NET_RAW"]
     fn linux_wifi_packet_statistics_and_timestamps_on_loopback() -> io::Result<()> {
-        use crate::session::wifi::{frames::Kind, socket::Socket};
+        use crate::session::wifi::{frames::Kind, hardware::MonitorLayout, socket::Socket};
 
         let interfaces = std::fs::read_to_string("/proc/net/dev")?;
         let names: Vec<_> = interfaces
@@ -627,8 +627,8 @@ mod tests {
         assert_eq!(names, ["lo"], "run only in a fresh network namespace");
         // A new namespace assigns index 1 to lo. Use the real packet filter
         // and synthetic polls. The Ethernet type lands in radiotap padding.
-        let rx = Socket::monitor_fd(1, AP, true)?;
-        let tx = Socket::monitor_fd(1, AP, true)?;
+        let rx = Socket::monitor_fd(1, AP, MonitorLayout::Extended)?;
+        let tx = Socket::monitor_fd(1, AP, MonitorLayout::Extended)?;
         socket::setsockopt(&rx, socket::sockopt::RcvBuf, &4096)?;
         let mut timing = Timing::start(&rx, AP);
         let mut poll = vec![0; 24];
@@ -644,7 +644,9 @@ mod tests {
         let n = timing.receive(&rx, &mut buf)?;
         assert_eq!(&buf[..n], poll);
         assert!(matches!(
-            frames::parse(&mut buf[..n], AP, true).unwrap().kind,
+            frames::parse(&mut buf[..n], AP, MonitorLayout::Extended)
+                .unwrap()
+                .kind,
             Kind::Poll { tid: 1, .. }
         ));
         assert_eq!(timing.queue.0.len(), 1);

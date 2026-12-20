@@ -124,7 +124,11 @@ fn listen(
             radio.interfaces.check()?;
             return frame.first_chunk().copied().ok_or_else(invalid);
         }
-        let Ok(parsed) = frames::parse(&mut data[..n], radio.interfaces.channels.mac, false) else {
+        let Ok(parsed) = frames::parse(
+            &mut data[..n],
+            radio.interfaces.channels.mac,
+            radio.interfaces.policy.monitor,
+        ) else {
             continue;
         };
         if !listener.peers[..usize::from(listener.count)].contains(&parsed.peer) {
@@ -207,7 +211,7 @@ fn wifi_observe() -> io::Result<()> {
         },
     };
     let interfaces = Interfaces {
-        generic_card: false,
+        policy: RadioPolicy::REFERENCE,
         feedback: None,
         nl,
         channels,

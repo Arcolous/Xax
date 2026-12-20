@@ -1,6 +1,11 @@
 //! Nonblocking descriptors for controller traffic and optional TX status. The receive
 //! filter runs before queuing, including when sharing a busy Wi-Fi channel.
-use super::{Air, feedback, interface::Interfaces, timing::Timing};
+use super::{
+    Air, feedback,
+    hardware::{ControllerDelivery, MonitorLayout, RadioPolicy},
+    interface::Interfaces,
+    timing::Timing,
+};
 use crate::wire::Mac;
 use nix::{
     errno::Errno,
@@ -68,9 +73,13 @@ pub(super) fn radiotap_filter() -> Vec<libc::sock_filter> {
     ]
 }
 
-fn receive_filter(fd: &OwnedFd, mac: Mac, generic: bool) -> io::Result<()> {
+fn receive_filter(fd: &OwnedFd, mac: Mac, layout: MonitorLayout) -> io::Result<()> {
     use libc::{
         BPF_ABS, BPF_B, BPF_H, BPF_IND, BPF_JEQ, BPF_JMP, BPF_JSET, BPF_K, BPF_LD, BPF_RET, BPF_W,
+    };
+    let padded_identify = match layout {
+        MonitorLayout::Reference => false,
+        MonitorLayout::Extended => true,
     };
     // Only accept traffic addressed to the Xbox AP, plus kernel TX status
     // for management and identification from that AP.
@@ -107,12 +116,12 @@ fn receive_filter(fd: &OwnedFd, mac: Mac, generic: bool) -> io::Result<()> {
         op(
             BPF_JMP | BPF_JEQ | BPF_K,
             0x0420,
-            if generic { 2 } else { 1 },
+            if padded_identify { 2 } else { 1 },
         ),
         accept,
         reject,
     ]);
-    if generic {
+    if padded_identify {
         // A padded Identify TX copy must advertise FLAGS. The parser
         // verifies DATAPAD at its aligned offset and the exact MPDU size.
         filter.extend([
@@ -153,7 +162,7 @@ pub(super) fn attach_filter(fd: &OwnedFd, filter: &mut [libc::sock_filter]) -> i
 
 impl Socket {
     pub fn bind(interfaces: Interfaces, mac: Mac) -> io::Result<Self> {
-        let fd = Self::monitor_fd(interfaces.monitor, mac, interfaces.generic_card)?;
+        let fd = Self::monitor_fd(interfaces.monitor, mac, interfaces.policy.monitor)?;
         // Only Xax's monitor socket bypasses software queueing, including
         // the pairing retry. The station's network qdisc stays unchanged.
         let enabled = 1i32;
@@ -176,8 +185,8 @@ impl Socket {
         })
     }
 
-    pub(super) fn monitor_fd(monitor: u32, mac: Mac, generic: bool) -> io::Result<OwnedFd> {
-        Self::filtered_fd(monitor, |fd| receive_filter(fd, mac, generic))
+    pub(super) fn monitor_fd(monitor: u32, mac: Mac, layout: MonitorLayout) -> io::Result<OwnedFd> {
+        Self::filtered_fd(monitor, |fd| receive_filter(fd, mac, layout))
     }
 
     pub(super) fn filtered_fd(
@@ -314,14 +323,14 @@ impl Socket {
     }
 }
 
-// Preserve sequence and ordering on both paths. During setup use
-// the basic OFDM rate (12 half-Mbit units) for the short exchanges including
-// encrypted Identify. Keep the measured HT20 rate for play.
-fn radiotap(setup: bool) -> &'static [u8] {
-    if setup {
-        &[0, 0, 12, 0, 4, 0x80, 0, 0, 12, 0, 0x30, 0]
-    } else {
-        &[0, 0, 13, 0, 0, 0x80, 8, 0, 0x30, 0, 7, 0, 6]
+// Preserve sequence and ordering throughout. For U-APSD mac80211 uses
+// the rate fields to store the time a frame entered the power-save queue.
+// Leave rate selection to the driver when the controller wakes.
+fn radiotap(setup: bool, delivery: ControllerDelivery) -> &'static [u8] {
+    match delivery {
+        ControllerDelivery::DriverUapsd => &[0, 0, 10, 0, 0, 0x80, 0, 0, 0x30, 0],
+        ControllerDelivery::HostManaged if setup => &[0, 0, 12, 0, 4, 0x80, 0, 0, 12, 0, 0x30, 0],
+        ControllerDelivery::HostManaged => &[0, 0, 13, 0, 0, 0x80, 8, 0, 0x30, 0, 7, 0, 6],
     }
 }
 
@@ -342,8 +351,8 @@ fn send_monitor(fd: &OwnedFd, packet: &mut [u8; 4096], rt: &[u8], frame: &[u8]) 
 }
 
 impl Air for Socket {
-    fn generic_card(&self) -> bool {
-        self.interfaces.generic_card
+    fn policy(&self) -> &RadioPolicy {
+        &self.interfaces.policy
     }
 
     fn rejected(&self, reason: super::Rejection) {
@@ -360,8 +369,8 @@ impl Air for Socket {
         self.interfaces.tune(channel, pairing)
     }
 
-    fn pairing_station(&self, peer: Mac, add: bool) -> io::Result<()> {
-        self.interfaces.pairing_station(peer, add)
+    fn station(&self, peer: Mac, aid: Option<u16>) -> io::Result<()> {
+        self.interfaces.station(peer, aid)
     }
 
     fn retry_pairing(&self, frame: &[u8]) -> io::Result<()> {
@@ -379,7 +388,7 @@ impl Air for Socket {
     }
 
     fn transmit(&self, frame: &[u8], setup: bool) -> io::Result<()> {
-        self.inject(radiotap(setup), frame, setup)
+        self.inject(radiotap(setup, self.policy().delivery), frame, setup)
     }
 }
 
@@ -417,19 +426,27 @@ mod tests {
         let play = wire::frame(0x4288, AP, peer, &[6; 55]);
         let null = wire::frame(0x02c8, AP, peer, &[0, 0]);
         let retry = wire::frame(0x70, AP, peer, &wire::PAIR_RESPONSE);
-        let full = vec![0xab; 4096 - radiotap(false).len()];
+        let full = vec![0xab; 4096 - radiotap(false, ControllerDelivery::HostManaged).len()];
         for (rt, frame) in [
-            (radiotap(false), &full),
-            (radiotap(true), &setup),
-            (radiotap(false), &play),
-            (radiotap(false), &null),
+            (radiotap(false, ControllerDelivery::HostManaged), &full),
+            (radiotap(true, ControllerDelivery::HostManaged), &setup),
+            (radiotap(false, ControllerDelivery::HostManaged), &play),
+            (radiotap(false, ControllerDelivery::HostManaged), &null),
             (PAIR_RADIOTAP, &retry),
         ] {
             send_monitor(&tx, &mut scratch, rt, frame)?;
             let n = rx.recv(&mut received)?;
             assert_eq!(&received[..n], [rt, frame].concat());
         }
-        assert!(send_monitor(&tx, &mut scratch, radiotap(false), &[0; 4084]).is_err());
+        assert!(
+            send_monitor(
+                &tx,
+                &mut scratch,
+                radiotap(false, ControllerDelivery::HostManaged),
+                &[0; 4084]
+            )
+            .is_err()
+        );
         assert_eq!(
             rx.recv(&mut received).unwrap_err().kind(),
             io::ErrorKind::WouldBlock
@@ -446,17 +463,23 @@ mod tests {
         let packet = &mut bytes[..];
         assert_eq!(&packet[..12], &[0, 0, 12, 0, 4, 0x80, 0, 0, 12, 0, 0x20, 0]);
         assert_eq!(&packet[12..], frame);
-        assert!(frames::parse(packet, AP, false).is_err());
+        assert!(frames::parse(packet, AP, MonitorLayout::Reference).is_err());
         packet[10] = 8; // an explicit no-ACK request cannot confirm delivery
-        assert!(frames::parse(packet, AP, false).is_err());
+        assert!(frames::parse(packet, AP, MonitorLayout::Reference).is_err());
     }
 
     #[test]
     fn setup_selects_the_basic_rate_only_until_input_is_ready() {
-        let startup = radiotap(true);
+        for setup in [true, false] {
+            assert_eq!(
+                radiotap(setup, ControllerDelivery::DriverUapsd),
+                [0, 0, 10, 0, 0, 0x80, 0, 0, 0x30, 0]
+            );
+        }
+        let startup = radiotap(true, ControllerDelivery::HostManaged);
         assert_eq!(startup.len(), usize::from(startup[2]));
         assert_eq!(&startup[4..], &[4, 0x80, 0, 0, 12, 0, 0x30, 0]);
-        let playing = radiotap(false);
+        let playing = radiotap(false, ControllerDelivery::HostManaged);
         assert_eq!(playing.len(), usize::from(playing[2]));
         assert_eq!(&playing[4..], &[0, 0x80, 8, 0, 0x30, 0, 7, 0, 6]);
     }
@@ -464,11 +487,11 @@ mod tests {
     #[test]
     #[ignore = "requires Linux Unix datagrams and SO_ATTACH_FILTER"]
     fn linux_wifi_filter_padded_identify_is_generic_only() -> io::Result<()> {
-        for generic in [false, true] {
+        for layout in [MonitorLayout::Reference, MonitorLayout::Extended] {
             let (tx, rx) = UnixDatagram::pair()?;
             rx.set_nonblocking(true)?;
             let fd = OwnedFd::from(rx);
-            receive_filter(&fd, AP, generic)?;
+            receive_filter(&fd, AP, layout)?;
             let rx = UnixDatagram::from(fd);
             for len in [12u16, 512] {
                 let mut data = vec![0; usize::from(len)];
@@ -495,10 +518,10 @@ mod tests {
                     data[index] ^= mask;
                     tx.send(&data)?;
                     let received = rx.recv(&mut buf);
-                    if generic && mask == 0 {
+                    if layout == MonitorLayout::Extended && mask == 0 {
                         let n = received?;
                         assert_eq!(buf[..n], data);
-                        assert!(super::super::frames::parse(&mut buf[..n], AP, generic).is_ok());
+                        assert!(super::super::frames::parse(&mut buf[..n], AP, layout).is_ok());
                     } else {
                         assert_eq!(received.unwrap_err().kind(), io::ErrorKind::WouldBlock);
                     }
@@ -515,7 +538,7 @@ mod tests {
         let (tx, rx) = UnixDatagram::pair()?;
         rx.set_nonblocking(true)?;
         let fd = OwnedFd::from(rx);
-        receive_filter(&fd, AP, true)?;
+        receive_filter(&fd, AP, MonitorLayout::Extended)?;
         let rx = UnixDatagram::from(fd);
         let check = |data: &[u8], expected: bool| -> io::Result<()> {
             tx.send(data)?;
@@ -555,7 +578,7 @@ mod tests {
         let (tx, rx) = UnixDatagram::pair()?;
         rx.set_nonblocking(true)?;
         let fd = OwnedFd::from(rx);
-        receive_filter(&fd, AP, true)?;
+        receive_filter(&fd, AP, MonitorLayout::Extended)?;
         let rx = UnixDatagram::from(fd);
         let other = [2; 6];
         let reply = wire::frame(0x70, AP, other, &wire::PAIR_RESPONSE);

@@ -4,6 +4,7 @@ use super::*;
 use crate::power;
 
 const SUPPORTED_COMMANDS: u16 = 50;
+const SUPPORT_AP_UAPSD: u16 = 130;
 
 // Merge command attributes from all parts of a split wiphy dump.
 fn supports_command(data: &[u8], command: u8) -> bool {
@@ -12,16 +13,21 @@ fn supports_command(data: &[u8], command: u8) -> bool {
         .any(|(_, entry)| entry == u32::from(command).to_ne_bytes())
 }
 
-// nl80211 advertises NEW_STATION for the driver's station operations.
-// DEL_STATION is not a separate entry in the supported command dump.
-pub(super) fn station_tx(data: &[u8]) -> bool {
-    supports_command(data, NEW_STATION)
+// Read the complete split dump once for vendor policy, pairing and reports.
+pub(super) fn tx_capabilities(data: &[u8]) -> TxCapabilities {
+    TxCapabilities {
+        // NEW_STATION covers station operations. DEL_STATION has no
+        // separate entry in the supported command dump.
+        new_station: supports_command(data, NEW_STATION),
+        ap_uapsd: get(data, SUPPORT_AP_UAPSD) == Some(&[]),
+        basic_rates: basic_rates(data),
+    }
 }
 
 // Wiphy dumps can split a band's rates and frequencies across messages.
 // NL80211_BAND_ATTR_RATES / NL80211_BITRATE_ATTR_RATE uses 100 kb/s units.
 // There is no capability bit guaranteeing monitor TX for this subtype.
-pub(super) fn basic_rates(data: &[u8]) -> [bool; 2] {
+fn basic_rates(data: &[u8]) -> [bool; 2] {
     let mut rates = [false; 2]; // NL80211_BAND_2GHZ, NL80211_BAND_5GHZ
     for (band, info) in values(data, BANDS).flat_map(attributes) {
         if let Some(available) = rates.get_mut(usize::from(band))
@@ -45,10 +51,9 @@ pub(super) struct ModeSupport {
 }
 
 impl ModeSupport {
-    pub(super) fn read(radio: Radio<'_>, mode: Mode, require_go: bool) -> Self {
-        // Conventional AP + station can freeze MT7922 reception, even
-        // without controllers. Validate the GO role or refuse sharing.
-        if mode.is_shared() && require_go {
+    pub(super) fn read(radio: Radio<'_>, mode: Mode, sharing: SharedRole) -> Self {
+        // A required GO must pass every check before we can share.
+        if mode.is_shared() && matches!(sharing, SharedRole::RequireGroupOwner(_)) {
             return Self::for_role(radio, mode, P2P_GO);
         }
         let ap = Self::for_role(radio, mode, AP);
@@ -110,7 +115,7 @@ impl ModeSupport {
 
     // A destination can be served by a different physical radio from
     // another candidate. Decide its roles before ranking network signals.
-    pub(super) fn roam_channels(radio: Radio<'_>, require_go: bool) -> Vec<roam::Channel> {
+    pub(super) fn roam_channels(radio: Radio<'_>, sharing: SharedRole) -> Vec<roam::Channel> {
         radio
             .channels
             .iter()
@@ -121,10 +126,12 @@ impl ModeSupport {
                     channels: std::slice::from_ref(&channel),
                     ..radio
                 };
-                let support = Self::read(view, Mode::Share, require_go);
+                let support = Self::read(view, Mode::Share, sharing);
                 support.check().ok()?;
-                // Preserve MT7922's GO-only selection and post-roam interval check.
-                let independent = if require_go || support.combination == Sharing::Supported {
+                // Keep a mandatory GO through the post-roam interval check.
+                let independent = if matches!(sharing, SharedRole::RequireGroupOwner(_))
+                    || support.combination == Sharing::Supported
+                {
                     Some(support.role)
                 } else {
                     support.independent_go(view)
@@ -147,7 +154,7 @@ impl ModeSupport {
     }
 
     // Only switch an AP with a known beacon mismatch. A mandatory GO
-    // (including MT7922 sharing) never falls back to a conventional AP.
+    // never falls back to a conventional AP.
     pub(super) fn shared_role(
         self,
         radio: Radio<'_>,
@@ -245,21 +252,6 @@ impl Wake {
     }
 }
 
-// These upstream AP paths request WOW_ASSOC_REQ_EVENT. There is no
-// nl80211 capability bit for it. Never gate an attempt on this hint.
-fn association(driver: &str) -> &'static str {
-    let (family, bus) = driver.split_once('_').unwrap_or((driver, ""));
-    if matches!(family, "ath10k" | "ath11k" | "ath12k")
-        && matches!(bus, "" | "pci" | "ahb" | "sdio" | "usb" | "snoc")
-    {
-        "Expected (driver requests AP association events)"
-    } else if driver == "mt7921e" {
-        "Experimental (no known AP association wake trigger)"
-    } else {
-        "Experimental (driver behavior unknown)"
-    }
-}
-
 impl Survey {
     pub(super) fn radio(&self) -> Radio<'_> {
         Radio {
@@ -270,7 +262,7 @@ impl Survey {
     }
 
     pub(super) fn support(&self, mode: Mode) -> ModeSupport {
-        ModeSupport::read(self.radio(), mode, self.mt7922)
+        ModeSupport::read(self.radio(), mode, self.policy.shared_role)
     }
 
     fn wake(&self, mode: Mode) -> Wake {
@@ -310,7 +302,7 @@ impl Survey {
         Ok(trigger)
     }
 
-    pub(super) fn report(&self, driver: &str, mode: Mode) {
+    pub(super) fn report(&self, mode: Mode) {
         let data = &self.hardware;
         let mut channels = self.channels.clone();
         channels.sort_unstable();
@@ -320,9 +312,9 @@ impl Survey {
             mode
         });
         let shared = self.support(Mode::Share);
-        if self.mt7922 {
+        if let SharedRole::RequireGroupOwner(model) = self.policy.shared_role {
             println!(
-                "  MT7922           Shared mode requires P2P-GO to avoid conventional AP reception stalls"
+                "  {model:<16} Shared mode requires P2P-GO to avoid conventional AP reception stalls"
             );
         }
         let selected = if mode.is_shared() { shared } else { dedicated };
@@ -335,8 +327,11 @@ impl Survey {
         println!("  Dedicated mode    {}", dedicated.describe());
         println!("  Shared mode       {}", shared.describe());
         if selected.unavailable().is_none() {
-            if mode == Mode::Share && !self.mt7922 && matches!(self.current, Some(5925..=7125)) {
-                channels = ModeSupport::roam_channels(self.radio(), false)
+            if mode == Mode::Share
+                && self.policy.shared_role == SharedRole::Automatic
+                && matches!(self.current, Some(5925..=7125))
+            {
+                channels = ModeSupport::roam_channels(self.radio(), self.policy.shared_role)
                     .into_iter()
                     .map(|choice| choice.channel)
                     .collect();
@@ -359,7 +354,7 @@ impl Survey {
                 _ => "Automatic scanning and optimization",
             };
             println!("  Channel policy    {policy}");
-            let [low, high] = basic_rates(data);
+            let [low, high] = self.tx.basic_rates;
             let eligible = [
                 low && channels.iter().any(|&ch| ch <= 11),
                 high && channels.iter().any(|&ch| ch > 11),
@@ -370,12 +365,15 @@ impl Survey {
                 [false, true] => "6 Mb/s monitor retry eligible on 5 GHz",
                 _ => "AP replies only",
             };
-            let station = if eligible.contains(&true) && station_tx(data) {
+            let station = if eligible.contains(&true) && self.tx.new_station {
                 "temporary station eligible at 6 Mb/s"
             } else {
                 "no temporary station"
             };
             println!("  Pairing           {retry} · {station} · needs a live test");
+            if self.policy.delivery == ControllerDelivery::DriverUapsd {
+                println!("  Controller TX     U-APSD on the Xbox AP · driver-selected rates");
+            }
         }
         let wake = self.wake(mode);
         let label = if wake.shared { "shared" } else { "dedicated" };
@@ -404,7 +402,7 @@ impl Survey {
             }
         );
         match self.wake_trigger(mode, wake, selected) {
-            Ok(_) => println!("  Association wake  {}", association(driver)),
+            Ok(_) => println!("  Association wake  {}", self.policy.wake_hint),
             Err(reason) => println!("  Association wake  Unavailable ({reason})"),
         }
         println!("  Physical test     Unverified");
@@ -429,6 +427,7 @@ impl Survey {
 pub(super) mod tests {
     use super::super::tests::{combination, profile, radio};
     use super::*;
+    use crate::session::wifi::hardware::tests::mt7922_card;
     use wow::Trigger::{Disconnect, Magic};
 
     const DEDICATED: Mode = Mode::Dedicated(None);
@@ -460,19 +459,19 @@ pub(super) mod tests {
         assert_eq!(basic_rates(phy.bytes()), [false, false]);
         band(&mut phy, 1, 60);
         band(&mut phy, 1, 120);
-        let rates = basic_rates(phy.bytes());
+        let tx = tx_capabilities(phy.bytes());
         assert_eq!(
-            Support::select(DEDICATED, rates, false)[pairing::band(6)],
+            Support::select(DEDICATED, tx)[pairing::band(6)],
             Support::ApOnly
         );
         assert_eq!(
-            Support::select(Mode::Share, rates, false)[pairing::band(161)],
+            Support::select(Mode::Share, tx)[pairing::band(161)],
             Support::MonitorRetry
         );
         band(&mut phy, 0, 60);
-        let rates = basic_rates(phy.bytes());
+        let tx = tx_capabilities(phy.bytes());
         assert_eq!(
-            Support::select(DEDICATED, rates, false)[pairing::band(6)],
+            Support::select(DEDICATED, tx)[pairing::band(6)],
             Support::MonitorRetry
         );
         let receiver = Mode::Receiver {
@@ -480,9 +479,80 @@ pub(super) mod tests {
             resume: None,
         };
         assert_eq!(
-            Support::select(receiver, rates, true)[pairing::band(36)],
+            Support::select(
+                receiver,
+                TxCapabilities {
+                    new_station: true,
+                    ..tx
+                }
+            )[pairing::band(36)],
             Support::Receiver
         );
+    }
+
+    #[test]
+    fn intel_controller_delivery_requires_new_station_and_ap_uapsd() {
+        let mut phy = Attributes::default();
+        let policy = |driver: &str, phy: &Attributes| {
+            Device {
+                driver: Some(driver.into()),
+                ..Device::default()
+            }
+            .card_policy(tx_capabilities(phy.bytes()))
+        };
+        let intel =
+            |phy: &Attributes| policy("iwlwifi", phy).delivery == ControllerDelivery::DriverUapsd;
+        let mut commands = Attributes::default();
+        commands.number(1, u32::from(NEW_STATION));
+        phy.put(SUPPORTED_COMMANDS, commands.bytes());
+        assert!(!intel(&phy));
+        let mut malformed = Attributes::default();
+        malformed.put(SUPPORTED_COMMANDS, commands.bytes());
+        malformed.number(SUPPORT_AP_UAPSD, 1);
+        assert!(!intel(&malformed));
+        let mut flag_only = Attributes::default();
+        flag_only.put(SUPPORT_AP_UAPSD, &[]);
+        assert!(!intel(&flag_only));
+        phy.put(SUPPORT_AP_UAPSD, &[]);
+        assert!(intel(&phy));
+        assert_eq!(
+            policy("iwlwifi", &phy),
+            RadioPolicy {
+                delivery: ControllerDelivery::DriverUapsd,
+                ..RadioPolicy::CARD
+            }
+        );
+        for driver in ["mt7921e", "mt76x2u", "rtw89", "unknown driver"] {
+            assert_eq!(
+                policy(driver, &phy).delivery,
+                ControllerDelivery::HostManaged
+            );
+        }
+    }
+
+    #[test]
+    fn intel_report_matches_delivery_for_split_capabilities() -> io::Result<()> {
+        let dir = nix::unistd::mkdtemp("/tmp/xax-intel-XXXXXX")?;
+        std::os::unix::fs::symlink("../../drivers/iwlwifi", dir.join("driver"))?;
+        let mut phy = Attributes::default();
+        let mut first = Attributes::default();
+        first.number(1, u32::from(START_AP));
+        phy.put(SUPPORTED_COMMANDS, first.bytes());
+        phy.put(SUPPORT_AP_UAPSD, &[]);
+        for enabled in [false, true] {
+            if enabled {
+                let mut second = Attributes::default();
+                second.number(2, u32::from(NEW_STATION));
+                phy.put(SUPPORTED_COMMANDS | 0x8000, second.bytes());
+            }
+            let report = report::build(profile(phy.bytes()), &dir);
+            assert_eq!(report["new_station"], enabled);
+            assert_eq!(report["controller_uapsd"], enabled);
+            let policy = Device::read(&dir).card_policy(tx_capabilities(phy.bytes()));
+            assert_eq!(policy.delivery == ControllerDelivery::DriverUapsd, enabled);
+            assert_eq!(policy.shared_role, SharedRole::Automatic);
+        }
+        fs::remove_dir_all(dir)
     }
 
     #[test]
@@ -491,8 +561,13 @@ pub(super) mod tests {
         let mut phy = Attributes::default();
         let mut list = Attributes::default();
         let select = |phy: &Attributes, channel| {
-            Support::select(Mode::Share, [false, true], station_tx(phy.bytes()))
-                [pairing::band(channel)]
+            Support::select(
+                Mode::Share,
+                TxCapabilities {
+                    basic_rates: [false, true],
+                    ..tx_capabilities(phy.bytes())
+                },
+            )[pairing::band(channel)]
         };
         assert_eq!(select(&phy, 161), Support::MonitorRetry);
         list.number(1, u32::from(DEL_STATION));
@@ -505,7 +580,13 @@ pub(super) mod tests {
         assert_eq!(select(&phy, 6), Support::ApOnly);
         assert_eq!(select(&phy, 161), Support::Station);
         assert_eq!(
-            Support::select(DEDICATED, [true, false], true)[pairing::band(6)],
+            Support::select(
+                DEDICATED,
+                TxCapabilities {
+                    basic_rates: [true, false],
+                    ..tx_capabilities(phy.bytes())
+                }
+            )[pairing::band(6)],
             Support::Station
         );
     }
@@ -597,10 +678,10 @@ pub(super) mod tests {
             }
             phy.put(SUPPORTED_COMMANDS, commands.bytes());
             let view = profile(phy.bytes());
-            let dedicated = ModeSupport::read(view, DEDICATED, false);
+            let dedicated = ModeSupport::read(view, DEDICATED, SharedRole::Automatic);
             assert_eq!(dedicated.role, AP, "{name}");
             dedicated.check().unwrap();
-            let shared = ModeSupport::read(view, Mode::Share, false);
+            let shared = ModeSupport::read(view, Mode::Share, SharedRole::Automatic);
             shared.check().unwrap();
             assert_eq!(
                 shared.shared_role(view, || Some(100)).unwrap(),
@@ -619,7 +700,7 @@ pub(super) mod tests {
         let phy = advertise(radio(&[&rtl_ap], true), &[STATION, AP, P2P_GO], None);
         for mode in [DEDICATED, Mode::Share] {
             assert_eq!(
-                ModeSupport::read(profile(phy.bytes()), mode, false).unavailable(),
+                ModeSupport::read(profile(phy.bytes()), mode, SharedRole::Automatic).unavailable(),
                 Some("missing monitor mode")
             );
         }
@@ -650,11 +731,11 @@ pub(super) mod tests {
         }
         add(&mut phy, P2P_GO, 0x70);
         assert_eq!(
-            ModeSupport::read(profile(phy.bytes()), DEDICATED, false).unavailable(),
+            ModeSupport::read(profile(phy.bytes()), DEDICATED, SharedRole::Automatic).unavailable(),
             Some("missing Xbox pairing and encryption reply TX")
         );
         add(&mut phy, AP, 0x70);
-        ModeSupport::read(profile(phy.bytes()), DEDICATED, false)
+        ModeSupport::read(profile(phy.bytes()), DEDICATED, SharedRole::Automatic)
             .check()
             .unwrap();
     }
@@ -663,11 +744,11 @@ pub(super) mod tests {
     fn software_monitor_saves_a_slot_but_cannot_supply_a_missing_mode() {
         let roles = &[STATION, AP, MONITOR];
         let phy = advertise(radio(&[], true), roles, None);
-        ModeSupport::read(profile(phy.bytes()), DEDICATED, false)
+        ModeSupport::read(profile(phy.bytes()), DEDICATED, SharedRole::Automatic)
             .check()
             .unwrap();
         assert!(
-            ModeSupport::read(profile(phy.bytes()), Mode::Share, false)
+            ModeSupport::read(profile(phy.bytes()), Mode::Share, SharedRole::Automatic)
                 .check()
                 .is_err()
         );
@@ -682,7 +763,7 @@ pub(super) mod tests {
             if !channels {
                 radio.channels = &[];
             }
-            let support = ModeSupport::read(radio, DEDICATED, false);
+            let support = ModeSupport::read(radio, DEDICATED, SharedRole::Automatic);
             let error = support.check().unwrap_err();
             assert_eq!(error.kind(), io::ErrorKind::Unsupported);
             assert_eq!(error.to_string(), WAKE.eligible(support).unwrap_err());
@@ -703,7 +784,7 @@ pub(super) mod tests {
                 }
             }
             assert_eq!(
-                ModeSupport::read(profile(phy.bytes()), DEDICATED, false)
+                ModeSupport::read(profile(phy.bytes()), DEDICATED, SharedRole::Automatic)
                     .check()
                     .is_ok(),
                 missing.is_none()
@@ -712,36 +793,21 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn optional_tx_status_preserves_the_mt7922_and_receiver_paths() {
-        for mode in [
-            Mode::Share,
-            Mode::Independent,
-            DEDICATED,
-            Mode::Dedicated(Some(36)),
-        ] {
-            assert!(!mode.generic_card(true));
-            assert!(mode.generic_card(false));
-        }
-        let receiver = Mode::Receiver {
-            ifindex: 42,
-            resume: None,
-        };
-        assert!(!receiver.generic_card(false));
-    }
-
-    #[test]
     fn mt7922_sharing_never_falls_back_to_a_conventional_ap() {
         let combo = combination(&[(1, &[STATION]), (1, &[AP, P2P_GO])], 2, 1);
         let ap = combination(&[(1, &[STATION]), (1, &[AP])], 2, 1);
         let roles = &[STATION, AP, P2P_GO, MONITOR];
         let phy = advertise(radio(&[&combo], true), roles, None);
+        let sharing = mt7922_card()
+            .card_policy(tx_capabilities(phy.bytes()))
+            .shared_role;
         for mode in [Mode::Share, Mode::Independent] {
-            let shared = ModeSupport::read(profile(phy.bytes()), mode, true);
+            let shared = ModeSupport::read(profile(phy.bytes()), mode, sharing);
             assert_eq!(shared.role, P2P_GO);
             shared.check().unwrap();
         }
         assert_eq!(
-            ModeSupport::read(profile(phy.bytes()), Mode::Share, false).role,
+            ModeSupport::read(profile(phy.bytes()), Mode::Share, SharedRole::Automatic).role,
             AP
         );
         for phy in [
@@ -751,12 +817,12 @@ pub(super) mod tests {
         ] {
             for mode in [Mode::Share, Mode::Independent] {
                 assert!(
-                    ModeSupport::read(profile(phy.bytes()), mode, true)
+                    ModeSupport::read(profile(phy.bytes()), mode, sharing)
                         .check()
                         .is_err()
                 );
             }
-            ModeSupport::read(profile(phy.bytes()), DEDICATED, true)
+            ModeSupport::read(profile(phy.bytes()), DEDICATED, sharing)
                 .check()
                 .unwrap();
         }
@@ -772,14 +838,14 @@ pub(super) mod tests {
             None,
         );
         assert_eq!(
-            ModeSupport::read(profile(go_only.bytes()), Mode::Share, false).role,
+            ModeSupport::read(profile(go_only.bytes()), Mode::Share, SharedRole::Automatic).role,
             P2P_GO
         );
-        ModeSupport::read(profile(go_only.bytes()), Mode::Share, false)
+        ModeSupport::read(profile(go_only.bytes()), Mode::Share, SharedRole::Automatic)
             .check()
             .unwrap();
         assert!(
-            ModeSupport::read(profile(go_only.bytes()), DEDICATED, false)
+            ModeSupport::read(profile(go_only.bytes()), DEDICATED, SharedRole::Automatic)
                 .check()
                 .is_err()
         );
@@ -789,7 +855,7 @@ pub(super) mod tests {
     fn dedicated_wake_needs_hardware_and_a_trigger_independent_of_driver_hints() {
         let combo = combination(&[(2, &[AP, MONITOR])], 2, 1);
         let phy = advertise(radio(&[&combo], false), &[STATION, AP, MONITOR], None);
-        let ap = ModeSupport::read(profile(phy.bytes()), DEDICATED, false);
+        let ap = ModeSupport::read(profile(phy.bytes()), DEDICATED, SharedRole::Automatic);
         let mut wake = WAKE;
         assert_eq!(wake.eligible(ap), Ok(Magic));
         wake.hardware = None;
@@ -799,12 +865,6 @@ pub(super) mod tests {
         assert!(wake.eligible(ap).is_err());
         wake.trigger = Some(Disconnect);
         assert_eq!(wake.eligible(ap), Ok(Disconnect));
-        for driver in ["ath10k_pci", "ath11k_ahb", "ath12k", "ath12k_pci"] {
-            assert!(association(driver).starts_with("Expected"));
-        }
-        for driver in ["mt7921e", "new_wifi", "ath12k_other", "ath12k2"] {
-            assert!(association(driver).starts_with("Experimental"));
-        }
     }
 
     #[test]
@@ -816,7 +876,8 @@ pub(super) mod tests {
         for role in [P2P_GO, AP] {
             let combo = combination(&[(2, &[STATION, role])], 2, 1);
             let phy = advertise(radio(&[&combo], true), &[STATION, role, MONITOR], None);
-            let support = ModeSupport::read(profile(phy.bytes()), Mode::Share, false);
+            let support =
+                ModeSupport::read(profile(phy.bytes()), Mode::Share, SharedRole::Automatic);
             support.check().unwrap();
             assert_eq!(support.role, role);
             assert_eq!(wake.eligible(support).is_ok(), role == AP);
@@ -845,8 +906,11 @@ pub(super) mod tests {
             &[STATION, AP, P2P_GO, MONITOR],
             None,
         );
-        let select = |data: &Attributes, mt, tu, station: &[u8]| {
-            let mode = ModeSupport::read(profile(data.bytes()), Mode::Share, mt);
+        let sharing = mt7922_card()
+            .card_policy(tx_capabilities(phy.bytes()))
+            .shared_role;
+        let select = |data: &Attributes, role, tu, station: &[u8]| {
+            let mode = ModeSupport::read(profile(data.bytes()), Mode::Share, role);
             mode.check()?;
             mode.shared_role(
                 Radio {
@@ -856,18 +920,24 @@ pub(super) mod tests {
                 || tu,
             )
         };
-        assert_eq!(select(&phy, false, Some(100), &[]).unwrap(), AP);
-        assert_eq!(select(&phy, false, None, &[]).unwrap(), AP);
-        assert_eq!(select(&phy, false, Some(200), &[]).unwrap(), P2P_GO);
-        let choices = ModeSupport::roam_channels(profile(phy.bytes()), false);
+        assert_eq!(
+            select(&phy, SharedRole::Automatic, Some(100), &[]).unwrap(),
+            AP
+        );
+        assert_eq!(select(&phy, SharedRole::Automatic, None, &[]).unwrap(), AP);
+        assert_eq!(
+            select(&phy, SharedRole::Automatic, Some(200), &[]).unwrap(),
+            P2P_GO
+        );
+        let choices = ModeSupport::roam_channels(profile(phy.bytes()), SharedRole::Automatic);
         assert_eq!(choices[0].role, AP);
         assert_eq!(choices[0].independent, Some(P2P_GO));
         assert_eq!(
-            ModeSupport::roam_channels(profile(phy.bytes()), true)[0].role,
+            ModeSupport::roam_channels(profile(phy.bytes()), sharing)[0].role,
             P2P_GO
         );
         for tu in [None, Some(100), Some(200)] {
-            assert_eq!(select(&phy, true, tu, &[]).unwrap(), P2P_GO);
+            assert_eq!(select(&phy, sharing, tu, &[]).unwrap(), P2P_GO);
         }
         let no_tx = advertise_tx(
             radio(&[&ap, &go], true),
@@ -875,25 +945,26 @@ pub(super) mod tests {
             &[AP],
             None,
         );
-        assert!(select(&no_tx, false, Some(200), &[]).is_err());
+        assert!(select(&no_tx, SharedRole::Automatic, Some(200), &[]).is_err());
         assert_eq!(
-            ModeSupport::roam_channels(profile(no_tx.bytes()), false)[0].independent,
+            ModeSupport::roam_channels(profile(no_tx.bytes()), SharedRole::Automatic)[0]
+                .independent,
             None
         );
-        assert!(ModeSupport::roam_channels(profile(no_tx.bytes()), true).is_empty());
+        assert!(ModeSupport::roam_channels(profile(no_tx.bytes()), sharing).is_empty());
         let mut narrow = Attributes::default();
         narrow.number(WIDTH, 6);
-        assert!(select(&phy, false, Some(200), narrow.bytes()).is_err());
+        assert!(select(&phy, SharedRole::Automatic, Some(200), narrow.bytes()).is_err());
         let mut both = combination(&[(1, &[STATION]), (1, &[AP, P2P_GO])], 2, 1);
         both.put(3, &[]);
         let matched = advertise(radio(&[&both], true), &[STATION, AP, P2P_GO, MONITOR], None);
-        assert!(select(&matched, false, Some(200), &[]).is_err());
+        assert!(select(&matched, SharedRole::Automatic, Some(200), &[]).is_err());
         let ap_unrestricted = combination(&[(1, &[STATION]), (1, &[AP])], 2, 1);
         let no_reverse = advertise(
             radio(&[&both, &ap_unrestricted], true),
             &[STATION, AP, P2P_GO, MONITOR],
             None,
         );
-        assert!(select(&no_reverse, true, Some(200), &[]).is_err());
+        assert!(select(&no_reverse, sharing, Some(200), &[]).is_err());
     }
 }

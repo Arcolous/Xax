@@ -35,8 +35,9 @@ pub(super) fn test(name: &str, mode: Mode, pause: bool, stop: &AtomicBool) -> io
 }
 
 impl Wifi<socket::Socket> {
-    pub(super) fn into_interfaces(self) -> interface::Interfaces {
-        self.io.interfaces
+    pub(super) fn into_interfaces(mut self) -> io::Result<interface::Interfaces> {
+        self.stations.drain(&self.io)?;
+        Ok(self.io.interfaces)
     }
 }
 
@@ -51,7 +52,7 @@ impl<T: Air> Session<'_, Wifi<T>> {
             .r
             .peers
             .values()
-            .any(|p| p.stalled.get() || !p.pending.borrow().is_empty())
+            .any(|p| p.stalled.get() || p.shutdown_pending())
         {
             return Err(io::Error::other(
                 "controller shutdown commands still pending",

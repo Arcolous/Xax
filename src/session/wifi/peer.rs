@@ -1,0 +1,407 @@
+//! Per-controller command queue, sequencing and delivery on wake windows.
+use super::{Air, ControllerDelivery, Mac, ccmp, tx_rejected, wire};
+use crate::gip::SYSTEM;
+use std::{
+    cell::{Cell, RefCell},
+    collections::VecDeque,
+    io,
+    time::{Duration, Instant},
+};
+
+pub(super) struct Peer {
+    pub(super) mac: Mac,
+    pub(super) last_seen: Instant,
+    pub(super) sequence: Cell<u16>,
+    pub(super) polls: u32,
+    pub(super) last_poll: Option<(u8, u16)>,
+    pub(super) last_setup_seq: [Option<u16>; 16],
+    pub(super) start_sent: bool,
+    pub(super) encryption_reply: Cell<EncryptionReply>,
+    pub(super) setup: bool,
+    pub(super) next_empty: Option<Instant>,
+    pub(super) skip_empty: bool,
+    awaiting_trigger: bool,
+    pub(super) null: [u8; 26],
+    pub(super) pending: RefCell<VecDeque<Command>>,
+    pub(super) stalled: Cell<bool>,
+    pub(super) key: Option<ccmp::Key>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum EncryptionReply {
+    Unsent,
+    AwaitingAck(u64),
+    Closed,
+}
+
+pub(super) struct Command {
+    pub(super) frame: Vec<u8>,
+    kind: CommandKind,
+}
+
+// Retire obsolete work without inspecting or reordering queued frames.
+#[derive(PartialEq)]
+enum CommandKind {
+    Discovery,
+    IdentifyRetry(u8),
+    Rumble {
+        endpoint: u8,
+        expires: Option<Instant>,
+    },
+    SetupAck {
+        command: u8,
+        sequence: u8,
+        partial: bool,
+    },
+    Other,
+}
+
+impl Command {
+    // A queued Identify retry marks an unfinished discovery round. Never
+    // discard a standalone Start or other output after discovery.
+    fn retire_discovery(pending: &mut VecDeque<Self>) {
+        if pending
+            .iter()
+            .any(|c| matches!(c.kind, CommandKind::IdentifyRetry(_)))
+        {
+            pending.retain(|c| {
+                !matches!(
+                    c.kind,
+                    CommandKind::Discovery | CommandKind::IdentifyRetry(_)
+                )
+            });
+        }
+    }
+
+    pub(super) fn security_fragment(&self) -> Option<&[u8]> {
+        let data = self.frame.get(26..)?;
+        // Include the zero-length terminator of a fragmented host key.
+        // Security Complete is a separate, non-reliable command (0x20).
+        (self.frame[1] & 0x40 == 0 && matches!(data, [6, 0x30 | 0xf0 | 0xb0 | 0xa0, _, _, ..]))
+            .then_some(data)
+    }
+}
+
+// A controller in power-save mode opens one receive window per uplink.
+// Keep only outbound commands here. Inbound input never waits for a poll.
+pub(super) const MAX_PENDING: usize = 16;
+// Use the voice access category for short controller commands. On the
+// MT7922 the controller answered Identify at TID 6 after TID 0 timed out.
+// Set the traffic ID before sealing, as it is part of the CCMP nonce and AAD.
+pub(super) const COMMAND_TID: u8 = 6;
+// Empty replies compete with other pads' uplinks. Their pacing is
+// independent of setup TX rates, command delivery and hardware ACKs.
+pub(super) const EMPTY_INTERVAL: Duration = Duration::from_millis(62);
+
+impl Peer {
+    pub(super) fn new(ap: Mac, peer: Mac, delivery: ControllerDelivery) -> Self {
+        let mut null = wire::frame(0x02c8, ap, peer, &[0, 0]);
+        null[2] = 100;
+        Self {
+            mac: peer,
+            last_seen: Instant::now(),
+            sequence: Cell::new(0),
+            polls: 0,
+            last_poll: None,
+            last_setup_seq: [None; 16],
+            start_sent: false,
+            encryption_reply: Cell::new(EncryptionReply::Unsent),
+            setup: true,
+            next_empty: None,
+            // U-APSD already sends a QoS null when its queue is empty.
+            skip_empty: delivery == ControllerDelivery::DriverUapsd,
+            awaiting_trigger: false,
+            null: null.try_into().unwrap(),
+            pending: RefCell::new(VecDeque::with_capacity(MAX_PENDING)),
+            stalled: Cell::new(false),
+            key: None,
+        }
+    }
+
+    // Summarize evidence already collected during setup. A successful
+    // submission alone cannot establish that the controller heard us.
+    pub(super) fn setup_stage(&self) -> &'static str {
+        if self.key.is_some() {
+            "installed link key"
+        } else if self.start_sent {
+            "submitted START"
+        } else if self.last_setup_seq.iter().any(Option::is_some) {
+            "received setup data"
+        } else if self.polls != 0 {
+            "received QoS polls without setup data"
+        } else {
+            "submitted association reply without receiving polls or setup data"
+        }
+    }
+
+    pub(super) fn encode(&self, ap: Mac, secure: bool, data: &[u8]) -> io::Result<Vec<u8>> {
+        // Reserve the whole command once, including the CCMP header and tag.
+        let mut frame = Vec::with_capacity(26 + data.len() + if secure { 16 } else { 0 });
+        frame.extend(wire::header(
+            if secure { 0x4288 } else { 0x0288 },
+            ap,
+            self.mac,
+        ));
+        frame[2] = 160;
+        frame.extend([COMMAND_TID, 0]);
+        if secure {
+            let key = self
+                .key
+                .as_ref()
+                .ok_or_else(|| io::Error::other("missing Wi-Fi link key"))?;
+            let header = *frame.first_chunk().unwrap();
+            key.seal(&header, data, &mut frame)?;
+        } else {
+            frame.extend(data);
+        }
+        Ok(frame)
+    }
+
+    // A single wake can carry several GIP messages. Let reassembly produce
+    // the cumulative ACK before choosing a response, including for fragments
+    // that implicitly need an ACK at the start or end of a transfer.
+    pub(super) fn setup_window(&mut self, mut data: &[u8], delivery: ControllerDelivery) -> bool {
+        let pending = self.pending.get_mut();
+        let mut defer = false;
+        while let Some((frame, rest)) = crate::gip::Frame::decode(data) {
+            data = rest;
+            if !frame.valid_flags() || frame.endpoint() != 0 || frame.flags & SYSTEM == 0 {
+                continue;
+            }
+            // Queue Identify while processing Hello so the first U-APSD
+            // trigger after it can release the command.
+            if delivery == ControllerDelivery::DriverUapsd
+                && frame.command == 2
+                && self.key.is_none()
+                && pending.is_empty()
+            {
+                defer = true;
+            }
+            if frame.command == 4 && frame.starts_message() && !frame.payload.is_empty() {
+                Command::retire_discovery(pending);
+            }
+            if (frame.command == 4 || (frame.command == 6 && self.key.is_none()))
+                && frame.may_need_ack()
+                && pending
+                    .front()
+                    .is_none_or(|c| matches!(c.kind, CommandKind::SetupAck { .. }))
+            {
+                defer = true;
+            }
+            // Either the transport ACK or the actual security response can
+            // supersede a queued retry before it takes this wake window.
+            if self.key.is_none() {
+                let transport_ack = frame.command == 1
+                    && frame.flags == SYSTEM
+                    && matches!(frame.payload, [0, 6, ..] if frame.payload.len() == 9);
+                if transport_ack && pending.is_empty()
+                    || (transport_ack || frame.command == 6)
+                        && pending.iter().any(|c| c.security_fragment().is_some())
+                {
+                    defer = true;
+                }
+            }
+        }
+        defer
+    }
+
+    // A delayed completion for another request must not cancel the next
+    // command. Only plain Identify has a recognizable TX status here.
+    pub(super) fn acknowledge_identify(&mut self, sequence: u16, request: u8) {
+        if self.sequence.get() == sequence.wrapping_add(0x10) {
+            self.pending.get_mut().pop_front_if(|cmd| {
+                cmd.kind == CommandKind::IdentifyRetry(request) && cmd.frame[1] & 0x40 == 0
+            });
+        }
+    }
+
+    // Empty replies and data use a single sequence space on the Xbox
+    // adapter. Assign at delivery, after the queue order is known. CCMP
+    // masks these twelve sequence bits out of the authenticated header.
+    pub(super) fn transmit(&self, io: &impl Air, frame: &mut [u8]) -> io::Result<()> {
+        let seq = self.sequence.get();
+        frame[22..24].copy_from_slice(&seq.to_le_bytes());
+        io.transmit(frame, self.setup)?;
+        self.sequence.set(seq.wrapping_add(0x10));
+        Ok(())
+    }
+
+    pub(super) fn shutdown_pending(&self) -> bool {
+        self.awaiting_trigger || !self.pending.borrow().is_empty()
+    }
+
+    pub(super) fn respond(&mut self, io: &impl Air, now: Instant) -> io::Result<()> {
+        self.last_seen = now;
+        self.awaiting_trigger = false;
+        let pending = self.pending.get_mut();
+        // Short hardware-timed effects may have no explicit stop. Do not
+        // start them after their entire playback interval has elapsed.
+        while pending
+            .pop_front_if(|command| {
+                matches!(
+                    command.kind,
+                    CommandKind::Rumble { expires: Some(end), .. } if now >= end
+                )
+            })
+            .is_some()
+        {}
+        let mut command = pending.pop_front();
+        if command.is_none() && (self.skip_empty || self.next_empty.is_some_and(|due| now < due)) {
+            return Ok(());
+        }
+        let mut null = self.null;
+        let frame = match &mut command {
+            Some(cmd) => cmd.frame.as_mut_slice(),
+            None => &mut null,
+        };
+        match self.transmit(io, frame) {
+            Ok(()) => {
+                // A successful U-APSD submission still needs the next
+                // controller trigger before the AP can be torn down.
+                self.awaiting_trigger = io.policy().delivery == ControllerDelivery::DriverUapsd;
+                if frame[0] == 0xc8 && self.next_empty.is_some() {
+                    self.next_empty = Some(now + EMPTY_INTERVAL);
+                }
+                if self.key.is_none()
+                    && frame
+                        .get(26..)
+                        .is_some_and(|body| matches!(body, [5, SYSTEM, _, 1, 0]))
+                {
+                    self.start_sent = true;
+                }
+                Ok(())
+            }
+            // Only a post-setup empty reply is optional. An explicit
+            // refusal applies to this association, never to queued commands.
+            Err(e)
+                if command.is_none()
+                    && !self.setup
+                    && e.raw_os_error() == Some(nix::libc::EOPNOTSUPP) =>
+            {
+                self.skip_empty = true;
+                eprintln!(
+                    "Wi-Fi driver rejected an empty reply. Skipping these replies for this controller until reconnect."
+                );
+                Ok(())
+            }
+            // The nonblocking socket can reject a submission under load.
+            // Keep the command for the next poll. An empty response expires
+            // with this window. Neither should interrupt fresh input.
+            Err(e) if tx_rejected(&e) => {
+                if let Some(cmd) = command {
+                    self.pending.get_mut().push_front(cmd);
+                }
+                Ok(())
+            }
+            other => other,
+        }
+    }
+
+    pub(super) fn queue(&self, ap: Mac, secure: bool, data: &[u8]) -> io::Result<()> {
+        let encode = || self.encode(ap, secure, data);
+        let mut pending = self.pending.borrow_mut();
+        // GIP's retry clock starts when it submits a fragment. If the pad
+        // misses several wake windows, the original can still be queued.
+        // Keep its place, and allow normal retries once it has left the queue.
+        if !secure
+            && matches!(data, [6, ..])
+            && pending
+                .iter()
+                .any(|cmd| cmd.frame[1] & 0x40 == 0 && cmd.frame.get(26..) == Some(data))
+        {
+            return Ok(());
+        }
+        let identify = matches!(data, [4, SYSTEM, _, 0]);
+        let kind = match *data {
+            // A full gamepad motor update replaces all earlier levels,
+            // including a failed submission still awaiting a wake window.
+            // A stop never expires. Other endpoints keep their own output.
+            [
+                9,
+                endpoint @ 0..=15,
+                _,
+                9,
+                0,
+                15,
+                _,
+                _,
+                _,
+                _,
+                length,
+                delay,
+                repeats,
+            ] if secure => {
+                pending.retain(|cmd| !matches!(cmd.kind, CommandKind::Rumble { endpoint: other, .. } if other == endpoint));
+                let expires = (length != 0).then(|| {
+                    let ticks = (u64::from(length) + u64::from(delay)) * (1 + u64::from(repeats));
+                    Instant::now() + Duration::from_millis(ticks * crate::gamepad::RUMBLE_TICK_MS)
+                });
+                CommandKind::Rumble { endpoint, expires }
+            }
+            [
+                1,
+                SYSTEM,
+                sequence,
+                9,
+                0,
+                command @ (4 | 6),
+                SYSTEM,
+                ..,
+                lo,
+                hi,
+            ] if data.len() == 13 => {
+                // Only one fragmented transfer can make progress per endpoint.
+                // Retire stale offsets, but preserve completed ACKs for other
+                // messages. Append in packet-number order with a fresh nonce.
+                let partial = lo != 0 || hi != 0;
+                pending.retain(|c| {
+                    !matches!(c.kind,
+                        CommandKind::SetupAck { command: cmd, sequence: seq, partial: unfinished }
+                            if cmd == command && (seq == sequence || partial && unfinished)
+                    )
+                });
+                CommandKind::SetupAck {
+                    command,
+                    sequence,
+                    partial,
+                }
+            }
+            [5, SYSTEM, _, 1, state @ (0 | 1)] if secure => {
+                // Each protected metadata retry starts with Pause. Replace
+                // any unfinished round before queuing Pause/Start/Identify.
+                if state == 1 && self.setup {
+                    Command::retire_discovery(&mut pending);
+                }
+                CommandKind::Discovery
+            }
+            _ if identify => {
+                // Plain discovery starts at Identify, without a preceding Pause.
+                if !secure {
+                    Command::retire_discovery(&mut pending);
+                }
+                CommandKind::Discovery
+            }
+            _ => CommandKind::Other,
+        };
+        if pending.len() + 1 + usize::from(identify) > MAX_PENDING {
+            // A missing peer must never block the others or cause the
+            // whole session to exit. Retire just its link on the next tick.
+            self.stalled.set(true);
+            pending.clear();
+        } else if !self.stalled.get() {
+            // Only primary Identify gets a second wake window. Seal both
+            // copies in order with distinct packet numbers. A response
+            // cancels the second copy without reclaiming its number.
+            let frame = encode()?;
+            let retry = identify.then(encode).transpose()?;
+            pending.push_back(Command { frame, kind });
+            if let Some(frame) = retry {
+                pending.push_back(Command {
+                    frame,
+                    kind: CommandKind::IdentifyRetry(data[2]),
+                });
+            }
+        }
+        Ok(())
+    }
+}

@@ -1,0 +1,377 @@
+//! Computer Wi-Fi commands and watcher selection.
+use super::*;
+
+const HELP: &str = "Optional computer Wi-Fi for Xbox Wireless
+Usage: xax wifi [status]
+       xax wifi on [INTERFACE]
+       xax wifi off
+       xax wifi mode [shared | dedicated]
+       xax wifi probe INTERFACE [--share | --dedicated [--channel N]]
+       xax wifi report INTERFACE
+       xax wifi test-radio INTERFACE [--share | --dedicated [--channel N]]
+       xax wifi test-wake INTERFACE [--share | --dedicated [--channel N] [--pause-nm]]
+       xax wifi run INTERFACE --auto [--share | --dedicated] [--wake]
+       xax wifi run INTERFACE [--share | --dedicated [--channel N] [--pause-nm]]
+                              [--pair | --saved] [--wifi-only] [--wake]
+
+Automatic switching
+  Run xax wifi for setup instructions or xax wifi status for a quick check.
+  sudo xax wifi on enables the service across reboots. Dongles take priority.
+  Shared mode is the default. An unblocked card works independently when
+  disconnected and shares Wi-Fi when connected. Auto-connect stays enabled.
+  Save a different mode with sudo xax wifi mode dedicated. The service waits
+  for a disconnected card in dedicated mode. Disable with sudo xax wifi off.
+  If reception stalls, Xax stops and leaves the station to the network manager.
+  Check Wi-Fi before retrying with sudo xax wifi on.
+  Games keep their gamepads for up to 60 seconds during Wi-Fi transitions
+  and 30 seconds during receiver switches.
+  Use xax pair --wait, xax paired and xax unpair SLOT without a dongle.
+  Changes apply to the selected profile, including when the adapter returns.
+
+Manual sessions
+  probe        Check the card’s capabilities without changing its settings
+  report       Print a shareable JSON capability report without scanning
+  test-radio   Briefly start the radio with pairing closed
+  test-wake    Test one manual suspend and reconnect with a paired controller
+               Uses the automatic profile read-only. Stop the card service first.
+  run          Use the selected card until you press Ctrl-C
+
+  --wake       Try experimental controller wake with an AP and saved controllers
+               Requires the Xax systemd sleep hook. Other traffic can wake the PC.
+               No Wi-Fi Direct or temporary 6 GHz roam. Off by default.
+
+  --auto       Run the automatic service in the foreground using the saved mode
+  --wifi-only  Keep using the card even when a dongle is plugged in
+  --saved      Use one saved adapter profile read-only
+  --pair       Open pairing once using the card’s own profile
+  --dedicated  Reserve a disconnected card. With --auto or --saved and dongle
+               priority, NetworkManager 1.58+ pauses scans and auto-connect.
+  --channel N  Lock the card to one channel (implies --dedicated)
+  --pause-nm   Require paused scans (implies --dedicated, requires NM 1.58+)
+  --share      Use the card independently until Wi-Fi connects, then share
+               the active connection. On 6 GHz, run and test-radio
+               request a temporary roam to 5 GHz on the same network using
+               NetworkManager and wpa_supplicant. Xax holds the selected AP
+               during sharing and pauses station power saving where supported.
+               Probe only reads the cache.
+
+  Disconnected cards scan permitted Xbox channels for pairing and reconnects.
+  After repeated link problems, Xax can try a better channel once everyone
+  disconnects. While connected, Xax measures quality on the network’s channel.
+  It uses history only when a 6 GHz connection already needs a 5 GHz move.
+  Use xax status SLOT to see channel changes or passive measurements.
+  Only one radio can use a saved profile at a time. Check connected devices
+  with xax status --port wifi:INTERFACE. Sharing can disrupt Wi-Fi even after
+  Xax exits. Keep another connection available when sharing.";
+
+pub(crate) fn port(value: &str) -> bool {
+    value
+        .strip_prefix("wifi:")
+        .is_some_and(interface::valid_name)
+}
+
+fn card_mode(request: Option<Preference>, channel: Option<u8>, pause: bool) -> Option<Mode> {
+    match (request, channel, pause) {
+        (None | Some(Preference::Shared), None, false) => Some(Mode::Share),
+        (Some(Preference::Shared), ..) => None,
+        _ => Some(Mode::Dedicated(channel)),
+    }
+}
+
+pub(crate) fn command(args: &[String]) -> io::Result<()> {
+    let invalid = || io::Error::new(io::ErrorKind::InvalidInput, HELP);
+    match args {
+        [] => return toggle::overview(),
+        [cmd] if cmd == "status" => return toggle::status(),
+        [cmd] if cmd == "off" => return toggle::off(),
+        [cmd] if cmd == "mode" => {
+            println!("{}", toggle::preference()?.name());
+            return Ok(());
+        }
+        [cmd, mode] if cmd == "mode" => {
+            return toggle::set_mode(match mode.as_str() {
+                "shared" => Preference::Shared,
+                "dedicated" => Preference::Dedicated,
+                _ => return Err(invalid()),
+            });
+        }
+        [cmd] if cmd == "on" => return toggle::on(None),
+        [cmd, name] if cmd == "on" && interface::valid_name(name) => return toggle::on(Some(name)),
+        [cmd, name] if cmd == "report" && interface::valid_name(name) => {
+            return interface::report(name);
+        }
+        [cmd, name] if cmd == "restore" && interface::valid_name(name) => {
+            return nm::restore_service(name);
+        }
+        _ => {}
+    }
+    if let [flag] = args
+        && matches!(flag.as_str(), "--help" | "-h")
+    {
+        println!("{HELP}");
+        return Ok(());
+    }
+    let [action, name, flags @ ..] = args else {
+        return Err(invalid());
+    };
+    if !matches!(
+        action.as_str(),
+        "run" | "probe" | "test-radio" | "test-wake"
+    ) || !interface::valid_name(name)
+    {
+        return Err(invalid());
+    }
+    let testing = action == "test-wake";
+    let mut wake = testing;
+    let mut start = if testing {
+        Start::TestWake
+    } else {
+        Start::Normal
+    };
+    let (mut pause, mut fixed, mut request, mut channel) = (false, false, None, None);
+    let mut flags = flags.iter();
+    let running = action == "run";
+    while let Some(flag) = flags.next() {
+        match flag.as_str() {
+            "--auto" if running && start == Start::Normal => start = Start::Automatic,
+            "--wake" if running && !wake => wake = true,
+            "--wifi-only" if running && !fixed => fixed = true,
+            "--pause-nm" if (running || testing) && !pause => pause = true,
+            "--pair" if running && start == Start::Normal => start = Start::Pair,
+            "--saved" if running && start == Start::Normal => start = Start::Saved,
+            "--share" if request.is_none() => request = Some(Preference::Shared),
+            "--dedicated" if request.is_none() => request = Some(Preference::Dedicated),
+            "--channel" if channel.is_none() => {
+                let ch = flags
+                    .next()
+                    .ok_or_else(invalid)?
+                    .parse()
+                    .map_err(|_| invalid())?;
+                channel = Some(ch);
+            }
+            _ => return Err(invalid()),
+        }
+    }
+    let automatic = start == Start::Automatic;
+    if automatic && (channel.is_some() || fixed || pause) {
+        return Err(invalid());
+    }
+    if automatic && request.is_none() {
+        request = Some(toggle::preference()?);
+    }
+    let mode = card_mode(request, channel, pause).ok_or_else(invalid)?;
+    if action == "probe" {
+        return interface::probe(name, mode);
+    }
+    if mode == Mode::Share {
+        eprintln!(
+            "Sharing can interrupt Wi-Fi even after Xax exits. Keep another connection available."
+        );
+    }
+    let stop = crate::stop_signals()?;
+    let supplement =
+        automatic || (!fixed && !pause && start == Start::Saved && mode != Mode::Share);
+    if wake {
+        eprintln!(
+            "Experimental Wi-Fi wake. Unrelated traffic may wake the PC. Use the installed Xax sleep hook and keep a manual wake method available."
+        );
+    }
+    if wake || pause || supplement || mode == Mode::Share {
+        signal_hook::flag::register(signal_hook::consts::SIGHUP, stop.clone())?;
+    }
+    if testing {
+        return wake::test(name, mode, pause, &stop);
+    }
+    if !running {
+        let mode = if mode == Mode::Share {
+            let station = Path::new("/sys/class/net").join(name);
+            nm::Sharing::default()
+                .next(&station, name)?
+                .ok_or_else(|| io::Error::other("Wi-Fi is blocked or changing state"))?
+        } else {
+            mode
+        };
+        let mut plan = Plan::inspect(name, mode, false)?;
+        if stop.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        let shared = plan.prepare_share(name)?;
+        if stop.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        let mac = plan.mac;
+        let phy = plan.phy;
+        let io = socket::Socket::bind(plan.start()?, mac)?;
+        io.beacon(false)?;
+        for _ in 0..10 {
+            std::thread::sleep(power::POLL);
+            io.interfaces.channels.check_watch()?;
+        }
+        io.interfaces.check()?;
+        drop(io);
+        if let Some(mut shared) = shared {
+            shared.restore()?;
+        } else {
+            roam::wait_for_removal(phy)?;
+        }
+        println!("Radio test passed. Controller connections were not tested.");
+        return Ok(());
+    }
+    interface::computer(name, mode)?;
+    crate::check_inputs()?;
+    let port = format!("wifi:{name}");
+    let station = Path::new("/sys/class/net").join(name);
+    let mut waiting = false;
+    let mut sharing = nm::Sharing::default();
+    let mut card = || {
+        if Path::new(power::SLEEP).is_dir() {
+            return Ok(());
+        }
+        let (session_mode, pause) = if mode == Mode::Share {
+            let selected = match sharing.next(&station, name) {
+                Err(e) if automatic => {
+                    if !waiting {
+                        eprintln!("Cannot check Wi-Fi on {name}: {e}");
+                    }
+                    None
+                }
+                result => result?,
+            };
+            (selected, false)
+        } else if supplement {
+            match nm::dedicated(name, interface::link(&station)?)? {
+                nm::Action::Wait => (None, false),
+                nm::Action::Pause => (Some(mode), true),
+                nm::Action::Leave => (Some(mode), false),
+            }
+        } else {
+            if pause {
+                nm::require_reset()?;
+            }
+            (Some(mode), pause)
+        };
+        let Some(session_mode) = session_mode else {
+            if !waiting {
+                let condition = if mode == Mode::Share {
+                    "Wi-Fi to be unblocked and settle"
+                } else {
+                    "a disconnected, unblocked radio"
+                };
+                println!("Waiting for {condition} on {name}.");
+                waiting = true;
+            }
+            return Ok(());
+        };
+        waiting = false;
+        let role = if fixed { Role::Fixed } else { Role::Supplement };
+        let plan = if wake {
+            Plan::with_wake(name, session_mode, automatic)
+        } else {
+            Plan::inspect(name, session_mode, false)
+        };
+        match plan.and_then(|plan| run(plan, name, &port, start, pause, &stop, role)) {
+            // Handle a confirmed stall before a concurrent carrier change
+            // can hide it. Exit without a systemd restart or a second roam.
+            Err(e) if reception_stalled(&e) => return Err(e),
+            Err(e) if mode == Mode::Share && is_station_change(&e) => {
+                println!("{e}.");
+            }
+            // A dongle can arrive after the last scan and reserve this
+            // profile during card setup. Yield without killing the watcher.
+            Err(e)
+                if !fixed
+                    && e.kind() == io::ErrorKind::AddrInUse
+                    && crate::watch::dongle_present(&usb::adapters()?) =>
+            {
+                return Ok(());
+            }
+            Err(e) if mode == Mode::Share => {
+                let attempted = if session_mode == Mode::Independent {
+                    interface::Link::Disconnected
+                } else {
+                    interface::Link::Connected
+                };
+                if !interface::link(&station).is_ok_and(|now| now != attempted) {
+                    if !automatic {
+                        return Err(e);
+                    }
+                    eprintln!(
+                        "Cannot use {name}: {e}. Waiting for a Wi-Fi link change. To retry, turn Xax Wi-Fi off and on."
+                    );
+                    sharing.failed(&station, attempted);
+                    return Ok(());
+                }
+            }
+            // A station can start connecting during dedicated setup.
+            Err(e) if supplement => {
+                let link = interface::link(&station)?;
+                let expected = if pause {
+                    nm::Action::Pause
+                } else {
+                    nm::Action::Leave
+                };
+                if link != interface::Link::Disconnected
+                    || (e.kind() == io::ErrorKind::ResourceBusy
+                        && nm::dedicated(name, link)? != expected)
+                {
+                    return Ok(());
+                }
+                return Err(e);
+            }
+            Ok(_) => {}
+            Err(e) => return Err(e),
+        }
+        // A later handoff must not reopen a pairing invitation.
+        if start == Start::Pair {
+            start = Start::Normal;
+        }
+        Ok::<_, io::Error>(())
+    };
+    // Systemd already starts one service per dongle, including models
+    // explicitly configured for direct USB. Without the installation the
+    // foreground watcher serves the dongle itself using the stock driver.
+    let target = if fixed {
+        crate::watch::Target::Card(&mut card)
+    } else {
+        let managed = Path::new("/run/systemd/system").is_dir()
+            && [
+                "/usr/local/lib/systemd/system/xax@.service",
+                "/etc/systemd/system/xax@.service",
+            ]
+            .iter()
+            .any(|p| Path::new(p).is_file());
+        crate::watch::Target::Supplement {
+            name,
+            managed,
+            card: &mut card,
+        }
+    };
+    crate::watch::run(target, &stop, |adapter| {
+        crate::serve(
+            adapter,
+            &crate::Backend::Wifi { native_wake: true },
+            false,
+            &stop,
+        )
+    })
+}
+
+#[test]
+fn sharing_is_the_default_and_dedicated_options_stay_explicit() {
+    assert_eq!(card_mode(None, None, false), Some(Mode::Share));
+    assert_eq!(
+        card_mode(Some(Preference::Shared), None, false),
+        Some(Mode::Share)
+    );
+    assert_eq!(
+        card_mode(Some(Preference::Dedicated), None, false),
+        Some(Mode::Dedicated(None))
+    );
+    assert_eq!(card_mode(None, None, true), Some(Mode::Dedicated(None)));
+    assert_eq!(
+        card_mode(None, Some(36), false),
+        Some(Mode::Dedicated(Some(36)))
+    );
+    assert_eq!(card_mode(Some(Preference::Shared), Some(36), false), None);
+    assert_eq!(card_mode(Some(Preference::Shared), None, true), None);
+}

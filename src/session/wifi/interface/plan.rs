@@ -1,0 +1,410 @@
+//! Select legal channels and an AP role, then create the socket-owned
+//! interfaces only after rechecking the station and any required roam.
+use super::*;
+use crate::session::wifi::{ReceptionStalled, feedback, hardware::ReceptionCheck, station_changed};
+
+pub(in crate::session::wifi) struct Plan {
+    pub(super) nl: Nl80211,
+    pub(super) name: String,
+    pub history: Option<passive::History>,
+    pub phy: u32,
+    pub pairing_support: [pairing::Support; 2],
+    pub(super) parent: u32,
+    pub(super) roam: Option<roam::Target>,
+    pub mac: Mac,
+    pub scan: Vec<u8>,
+    pub mode: Mode,
+    pub wake: Option<wow::Trigger>,
+    pub(super) ap_role: u32,
+    concurrent: bool,
+    pub policy: RadioPolicy,
+}
+
+impl Survey {
+    pub(super) fn plan(self, name: &str, mode: Mode, probe: bool) -> io::Result<Plan> {
+        let path = Path::new("/sys/class/net").join(name);
+        let support = self.support(mode);
+        let radio = self.radio();
+        let (nl, phy, parent) = (&self.nl, self.phy, self.parent);
+        let (station, current) = (radio.station, self.current);
+        let mut ap_role = support.role;
+        // Stable per physical radio even if the desktop randomizes the station address.
+        let permanent = fs::read_to_string(path.join("phy80211/macaddress"))?;
+        let mac = if matches!(mode, Mode::Receiver { .. }) {
+            receiver_address(permanent.trim())?
+        } else {
+            let digest = openssl::sha::sha256(permanent.trim().as_bytes());
+            [0x62, 0x45, 0xbd, digest[0], digest[1], digest[2]]
+        };
+        check_address(mode, station, mac, &path)?;
+        if let ReceptionCheck::BeforeSharing(model) = self.policy.reception
+            && mode == Mode::Share
+            && !probe
+            && let Some(mhz) = current
+            && health::stalled_before_start(nl, parent, mhz)
+        {
+            eprintln!(
+                "{model} is already transmitting without reception. Leaving Wi-Fi unchanged."
+            );
+            return Err(io::Error::other(ReceptionStalled));
+        }
+        // GET_INTERFACE already supplied the station's binary SSID. Without
+        // it we can still measure this session, but cannot reuse observations.
+        let history = get(station, SSID)
+            .filter(|_| mode == Mode::Share && !probe)
+            .and_then(|ssid| passive::History::open(mac, ssid));
+        let from_6ghz = current.filter(|mhz| mode == Mode::Share && (5925..=7125).contains(mhz));
+        if mode == Mode::Share && from_6ghz.is_none() {
+            ap_role = support.shared_role(radio, || health::station_interval(nl, parent))?;
+            if ap_role != support.role {
+                println!("The Wi-Fi beacon interval rules out AP mode. Using P2P-GO.");
+            }
+        }
+        let roam = if let Some(mhz) = from_6ghz {
+            support.combination.check(station, || None)?;
+            let choices = capabilities::ModeSupport::roam_channels(radio, self.policy.shared_role);
+            let target = roam::Target::find(name, parent, mhz, &choices, !probe, history.as_ref())?;
+            ap_role = target.role;
+            if probe {
+                println!(
+                    "Sharing would roam from 6 GHz to 5 GHz on this network. Wi-Fi is unchanged."
+                );
+            }
+            Some(target)
+        } else {
+            None
+        };
+        if ap_role == P2P_GO {
+            println!("Sharing with a Wi-Fi Direct group owner.");
+        }
+        let channels = radio.available(mode, ap_role);
+        let channel = match &roam {
+            Some(target) => target.channel,
+            None => check_channel(mode, current, &channels)?,
+        };
+        let scan = mode.scan_order(channels, channel);
+        let concurrent = mode.is_shared() && radio.concurrent(ap_role);
+        let pairing_support = pairing::Support::select(mode, self.tx);
+        Ok(Plan {
+            nl: self.nl,
+            name: name.to_owned(),
+            history,
+            phy,
+            pairing_support,
+            parent,
+            roam,
+            mac,
+            scan,
+            mode,
+            wake: None,
+            ap_role,
+            concurrent,
+            policy: self.policy,
+        })
+    }
+}
+
+impl Plan {
+    pub fn inspect(name: &str, mode: Mode, cache_only: bool) -> io::Result<Self> {
+        Survey::read(name, mode, false)?.plan(name, mode, cache_only)
+    }
+
+    // Resolve eligibility before asking the network manager for any scans.
+    // Automatic switching keeps normal play on an ineligible card.
+    pub fn with_wake(name: &str, mode: Mode, automatic: bool) -> io::Result<Self> {
+        let survey = Survey::read(name, mode, false)?;
+        let wake = match survey.request_wake(mode) {
+            Ok(trigger) => Some(trigger),
+            Err(e) if automatic => {
+                eprintln!("Wi-Fi wake unavailable on {name}: {e}. Using normal suspend.");
+                None
+            }
+            Err(e) => return Err(e),
+        };
+        let mut plan = survey.plan(name, mode, false)?;
+        if wake.is_some() && plan.ap_role != AP {
+            return Err(station_changed());
+        }
+        plan.wake = wake;
+        Ok(plan)
+    }
+
+    // Reserve the saved Xbox identity and validate its bonds before touching
+    // Wi-Fi. The caller keeps the shared connection guard until both interfaces are gone.
+    pub fn prepare_share(&mut self, name: &str) -> io::Result<Option<roam::SharedConnection>> {
+        if self.mode.is_shared() {
+            // A dongle handoff may have left a pending station cleanup.
+            roam::restore_service(name)?;
+        }
+        if self.mode != Mode::Share {
+            return Ok(None);
+        }
+        let Some(target) = self.roam.take() else {
+            return roam::SharedConnection::start(name, self.parent, self.phy, None);
+        };
+        let guard = roam::SharedConnection::start(name, self.parent, self.phy, Some(target))?;
+        let channel = self.scan[0];
+        let station = query(&self.nl, self.parent)?;
+        check_station(&station, Some(frequency(channel)))?;
+        let phy = hardware(&self.nl, self.phy)?;
+        if !allowed(&phy, channel) {
+            return Err(io::Error::other(
+                "Wi-Fi channel is no longer permitted for Xbox Wireless",
+            ));
+        }
+        // Recheck the chosen role against current capabilities and the
+        // destination BSS before creating either temporary interface.
+        let channels = permitted_channels(&phy);
+        let radio = Radio {
+            data: &phy,
+            station: &station,
+            channels: &channels,
+        };
+        let support = capabilities::ModeSupport::for_role(radio, self.mode, self.ap_role);
+        support.check()?;
+        let role =
+            support.shared_role(radio, || health::station_interval(&self.nl, self.parent))?;
+        if role != self.ap_role {
+            println!("The new Wi-Fi beacon interval rules out AP mode. Using P2P-GO.");
+            self.ap_role = role;
+        }
+        self.concurrent = radio.concurrent(role);
+        Ok(guard)
+    }
+
+    pub fn use_saved(&mut self, mac: Mac) -> io::Result<()> {
+        if station_uses(&query(&self.nl, self.parent)?, mac)? {
+            return Err(io::Error::other("Wi-Fi address conflict"));
+        }
+        self.mac = mac;
+        Ok(())
+    }
+
+    pub(super) fn create(&self, role: u32, name: &str, mac: Option<&Mac>) -> io::Result<u32> {
+        self.create_with_monitor_flags(role, name, mac, &[])
+    }
+
+    #[cfg(test)]
+    pub(in crate::session::wifi) fn observer_address(&self, idx: u32) -> io::Result<Mac> {
+        let info = query(&self.nl, idx)?;
+        if number(&info, WIPHY) != Some(self.phy) || number(&info, IFTYPE) != Some(MONITOR) {
+            return Err(invalid());
+        }
+        let mac: Mac = get(&info, MAC)
+            .ok_or_else(invalid)?
+            .try_into()
+            .map_err(|_| invalid())?;
+        if mac == [0; 6] || mac[0] & 1 != 0 {
+            return Err(invalid());
+        }
+        Ok(mac)
+    }
+
+    #[cfg(test)]
+    pub(in crate::session::wifi) fn is_go(&self) -> bool {
+        self.ap_role == P2P_GO
+    }
+
+    #[cfg(test)]
+    pub(in crate::session::wifi) fn conventional_ap(&mut self) -> io::Result<()> {
+        let phy = hardware(&self.nl, self.phy)?;
+        let device = Path::new("/sys/class/ieee80211").join(format!("phy{}/device", self.phy));
+        let policy = Device::read(&device).card_policy(capabilities::tx_capabilities(&phy));
+        if let SharedRole::RequireGroupOwner(model) = policy.shared_role {
+            return Err(io::Error::other(format!(
+                "conventional AP sharing can freeze {model} reception"
+            )));
+        }
+        let station = query(&self.nl, self.parent)?;
+        let radio = Radio {
+            data: &phy,
+            station: &station,
+            channels: &self.scan,
+        };
+        let support = capabilities::ModeSupport::for_role(radio, Mode::Share, AP);
+        support.check()?;
+        support
+            .combination
+            .check(&station, || health::station_interval(&self.nl, self.parent))?;
+        self.ap_role = AP;
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(in crate::session::wifi) fn passive_monitor(&self, channel: u8) -> io::Result<u32> {
+        const SET_CHANNEL: u8 = 65;
+        let shared = self.mode == Mode::Share;
+        if !(shared || matches!(self.mode, Mode::Receiver { .. })) || self.scan[0] != channel {
+            return Err(io::Error::other("observer cannot use the trial channel"));
+        }
+        check_station(
+            &query(&self.nl, self.parent)?,
+            shared.then_some(frequency(channel)),
+        )?;
+        let mut flags = Attributes::default();
+        flags.put(3, &[]); // CONTROL, including ACKs
+        flags.put(4, &[]); // OTHER_BSS, no ACTIVE flag
+        let idx = self.create_with_monitor_flags(
+            MONITOR,
+            &format!("xax{}rx", self.phy),
+            None,
+            flags.bytes(),
+        )?;
+        // A connected observer follows the station. Never retune it.
+        if !shared {
+            let mut attrs = Attributes::default();
+            attrs.number(IFINDEX, idx);
+            attrs.number(FREQ, frequency(channel));
+            attrs.number(WIDTH, 1); // 20 MHz
+            self.nl.apply(SET_CHANNEL, &attrs)?;
+        }
+        let info = query(&self.nl, idx)?;
+        if number(&info, FREQ).is_some_and(|freq| freq != frequency(channel)) {
+            return Err(io::Error::other("observer tuned to the wrong channel"));
+        }
+        Ok(idx)
+    }
+
+    fn create_with_monitor_flags(
+        &self,
+        role: u32,
+        name: &str,
+        mac: Option<&Mac>,
+        flags: &[u8],
+    ) -> io::Result<u32> {
+        let mut attrs = Attributes::default();
+        attrs.number(WIPHY, self.phy);
+        attrs.number(IFTYPE, role);
+        attrs.put(IFNAME, format!("{name}\0").as_bytes());
+        // Closing this socket also removes both interfaces on errors and SIGKILL.
+        attrs.put(SOCKET_OWNER, &[]);
+        if role == MONITOR {
+            // mac80211 defaults to OTHER_BSS and CONTROL. Keep the physical
+            // radio's BSSID filtering enabled and leave ACKs to the AP.
+            attrs.put(MONITOR_FLAGS, flags);
+        }
+        if let Some(mac) = mac {
+            attrs.put(MAC, mac);
+        }
+        let reply = self.nl.query(NEW_INTERFACE, &attrs)?;
+        let idx = number(&reply, IFINDEX).ok_or_else(invalid)?;
+        if idx == 0
+            || idx == self.parent
+            || number(&reply, WIPHY) != Some(self.phy)
+            || number(&reply, IFTYPE) != Some(role)
+        {
+            return Err(invalid());
+        }
+        // The Xbox-only udev rule keeps every interface on the USB radio
+        // unmanaged. A dongle session must never run nmcli.
+        if matches!(role, AP | P2P_GO) && !matches!(self.mode, Mode::Receiver { .. }) {
+            nm::claim_ap(name, idx, role == P2P_GO)?;
+            if number(&query(&self.nl, idx)?, IFTYPE) != Some(role) {
+                let mut attrs = Attributes::default();
+                attrs.number(IFINDEX, idx);
+                attrs.number(IFTYPE, role);
+                self.nl.apply(SET_INTERFACE, &attrs)?;
+            }
+        }
+        let info = query(&self.nl, idx)?;
+        let change = mac.filter(|addr| get(&info, MAC) != Some(addr.as_slice()));
+        if matches!(role, AP | P2P_GO) {
+            netlink::suppress_ap_addrgen(idx)?;
+        }
+        netlink::set_link(idx, true, change)?;
+        let info = query(&self.nl, idx)?;
+        if number(&info, IFTYPE) != Some(role)
+            || number(&info, WIPHY) != Some(self.phy)
+            || mac.is_some_and(|addr| get(&info, MAC) != Some(addr))
+        {
+            return Err(io::Error::other(
+                "driver did not accept the controller interface address",
+            ));
+        }
+        Ok(idx)
+    }
+
+    pub fn start(mut self) -> io::Result<Interfaces> {
+        let channel = self.scan[0];
+        let monitor_name = format!("xax{}rx", self.phy);
+        let watch = nm::StationWatch::new(self.concurrent);
+        if self.mode == Mode::Independent {
+            watch.start(&self.name)?;
+            watch.check()?;
+            println!("Wi-Fi disconnected. Serving controllers independently until Wi-Fi connects.");
+        }
+        if !matches!(self.mode, Mode::Receiver { .. }) {
+            // During profile reservation the station may roam or reconnect.
+            // Recheck before even creating a conventional AP on an idle card.
+            let station = query(&self.nl, self.parent)?;
+            if number(&station, WIPHY) != Some(self.phy) {
+                return Err(invalid());
+            }
+            let expected = (self.mode == Mode::Share).then(|| frequency(channel));
+            check_station(&station, expected)?;
+            if station_uses(&station, self.mac)? {
+                return Err(io::Error::other("Wi-Fi address conflict during startup"));
+            }
+        }
+        if self.policy.diagnostics {
+            self.nl.setup_diagnostics(true);
+        }
+        let ap = self
+            .create(self.ap_role, &format!("xax{}ap", self.phy), Some(&self.mac))
+            .map_err(|e| io::Error::other(format!("cannot add temporary Xbox AP: {e}")))?;
+        let monitor = self
+            .create(MONITOR, &monitor_name, None)
+            .map_err(|e| io::Error::other(format!("cannot add companion monitor: {e}")))?;
+        let station = if self.mode.is_shared() {
+            Station::shared(self.name, Some(monitor), watch)
+        } else {
+            Station::Exclusive
+        };
+        let channels = Channels {
+            parent: self.parent,
+            phy: self.phy,
+            station,
+            ap,
+            ap_role: self.ap_role,
+            mac: self.mac,
+            channel: Arc::new(Mutex::new(self.scan[0])),
+        };
+        channels.check_parent(&self.nl, self.scan[0])?;
+        let mut interfaces = Interfaces {
+            policy: self.policy,
+            feedback: if self.policy.feedback == Feedback::TryNl80211 {
+                feedback::Listener::open(&self.nl, self.phy, ap, self.mac)
+                    .inspect_err(|e| {
+                        eprintln!("Optional nl80211 management TX status unavailable ({e})")
+                    })
+                    .ok()
+            } else {
+                None
+            },
+            nl: self.nl,
+            channels,
+            monitor,
+        };
+        interfaces
+            .channels
+            .start_ap(&interfaces.nl, channel, false)?;
+        interfaces.check()?;
+        if self.policy.diagnostics {
+            interfaces.nl.setup_diagnostics(false);
+            let role = if self.ap_role == P2P_GO {
+                "P2P-GO"
+            } else {
+                "AP"
+            };
+            let status = if interfaces.feedback.is_some() {
+                "monitor and nl80211"
+            } else {
+                "monitor only"
+            };
+            println!(
+                "Channel {channel} · {role} and monitor active · listening for TX status via {status}"
+            );
+        }
+        Ok(interfaces)
+    }
+}

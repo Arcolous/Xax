@@ -4,7 +4,7 @@ mod qos;
 
 use super::*;
 use nix::libc;
-use std::{sync::mpsc, thread};
+use std::{cell::Cell, sync::mpsc, thread};
 
 fn op(code: u32, k: u32, jt: u8, jf: u8) -> libc::sock_filter {
     libc::sock_filter {
@@ -97,7 +97,7 @@ struct Sample {
     len: usize,
 }
 
-fn observed(data: &[u8]) -> Option<(frames::Radiotap, &[u8])> {
+pub(in crate::session::wifi) fn observed(data: &[u8]) -> Option<(frames::Radiotap, &[u8])> {
     let &[0, _, lo, hi] = data.first_chunk()? else {
         return None;
     };
@@ -505,7 +505,7 @@ fn management(
                             peer: dst,
                             kind: Kind::Sent(Reply::Pairing(_), ok),
                             ..
-                        }) = frames::parse(&mut data[..n], mac, io.generic_card())
+                        }) = frames::parse(&mut data[..n], mac, io.policy().monitor)
                         && dst == peer
                     {
                         ack = Some(ok);
@@ -524,7 +524,7 @@ fn management(
         sample_set("baseline", alias)?;
         let prepare = |peer| -> io::Result<()> {
             let start = Instant::now();
-            io.interfaces.pairing_station(peer, true)?;
+            io.interfaces.station(peer, Some(1))?;
             println!(
                 "{role} · station added in {} µs",
                 start.elapsed().as_micros()
@@ -534,11 +534,11 @@ fn management(
         prepare(alias)?;
         sample_set("unrelated", target)?;
         sample_set("prepared", alias)?;
-        io.interfaces.pairing_station(alias, false)?;
+        io.interfaces.station(alias, None)?;
         sample_set("removed", target)?;
         prepare(target)?;
         sample_set("prepared", target)?;
-        io.interfaces.pairing_station(target, false)
+        io.interfaces.station(target, None)
     };
     let go = plan.is_go();
     let result = compare(plan);

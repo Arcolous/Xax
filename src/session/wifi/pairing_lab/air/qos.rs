@@ -1,5 +1,5 @@
 //! Closed-beacon trial of the normal monitor injection path. The only
-//! destination is our independent USB radio. No station or key is installed.
+//! destination is our independent USB radio. No keys are installed.
 use super::*;
 use crate::session::wifi::{frames::CaptureRate, timing::Samples};
 use std::{collections::BTreeMap, fmt};
@@ -128,7 +128,10 @@ pub(super) fn measure(
     let beacons = socket::Socket::filtered_fd(monitor, |fd| super::filter(fd, mac, mac, &[]))?;
     let rx = socket::Socket::filtered_fd(monitor, |fd| filter(fd, mac, target))?;
     let io = socket::Socket::bind(plan.start()?, mac)?;
-    let mut peer = Peer::new(mac, target);
+    if io.policy().delivery == ControllerDelivery::DriverUapsd {
+        io.station(target, Some(1))?;
+    }
+    let mut peer = Peer::new(mac, target, io.policy().delivery);
     let (count, seconds) = if long { (LONG_SAMPLES, 65) } else { (3, 8) };
     let deadline = Instant::now() + Duration::from_secs(seconds);
     let mut complete = true;
@@ -206,6 +209,9 @@ pub(super) fn measure(
             complete &= seen != 0;
         }
     }
+    if io.policy().delivery == ControllerDelivery::DriverUapsd {
+        io.station(target, None)?;
+    }
     if !complete {
         return Err(io::Error::other(
             "inconclusive trial, missing one or more frame classes",
@@ -226,7 +232,7 @@ mod tests {
     }
 
     fn inputs() -> [Vec<u8>; 2] {
-        let peer = Peer::new(AP, USB);
+        let peer = Peer::new(AP, USB, ControllerDelivery::HostManaged);
         [
             peer.null.to_vec(),
             peer.encode(AP, false, &crate::gip::packet(4, SYSTEM, 1, &[]))

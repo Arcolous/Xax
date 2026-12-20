@@ -1,6 +1,6 @@
 //! Hardware trial for an already owned pad. Authenticate and save from
 //! scratch in a disposable profile, optionally at a new receiver address.
-mod air;
+pub(super) mod air;
 
 use super::*;
 use std::{
@@ -36,7 +36,7 @@ struct Fallback {
 impl Fallback {
     fn start(monitor: u32, old: Mac, peer: Mac) -> io::Result<Self> {
         Ok(Self {
-            fd: socket::Socket::monitor_fd(monitor, old, false)?,
+            fd: socket::Socket::monitor_fd(monitor, old, MonitorLayout::Reference)?,
             old,
             peer,
             observed: false,
@@ -59,7 +59,7 @@ impl Fallback {
                 Err(Errno::EAGAIN | Errno::EINTR) => break,
                 Err(e) => return Err(e.into()),
             };
-            if let Ok(frame) = frames::parse(&mut buf[..n], self.old, false)
+            if let Ok(frame) = frames::parse(&mut buf[..n], self.old, MonitorLayout::Reference)
                 && frame.peer == self.peer
                 && matches!(frame.kind, Kind::Associate { .. } | Kind::Reassociate)
             {
@@ -165,7 +165,7 @@ fn silent_control(
         let Some(n) = radio.io.read(&mut buf, power::POLL)? else {
             continue;
         };
-        let Ok(frame) = frames::parse(&mut buf[..n], radio.mac, radio.io.generic_card()) else {
+        let Ok(frame) = frames::parse(&mut buf[..n], radio.mac, radio.io.policy().monitor) else {
             continue;
         };
         let waiting = observer.first.is_none();
@@ -411,8 +411,8 @@ fn isolated_enrollment() -> io::Result<()> {
                     "need temporary station support and at most eight saved pads",
                 ));
             }
-            for (i, &peer) in original.paired().keys().enumerate() {
-                session.r.io.interfaces.add_station(peer, (i + 1) as u16)?;
+            for &peer in original.paired().keys() {
+                session.r.stations.add(&session.r.io, peer)?;
             }
             println!(
                 "Prepared transmit entries for {} saved addresses. No credentials loaded into the new profile.",

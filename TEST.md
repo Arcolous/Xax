@@ -93,6 +93,10 @@ cargo fmt --check
 
 ### Simulated Wi-Fi radios
 
+When adding a card-specific rule, register it in [hardware.rs](src/session/wifi/hardware.rs) and keep the driver and device matches in the corresponding [vendor module](src/session/wifi/hardware/). Test the matching device, a similar device that must stay unaffected and missing capabilities. Run `bash tests/wifi-hwsim.sh --check` to check the result through role selection, reporting and simulated controller sessions.
+
+The Intel simulations select `iwlwifi` through the same rules as startup. They check that both station creation and AP-side U-APSD are required for queued delivery. They cover pairing, saved reconnect, unpairing, channel changes and station removal before suspend.
+
 The offline `--check` suite covers split capability reports, per-radio frequency ranges and interface limits, station radio masks, AP and group owner selection, and beacon interval restrictions. It also replays protected input behind a 512-byte radiotap header and checks that a duplicate frame cannot deliver input twice. The separate Linux filter tests exercise the kernel's address checks at the 255-byte boundary and reject truncated frames and false address matches inside the radiotap header.
 
 The suite compares setup, protected command and null frames across generic and reference cards, including a rejected submission. Synthetic HT, VHT and HE headers exercise delivery reports and protected input. Only generic cards accept padded Identify reports. A failed, stale or malformed report must leave the pending retry intact. The tests also check feedback under continuous input, single-use [timing samples](WIFI.md#measure-host-timing-on-other-wi-fi-cards) and cumulative counts after the sample window fills.
@@ -112,7 +116,7 @@ unshare --user --map-root-user --net bash -ec '
 
 Inside a **disposable Linux VM** with no wireless hardware, no active NetworkManager and no existing simulator, run `bash tests/wifi-hwsim.sh --vm` as a regular user. The guest needs the build dependencies, Python 3, sudo, `iw`, `ip`, `hostapd`, `timeout`, `modprobe` and the kernel's `mac80211_hwsim` and `dummy` modules. The script builds Xax before using sudo. For a minimal guest, copy both executables into it and run `bash tests/wifi-hwsim.sh --vm PATH_TO_XAX PATH_TO_TEST_BINARY` as root.
 
-Two simulated radios exercise dedicated startup, cleanup after a monitor name collision, acknowledged and unacknowledged management transmissions, and shared startup on channel 1. The test checks station identity and carrier continuity and removes the simulator on exit. This covers the Linux interfaces. Physical firmware, controller pairing and input timing still require hardware tests.
+Two simulated radios exercise dedicated startup, cleanup after a monitor name collision, acknowledged and unacknowledged management transmissions, and shared startup on channel 1. The peer sets the power-management bit, sends Hello and polls on traffic ID 1. Its monitor must receive a kernel-generated empty reply and the queued Identify on traffic ID 6. Reassociation checks that the old station was removed. The test checks station identity and carrier continuity and removes the simulator on exit. Physical firmware, controller pairing and input timing still require hardware tests.
 
 ### Check a running shared session
 
@@ -216,13 +220,27 @@ Connect exactly one original or slim Xbox dongle online under `mt76x2u`. Start w
 
 The management observer filters management, ACK, RTS and CTS frames for the trial addresses and saved controllers. The kernel passes at most 64 frame bytes after the radiotap header. In `--timing`, the USB radio can automatically acknowledge its own address. Compare with the unanswered address and check the card’s reported ACK status. Neither destination simulates the controller’s receive window.
 
-Both QoS trials use a separate filter restricted to short, unprotected frames from the temporary AP to the USB radio. Each observed closed beacon permits one submission. The requested settings are 6 Mb/s for setup and HT20 MCS 6 with a long guard interval for play. `--qos` sends three frames per class, up to 12 in eight seconds. `--qos-long` allows up to 400 in 65 seconds. The limits cover the measurement loop. Allow extra time for service and interface setup and cleanup.
+Both QoS trials use a separate filter restricted to short, unprotected frames from the temporary AP to the USB radio. Each observed closed beacon permits one submission. The requested settings are 6 Mb/s for setup and HT20 MCS 6 with a long guard interval for play. With `controller_uapsd`, the test creates a station for the USB observer and the driver selects both rates. `--qos` sends three frames per class, up to 12 in eight seconds. `--qos-long` allows up to 400 in 65 seconds. The limits cover the measurement loop. Allow extra time for service and interface setup and cleanup.
 
 Each submission has a 60 ms observation window. Only matching first transmissions count toward the observed rate histogram and USB timing. The rate comes from the observer's radiotap data and appears as unknown when missing, conflicting or unsupported. Possible changes to sequence, traffic ID or other QoS bits are counted once per field per window. An earlier empty frame arriving late can also produce a sequence difference. The observer keeps waiting for an exact match.
 
 Both times start at the host send call. USB observation includes receiver and host delays. Compare the number of matches with the number sent before interpreting percentiles. A missing frame class makes the trial inconclusive. Neither trial verifies encrypted delivery, controller response or on-air latency.
 
 For enrollment comparisons the observer logs timing, rate, signal, sequence, retries and whether the reply payload matches. No frame bodies or addresses are saved. `Air` times are host observations, including USB batching. Prefer differences between nearby receiver TSFT readings when available. A radio ACK only identifies its destination. The counter includes only ACKs to the AP observed immediately after a matching reply within 1 ms. This correlation alone cannot prove delivery. A monitor can miss frames, especially short ACKs.
+
+### Killer AX1650s shared mode
+
+On Fedora 45 with Linux `7.3.9-300.fc45.x86_64`, a Killer Wi-Fi 6 AX1650s (PCI `8086:43f0`, `iwlwifi`) shared channel 161 with two original Xbox One controllers (`045e:02d1`, firmware 1.1.279.2). The saved controller originally associated and sent Hello, then timed out waiting for metadata. Changing command priority or spacing empty replies alone did not restore delivery.
+
+With AP-side U-APSD and a fixed setup rate, the pad still failed to acknowledge Identify. On the same conventional AP with driver-selected rates it acknowledged Identify, authenticated and delivered encrypted input. The release build retained the normal P2P-GO sharing policy. The first pad reconnected. The second acknowledged the first pairing reply and associated 2.560 seconds after submission. Both completed encrypted setup.
+
+During simultaneous stick movement, one 10-second sample showed 121.5 and 121.6 input reports/s. Both slots showed zero reconnects. The two-minute session recorded zero monitor socket drops.
+
+After installation the service reconnected both saved controllers with pairing closed. The shared channel rating went from stable at two minutes (long wake gaps in 2 of 54 measurement windows) to degraded at eight minutes (9 of 184 windows). Xax recorded zero link losses. This short test leaves long sessions, other channels and suspend unverified.
+
+The [`Unhandled alg` warnings](WIFI.md#intel-unhandled-alg-warnings) carried two [Intel receive status values](https://codebrowser.dev/linux/linux/drivers/net/wireless/intel/iwlwifi/fw/api/rx.h.html#228). Both `0x3000707` and `0x4000707` have `SEC_UNKNOWN` and `SRC_STA_FOUND` set with `KEY_VALID` clear. The high bits identify firmware stations 3 and 4 in this run. After slot 2 reported itself inactive, only `0x3000707` appeared in the next minute.
+
+With the AP active, [mac80211](https://codebrowser.dev/linux/linux/net/mac80211/iface.c.html#1435) can run the passive monitor without adding a monitor interface to the driver. The [Intel driver](https://codebrowser.dev/linux/linux/drivers/net/wireless/intel/iwlwifi/mvm/rxmq.c.html#507) still issues the warning and rate-limits messages. Warning counts cannot measure packet loss.
 
 ### Panda PAU0B dedicated mode
 
@@ -324,8 +342,8 @@ For shared testing, keep Wi-Fi connected and use `--share` on both the probe and
 The default Rust suite exercises capability combinations, policy conflicts, lost replies, interruption, marker cancellation, repeat suspend barriers, wake evidence and encrypted reconnect with a new key. These are simulations. The following commands run the focused checks without changing a radio or suspending the host.
 
 ```sh
-cargo test --locked --bin xax session::wifi::interface::
-cargo test --locked --bin xax session::wifi::tests::wake_test
+cargo test --locked --bin xax session::wifi::interface:: session::wifi::hardware::
+cargo test --locked --bin xax session::wifi::tests::shutdown::wake_test
 bash tests/wake-listener.sh --check
 ```
 

@@ -40,11 +40,11 @@ pub(super) enum Support {
 }
 
 impl Support {
-    pub(super) fn select(mode: Mode, basic_rates: [bool; 2], station_tx: bool) -> [Self; 2] {
-        basic_rates.map(|supported| match mode {
+    pub(super) fn select(mode: Mode, tx: hardware::TxCapabilities) -> [Self; 2] {
+        tx.basic_rates.map(|supported| match mode {
             Mode::Receiver { .. } => Self::Receiver,
             _ if !supported => Self::ApOnly,
-            _ if station_tx => Self::Station,
+            _ if tx.new_station => Self::Station,
             _ => Self::MonitorRetry,
         })
     }
@@ -56,7 +56,6 @@ pub(super) fn band(channel: u8) -> usize {
 
 #[derive(Default)]
 pub(super) struct Delivery {
-    pub(super) station: Option<Mac>,
     pub(super) sent: u8,
     pub(super) missed: u8,
     pub(super) acknowledged: bool,
@@ -138,7 +137,7 @@ impl<T: Air> Wifi<T> {
         }
         #[cfg(test)]
         if self.delivery.sent == 0 && self.pairing_support() == Support::Prepared {
-            self.delivery.station = Some(peer);
+            self.stations.hint = Some(peer);
         }
         let monitor = match self.pairing_support() {
             Support::MonitorRetry | Support::Station => self.delivery.missed != 0,
@@ -177,7 +176,7 @@ impl<T: Air> Wifi<T> {
                     if self.pairing_support() != Support::Station {
                         self.pairing_support[band(self.channel())] = Support::ApOnly;
                     }
-                    if self.io.generic_card() {
+                    if self.io.policy().prioritize_input {
                         deferred_refusal = Some(e);
                     } else {
                         report_refusal(e);
@@ -242,7 +241,6 @@ impl<T: Air> Session<'_, Wifi<T>> {
             }
         } else if self.pair.accepts(now) {
             self.r.delivery = Delivery {
-                station: self.r.delivery.station,
                 last_request: Some((sequence, now)),
                 window: Some(self.pair.until),
                 retry_until: (self.r.pairing_support() != Support::Receiver)
@@ -254,12 +252,7 @@ impl<T: Air> Session<'_, Wifi<T>> {
             self.handle(Some(Event::Pair(peer)), now)?;
             // The first actual sync request wins. Don't delay that reply
             // waiting for the driver to remove an unrelated hint.
-            if self
-                .r
-                .delivery
-                .station
-                .is_some_and(|address| address != peer)
-            {
+            if self.r.stations.hint.is_some_and(|address| address != peer) {
                 self.r.release_pairing_peer()?;
             }
             #[cfg(test)]
@@ -274,7 +267,7 @@ impl<T: Air> Session<'_, Wifi<T>> {
             }
             let signal = signal.map(|v| format!(" · {v} dBm")).unwrap_or_default();
             let request = if retry { "retry" } else { "request" };
-            let route = if self.r.delivery.station.is_some() {
+            let route = if self.r.stations.hint.is_some() {
                 "AP with temporary station"
             } else if self.r.delivery.monitor_tried {
                 "Monitor"
@@ -360,7 +353,7 @@ impl<T: Air> Session<'_, Wifi<T>> {
             || !self.pair.accepts(now)
             || !self.clients.0.is_empty()
             || self.r.delivery.window == Some(self.pair.until)
-            || self.r.delivery.station.is_some()
+            || self.r.stations.hint.is_some()
         {
             return Ok(());
         }
@@ -381,28 +374,7 @@ impl<T: Air> Session<'_, Wifi<T>> {
         {
             return Ok(false);
         }
-        if let Some(station) = self.r.delivery.station {
-            return Ok(station == peer);
-        }
-        if let Err(e) = self.r.io.pairing_station(peer, true) {
-            // An ambiguous netlink result must tear down our private AP.
-            // Never claim or remove an entry that the kernel says existed.
-            if matches!(
-                e.kind(),
-                io::ErrorKind::TimedOut | io::ErrorKind::Interrupted | io::ErrorKind::InvalidData
-            ) || e.raw_os_error() == Some(nix::libc::ENOBUFS)
-            {
-                return Err(e);
-            }
-            eprintln!("Temporary station unavailable ({e}). Keeping ordinary replies.");
-            return Ok(false);
-        }
-        self.r.delivery.station = Some(peer);
-        if Instant::now() >= window {
-            self.r.release_pairing_peer()?;
-            return Ok(false);
-        }
-        Ok(true)
+        self.r.stations.prepare_hint(&self.r.io, peer, window)
     }
 
     fn prepare_pairing_retry(&mut self, peer: Mac, now: Instant) -> io::Result<()> {
@@ -467,7 +439,7 @@ impl<T: Air> Session<'_, Wifi<T>> {
         }
         // The last submission closes the beacon even if its TX status
         // never arrives. The separate authentication deadline can be later.
-        if self.r.delivery.station.is_some()
+        if self.r.stations.hint.is_some()
             && self.r.delivery.window.is_some_and(|until| now >= until)
         {
             self.r.release_pairing_peer()?;

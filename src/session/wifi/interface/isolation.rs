@@ -1,7 +1,7 @@
 //! Opt-in hardware test. Exercise concurrent roles without a packet socket,
 //! controller identity, pairing window, or changes to saved connections.
 use super::*;
-use crate::session::wifi::{automatic_port, nm::nmcli};
+use crate::session::wifi::{automatic_port, hardware::queues, nm::nmcli};
 use std::{
     net::Ipv4Addr,
     process::{Command, Stdio},
@@ -40,29 +40,6 @@ fn received(name: &str) -> io::Result<u64> {
         .trim()
         .parse()
         .map_err(|_| invalid())
-}
-
-// Some mt76 drivers expose their software receive queues. If already
-// accessible, report numeric queue, queued, head and tail only.
-fn queues(phy: u32) -> String {
-    let file = format!("/sys/kernel/debug/ieee80211/phy{phy}/mt76/rx-queues");
-    let Ok(rows) = fs::read_to_string(file) else {
-        return String::new();
-    };
-    queue_summary(&rows)
-}
-
-fn queue_summary(rows: &str) -> String {
-    let mut summary = String::new();
-    for row in rows.lines().take(10) {
-        let mut fields = row.split('|').map(|v| v.trim().parse::<u32>());
-        if let [Some(Ok(q)), Some(Ok(n)), Some(Ok(head)), Some(Ok(tail))] =
-            std::array::from_fn(|_| fields.next())
-        {
-            summary.push_str(&format!(" q{q}={n}/{head}/{tail}"));
-        }
-    }
-    summary
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -237,11 +214,4 @@ fn shared_radio_roles() -> io::Result<()> {
         return Err(io::Error::other("Wi-Fi gateway unavailable after shutdown"));
     }
     Ok(())
-}
-
-#[test]
-fn queue_summaries_only_report_complete_numeric_rows() {
-    let input = " queue | hw-queued | head | tail |\n 0 | 1535 | 22 | 23 |\n 1 | 24 | 3 |\n 2 | 127 | 12 | 13 |\n";
-    assert_eq!(queue_summary(input), " q0=1535/22/23 q2=127/12/13");
-    assert!(queue_summary("unavailable").is_empty());
 }

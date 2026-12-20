@@ -288,7 +288,8 @@ mod tests {
 
     #[test]
     fn six_ghz_roam_resolves_the_role_for_each_destination_radio() {
-        use super::super::capabilities::{ModeSupport, tests::advertise};
+        use super::super::capabilities::{ModeSupport, tests::advertise, tx_capabilities};
+        use crate::session::wifi::hardware::tests::mt7922_card;
         let mut ap = combination(&[(2, &[STATION, AP])], 2, 1);
         ap.put(3, &[]);
         let go = combination(&[(2, &[STATION, P2P_GO])], 2, 2);
@@ -299,7 +300,10 @@ mod tests {
         add_radio(&mut phy, 1, &[(5_735_000, 5_895_000)], &[&go]);
         let mut station = Attributes::default();
         station.number(FREQ, 6135);
-        let choices = ModeSupport::roam_channels(card(&phy, &station), false);
+        let sharing = mt7922_card()
+            .card_policy(tx_capabilities(phy.bytes()))
+            .shared_role;
+        let choices = ModeSupport::roam_channels(card(&phy, &station), SharedRole::Automatic);
         assert_eq!(
             choices,
             [
@@ -316,15 +320,15 @@ mod tests {
             ]
         );
         assert_eq!(
-            ModeSupport::roam_channels(card(&phy, &station), true),
+            ModeSupport::roam_channels(card(&phy, &station), sharing),
             choices[1..]
         );
         station.number(VIF_RADIO_MASK, 1);
         assert_eq!(
-            ModeSupport::roam_channels(card(&phy, &station), false),
+            ModeSupport::roam_channels(card(&phy, &station), SharedRole::Automatic),
             choices[..1]
         );
-        assert!(ModeSupport::roam_channels(card(&phy, &station), true).is_empty());
+        assert!(ModeSupport::roam_channels(card(&phy, &station), sharing).is_empty());
     }
 
     #[test]
@@ -395,9 +399,8 @@ mod tests {
         add_radio(&mut phy, 1, &[HIGH], &[&shared]);
         let mut station = Attributes::default();
         station.number(FREQ, 2412);
-        let snapshot = |station: &Attributes| {
-            report::build(card(&phy, station), Path::new("/nonexistent"), false)
-        };
+        let snapshot =
+            |station: &Attributes| report::build(card(&phy, station), Path::new("/nonexistent"));
         let all = snapshot(&station);
         assert_eq!(all["multiple_radios"], true);
         assert_eq!(all["shared_ap"]["channels"], json!([1, 6, 36, 161]));
