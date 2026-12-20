@@ -102,7 +102,7 @@ fn listen(
             continue;
         }
         let (rt, mpdu) = packet.split_at(len);
-        let Some((flags, _)) = frames::radiotap(rt) else {
+        let Some((flags, _, _)) = frames::radiotap(rt) else {
             continue;
         };
         let frame = if flags & 0x10 != 0 {
@@ -253,13 +253,20 @@ fn wifi_trial(pattern: bool) -> io::Result<()> {
     signal_hook::flag::register(signal_hook::consts::SIGHUP, stop.clone())?;
     nm::require_reset()?;
     let mut plan = Plan::inspect(&name, Mode::Dedicated(None), false)?;
-    let mac = saved::automatic(&Bonds::state_dir()?, plan.mac)?;
+    let native = plan.mac;
+    let mac = saved::automatic(&Bonds::state_dir()?, native)?;
     plan.use_saved(mac)?;
     let _paused;
     let _reservation = control_socket::reserve(mac)?;
     let bonds = Bonds::open(mac)?;
-    plan.mode
-        .prefer_saved(&mut plan.scan, saved::Channel::load(&bonds).last);
+    saved::Channel::prepare(
+        plan.mode,
+        crate::session::wifi::Start::TestWake,
+        &mut plan.scan,
+        &bonds,
+        native,
+        mac,
+    );
     let channel = plan.scan[0];
     let peers: Vec<_> = bonds.paired().keys().copied().collect();
     let mut listener = simulated_listener(mac, channel, &peers)?;

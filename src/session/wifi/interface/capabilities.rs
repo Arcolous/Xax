@@ -216,7 +216,8 @@ impl Survey {
 
     pub(super) fn report(&self, driver: &str, mode: Mode) {
         let data = &self.hardware;
-        let channels = &self.channels;
+        let mut channels = self.channels.clone();
+        channels.sort_unstable();
         let dedicated = self.support(Mode::Dedicated(None));
         let shared = self.support(Mode::Share);
         if self.mt7922 {
@@ -236,6 +237,13 @@ impl Survey {
         println!("  Dedicated mode    {}", dedicated.describe());
         println!("  Shared mode       {}", shared.describe());
         if selected.unavailable().is_none() {
+            let policy = match mode {
+                Mode::Share => "Fixed to the Wi-Fi connection · passive optimization",
+                Mode::Dedicated(Some(_)) => "Fixed by --channel",
+                _ if channels.len() == 1 => "One permitted Xbox channel",
+                _ => "Automatic scanning and optimization",
+            };
+            println!("  Channel policy    {policy}");
             let [low, high] = basic_rates(data);
             let eligible = [
                 low && channels.iter().any(|&ch| ch <= 11),
@@ -338,15 +346,18 @@ mod tests {
         band(&mut phy, 1, 60);
         band(&mut phy, 1, 120);
         let rates = basic_rates(phy.bytes());
-        assert_eq!(Support::select(DEDICATED, 6, rates, false), Support::ApOnly);
         assert_eq!(
-            Support::select(Mode::Share, 161, rates, false),
+            Support::select(DEDICATED, rates, false)[pairing::band(6)],
+            Support::ApOnly
+        );
+        assert_eq!(
+            Support::select(Mode::Share, rates, false)[pairing::band(161)],
             Support::MonitorRetry
         );
         band(&mut phy, 0, 60);
         let rates = basic_rates(phy.bytes());
         assert_eq!(
-            Support::select(DEDICATED, 6, rates, false),
+            Support::select(DEDICATED, rates, false)[pairing::band(6)],
             Support::MonitorRetry
         );
         let receiver = Mode::Receiver {
@@ -354,7 +365,7 @@ mod tests {
             resume: None,
         };
         assert_eq!(
-            Support::select(receiver, 36, rates, true),
+            Support::select(receiver, rates, true)[pairing::band(36)],
             Support::Receiver
         );
     }
@@ -365,7 +376,8 @@ mod tests {
         let mut phy = Attributes::default();
         let mut list = Attributes::default();
         let select = |phy: &Attributes, channel| {
-            Support::select(Mode::Share, channel, [false, true], station_tx(phy.bytes()))
+            Support::select(Mode::Share, [false, true], station_tx(phy.bytes()))
+                [pairing::band(channel)]
         };
         assert_eq!(select(&phy, 161), Support::MonitorRetry);
         list.number(1, u32::from(DEL_STATION));
@@ -378,7 +390,7 @@ mod tests {
         assert_eq!(select(&phy, 6), Support::ApOnly);
         assert_eq!(select(&phy, 161), Support::Station);
         assert_eq!(
-            Support::select(DEDICATED, 6, [true, false], true),
+            Support::select(DEDICATED, [true, false], true)[pairing::band(6)],
             Support::Station
         );
     }

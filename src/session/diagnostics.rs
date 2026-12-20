@@ -244,26 +244,31 @@ impl History {
 }
 
 impl Client {
-    pub(super) fn sample_health(&mut self, now: Instant, channel: u8) {
-        if self.history.connected
-            && self
+    pub(super) fn sample_health(
+        &mut self,
+        now: Instant,
+        channel: u8,
+    ) -> Option<status::HealthSample> {
+        if !self.history.connected
+            || self
                 .rx_stats
                 .window
                 .start
-                .is_none_or(|start| now.saturating_duration_since(start) >= HEALTH_PERIOD)
+                .is_some_and(|start| now.saturating_duration_since(start) < HEALTH_PERIOD)
         {
-            self.record_health(now, channel);
+            return None;
         }
+        self.record_health(now, channel)
     }
 
-    fn record_health(&mut self, now: Instant, channel: u8) {
-        if let Some(sample) = self.rx_stats.finish_window(now, channel) {
-            let health = &mut self.history.health;
-            if health.len() == HEALTH_SAMPLES {
-                health.pop_back();
-            }
-            health.push_front((now, sample));
+    fn record_health(&mut self, now: Instant, channel: u8) -> Option<status::HealthSample> {
+        let sample = self.rx_stats.finish_window(now, channel)?;
+        let health = &mut self.history.health;
+        if health.len() == HEALTH_SAMPLES {
+            health.pop_back();
         }
+        health.push_front((now, sample));
+        Some(sample)
     }
 
     pub(super) fn observe_recovery(&mut self) {

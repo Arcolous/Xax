@@ -594,6 +594,7 @@ fn watch_follows_automatic_wifi_and_dongles_without_changing_explicit_ports() ->
 fn native_wifi_is_explicit_and_keeps_usb_status_separate() -> io::Result<()> {
     let usb = serde_json::to_value(diagnostic_snapshot())?;
     assert_eq!(usb["transport"], "direct_usb");
+    assert!(usb.get("passive_channel").is_none());
     assert!(usb["devices"][1]["wireless"].get("wifi_polling").is_none());
     for json in [true, false] {
         let mut options = parse("2 --port wifi:wlp96s0").unwrap();
@@ -605,6 +606,12 @@ fn native_wifi_is_explicit_and_keeps_usb_status_separate() -> io::Result<()> {
             view.usb = None;
             view.transport = Some(Transport::Wifi);
             view.channel_optimization = None;
+            view.passive_channel = Some(PassiveChannel {
+                quality: Some(ChannelQuality::Degraded),
+                windows: 9,
+                stalled_windows: 3,
+                link_losses: 2,
+            });
             let wireless = view.devices[1].wireless.as_mut().unwrap();
             wireless.history.health_history[0].wake_hz = Some(121.5);
             wireless.history.health_history[0].max_wake_interval_us = Some(56000);
@@ -631,6 +638,8 @@ fn native_wifi_is_explicit_and_keeps_usb_status_separate() -> io::Result<()> {
             assert!(adapters[0]["usb"].is_null());
             assert!(adapters[0]["product_id"].is_null());
             assert!(adapters[0].get("channel_optimization").is_none());
+            assert_eq!(adapters[0]["passive_channel"]["quality"], "degraded");
+            assert_eq!(adapters[0]["passive_channel"]["stalled_windows"], 3);
             assert_eq!(adapters[0]["devices"][0]["slot"], 2);
             let rate = &adapters[0]["devices"][0]["wireless"]["wifi_polling"];
             assert_eq!(rate["wake_hz"], 124.8);
@@ -645,6 +654,10 @@ fn native_wifi_is_explicit_and_keeps_usb_status_separate() -> io::Result<()> {
                 "{text}"
             );
             assert!(!text.contains("Automatic channel optimization"));
+            assert!(
+                text.contains("Passive channel optimization · degraded · shared channel fixed")
+            );
+            assert!(text.contains("Wake gaps in 3 of 9 windows · 2 link losses"));
             assert!(text.contains("124.8 Hz wake · 123.0 Hz input over 10.0 s"));
             assert!(text.contains("8.00 ms p50 · 8.20 ms p95 · 16.10 ms max (n=256)"));
             assert!(text.contains("Before loss · 124.8 Hz wake · 56.0 Hz input"));

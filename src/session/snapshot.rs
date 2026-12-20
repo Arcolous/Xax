@@ -218,6 +218,7 @@ impl<R: super::Wireless> Session<'_, R> {
             global_rumble: self.bonds.global_rumble,
             channel: Some(self.r.channel()),
             channel_optimization: self.optimizer.as_ref().map(|opt| opt.snapshot(now)),
+            passive_channel: self.passive.as_ref().map(|p| p.stats),
             usb,
             offline: self.archive.offline(now),
             connected: devices

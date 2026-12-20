@@ -69,6 +69,22 @@ impl Adapter {
         writeln!(out)?;
         let detail = selected.is_some();
         if detail {
+            if let Some(passive) = snapshot.passive_channel {
+                let quality = match passive.quality {
+                    Some(super::ChannelQuality::Stable) => "stable",
+                    Some(super::ChannelQuality::Degraded) => "degraded",
+                    None => "learning",
+                };
+                writeln!(
+                    out,
+                    "  Passive channel optimization · {quality} · shared channel fixed"
+                )?;
+                writeln!(
+                    out,
+                    "  Wake gaps in {} of {} windows · {} link losses",
+                    passive.stalled_windows, passive.windows, passive.link_losses
+                )?;
+            }
             if let Some(optimizer) = &snapshot.channel_optimization {
                 writeln!(out, "  Automatic channel optimization enabled")?;
                 if let Some(change) = optimizer.last_change {

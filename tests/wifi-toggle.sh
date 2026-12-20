@@ -3,10 +3,15 @@
 set -euo pipefail
 cd -- "$(dirname -- "$0")/.."
 cargo build --locked
-bwrap --unshare-user --uid 0 --gid 0 --unshare-pid --die-with-parent \
+runner=$(cargo test --locked --bin xax --no-run --message-format=json-render-diagnostics | python3 -c '
+import json, sys
+runner, = (m["executable"] for m in map(json.loads, sys.stdin)
+           if m.get("executable") and m["profile"]["test"] and m["target"]["name"] == "xax")
+print(runner)')
+bwrap --unshare-user --uid 0 --gid 0 --unshare-net --unshare-pid --die-with-parent \
     --ro-bind / / --dev /dev --proc /proc --tmpfs /run --tmpfs /tmp --tmpfs /sys \
     --tmpfs /etc --tmpfs /usr/local --tmpfs /var/lib --ro-bind "$PWD" /tmp/src \
-    --ro-bind /usr/bin /tmp/tools --tmpfs /usr/bin \
+    --ro-bind /usr/bin /tmp/tools --tmpfs /usr/bin --ro-bind "$runner" /tmp/scan-test \
     --chdir /tmp -- /tmp/tools/bash -euo pipefail <<'TEST'
 # Xax invokes nmcli by absolute path. Supply it even on hosts without NetworkManager.
 export PATH=/tmp/bin:/usr/bin:/tmp/tools
@@ -150,6 +155,8 @@ shift 3
 case "$*" in
     'call org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus GetNameOwner s fi.w1.wpa_supplicant1')
         echo "s \"$owner\"" ;;
+    "call :1.8 /fi/w1/wpa_supplicant1 fi.w1.wpa_supplicant1 GetInterface s wl-card")
+        echo "o \"$interface\"" ;;
     "get-property :1.8 $interface fi.w1.wpa_supplicant1.Interface CurrentNetwork")
         [[ ! -e /tmp/no-current ]] || exit 1
         echo "o \"$current\"" ;;
@@ -159,6 +166,16 @@ case "$*" in
     "get-property :1.8 /fi/w1/wpa_supplicant1 fi.w1.wpa_supplicant1 Interfaces")
         [[ -n ${interfaces:-} ]] || { echo "Access denied" >&2; exit 1; }
         echo "$interfaces" ;;
+    "--json=short get-property :1.8 $interface/Networks/1 fi.w1.wpa_supplicant1.Network Properties")
+        [[ -e /tmp/bgscan ]] || exit 1
+        printf '{"type":"a{sv}","data":{"bgscan":{"type":"s","data":"\\"%s\\""}}}\n' "$(< /tmp/bgscan)" ;;
+    "set-property :1.8 $interface/Networks/1 fi.w1.wpa_supplicant1.Network Properties a{sv} 1 bgscan s simple:30:-65:86400")
+        [[ $(< /tmp/bgscan) == simple:30:-65:300 ]] || exit 1
+        grep -q '"bgscan":{' "$RUNTIME_DIRECTORY/shared" || exit 1
+        echo simple:30:-65:86400 > /tmp/bgscan ;;
+    "set-property :1.8 $interface/Networks/1 fi.w1.wpa_supplicant1.Network Properties a{sv} 1 bgscan s simple:30:-65:300")
+        [[ ! -e /tmp/reject-scan && $(< /tmp/bgscan) == simple:30:-65:86400 ]] || exit 1
+        echo simple:30:-65:300 > /tmp/bgscan ;;
     "set-property :1.8 $interface/Networks/1 fi.w1.wpa_supplicant1.Network Properties a{sv} 1 bssid s any")
         [[ ! -e /tmp/reject-release ]] || exit 1
         [[ ! -e /sys/class/net/xax5ap && ! -e /sys/class/net/xax5rx ]] || exit 1
@@ -171,6 +188,39 @@ export interface=/fi/w1/wpa_supplicant1/Interfaces/3
 export owner=:1.8 current=$interface/Networks/1
 active=/org/freedesktop/NetworkManager/ActiveConnection/8
 echo "$active" > activation
+echo simple:30:-65:300 > bgscan
+trial=session::wifi::roam::tests::shared_scan_lifecycle
+./scan-test --list --ignored --exact "$trial" | grep -Fxq "$trial: test"
+./scan-test --ignored --exact "$trial"
+# Recover a direct session without changing its BSSID, and never overwrite
+# a replacement scan policy, supplicant object, or NetworkManager activation.
+scan_restore() {
+    cat > "$RUNTIME_DIRECTORY/shared" <<EOF
+{"parent":23,"phy":5,"activation":"$active","power_save":false,"network":null,"bgscan":{"owner":":1.8","interface":"$interface","path":"$interface/Networks/1"}}
+EOF
+    xax wifi restore wl-card
+    test ! -e "$RUNTIME_DIRECTORY/shared"
+}
+echo simple:30:-65:86400 > bgscan
+owner=:1.9 scan_restore
+current=$interface/Networks/2 scan_restore
+echo "${active}9" > activation
+scan_restore
+echo "$active" > activation
+[[ $(< bgscan) == simple:30:-65:86400 ]]
+echo simple:10:-80:90 > bgscan
+scan_restore
+[[ $(< bgscan) == simple:10:-80:90 ]]
+echo simple:30:-65:86400 > bgscan
+touch reject-scan
+if scan_restore; then exit 1; fi
+test -e "$RUNTIME_DIRECTORY/shared"
+rm reject-scan
+xax wifi restore wl-card
+[[ $(< bgscan) == simple:30:-65:300 ]]
+test ! -e "$RUNTIME_DIRECTORY/shared"
+test ! -e unpinned
+rm bgscan
 shared_restore() {
     cat > "$RUNTIME_DIRECTORY/shared" <<EOF
 {"parent":23,"phy":5,"activation":"$active","power_save":false,"network":{"owner":":1.8","interface":"$interface","path":"$interface/Networks/1"}}

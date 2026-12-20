@@ -1,9 +1,12 @@
 //! Scope station settings to a shared session and keep the active connection
 //! through a same-network move from 6 GHz to a compatible 5 GHz access point.
 use super::{
-    interface::{frequency, index, powersave, recent_ap},
+    interface::{frequency, index, powersave, recent_aps},
     nm::{marker, nmcli},
+    passive::History,
 };
+use crate::status::ChannelQuality;
+use serde::Deserialize;
 use std::{
     fs, io,
     os::unix::process::CommandExt,
@@ -12,20 +15,28 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
+use zeroize::Zeroizing;
 
 const SUPPLICANT: &str = "fi.w1.wpa_supplicant1";
 const ROOT: &str = "/fi/w1/wpa_supplicant1";
 const IFACE: &str = "fi.w1.wpa_supplicant1.Interface";
+const NETWORK: &str = "fi.w1.wpa_supplicant1.Network";
 
-fn busctl(args: &[&str]) -> io::Result<String> {
+// NetworkManager's multi-AP policy. During play use its single-AP long
+// interval, retaining the original weak-signal threshold and short timer.
+const NORMAL_SCAN: &str = "simple:30:-65:300";
+const PLAY_SCAN: &str = "simple:30:-65:86400";
+
+fn busctl_bytes(args: &[&str]) -> io::Result<Zeroizing<Vec<u8>>> {
     let result = Command::new("/usr/bin/busctl")
         .args(["--system", "--auto-start=no", "--timeout=3"])
         .args(args)
         .process_group(0)
         .output()?;
+    let bytes = Zeroizing::new(result.stdout);
     if !result.status.success() {
         let action = match args.first() {
-            Some(&"set-property") => "set the temporary access point restriction",
+            Some(&"set-property") => "update the temporary network setting",
             Some(&"call") if args.get(4) == Some(&"Roam") => "request the Wi-Fi roam",
             _ => "check the active Wi-Fi connection",
         };
@@ -33,7 +44,38 @@ fn busctl(args: &[&str]) -> io::Result<String> {
             "wpa_supplicant could not {action}"
         )));
     }
-    Ok(String::from_utf8_lossy(&result.stdout).trim().to_owned())
+    Ok(bytes)
+}
+
+fn busctl(args: &[&str]) -> io::Result<String> {
+    Ok(String::from_utf8_lossy(&busctl_bytes(args)?)
+        .trim()
+        .to_owned())
+}
+
+// The supplicant exposes its in-memory network options as one a{sv}.
+// Deserialize only bgscan. Never log the reply or include it in recovery
+// state. Its string uses wpa_supplicant.conf quoting on read, not on write.
+fn scan_matches(bytes: &[u8], expected: &str) -> io::Result<bool> {
+    #[derive(Deserialize)]
+    struct Property<T> {
+        #[serde(rename = "type")]
+        signature: String,
+        data: T,
+    }
+    #[derive(Deserialize)]
+    struct Options {
+        bgscan: Option<Property<String>>,
+    }
+    let reply: Property<Options> = serde_json::from_slice(bytes)
+        .map_err(|_| io::Error::other("invalid supplicant network options"))?;
+    if reply.signature != "a{sv}" {
+        return Err(io::Error::other("unexpected supplicant property type"));
+    }
+    Ok(reply
+        .data
+        .bgscan
+        .is_some_and(|v| v.signature == "s" && v.data == format!("\"{expected}\"")))
 }
 
 fn access_points(name: &str, refresh: bool) -> io::Result<String> {
@@ -54,6 +96,7 @@ fn access_points(name: &str, refresh: bool) -> io::Result<String> {
     ])
 }
 
+#[derive(Clone, Copy)]
 struct Ap<'a> {
     active: bool,
     mhz: u32,
@@ -107,8 +150,20 @@ pub(super) struct Target {
     pub channel: u8,
 }
 
+// Only a real, already-required transition from 6 GHz uses live evidence.
+// A probe inspects NetworkManager's cache without asking for a refresh.
+struct Selection<'a> {
+    recent: &'a dyn Fn(&str, u32) -> bool,
+    history: Option<&'a History>,
+}
+
 impl Target {
-    fn select(rows: &str, current: u32, channels: &[u8]) -> io::Result<Self> {
+    fn select(
+        rows: &str,
+        current: u32,
+        channels: &[u8],
+        live: Option<Selection<'_>>,
+    ) -> io::Result<Self> {
         let from = active(rows)
             .filter(|a| a.mhz == current && (5925..=7125).contains(&a.mhz))
             .ok_or_else(|| io::Error::other("cannot identify the active 6 GHz Wi-Fi network"))?;
@@ -130,13 +185,49 @@ impl Target {
                 .copied()
                 .find(|&c| c >= 36 && frequency(c) == mhz)
         };
-        let (channel, to) = rows.lines().filter_map(parse)
+        let candidates: Vec<_> = rows
+            .lines()
+            .filter_map(parse)
             .filter(eligible)
             .filter_map(|ap| Some((channel(ap.mhz)?, ap)))
+            .collect();
+        let (mut channel, mut to) = candidates.iter().copied()
             .max_by_key(|(_, ap)| ap.signal)
             .ok_or_else(|| io::Error::other(
                 "no compatible 5 GHz access point on this network. The 6 GHz connection was left unchanged"
             ))?;
+        if let Some(Selection { recent, history }) = live {
+            // Decide whether to refresh from the original strongest candidate
+            // alone. A stale preferred channel must never trigger a scan.
+            if !recent(to.bssid, to.mhz) {
+                return Err(io::Error::other(
+                    "no recent kernel scan result for the selected 5 GHz access point",
+                ));
+            }
+            if let Some(history) = history
+                && from.ssid.eq_ignore_ascii_case(&crate::hex(history.ssid()))
+            {
+                let rank = |ch| match history.quality(ch) {
+                    Some(ChannelQuality::Stable) => 2,
+                    None => 1,
+                    Some(ChannelQuality::Degraded) => 0,
+                };
+                // Keep signal strength decisive outside a five-point margin.
+                // Only a strictly better rating can change the normal choice.
+                if let Some((better, ap)) = candidates
+                    .into_iter()
+                    .filter(|(ch, ap)| to.signal - ap.signal <= 5 && rank(*ch) > rank(channel))
+                    .filter(|(_, ap)| recent(ap.bssid, ap.mhz))
+                    .max_by_key(|(ch, ap)| (rank(*ch), ap.signal))
+                {
+                    println!(
+                        "Shared channel history favors channel {better} over {channel} for the 5 GHz connection."
+                    );
+                    channel = better;
+                    to = ap;
+                }
+            }
+        }
         Ok(Self {
             original: from.bssid.into(),
             original_mhz: current,
@@ -151,30 +242,41 @@ impl Target {
         current: u32,
         channels: &[u8],
         refresh: bool,
+        history: Option<&History>,
     ) -> io::Result<Self> {
-        let cached = Self::select(&access_points(name, false)?, current, channels);
+        let rows = access_points(name, false)?;
         if !refresh {
-            return cached;
+            return Self::select(&rows, current, channels, None);
         }
-        let recent = |t: &Self| recent_ap(parent, &t.destination, frequency(t.channel));
-        if let Ok(target) = cached
-            && recent(&target)?
-        {
+        let recent = recent_aps(parent)?;
+        if let Ok(target) = Self::select(
+            &rows,
+            current,
+            channels,
+            Some(Selection {
+                recent: &recent,
+                history,
+            }),
+        ) {
             return Ok(target);
         }
-        let target = Self::select(&access_points(name, true)?, current, channels)?;
-        if !recent(&target)? {
-            return Err(io::Error::other(
-                "no recent kernel scan result for the selected 5 GHz access point",
-            ));
-        }
-        Ok(target)
+        let rows = access_points(name, true)?;
+        let recent = recent_aps(parent)?;
+        Self::select(
+            &rows,
+            current,
+            channels,
+            Some(Selection {
+                recent: &recent,
+                history,
+            }),
+        )
     }
 }
 
 // Bind all requests to one supplicant process. Its object paths can be
 // recycled when the daemon restarts.
-#[derive(serde::Serialize, serde::Deserialize)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 struct Network {
     owner: String,
     interface: String,
@@ -288,20 +390,31 @@ impl Network {
         }
     }
 
-    fn restrict(&self, bssid: &str) -> io::Result<()> {
-        // Update one in-memory field. Never request the full dictionary,
-        // which can include credentials, or write a saved connection.
+    fn has_scan(&self, policy: &str) -> io::Result<bool> {
+        let bytes = busctl_bytes(&[
+            "--json=short",
+            "get-property",
+            &self.owner,
+            &self.path,
+            NETWORK,
+            "Properties",
+        ])?;
+        scan_matches(&bytes, policy)
+    }
+
+    fn set(&self, key: &str, value: &str) -> io::Result<()> {
+        // Change exactly one in-memory option on the original network.
         busctl(&[
             "set-property",
             &self.owner,
             &self.path,
-            "fi.w1.wpa_supplicant1.Network",
+            NETWORK,
             "Properties",
             "a{sv}",
             "1",
-            "bssid",
+            key,
             "s",
-            bssid,
+            value,
         ])?;
         Ok(())
     }
@@ -336,11 +449,24 @@ struct Changes {
     parent: u32,
     phy: u32,
     activation: String,
+    // Only a 6 GHz roam owns a BSSID restriction. Direct sharing can
+    // independently own the background scan interval during play.
     network: Option<Network>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    bgscan: Option<Network>,
     power_save: bool,
 }
 
 impl Changes {
+    fn record(&self, name: &str) -> io::Result<()> {
+        if let Some(file) = marker(name, "shared") {
+            let temp = file.with_extension("tmp");
+            fs::write(&temp, serde_json::to_vec(self)?)?;
+            fs::rename(temp, file)?;
+        }
+        Ok(())
+    }
+
     fn same_card(&self, name: &str) -> io::Result<bool> {
         let path = Path::new("/sys/class/net").join(name);
         Ok(path.join("phy80211").try_exists()?
@@ -383,12 +509,38 @@ impl Changes {
             Err(e) if e.kind() == io::ErrorKind::NotConnected => false,
             Err(e) => return Err(e),
         };
-        let result = self.unpin();
+        // A failure restoring one setting must not strand the others.
+        let scans = self.restore_scans();
+        let pin = self.unpin();
         if self.power_save {
             powersave::set(self.parent, self.phy, true)?;
             println!("Restored Wi-Fi power saving.");
         }
-        result.map(|released| same_activation && released)
+        let scans = scans?;
+        let pin = pin?;
+        Ok(same_activation && scans && pin)
+    }
+
+    fn restore_scans(&self) -> io::Result<bool> {
+        let Some(network) = &self.bgscan else {
+            return Ok(true);
+        };
+        if !network.matches(true)? {
+            return Ok(false);
+        }
+        // Another client may have changed this same network in place.
+        let restore = || {
+            if !network.has_scan(PLAY_SCAN)? {
+                return Ok(false);
+            }
+            network.set("bgscan", NORMAL_SCAN)?;
+            println!("Restored Wi-Fi background scan timing.");
+            Ok(true)
+        };
+        match restore() {
+            Err(_) if network.network_removed() => Ok(false),
+            result => result,
+        }
     }
 
     fn unpin(&self) -> io::Result<bool> {
@@ -396,7 +548,7 @@ impl Changes {
             if !network.matches(true)? {
                 return Ok(false);
             }
-            match network.restrict("any") {
+            match network.set("bssid", "any") {
                 Err(_) if network.network_removed() => return Ok(false),
                 result => result?,
             }
@@ -502,6 +654,7 @@ impl<'a> SharedConnection<'a> {
                 phy,
                 activation: active,
                 network,
+                bgscan: None,
                 power_save: false,
             },
             target,
@@ -524,9 +677,6 @@ impl<'a> SharedConnection<'a> {
                 false
             }
         };
-        if guard.changes.network.is_none() && !guard.changes.power_save {
-            return Ok(None);
-        }
         if !guard.changes.same_station(name)? {
             return Err(io::Error::other("Wi-Fi changed before sharing could start"));
         }
@@ -536,14 +686,10 @@ impl<'a> SharedConnection<'a> {
         {
             return Err(io::Error::other("Wi-Fi changed after roaming"));
         }
-        if let Some(file) = marker(name, "shared") {
-            let temp = file.with_extension("tmp");
-            fs::write(&temp, serde_json::to_vec(&guard.changes)?)?;
-            fs::rename(temp, file)?;
-        }
+        guard.changes.record(name)?;
         guard.armed = true;
         if let (Some(to), Some(network)) = (&guard.target, &guard.changes.network) {
-            network.restrict(&to.destination)?;
+            network.set("bssid", &to.destination)?;
             println!("Holding the selected 5 GHz access point for this session.");
         }
         if guard.changes.power_save {
@@ -551,6 +697,44 @@ impl<'a> SharedConnection<'a> {
             println!("Paused Wi-Fi power saving for this session.");
         }
         Ok(Some(guard))
+    }
+
+    // Called on the watcher thread, only when the first controller becomes
+    // ready or the last one leaves. Never change a saved network profile.
+    pub fn set_playing(&mut self, playing: bool) -> io::Result<()> {
+        if playing == self.changes.bgscan.is_some() || !self.changes.same_station(self.name)? {
+            return Ok(());
+        }
+        if !playing {
+            self.changes.restore_scans()?;
+            self.changes.bgscan = None;
+            return self.changes.record(self.name);
+        }
+
+        let network = match &self.changes.network {
+            Some(pinned) => pinned.clone(),
+            None => Network::active(self.name)?,
+        };
+        if !network.has_scan(NORMAL_SCAN)?
+            || !network.matches(false)?
+            || !self.changes.same_station(self.name)?
+        {
+            return Ok(());
+        }
+        // Arm crash recovery before the write. Even a timed-out D-Bus
+        // request can have reached the supplicant.
+        self.changes.bgscan = Some(network);
+        if let Err(e) = self.changes.record(self.name) {
+            self.changes.bgscan = None;
+            return Err(e);
+        }
+        self.changes
+            .bgscan
+            .as_ref()
+            .unwrap()
+            .set("bgscan", PLAY_SCAN)?;
+        println!("Deferred periodic Wi-Fi scans during play. Weak-signal roaming remains enabled.");
+        Ok(())
     }
 
     fn move_to(&self, network: &Network, bssid: &str) -> io::Result<()> {
@@ -647,7 +831,9 @@ impl<'a> SharedConnection<'a> {
         if !unchanged()? {
             return Ok(());
         }
-        let recent = || recent_ap(self.changes.parent, &target.original, target.original_mhz);
+        let recent = || {
+            recent_aps(self.changes.parent).map(|seen| seen(&target.original, target.original_mhz))
+        };
         if !recent()? {
             // A forced roam to an expired BSS can disconnect an otherwise
             // healthy station. All Xbox interfaces and overrides are gone
@@ -681,6 +867,65 @@ impl Drop for SharedConnection<'_> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn scan_policy_requires_the_exact_quoted_network_option() -> io::Result<()> {
+        let reply = |value: &str| {
+            serde_json::to_vec(&serde_json::json!({
+                "type": "a{sv}",
+                "data": {
+                    "ssid": {"type":"s","data": "\"simple:30:-65:300\""},
+                    "bgscan": {"type":"s","data": value}
+                }
+            }))
+            .unwrap()
+        };
+        let original = reply(r#""simple:30:-65:300""#);
+        assert!(scan_matches(&original, NORMAL_SCAN)?);
+        assert!(!scan_matches(&original, PLAY_SCAN)?);
+        assert!(scan_matches(&reply(r#""simple:30:-65:86400""#), PLAY_SCAN)?);
+        for policy in [
+            "",
+            r#""""#,
+            NORMAL_SCAN,
+            r#""simple:30:-70:86400""#,
+            r#""simple:30:-65:300:1""#,
+            r#""learn:30:-65:300""#,
+        ] {
+            assert!(!scan_matches(&reply(policy), NORMAL_SCAN)?);
+        }
+        assert!(!scan_matches(
+            br#"{"type":"a{sv}","data":{}}"#,
+            NORMAL_SCAN
+        )?);
+        for invalid in [r#"{"type":"s","data":{}}"#, "private metadata"] {
+            let err = scan_matches(invalid.as_bytes(), NORMAL_SCAN).unwrap_err();
+            assert!(!err.to_string().contains(invalid));
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires the isolated station and service directory in tests/wifi-toggle.sh"]
+    fn shared_scan_lifecycle() -> io::Result<()> {
+        let name = "wl-card";
+        let file = marker(name, "shared").expect("missing simulated service directory");
+        assert!(!Path::new("/sys/class/net/wl-card").is_symlink());
+        let mut shared = SharedConnection::start(name, 23, 5, None)?.unwrap();
+        let network = Network::active(name)?;
+        assert!(network.has_scan(NORMAL_SCAN)?);
+        shared.set_playing(true)?;
+        assert!(network.has_scan(PLAY_SCAN)?);
+        let state: Changes = serde_json::from_slice(&fs::read(&file)?)?;
+        assert!(state.bgscan.is_some() && state.network.is_none());
+        shared.set_playing(false)?;
+        assert!(network.has_scan(NORMAL_SCAN)?);
+        shared.set_playing(true)?;
+        shared.prepare_wake()?;
+        assert!(network.has_scan(NORMAL_SCAN)?);
+        assert!(!file.try_exists()?);
+        Ok(())
+    }
+
     // The SSID bytes include both ':' and non-UTF-8 data.
     const SOURCE: &str = "*:6135 MHz:97:413AFF:WPA3:02:00:00:00:00:01";
     const GOOD: &str = ":5220 MHz:65:413AFF:WPA2 WPA3:02:00:00:00:00:02";
@@ -696,8 +941,9 @@ mod tests {
         let parent = index(&Path::new("/sys/class/net").join(&name))?;
         let rows = access_points(&name, false)?;
         let ap = active(&rows).ok_or_else(|| io::Error::other("no active access point"))?;
-        assert!(recent_ap(parent, ap.bssid, ap.mhz)?);
-        assert!(!recent_ap(parent, ap.bssid, 0)?);
+        let recent = recent_aps(parent)?;
+        assert!(recent(ap.bssid, ap.mhz));
+        assert!(!recent(ap.bssid, 0));
         Ok(())
     }
 
@@ -728,6 +974,7 @@ mod tests {
                 phy: 0,
                 activation: String::new(),
                 network: None,
+                bgscan: None,
                 power_save: false,
             },
             restore_on_exit: false,
@@ -757,21 +1004,86 @@ mod tests {
             GOOD,
         ]
         .join("\n");
-        let target = Target::select(&rows, 6135, &[1, 36, 40, 44]).unwrap();
+        let target = Target::select(&rows, 6135, &[1, 36, 40, 44], None).unwrap();
         assert_eq!(target.channel, 44);
         assert_eq!(target.original, "02:00:00:00:00:01");
         assert_eq!(target.destination, "02:00:00:00:00:02");
-        assert_eq!(Target::select(&rows, 6135, &[36]).unwrap().channel, 36);
-        assert!(Target::select(&rows, 6135, &[1, 40]).is_err());
+        assert_eq!(
+            Target::select(&rows, 6135, &[36], None).unwrap().channel,
+            36
+        );
+        assert!(Target::select(&rows, 6135, &[1, 40], None).is_err());
+    }
+
+    #[test]
+    fn passive_history_can_only_rank_fresh_nearby_candidates_on_a_required_roam() -> io::Result<()>
+    {
+        use ChannelQuality::{Degraded, Stable};
+        let mut salt = [0; 8];
+        openssl::rand::rand_bytes(&mut salt)?;
+        let dir = std::env::temp_dir().join(format!("xax-choices-{}", crate::hex(&salt)));
+        fs::create_dir(&dir)?;
+        let mut history = History::load(&dir, [2; 6], b"A:\xff", 0).unwrap();
+        let neighbor = ":5180 MHz:60:413AFF:WPA3:02:00:00:00:00:03";
+        let rows = |candidate: &str| format!("{SOURCE}\n{GOOD}\n{candidate}");
+        let choose = |rows: &str, history: &History, stale: u32| {
+            Target::select(
+                rows,
+                6135,
+                &[1, 36, 44],
+                Some(Selection {
+                    recent: &|_, mhz| mhz != stale,
+                    history: Some(history),
+                }),
+            )
+            .map(|target| target.channel)
+        };
+        let close = rows(neighbor);
+        assert_eq!(choose(&close, &history, 0)?, 44);
+        history.remember(36, Stable);
+        assert_eq!(choose(&close, &history, 0)?, 36);
+        assert_eq!(choose(&close, &history, 5180)?, 44);
+        assert!(choose(&close, &history, 5220).is_err());
+        for rejected in [
+            neighbor.replace(":60:", ":59:"),
+            neighbor.replace("WPA3", "WPA2"),
+            neighbor.replace("413AFF", "413AFE"),
+            neighbor.replace("5180", "2412"),
+            neighbor.replace("5180", "5200"),
+        ] {
+            assert_eq!(choose(&rows(&rejected), &history, 0)?, 44);
+        }
+        assert_eq!(choose(&close.replace("413AFF", "414AFF"), &history, 0)?, 44);
+        assert!(choose(&close.replace("6135", "5220"), &history, 0).is_err());
+        history.remember(44, Stable);
+        assert_eq!(choose(&close, &history, 0)?, 44);
+        history.remember(44, Degraded);
+        assert_eq!(choose(&close, &history, 0)?, 36);
+        // Probes and the normal channel/signal checks are independent of history.
+        assert_eq!(Target::select(&close, 6135, &[36, 44], None)?.channel, 44);
+        assert_eq!(
+            Target::select(
+                &close,
+                6135,
+                &[44],
+                Some(Selection {
+                    recent: &|_, _| true,
+                    history: Some(&history),
+                })
+            )?
+            .channel,
+            44
+        );
+        fs::remove_dir_all(dir)
     }
 
     #[test]
     fn missing_ambiguous_or_changed_station_cannot_trigger_a_roam() {
         let rows = format!("{SOURCE}\n{GOOD}");
-        assert!(Target::select(GOOD, 6135, &[44]).is_err());
-        assert!(Target::select(&format!("{SOURCE}\n{rows}"), 6135, &[44]).is_err());
-        assert!(Target::select(&rows, 6115, &[44]).is_err());
-        assert!(Target::select(&rows.replace("6135", "5180"), 5180, &[44]).is_err());
+        assert!(Target::select(GOOD, 6135, &[44], None).is_err());
+        assert!(Target::select(&format!("{SOURCE}\n{rows}"), 6135, &[44], None).is_err());
+        assert!(Target::select(&rows, 6115, &[44], None).is_err());
+        assert!(Target::select(&rows.replace("6135", "5180"), 5180, &[44], None).is_err());
     }
 
     #[test]
@@ -785,7 +1097,7 @@ mod tests {
             GOOD.replace("WPA2 WPA3", "--"),
             GOOD.replace("WPA2 WPA3", "WPA30"),
         ] {
-            assert!(Target::select(&format!("{SOURCE}\n{row}"), 6135, &[44]).is_err());
+            assert!(Target::select(&format!("{SOURCE}\n{row}"), 6135, &[44], None).is_err());
         }
     }
 }

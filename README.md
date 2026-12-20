@@ -156,13 +156,13 @@ On other distributions, install a C toolchain, `pkg-config`, OpenSSL development
 
 The [optional Wi-Fi service](WIFI.md#dongle-priority) is off by default. Run `sudo xax wifi on` to enable it across reboots. [First pairing without a dongle](TEST.md#fresh-pairing-without-a-dongle) is experimental, even on cards that reconnect saved controllers reliably. With no receiver attached, `xax probe`, `xax status` and controller commands automatically use the enabled card. Plugging in an Xbox receiver gives it priority.
 
-**Shared** is the default when using a computer card. The service waits for a connection at boot and after a disconnect. Wi-Fi can reconnect automatically. On 6 GHz, Xax can [temporarily move to 5 GHz](WIFI.md#internet-on-the-same-radio) on the same network and hold that access point during play. Sharing can temporarily disable Wi-Fi power saving, increasing battery use. Xax leaves saved network profiles unchanged.
+**Shared** is the default when using a computer card. The service waits for a connection at boot and after a disconnect. Xbox Wireless stays on the network’s channel. [Passive optimization](WIFI.md#passive-optimization-in-shared-mode) learns from controller traffic without requesting network scans. During play, Xax can [defer five-minute background scans](WIFI.md#background-scans-during-play) while keeping weak-signal scans available. Wi-Fi can reconnect automatically. On 6 GHz, Xax can [temporarily move to 5 GHz](WIFI.md#internet-on-the-same-radio) on the same network and hold that access point during play. Sharing can temporarily disable Wi-Fi power saving, increasing battery use. Xax leaves saved network profiles unchanged.
 
 **Sharing can interrupt Wi-Fi, even after Xax exits.** If Xax detects a [receive stall](WIFI.md#checking-the-link), it stops and leaves recovery to the network manager.
 
-**Dedicated** waits for an idle card. Xax leaves existing Wi-Fi connections alone. While using the card, Xax pauses scans and automatic connections if NetworkManager and `nmcli` both support it (1.58 or later). Use another interface for internet access.
+**Dedicated** waits for an idle card. Xax [scans Xbox channels](WIFI.md#automatic-channel-scanning) for pairing and reconnects. After repeated link problems, [automatic optimization](WIFI.md#automatic-channel-optimization) can try another channel once the last player disconnects. Xax pauses NetworkManager’s network scans and automatic connections when NetworkManager and `nmcli` both support it (1.58 or later). Use another interface for internet access.
 
-Replace `INTERFACE` with your Wi-Fi card’s name. Stop the service before starting a manual session on that card. Manual commands default to sharing. Use `--dedicated` to select an idle card, or `--channel N` to choose its channel. For manual sessions, add `--port wifi:INTERFACE` to controller commands.
+Replace `INTERFACE` with your Wi-Fi card’s name. Stop the service before starting a manual session on that card. Manual commands default to sharing. Use `--dedicated` to select an idle card, or `--channel N` to lock it to one channel. For manual sessions, add `--port wifi:INTERFACE` to controller commands.
 
 
 ### Pairing and service management

@@ -6,6 +6,7 @@ use crate::wire::Mac;
 pub(super) struct Incoming<'a> {
     pub peer: Mac,
     pub signal: Option<i8>,
+    pub mhz: Option<u16>,
     pub kind: Kind<'a>,
 }
 
@@ -37,7 +38,7 @@ pub(super) enum Kind<'a> {
     Data(&'a [u8; 26], &'a mut [u8]),
 }
 
-pub(super) fn radiotap(rt: &[u8]) -> Option<(u8, Option<i8>)> {
+pub(super) fn radiotap(rt: &[u8]) -> Option<(u8, Option<i8>, Option<u16>)> {
     let bits = u32::from_le_bytes(rt.get(4..8)?.try_into().ok()?);
     let mut end = 8;
     while rt[end - 1] & 128 != 0 {
@@ -55,9 +56,16 @@ pub(super) fn radiotap(rt: &[u8]) -> Option<(u8, Option<i8>)> {
     if bits & 4 != 0 {
         end += 1;
     } // rate
-    if bits & 8 != 0 {
-        end = end.next_multiple_of(2) + 4;
-    } // channel
+    let mhz = if bits & 8 != 0 {
+        let start = end.next_multiple_of(2);
+        end = start + 4; // channel frequency and flags
+        Some(u16::from_le_bytes(
+            rt.get(start..start + 2)?.try_into().ok()?,
+        ))
+        .filter(|&f| f != 0)
+    } else {
+        None
+    };
     if bits & 16 != 0 {
         end = end.next_multiple_of(2) + 2;
     } // FHSS
@@ -66,7 +74,7 @@ pub(super) fn radiotap(rt: &[u8]) -> Option<(u8, Option<i8>)> {
     } else {
         None
     };
-    (end <= rt.len() && flags & 0x40 == 0).then_some((flags, signal))
+    (end <= rt.len() && flags & 0x40 == 0).then_some((flags, signal, mhz))
 }
 
 pub(super) fn parse(data: &mut [u8], mac: Mac) -> Option<Incoming<'_>> {
@@ -129,9 +137,10 @@ pub(super) fn parse(data: &mut [u8], mac: Mac) -> Option<Incoming<'_>> {
             peer: header[4..10].try_into().ok()?,
             kind: Kind::Sent(stage, acked),
             signal: None,
+            mhz: None,
         });
     }
-    let (flags, signal) = radiotap(rt)?;
+    let (flags, signal, mhz) = radiotap(rt)?;
     let mpdu = if flags & 0x10 != 0 {
         mpdu.split_last_chunk_mut::<4>()?.0
     } else {
@@ -182,5 +191,10 @@ pub(super) fn parse(data: &mut [u8], mac: Mac) -> Option<Incoming<'_>> {
         }
         _ => return None,
     };
-    Some(Incoming { peer, signal, kind })
+    Some(Incoming {
+        peer,
+        signal,
+        mhz,
+        kind,
+    })
 }

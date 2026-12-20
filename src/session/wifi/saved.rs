@@ -1,12 +1,17 @@
 //! Select one radio identity without merging or copying its credentials.
-use super::{Bonds, Mac};
-use crate::session::DeviceTarget;
+use super::{Bonds, Mac, Mode, Start, passive};
+use crate::session::{DeviceTarget, ReconnectChannel};
 use std::{
     fs::{self, File},
     io::{self, Read, Write},
     os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
 };
+
+pub(super) enum Writer {
+    Channel(Channel),
+    Shared(passive::History),
+}
 
 // A tuning hint is disposable. Keep it separate from controller credentials
 // so an unreadable hint can never prevent authentication or change a bond.
@@ -16,11 +21,40 @@ pub(super) struct Channel {
 }
 
 impl Channel {
-    pub fn load(bonds: &Bonds) -> Self {
-        let path = bonds.channel_path();
+    // The channel file always belongs to the physical radio. A borrowed
+    // profile can seed the first scan, but never receives the card's writes.
+    pub fn prepare(
+        mode: Mode,
+        start: Start,
+        scan: &mut Vec<u8>,
+        bonds: &Bonds,
+        radio: Mac,
+        profile: Mac,
+    ) -> (Option<Self>, Option<ReconnectChannel>) {
+        if !mode.automatic_channels() || start == Start::Triggers {
+            return (None, None);
+        }
+        let saved = Self::load(bonds, radio);
+        let reconnect = (!bonds.paired().is_empty()).then(|| {
+            let hint = match saved.last {
+                Some(ch) if scan.contains(&ch) => Some(ch),
+                _ if radio != profile => Self::load(bonds, profile).last,
+                _ => None,
+            };
+            mode.prefer_saved(scan, hint)
+        });
+        if start == Start::TestWake {
+            // The diagnostic verifies the same AP across one suspend cycle.
+            scan.truncate(1);
+        }
+        ((!start.read_only()).then_some(saved), reconnect)
+    }
+
+    pub(super) fn load(bonds: &Bonds, radio: Mac) -> Self {
+        let path = bonds.channel_path(radio);
         let last = Self::read(&path).unwrap_or_else(|e| {
             if e.kind() != io::ErrorKind::NotFound {
-                eprintln!("Cannot read the receiver channel: {e}");
+                eprintln!("Cannot read the saved radio channel: {e}");
             }
             None
         });
@@ -45,15 +79,14 @@ impl Channel {
             .filter(|ch| ch.to_string() == number))
     }
 
-    // Called by the receiver watcher, never by the input thread. The radio
-    // reservation serializes writers for this adapter, including across ports.
+    // File I/O runs on the interface watcher, outside the input loop.
     pub fn remember(&mut self, channel: u8) {
         if channel == 0 || self.last == Some(channel) {
             return;
         }
         self.last = Some(channel);
         if let Err(e) = self.store(channel) {
-            eprintln!("Cannot save receiver channel {channel}: {e}");
+            eprintln!("Cannot save radio channel {channel}: {e}");
         }
     }
 

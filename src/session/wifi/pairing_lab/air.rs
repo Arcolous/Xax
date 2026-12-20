@@ -97,7 +97,7 @@ fn sample(data: &[u8], mac: Mac, old: Mac, peers: &[Mac]) -> Option<Sample> {
         return None;
     };
     let (rt, body) = data.split_at_checked(usize::from(u16::from_le_bytes([lo, hi])))?;
-    let (flags, signal) = frames::radiotap(rt)?;
+    let (flags, signal, _) = frames::radiotap(rt)?;
     if rt[5] & 0x80 != 0 {
         return None; // never trust the observer's own TX status
     }
@@ -410,7 +410,7 @@ pub(super) fn timing(plan: Plan, passive: Plan, name: &str, stop: &AtomicBool) -
     };
     let compare = |plan: Plan| -> io::Result<()> {
         let role = if plan.is_go() { "P2P-GO" } else { "AP" };
-        if plan.pairing_support() != pairing::Support::Station {
+        if plan.pairing_support[pairing::band(channel)] != pairing::Support::Station {
             return Err(io::Error::other(
                 "card lacks temporary station support on this channel",
             ));

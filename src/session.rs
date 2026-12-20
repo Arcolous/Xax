@@ -1891,6 +1891,7 @@ type Inbox = mpsc::Receiver<io::Result<Packet>>;
 struct Session<'a, R> {
     r: &'a mut R,
     optimizer: Option<channels::Optimizer>,
+    passive: Option<channels::Passive>,
     clients: Clients,
     reconnects: Reconnects,
     archive: diagnostics::Archive,
@@ -1913,6 +1914,7 @@ impl<'a, R: Wireless> Session<'a, R> {
         Self {
             r,
             optimizer,
+            passive: None,
             clients: Clients::default(),
             reconnects: Reconnects::default(),
             archive: diagnostics::Archive::default(),
@@ -2226,8 +2228,16 @@ impl<'a, R: Wireless> Session<'a, R> {
 
     fn maintenance(&mut self, inhibitor: &mut crate::power::Inhibitor, now: Instant) {
         let channel = self.r.channel();
-        for client in self.clients.0.values_mut() {
-            client.sample_health(now, channel);
+        for (&slot, client) in &mut self.clients.0 {
+            if let Some(window) = client.sample_health(now, channel)
+                && let Some(passive) = &mut self.passive
+            {
+                let eligible = self.pair.opened_at.is_none()
+                    && self.pair.candidate.is_none()
+                    && client.input_ready()
+                    && client.retirement().is_none();
+                passive.observe(slot, client.associated, eligible.then_some(window), now);
+            }
         }
         self.bonds.refresh_global_rumble();
         let active = self

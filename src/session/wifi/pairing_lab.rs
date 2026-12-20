@@ -227,6 +227,7 @@ fn silent_control_requires_a_request_from_the_same_saved_controller() {
     let pair = |peer| Incoming {
         peer,
         signal: None,
+        mhz: None,
         kind: Kind::Pair {
             sequence: 1,
             retry: false,
@@ -235,6 +236,7 @@ fn silent_control_requires_a_request_from_the_same_saved_controller() {
     let assoc = |peer| Incoming {
         peer,
         signal: None,
+        mhz: None,
         kind: Kind::Associate { power_on: false },
     };
     assert_eq!(control.observe(pair(other), at, &saved), None);
@@ -356,7 +358,7 @@ fn isolated_enrollment() -> io::Result<()> {
         None
     };
     let phy = plan.phy;
-    let mut support = plan.pairing_support();
+    let mut support = plan.pairing_support[pairing::band(channel)];
     if variant == "--monitor-first" {
         if !matches!(
             support,
@@ -379,7 +381,7 @@ fn isolated_enrollment() -> io::Result<()> {
     radio.trial_peers = Some(original.paired().keys().copied().collect());
     radio.shared = mode == Mode::Share && !reference;
     radio.trial_start = observer.as_ref().map(|o| o.start);
-    radio.pairing_support = support;
+    radio.pairing_support = [support; 2];
     let mut session = Session::new(&mut radio, false, Instant::now(), bonds);
     let mut passed = false;
     let role = if observer.is_some() {
@@ -412,7 +414,7 @@ fn isolated_enrollment() -> io::Result<()> {
                 "Prepared transmit entries for {} saved addresses. No credentials loaded into the new profile.",
                 original.paired().len()
             );
-            session.r.pairing_support = pairing::Support::Prepared;
+            session.r.pairing_support = [pairing::Support::Prepared; 2];
         }
         let now = Instant::now();
         session.start_pairing(now)?;

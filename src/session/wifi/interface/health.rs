@@ -338,7 +338,7 @@ mod tests {
     #[test]
     #[ignore = "read counters on a running shared session with XAX_TEST_WIFI set"]
     fn linux_wifi_shared_reception() -> std::io::Result<()> {
-        use super::super::{FREQ, WIPHY, index, query, valid_name};
+        use super::super::{FREQ, SSID, WIPHY, index, query, valid_name};
         use std::{io, path::Path, thread, time::Duration};
         let name = std::env::var("XAX_TEST_WIFI").unwrap_or_default();
         if !valid_name(&name) {
@@ -346,6 +346,9 @@ mod tests {
         }
         let parent = index(&Path::new("/sys/class/net").join(name))?;
         let station = query(&Nl80211::open()?, parent)?;
+        let identified = get(&station, SSID)
+            .is_some_and(|ssid| (1..=32).contains(&ssid.len()) && ssid.iter().any(|&b| b != 0));
+        println!("Station provides a network identity for passive history: {identified}");
         let phy = number(&station, WIPHY).unwrap();
         let mhz = number(&station, FREQ).unwrap();
         let mut watch = Watch::new(&format!("xax{phy}rx"), mhz).unwrap();

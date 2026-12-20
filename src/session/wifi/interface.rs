@@ -13,7 +13,7 @@ mod wake_lab;
 pub(super) mod wow;
 
 use super::netlink::{self, Attributes, Nl80211, attributes, get, number};
-use super::roam;
+use super::{pairing, passive, roam, saved};
 use crate::session::ReconnectChannel;
 use crate::wire::{self, Mac};
 use std::{
@@ -321,10 +321,11 @@ fn last_seen_ms(results: &[u8], mac: &Mac, mhz: u32, associated: bool) -> Option
 
 // NetworkManager can retain a BSSID after cfg80211 expires it. Check the
 // kernel's cache on this exact station before asking the supplicant to roam.
-pub(super) fn recent_ap(parent: u32, bssid: &str, mhz: u32) -> io::Result<bool> {
-    let mac = unicast_address(bssid)?;
+pub(super) fn recent_aps(parent: u32) -> io::Result<impl Fn(&str, u32) -> bool> {
     let results = scan_cache(&Nl80211::open()?, parent)?;
-    Ok(seen_recently(&results, &mac, mhz))
+    Ok(move |bssid: &str, mhz: u32| {
+        unicast_address(bssid).is_ok_and(|mac| seen_recently(&results, &mac, mhz))
+    })
 }
 
 fn seen_recently(results: &[u8], mac: &Mac, mhz: u32) -> bool {
@@ -510,24 +511,30 @@ fn prefer_channel(scan: &mut [u8], channel: u8) {
 }
 
 impl Mode {
-    // Choose once before creating the AP. Only receivers may retune it.
-    pub fn scan_order(self, available: &[u8]) -> &[u8] {
-        if matches!(self, Self::Receiver { .. }) {
-            available
-        } else {
-            &available[..1]
+    pub fn automatic_channels(self) -> bool {
+        matches!(self, Self::Receiver { .. } | Self::Dedicated(None))
+    }
+
+    // Restrict the plan before exposing it to pairing, reconnect or optimization.
+    pub(super) fn scan_order(self, mut available: Vec<u8>, first: u8) -> Vec<u8> {
+        prefer_channel(&mut available, first);
+        if !self.automatic_channels() {
+            // Shared mode must stay on the station's primary channel, even
+            // when the driver advertises multiple channel contexts.
+            available.truncate(1);
         }
+        available
     }
 
     // Inspection already put any permitted resume channel first. A saved
     // hint cannot displace it or add a channel to the approved list.
     pub fn prefer_saved(self, scan: &mut [u8], saved: Option<u8>) -> ReconnectChannel {
-        match self {
-            Self::Receiver { resume, .. } if resume == Some(scan[0]) => {
-                return ReconnectChannel::Confirmed;
-            }
-            Self::Receiver { .. } | Self::Dedicated(None) => {}
-            Self::Share | Self::Dedicated(Some(_)) => return ReconnectChannel::Candidate,
+        if let Self::Receiver {
+            resume: Some(ch), ..
+        } = self
+            && ch == scan[0]
+        {
+            return ReconnectChannel::Confirmed;
         }
         if let Some(ch) = saved {
             prefer_channel(scan, ch);
@@ -541,9 +548,9 @@ impl Mode {
 
 pub(super) struct Plan {
     nl: Nl80211,
+    pub history: Option<passive::History>,
     pub phy: u32,
-    basic_rates: [bool; 2],
-    station_tx: bool,
+    pub pairing_support: [pairing::Support; 2],
     parent: u32,
     roam: Option<(roam::Target, Sharing)>,
     pub mac: Mac,
@@ -607,13 +614,10 @@ impl Survey {
         }
         let current = active_frequency(&station, &path)?;
         let hardware = hardware(&nl, phy)?;
-        let mut channels: Vec<_> = CHANNELS
+        let channels = CHANNELS
             .into_iter()
             .filter(|&c| allowed(&hardware, c))
             .collect();
-        if !receiver {
-            channels.sort_unstable();
-        }
         let survey = Self {
             nl,
             phy,
@@ -673,7 +677,7 @@ impl Survey {
             hardware,
             mt7922,
             current,
-            mut channels,
+            channels,
         } = self;
         let ap_role = support.role;
         let sharing = support.combination;
@@ -698,9 +702,15 @@ impl Survey {
             eprintln!("MT7922 is already transmitting without reception. Leaving Wi-Fi unchanged.");
             return Err(io::Error::other(super::ReceptionStalled));
         }
+        // GET_INTERFACE already supplied the station's binary SSID. Without
+        // it we can still measure this session, but cannot reuse observations.
+        let history = get(&station, SSID)
+            .filter(|_| mode == Mode::Share && !probe)
+            .and_then(|ssid| passive::History::open(mac, ssid));
         let roam = if let (Mode::Share, Some(mhz @ 5925..=7125)) = (mode, current) {
             sharing.check(&station, || None)?;
-            let target = roam::Target::find(name, parent, mhz, &channels, !probe)?;
+            let target =
+                roam::Target::find(name, parent, mhz, &channels, !probe, history.as_ref())?;
             if probe {
                 println!(
                     "Sharing would roam from 6 GHz to 5 GHz on this network. Wi-Fi is unchanged."
@@ -717,16 +727,19 @@ impl Survey {
             Some((target, _)) => target.channel,
             None => check_channel(mode, current, &channels)?,
         };
-        prefer_channel(&mut channels, channel);
         Ok(Plan {
             nl,
+            history,
             phy,
-            basic_rates: capabilities::basic_rates(&hardware),
-            station_tx: capabilities::station_tx(&hardware),
+            pairing_support: pairing::Support::select(
+                mode,
+                capabilities::basic_rates(&hardware),
+                capabilities::station_tx(&hardware),
+            ),
             parent,
             roam,
             mac,
-            scan: channels,
+            scan: mode.scan_order(channels, channel),
             mode,
             wake: None,
             ap_role,
@@ -758,12 +771,6 @@ pub(super) fn probe(name: &str, mode: Mode) -> io::Result<()> {
 }
 
 impl Plan {
-    // Resolve this after selecting the final channel, including a saved
-    // channel or a shared station's temporary roam.
-    pub fn pairing_support(&self) -> super::pairing::Support {
-        super::pairing::Support::select(self.mode, self.scan[0], self.basic_rates, self.station_tx)
-    }
-
     pub fn inspect(name: &str, mode: Mode, cache_only: bool) -> io::Result<Self> {
         Survey::read(name, mode, false)?.plan(name, mode, cache_only)
     }
@@ -1032,7 +1039,7 @@ fn check_station(parent: &[u8], expected: Option<u32>) -> io::Result<()> {
 }
 
 impl Channels {
-    fn check_parent(&self, nl: &Nl80211, channel: u8) -> io::Result<()> {
+    fn check_parent(&self, nl: &Nl80211, channel: u8) -> io::Result<Vec<u8>> {
         let expected = self.shared_monitor.as_ref().map(|_| frequency(channel));
         let station = query(nl, self.parent)?;
         if number(&station, WIPHY) != Some(self.phy)
@@ -1040,17 +1047,23 @@ impl Channels {
         {
             return Err(io::Error::other("Wi-Fi station changed while sharing"));
         }
-        check_station(&station, expected)
+        check_station(&station, expected)?;
+        Ok(station)
     }
 
-    fn check(&self, nl: &Nl80211) -> io::Result<()> {
+    fn check(&self, nl: &Nl80211) -> io::Result<Vec<u8>> {
         let channel = self.channel.lock().unwrap();
-        self.check_parent(nl, *channel)?;
+        let station = self.check_parent(nl, *channel)?;
+        self.check_ap(nl, *channel)?;
+        Ok(station)
+    }
+
+    fn check_ap(&self, nl: &Nl80211, channel: u8) -> io::Result<()> {
         let info = query(nl, self.ap)?;
         let mhz = number(&info, FREQ);
         let role = number(&info, IFTYPE);
         let same_address = get(&info, MAC) == Some(&self.mac);
-        if mhz != Some(frequency(*channel))
+        if mhz != Some(frequency(channel))
             || number(&info, WIPHY) != Some(self.phy)
             || role != Some(self.ap_role)
             || !same_address
@@ -1067,14 +1080,11 @@ impl Channels {
     pub fn guard(
         self,
         mut role: super::Role<'_>,
-        saved: Option<super::saved::Channel>,
-        shared: Option<&mut roam::SharedConnection<'_>>,
+        saved: Option<saved::Writer>,
+        mut shared: Option<&mut roam::SharedConnection<'_>>,
         run: impl FnOnce(&Guard) -> io::Result<()>,
     ) -> io::Result<()> {
-        let guard = Guard {
-            confirmed_channel: saved.as_ref().map(|_| AtomicU8::new(0)),
-            ..Guard::default()
-        };
+        let guard = Guard::default();
         let nl = Nl80211::open()?;
         let mut health = self
             .shared_monitor
@@ -1085,7 +1095,27 @@ impl Channels {
             let (done, rx) = mpsc::channel::<()>();
             let guard = &guard;
             let watcher = scope.spawn(move || {
-                let result = self.watch(&nl, &mut role, &rx, guard, saved, health.as_mut());
+                let mut playing = false;
+                let result = self.watch(&nl, &mut role, &rx, guard, saved, || {
+                    if let Some(watch) = &mut health
+                        && watch.stalled(
+                            self.parent,
+                            guard.controller_timeout.swap(false, Ordering::Relaxed),
+                        )
+                    {
+                        return Err(io::Error::other(super::ReceptionStalled));
+                    }
+                    let active = guard.playing.load(Ordering::Relaxed);
+                    if active != playing {
+                        playing = active;
+                        if let Some(shared) = &mut shared
+                            && let Err(e) = shared.set_playing(active)
+                        {
+                            eprintln!("Cannot update Wi-Fi background scan timing: {e}");
+                        }
+                    }
+                    Ok(())
+                });
                 if let Some(shared) = shared {
                     shared.session_ended(
                         &result,
@@ -1107,11 +1137,10 @@ impl Channels {
         role: &mut super::Role<'_>,
         rx: &mpsc::Receiver<()>,
         guard: &Guard,
-        saved: Option<super::saved::Channel>,
-        mut health: Option<&mut health::Watch>,
+        mut saved: Option<saved::Writer>,
+        mut check_reception: impl FnMut() -> io::Result<()>,
     ) -> io::Result<()> {
         use super::Role;
-        let mut channel = saved.zip(guard.confirmed_channel.as_ref());
         let mut discovery = crate::watch::Discovery::default();
         let mut check_at = Instant::now() + Duration::from_secs(1);
         loop {
@@ -1121,8 +1150,8 @@ impl Channels {
                 Role::Receiver(None, _) | Role::Fixed => Duration::from_secs(1),
             };
             let event = rx.recv_timeout(interval);
-            if let Some((hint, confirmed)) = &mut channel {
-                hint.remember(confirmed.load(Ordering::Relaxed));
+            if let Some(saved::Writer::Channel(hint)) = &mut saved {
+                hint.remember(guard.confirmed_channel.load(Ordering::Relaxed));
             }
             if !matches!(event, Err(mpsc::RecvTimeoutError::Timeout)) {
                 return Ok(());
@@ -1152,14 +1181,17 @@ impl Channels {
             if self.shared_monitor.is_some() && Path::new(crate::power::SLEEP).is_dir() {
                 continue;
             }
-            self.check(nl)?;
-            if let Some(watch) = &mut health
-                && watch.stalled(
-                    self.parent,
-                    guard.controller_timeout.swap(false, Ordering::Relaxed),
-                )
-            {
-                return Err(io::Error::other(super::ReceptionStalled));
+            let station = self.check(nl)?;
+            check_reception()?;
+            if let Some(saved::Writer::Shared(history)) = &mut saved {
+                if get(&station, SSID) != Some(history.ssid()) {
+                    // A replacement network can use the same primary channel.
+                    // Never attribute its measurements to the original network.
+                    saved = None;
+                } else if let Some(quality) = guard.passive_quality() {
+                    let channel = *self.channel.lock().unwrap();
+                    history.remember(channel, quality);
+                }
             }
             check_at = Instant::now() + Duration::from_secs(1);
         }
@@ -1171,7 +1203,20 @@ pub(super) struct Guard {
     pub end: AtomicBool,
     pub button: AtomicBool,
     pub controller_timeout: AtomicBool,
-    pub confirmed_channel: Option<AtomicU8>,
+    pub playing: AtomicBool,
+    pub confirmed_channel: AtomicU8,
+    pub quality: AtomicU8,
+}
+
+impl Guard {
+    pub(super) fn passive_quality(&self) -> Option<crate::status::ChannelQuality> {
+        use crate::status::ChannelQuality::{Degraded, Stable};
+        match self.quality.load(Ordering::Relaxed) {
+            value if value == Stable as u8 => Some(Stable),
+            value if value == Degraded as u8 => Some(Degraded),
+            _ => None,
+        }
+    }
 }
 
 impl Interfaces {
@@ -1184,7 +1229,7 @@ impl Interfaces {
     }
 
     pub fn check(&self) -> io::Result<()> {
-        self.channels.check(&self.nl)
+        self.channels.check(&self.nl).map(drop)
     }
 
     pub(super) fn pairing_station(&self, target: Mac, add: bool) -> io::Result<()> {
@@ -1220,6 +1265,8 @@ impl Interfaces {
         attrs.number(IFINDEX, self.channels.ap);
         self.nl.apply(STOP_AP, &attrs)?;
         self.channels.start_ap(&self.nl, next, pairing)?;
+        // A scan stop starts only once the driver reports the requested AP.
+        self.channels.check_ap(&self.nl, next)?;
         *channel = next;
         Ok(())
     }
@@ -1369,8 +1416,8 @@ mod tests {
     }
 
     #[test]
-    fn only_a_receiver_scans_permitted_channels() {
-        let mut allowed = CHANNELS
+    fn receivers_and_unpinned_dedicated_cards_scan_only_permitted_channels() {
+        let allowed = CHANNELS
             .into_iter()
             .filter(|c| [1, 11, 36, 44, 161].contains(c))
             .collect::<Vec<_>>();
@@ -1378,33 +1425,31 @@ mod tests {
             ifindex: 9,
             resume: None,
         };
-        assert_eq!(receiver.scan_order(&allowed), [36, 1, 44, 11, 161]);
+        for mode in [receiver, Mode::Dedicated(None)] {
+            assert_eq!(mode.scan_order(allowed.clone(), 36), [36, 1, 44, 11, 161]);
+        }
         for mode in [Mode::Share, Mode::Dedicated(Some(44))] {
             let current = (mode == Mode::Share).then_some(frequency(44));
             assert!(check_channel(mode, current, &[1, 36]).is_err());
-            prefer_channel(&mut allowed, 44);
-            assert_eq!(
-                mode.prefer_saved(&mut allowed, Some(11)),
-                ReconnectChannel::Candidate
-            );
-            assert_eq!(mode.scan_order(&allowed), [44]);
+            let first = check_channel(mode, current, &allowed).unwrap();
+            assert_eq!(mode.scan_order(allowed.clone(), first), [44]);
         }
     }
 
     #[test]
     fn dedicated_card_uses_a_permitted_receiver_hint_or_prefers_five_ghz() -> io::Result<()> {
         let mode = Mode::Dedicated(None);
-        for (mut available, saved, expected) in [
-            (vec![1, 11, 36, 40], None, 36),
-            (vec![1, 11, 36, 40], Some(11), 11),
-            (vec![1, 11, 40], Some(36), 40),
-            (vec![1, 11, 40], Some(52), 40),
-            (vec![6, 11], None, 6),
+        for (available, saved, expected) in [
+            (vec![36, 1, 40, 11], None, vec![36, 1, 40, 11]),
+            (vec![36, 1, 40, 11], Some(11), vec![11, 36, 1, 40]),
+            (vec![1, 40, 11], Some(36), vec![40, 1, 11]),
+            (vec![1, 40, 11], Some(52), vec![40, 1, 11]),
+            (vec![6, 11], None, vec![6, 11]),
         ] {
             let first = check_channel(mode, None, &available)?;
-            prefer_channel(&mut available, first);
-            mode.prefer_saved(&mut available, saved);
-            assert_eq!(mode.scan_order(&available), [expected]);
+            let mut scan = mode.scan_order(available, first);
+            mode.prefer_saved(&mut scan, saved);
+            assert_eq!(scan, expected);
         }
         assert!(check_channel(mode, None, &[]).is_err());
         assert!(check_channel(mode, Some(5180), &CHANNELS).is_err());
@@ -1426,8 +1471,7 @@ mod tests {
         ] {
             let mode = Mode::Receiver { ifindex: 7, resume };
             let first = check_channel(mode, None, &CHANNELS).unwrap();
-            let mut scan = CHANNELS.to_vec();
-            prefer_channel(&mut scan, first);
+            let mut scan = mode.scan_order(CHANNELS.to_vec(), first);
             assert_eq!(mode.prefer_saved(&mut scan, saved), first_channel);
             assert_eq!(scan[0], expected);
             assert!(CHANNELS.iter().all(|c| scan.contains(c)));

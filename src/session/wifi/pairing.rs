@@ -40,22 +40,18 @@ pub(super) enum Support {
 }
 
 impl Support {
-    pub(super) fn select(
-        mode: Mode,
-        channel: u8,
-        basic_rates: [bool; 2],
-        station_tx: bool,
-    ) -> Self {
-        if matches!(mode, Mode::Receiver { .. }) {
-            Self::Receiver
-        } else if !basic_rates[usize::from(channel > 11)] {
-            Self::ApOnly
-        } else if station_tx {
-            Self::Station
-        } else {
-            Self::MonitorRetry
-        }
+    pub(super) fn select(mode: Mode, basic_rates: [bool; 2], station_tx: bool) -> [Self; 2] {
+        basic_rates.map(|supported| match mode {
+            Mode::Receiver { .. } => Self::Receiver,
+            _ if !supported => Self::ApOnly,
+            _ if station_tx => Self::Station,
+            _ => Self::MonitorRetry,
+        })
     }
+}
+
+pub(super) fn band(channel: u8) -> usize {
+    usize::from(channel > 11)
 }
 
 #[derive(Default)]
@@ -103,15 +99,21 @@ impl Delivery {
 }
 
 impl<T: Air> Wifi<T> {
+    // The AP can switch bands between invitations. A refused retry on
+    // one band must not disable a supported rate on the other band.
+    pub(super) fn pairing_support(&self) -> Support {
+        self.pairing_support[band(self.channel())]
+    }
+
     pub(super) fn submit_pairing(&mut self, peer: Mac) -> io::Result<bool> {
         if self.delivery.sent >= ATTEMPTS || self.delivery.finished() {
             return Ok(false);
         }
         #[cfg(test)]
-        if self.delivery.sent == 0 && self.pairing_support == Support::Prepared {
+        if self.delivery.sent == 0 && self.pairing_support() == Support::Prepared {
             self.delivery.station = Some(peer);
         }
-        let monitor = match self.pairing_support {
+        let monitor = match self.pairing_support() {
             Support::MonitorRetry | Support::Station => self.delivery.missed != 0,
             #[cfg(test)]
             Support::MonitorFirst => self.delivery.sent == 0,
@@ -142,8 +144,8 @@ impl<T: Air> Wifi<T> {
                     // A monitor refusal says nothing about NEW_STATION on
                     // the AP. Still allow that path after two missed replies.
                     self.delivery.monitor_tried = true;
-                    if self.pairing_support != Support::Station {
-                        self.pairing_support = Support::ApOnly;
+                    if self.pairing_support() != Support::Station {
+                        self.pairing_support[band(self.channel())] = Support::ApOnly;
                     }
                     eprintln!("Monitor pairing retry unavailable ({e}). Using AP replies.");
                 }
@@ -205,7 +207,7 @@ impl<T: Air> Session<'_, Wifi<T>> {
                 station: self.r.delivery.station,
                 last_request: Some((sequence, now)),
                 window: Some(self.pair.until),
-                retry_until: (self.r.pairing_support != Support::Receiver)
+                retry_until: (self.r.pairing_support() != Support::Receiver)
                     .then_some(self.pair.until.min(now + RETRY_BEACON)),
                 ..Delivery::default()
             };
@@ -310,7 +312,7 @@ impl<T: Air> Session<'_, Wifi<T>> {
     // sync. Attempt one hint per open window, only on an idle card.
     // No invitation, scan extension, address persisted or access granted.
     pub(super) fn prepare_early_reply(&mut self, peer: Mac, now: Instant) -> io::Result<()> {
-        if self.r.pairing_support != Support::Station
+        if self.r.pairing_support() != Support::Station
             || !self.pair.accepts(now)
             || !self.clients.0.is_empty()
             || self.r.delivery.window == Some(self.pair.until)
@@ -329,7 +331,7 @@ impl<T: Air> Session<'_, Wifi<T>> {
     }
 
     fn prepare_station(&mut self, peer: Mac, now: Instant, window: Instant) -> io::Result<bool> {
-        if self.r.pairing_support != Support::Station
+        if self.r.pairing_support() != Support::Station
             || self.r.peers.values().any(|p| p.mac == peer)
             || now.max(Instant::now()) >= window
         {

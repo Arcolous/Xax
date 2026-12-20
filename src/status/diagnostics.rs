@@ -9,6 +9,22 @@ pub struct ChannelOptimization {
     pub last_change: Option<ChannelChange>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[repr(u8)]
+pub enum ChannelQuality {
+    Stable = 1,
+    Degraded = 2,
+}
+
+#[derive(Clone, Copy, Default, Serialize, Deserialize)]
+pub struct PassiveChannel {
+    pub quality: Option<ChannelQuality>,
+    pub windows: u64,
+    pub stalled_windows: u64,
+    pub link_losses: u64,
+}
+
 #[derive(Clone, Copy, Serialize, Deserialize)]
 pub struct ChannelChange {
     pub ms_ago: u64,

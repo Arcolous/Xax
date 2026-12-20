@@ -9,6 +9,7 @@ mod nm;
 mod pairing;
 #[cfg(test)]
 mod pairing_lab;
+mod passive;
 pub(super) mod polling;
 mod roam;
 mod saved;
@@ -78,7 +79,7 @@ Manual sessions
   --pair       Open pairing once using the card’s own profile
   --dedicated  Reserve a disconnected card. With --auto or --saved and dongle
                priority, NetworkManager 1.58+ pauses scans and auto-connect.
-  --channel N  Select a dedicated channel (implies --dedicated)
+  --channel N  Lock the card to one channel (implies --dedicated)
   --pause-nm   Require paused scans (implies --dedicated, requires NM 1.58+)
   --share      Share the active connection. On 6 GHz, run and test-radio
                request a temporary roam to 5 GHz on the same network using
@@ -86,8 +87,11 @@ Manual sessions
                during sharing and pauses station power saving where supported.
                Probe only reads the cache.
 
-  A dedicated card stays on one channel. With --saved it prefers the adapter’s
-  last working channel if permitted. Otherwise Xax prefers 5 GHz, then 2.4 GHz.
+  Dedicated mode scans permitted Xbox channels for pairing and reconnects.
+  After repeated link problems, it can try a better channel once everyone
+  disconnects. Shared mode measures link quality on the network’s channel.
+  It uses history only when a 6 GHz connection already needs a 5 GHz move.
+  Use xax status SLOT to see channel changes or passive measurements.
   Only one radio can use a saved profile at a time. Check connected devices
   with xax status --port wifi:INTERFACE. Sharing can disrupt Wi-Fi even after
   Xax exits. Keep another connection available when sharing.";
@@ -396,6 +400,12 @@ enum Start {
     TestWake,
 }
 
+impl Start {
+    fn read_only(self) -> bool {
+        matches!(self, Self::Saved | Self::TestWake)
+    }
+}
+
 pub(crate) fn receiver(
     adapter: &crate::usb::Adapter,
     test_triggers: bool,
@@ -467,10 +477,11 @@ fn run(
 ) -> io::Result<Option<u8>> {
     // Explicit --saved borrows an identity read-only. Automatic mode
     // owns the selected profile under the same reservation as a receiver.
+    let native = plan.mac;
     match start {
-        Start::Saved => plan.use_saved(saved::select(&Bonds::state_dir()?, plan.mac)?)?,
+        Start::Saved => plan.use_saved(saved::select(&Bonds::state_dir()?, native)?)?,
         Start::Automatic | Start::TestWake => {
-            plan.use_saved(saved::automatic(&Bonds::state_dir()?, plan.mac)?)?
+            plan.use_saved(saved::automatic(&Bonds::state_dir()?, native)?)?
         }
         _ => {}
     }
@@ -498,30 +509,21 @@ fn run(
         };
         active = Some(lock);
     }
-    if matches!(start, Start::Saved | Start::TestWake) && bonds.paired().is_empty() {
+    if start.read_only() && bonds.paired().is_empty() {
         return Err(io::Error::other(
             "the saved adapter profile has no paired controllers",
         ));
     }
-    let saved = match (plan.mode, start) {
-        (Mode::Receiver { .. }, Start::Normal) => Some(saved::Channel::load(&bonds)),
-        (Mode::Dedicated(None), Start::Saved | Start::Automatic | Start::TestWake) => {
-            // Borrow the receiver's last working channel without giving the
-            // card's watcher a handle to update it.
-            plan.mode
-                .prefer_saved(&mut plan.scan, saved::Channel::load(&bonds).last);
-            None
-        }
-        _ => None,
-    };
-    let reconnect = saved
-        .as_ref()
-        .filter(|_| !bonds.paired().is_empty())
-        .map(|hint| plan.mode.prefer_saved(&mut plan.scan, hint.last));
-    let mut status = status::Server::bind(port)?;
     let mac = plan.mac;
+    let (saved, reconnect) =
+        saved::Channel::prepare(plan.mode, start, &mut plan.scan, &bonds, native, mac);
+    let saved = match plan.mode {
+        Mode::Share if !start.read_only() => plan.history.take().map(saved::Writer::Shared),
+        _ => saved.map(saved::Writer::Channel),
+    };
+    let mut status = status::Server::bind(port)?;
     let channel = plan.scan[0];
-    let scan = plan.mode.scan_order(&plan.scan).to_vec();
+    let scan = plan.scan.clone();
     let shared_radio = plan.mode == Mode::Share;
     let cancelled = || stop.load(Ordering::Relaxed) || Path::new(power::SLEEP).is_dir();
     if cancelled() {
@@ -531,7 +533,7 @@ fn run(
     if cancelled() {
         return Ok(None);
     }
-    let pairing_support = plan.pairing_support();
+    let pairing_support = plan.pairing_support;
     let trigger = plan.wake;
     let phy = plan.phy;
     cleanup = (shared.is_none() && !matches!(role, Role::Receiver(..))).then(|| InterfaceCleanup {
@@ -553,8 +555,14 @@ fn run(
     let now = Instant::now();
     let mut session = Session::new(&mut radio, start == Start::Triggers, now, bonds);
     let mut trial = (start == Start::TestWake).then(|| wake::Trial::new(now));
-    session.read_only = matches!(start, Start::Saved | Start::TestWake);
-    if let Some(first) = reconnect {
+    session.read_only = start.read_only();
+    if shared_radio && trial.is_none() {
+        session.passive = Some(super::channels::Passive::default());
+    }
+    if session.r.scan.len() == 1 || (reconnect.is_none() && !matches!(role, Role::Receiver(..))) {
+        // A new card with no saved controllers waits for explicit pairing.
+        session.pair.close();
+    } else if let Some(first) = reconnect {
         session.pair.reconnect_scan(now, first);
     }
     println!(
@@ -939,7 +947,7 @@ struct Wifi<T> {
     indicator: Option<Arc<AtomicU8>>,
     peers: BTreeMap<u8, Peer>,
     power_offs: BTreeMap<Mac, PowerOff>,
-    pairing_support: pairing::Support,
+    pairing_support: [pairing::Support; 2],
     delivery: pairing::Delivery,
     #[cfg(test)]
     trial_peers: Option<Vec<Mac>>,
@@ -960,7 +968,7 @@ impl<T: Air> Wifi<T> {
             indicator: None,
             peers: BTreeMap::new(),
             power_offs: BTreeMap::new(),
-            pairing_support: pairing::Support::ApOnly,
+            pairing_support: [pairing::Support::ApOnly; 2],
             delivery: pairing::Delivery::default(),
             #[cfg(test)]
             trial_peers: None,
@@ -993,9 +1001,17 @@ impl<T: Air> Wifi<T> {
 
 impl<T: Air> Session<'_, Wifi<T>> {
     fn confirm_channel(&mut self, guard: &interface::Guard) {
-        let Some(confirmed) = &guard.confirmed_channel else {
+        if let Some(passive) = &self.passive {
+            guard.playing.store(
+                !self.read_only && self.clients.0.values().any(super::Client::input_ready),
+                Ordering::Relaxed,
+            );
+            if let Some(quality) = passive.stats.quality {
+                guard.quality.store(quality as u8, Ordering::Relaxed);
+            }
             return;
-        };
+        }
+        let confirmed = &guard.confirmed_channel;
         let channel = self.r.channel();
         if confirmed.load(Ordering::Relaxed) != channel
             && self.clients.0.values().any(super::Client::input_ready)
@@ -1056,7 +1072,9 @@ impl<T: Air> Session<'_, Wifi<T>> {
 
     fn receive_wifi<'a>(
         &mut self,
-        Incoming { peer, signal, kind }: Incoming<'a>,
+        Incoming {
+            peer, signal, kind, ..
+        }: Incoming<'a>,
         now: Instant,
     ) -> io::Result<Option<Event<'a>>> {
         let Some((&slot, station)) = self.r.peers.iter_mut().find(|(_, p)| p.mac == peer) else {
@@ -1171,7 +1189,9 @@ impl<T: Air> Wireless for Wifi<T> {
                 .scan
                 .iter()
                 .position(|&ch| ch == channel)
-                .ok_or_else(|| io::Error::other("unavailable receiver channel"))?;
+                .ok_or_else(|| io::Error::other("unavailable Xbox channel"))?;
+            // A directed pairing hint belongs to the AP about to be stopped.
+            self.release_pairing_peer()?;
             self.io.tune(channel, pairing)?;
             self.selected = next;
         }
@@ -1423,6 +1443,16 @@ impl<T: Air> Session<'_, Wifi<T>> {
         let Some(frame) = frames::parse(bytes, self.r.mac) else {
             return Ok(());
         };
+        // The monitor socket survives AP restarts. A queued request from the
+        // previous channel must not reserve an invitation or hold up a scan.
+        if self.r.peers.is_empty()
+            && self.r.scan.len() > 1
+            && frame
+                .mhz
+                .is_some_and(|mhz| u32::from(mhz) != interface::frequency(self.r.channel()))
+        {
+            return Ok(());
+        }
         let peer = frame.peer;
         // The isolated hardware trial may only answer the owner's pads.
         // Enrollment still starts empty and verifies the full credential.

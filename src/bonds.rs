@@ -284,8 +284,11 @@ impl Bonds {
         &self.records
     }
 
-    pub fn channel_path(&self) -> PathBuf {
-        self.file.with_extension("channel")
+    // The physical radio may be using another adapter's pairing identity.
+    pub fn channel_path(&self, radio: Mac) -> PathBuf {
+        self.file
+            .with_file_name(crate::hex(&radio))
+            .with_extension("channel")
     }
 
     pub fn forget(&mut self, mac: Mac) -> io::Result<()> {

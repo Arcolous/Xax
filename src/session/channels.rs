@@ -4,7 +4,9 @@ use super::{
     Client, ReconnectChannel, Session, Wireless,
     diagnostics::{HEALTH_PERIOD, ms},
 };
-use crate::status::{ChannelChange, ChannelOptimization, ChannelReason, HealthSample};
+use crate::status::{
+    ChannelChange, ChannelOptimization, ChannelQuality, ChannelReason, HealthSample, PassiveChannel,
+};
 use std::{
     collections::BTreeMap,
     io,
@@ -13,6 +15,7 @@ use std::{
 
 const RECENT: Duration = Duration::from_secs(120);
 const COOLDOWN: Duration = Duration::from_secs(30);
+const LOCAL_DELAY_US: u64 = 10_000;
 
 #[derive(Default)]
 pub(super) struct Optimizer {
@@ -29,6 +32,87 @@ fn stalled(sample: &HealthSample) -> bool {
     };
     let periods = gap as f64 / 1_000_000. * hz;
     gap >= 50_000 && periods >= 5.
+}
+
+// Shared sessions can measure a channel but never request a retune. Count
+// each pad's completed windows once. Only a streak on one association can
+// establish a rating, even when several pads share the same radio.
+#[derive(Default)]
+pub(super) struct Passive {
+    pub stats: PassiveChannel,
+    streaks: BTreeMap<u8, Streak>,
+    last_loss: Option<Instant>,
+    last_degraded: Option<Instant>,
+}
+
+struct Streak {
+    associated: Instant,
+    stalled: bool,
+    count: u8,
+}
+
+impl Passive {
+    pub fn observe(
+        &mut self,
+        slot: u8,
+        associated: Instant,
+        window: Option<HealthSample>,
+        now: Instant,
+    ) {
+        let Some(sample) = window.filter(|s| {
+            Duration::from_millis(s.window_ms) >= HEALTH_PERIOD
+                && s.max_driver_delay_us
+                    .is_none_or(|delay| delay < LOCAL_DELAY_US)
+                && s.wake_hz.is_some_and(|hz| hz > 0.)
+                && s.max_wake_interval_us.is_some()
+        }) else {
+            self.streaks.remove(&slot);
+            return;
+        };
+        let stalled = stalled(&sample);
+        self.stats.windows += 1;
+        self.stats.stalled_windows += u64::from(stalled);
+        let streak = self.streaks.entry(slot).or_insert(Streak {
+            associated,
+            stalled,
+            count: 0,
+        });
+        if streak.associated != associated || streak.stalled != stalled {
+            *streak = Streak {
+                associated,
+                stalled,
+                count: 0,
+            };
+        }
+        streak.count = streak.count.saturating_add(1);
+        if stalled && streak.count >= 2 {
+            self.degraded(now);
+        } else if !stalled
+            && streak.count >= 3
+            && [self.last_loss, self.last_degraded]
+                .into_iter()
+                .flatten()
+                .all(|at| now.saturating_duration_since(at) > RECENT)
+        {
+            self.stats.quality = Some(ChannelQuality::Stable);
+        }
+    }
+
+    fn lost(&mut self, now: Instant) {
+        self.stats.link_losses += 1;
+        if self
+            .last_loss
+            .replace(now)
+            .is_some_and(|at| now.saturating_duration_since(at) <= RECENT)
+        {
+            self.degraded(now);
+        }
+    }
+
+    fn degraded(&mut self, now: Instant) {
+        self.last_degraded = Some(now);
+        self.stats.quality = Some(ChannelQuality::Degraded);
+    }
 }
 
 impl Optimizer {
@@ -63,7 +147,7 @@ impl Optimizer {
                 .take_while(|(_, sample)| {
                     sample
                         .max_driver_delay_us
-                        .is_none_or(|delay| delay < 10_000)
+                        .is_none_or(|delay| delay < LOCAL_DELAY_US)
                 })
         };
         let reason = if previous.is_some_and(recent) {
@@ -123,16 +207,18 @@ impl<R: Wireless> Session<'_, R> {
         now: Instant,
     ) -> io::Result<()> {
         let client = &self.clients.0[&id];
+        let eligible = self.clients.0.len() == 1
+            && client.input_ready()
+            && client.retirement().is_none()
+            && self.pair.opened_at.is_none()
+            && self.pair.candidate.is_none();
+        if eligible && let Some(passive) = &mut self.passive {
+            passive.lost(now);
+        }
         let change = self
             .optimizer
             .as_mut()
-            .filter(|_| {
-                self.clients.0.len() == 1
-                    && client.input_ready()
-                    && client.retirement().is_none()
-                    && self.pair.opened_at.is_none()
-                    && self.pair.candidate.is_none()
-            })
+            .filter(|_| eligible)
             .and_then(|opt| opt.choose(now, client, self.r.channel(), self.r.alternatives()));
         self.link_lost(id, reason)?;
         if let (Some(optimizer), Some(change)) = (&mut self.optimizer, change) {
@@ -167,6 +253,41 @@ mod tests {
             wake_hz: Some(123.),
             max_wake_interval_us: Some(wake_gap),
         }
+    }
+
+    #[test]
+    fn passive_windows_do_not_bridge_slots_reconnections_or_local_delays() {
+        let mut passive = Passive::default();
+        let start = Instant::now();
+        let at = |secs| start + Duration::from_secs(secs);
+        let bad = sample(44, 80_000);
+        let good = sample(44, 8_000);
+        passive.observe(1, start, Some(bad), at(5));
+        passive.observe(2, start, Some(bad), at(5));
+        let reconnected = at(6);
+        passive.observe(1, reconnected, Some(bad), at(11));
+        passive.observe(
+            1,
+            reconnected,
+            Some(HealthSample {
+                max_driver_delay_us: Some(10_000),
+                ..bad
+            }),
+            at(16),
+        );
+        passive.observe(1, reconnected, Some(bad), at(21));
+        passive.observe(1, reconnected, None, at(26));
+        passive.observe(1, reconnected, Some(bad), at(31));
+        assert_eq!(passive.stats.windows, 5);
+        assert_eq!(passive.stats.quality, None);
+        passive.observe(1, reconnected, Some(bad), at(36));
+        assert_eq!(passive.stats.quality, Some(ChannelQuality::Degraded));
+        for sec in (41..=156).step_by(5) {
+            passive.observe(1, reconnected, Some(good), at(sec));
+        }
+        assert_eq!(passive.stats.quality, Some(ChannelQuality::Degraded));
+        passive.observe(1, reconnected, Some(good), at(161));
+        assert_eq!(passive.stats.quality, Some(ChannelQuality::Stable));
     }
 
     #[test]
