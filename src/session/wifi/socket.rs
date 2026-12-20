@@ -346,6 +346,12 @@ impl Air for Socket {
         self.interfaces.generic_card
     }
 
+    fn rejected(&self, reason: super::Rejection) {
+        if let Some(timing) = &self.timing {
+            timing.borrow_mut().rejected(reason);
+        }
+    }
+
     fn beacon(&self, pairing: bool) -> io::Result<()> {
         self.interfaces.pairing(pairing)
     }
@@ -440,9 +446,9 @@ mod tests {
         let packet = &mut bytes[..];
         assert_eq!(&packet[..12], &[0, 0, 12, 0, 4, 0x80, 0, 0, 12, 0, 0x20, 0]);
         assert_eq!(&packet[12..], frame);
-        assert!(frames::parse(packet, AP, false).is_none());
+        assert!(frames::parse(packet, AP, false).is_err());
         packet[10] = 8; // an explicit no-ACK request cannot confirm delivery
-        assert!(frames::parse(packet, AP, false).is_none());
+        assert!(frames::parse(packet, AP, false).is_err());
     }
 
     #[test]
@@ -492,7 +498,7 @@ mod tests {
                     if generic && mask == 0 {
                         let n = received?;
                         assert_eq!(buf[..n], data);
-                        assert!(super::super::frames::parse(&mut buf[..n], AP, generic).is_some());
+                        assert!(super::super::frames::parse(&mut buf[..n], AP, generic).is_ok());
                     } else {
                         assert_eq!(received.unwrap_err().kind(), io::ErrorKind::WouldBlock);
                     }

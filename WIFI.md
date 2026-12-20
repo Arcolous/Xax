@@ -221,14 +221,21 @@ From the Xax checkout, use the existing [build prerequisites](README.md#manual-d
 ```sh
 cargo build --locked --release
 ./target/release/xax wifi probe INTERFACE --dedicated
+./target/release/xax wifi report INTERFACE
 sudo ./target/release/xax wifi test-radio INTERFACE --dedicated
 ```
 
 Replace `INTERFACE` with your managed Wi-Fi interface. The read-only probe checks driver capabilities and permitted channels. The active test starts a temporary AP and monitor, transmits closed-pairing beacons for one second, checks the channel and AP address, then releases the interfaces. It does not pair a controller. Start with an idle radio and keep another way to access the machine during testing.
 
+`wifi report` prints one JSON object without scanning or changing the radio. You can share this output when reporting compatibility. It includes the driver, PCI or USB model IDs, Xax version, numeric kernel and firmware versions when available, monitor support, basic rates and station creation support. Unavailable identifiers or versions appear as `null`. The report omits interface names, network names, addresses, serial numbers, profiles and packet contents.
+
+The report lists permitted channels, beacon interval restrictions and the first blocking reason for each role. The shared roles assume a station slot and apply the station's radio mask across candidate channels. The active link, current interface usage and controller delivery still need separate checks. A successful report means Xax could read the advertised capabilities, even if no role is usable.
+
 When Linux reports multiple physical radios under one Wi-Fi device, Xax checks each channel against both the device-wide limits and the radio covering that frequency. Shared mode respects the station's radio mask. Channels with missing or ambiguous radio assignments are excluded. The probe lists the channels left for the selected mode. An interface can still occupy a slot while disconnected if its administrative `UP` flag is set. The probe warns about this without changing the flag.
 
 On generic cards, startup reports the interface role and the sources available for transmit status. If a controller disconnects during setup, the log gives the last observed stage and the number of QoS polls. An association reply with zero polls and no setup data means Xax saw no controller traffic of either kind after submitting the reply. Polls alone show that the receive path works for those frames. Only a live controller test can confirm delivery, authentication and encrypted input.
+
+For a failed generic-card setup command, Xax also logs the kernel's extended error message and attribute number or byte offset when supplied. This diagnostic ends before play. Review service logs before sharing them. The JSON report excludes kernel messages.
 
 The [udev rules](packaging/80-xax.rules) mark temporary Wi-Fi interfaces named `xax<radio number>ap` as unmanaged when they appear. Xax checks why NetworkManager considers the AP unmanaged. While udev is initializing it, this state can be temporary. For a conventional AP without the rule, Xax requests a runtime reservation and checks it before starting beacons. NetworkManager may omit a Wi-Fi Direct group owner from its device list. With NetworkManager running, Xax verifies the udev reservation against the wireless interface name and kernel index before using that role. Install the current rules before testing from a checkout. The parent station stays managed during sharing. Only dedicated sessions can pause management of a disconnected station.
 
@@ -475,12 +482,12 @@ For a generic card with a saved controller, leave the service off and start a fo
 sudo env XAX_WIFI_TIMING=1 ./target/release/xax wifi run INTERFACE --share --saved
 ```
 
-Move a stick and try rumble, then stop with Ctrl-C. Xax prints socket packet and drop counts and the median, 95th and 99th percentiles of up to 1,024 recent samples per measurement. It keeps no packet contents in the timing history.
+Move a stick and try rumble, then stop with Ctrl-C. Xax prints socket packet and drop counts, the median, 95th and 99th percentiles and the maximum of up to 1,024 recent samples per measurement. It keeps no packet contents in the timing history.
 
 - **Monitor timestamp to read** includes kernel delivery and host scheduling. Missing or future receive timestamps produce no sample.
 - **Monitor read to first submission** measures the first successful send while handling each packet. Commands and empty replies have separate setup and play measurements. AP replies and monitor pairing retries also have their own measurements. Failed attempts have separate timings. Counts distinguish accepted, rejected and unconfirmed sends.
 - **Management submission to nl80211 status** measures when Xax processes matching pairing and encryption reports. Acknowledgments and negative reports have separate totals and timings. The summary also counts submissions without a matching status, including those still pending at shutdown or evicted from the 32-entry tracking queue. Missing feedback leaves delivery unknown.
-- **Receive diagnostics** include truncated monitor frames, malformed nl80211 messages, feedback read errors and unmatched reports. These counts never trigger retries.
+- **Receive diagnostics** count complete monitor reads and classify rejected frames by the first failed check. Examples include bad FCS, missing padding, an unexpected channel, duplicate polls, missing keys and invalid protected data. Truncated reads, socket drops, malformed nl80211 messages, feedback read errors and unmatched reports are counted separately. These counts never trigger retries. A complete read can also be a management frame or a transmit report, so subtracting the rejection total does not give the number of input reports.
 
 Packet and drop counts cover the filtered monitor socket. They cannot detect frames discarded by the firmware. Host submission and status times do not establish when the frame went on air. The [optional USB comparisons](TEST.md#optional-usb-comparisons) let a second radio observe management and QoS traffic. Timing is off by default.
 

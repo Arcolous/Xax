@@ -102,7 +102,7 @@ fn observed(data: &[u8]) -> Option<(frames::Radiotap, &[u8])> {
         return None;
     };
     let (rt, body) = data.split_at_checked(usize::from(u16::from_le_bytes([lo, hi])))?;
-    let rt = frames::radiotap(rt)?;
+    let rt = frames::radiotap(rt).ok()?;
     if rt.tx.is_some() {
         return None; // never trust the observer's own TX status
     }
@@ -401,6 +401,11 @@ fn observe_until<T>(
     Ok(None)
 }
 
+pub(super) enum Trial {
+    Management,
+    Qos { long: bool },
+}
+
 // Compare first transmissions to our own idle USB monitor. No controller
 // addresses, no pairing window, no admission, and at most one submission
 // per beacon. Keep measurements separate from all real pairing evidence.
@@ -409,7 +414,7 @@ pub(super) fn timing(
     passive: Plan,
     name: &str,
     stop: &AtomicBool,
-    qos: bool,
+    trial: Trial,
 ) -> io::Result<()> {
     let channel = plan.scan[0];
     let mac = plan.mac;
@@ -419,11 +424,12 @@ pub(super) fn timing(
     if target == mac {
         return Err(io::Error::other("test radios have identical addresses"));
     }
-    let result = if qos {
-        let result = qos::measure(plan, &passive, monitor, target, stop);
-        roam::wait_for_removal(phy).and(result)
-    } else {
-        management(plan, monitor, target, name, stop)
+    let result = match trial {
+        Trial::Management => management(plan, monitor, target, name, stop),
+        Trial::Qos { long } => {
+            let result = qos::measure(plan, &passive, monitor, target, stop, long);
+            roam::wait_for_removal(phy).and(result)
+        }
     };
     let usb_phy = passive.phy;
     drop(passive);
@@ -495,7 +501,7 @@ fn management(
                 let end = Instant::now() + Duration::from_millis(25);
                 while Instant::now() < end {
                     if let Some(n) = io.read(&mut data, Duration::from_millis(3))?
-                        && let Some(Incoming {
+                        && let Ok(Incoming {
                             peer: dst,
                             kind: Kind::Sent(Reply::Pairing(_), ok),
                             ..

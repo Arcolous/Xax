@@ -3,6 +3,53 @@
 //! alignment padding. No radio-specific receive descriptor reaches Session.
 use crate::wire::Mac;
 
+// Each ignored frame has a single first reason. No addresses, payloads or
+// controller identifiers are needed to count these at the socket.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum Rejection {
+    Radiotap,
+    BadFcs,
+    TxFlags,
+    TxCopy,
+    ShortFrame,
+    Address,
+    FrameControl,
+    Unsupported,
+    PollLength,
+    Aggregated,
+    Padding,
+    OldChannel,
+    UnknownPeer,
+    RepeatPoll,
+    RepeatSetup,
+    NoKey,
+    InvalidProtected,
+    UnexpectedClear,
+}
+
+impl Rejection {
+    pub const ALL: [(Self, &'static str); 18] = [
+        (Self::Radiotap, "invalid radiotap"),
+        (Self::BadFcs, "bad FCS"),
+        (Self::TxFlags, "ambiguous or non-delivery TX flags"),
+        (Self::TxCopy, "unrecognized TX copy"),
+        (Self::ShortFrame, "short frame"),
+        (Self::Address, "address mismatch"),
+        (Self::FrameControl, "fragment or HT control"),
+        (Self::Unsupported, "unsupported frame"),
+        (Self::PollLength, "invalid poll length"),
+        (Self::Aggregated, "aggregated data"),
+        (Self::Padding, "missing data padding"),
+        (Self::OldChannel, "different channel"),
+        (Self::UnknownPeer, "data or poll without a peer"),
+        (Self::RepeatPoll, "duplicate poll"),
+        (Self::RepeatSetup, "duplicate setup data"),
+        (Self::NoKey, "protected data before key"),
+        (Self::InvalidProtected, "invalid protected data"),
+        (Self::UnexpectedClear, "clear data after key"),
+    ];
+}
+
 pub(super) struct Incoming<'a> {
     pub peer: Mac,
     pub signal: Option<i8>,
@@ -38,23 +85,92 @@ pub(super) enum Kind<'a> {
     Data(&'a [u8; 26], &'a mut [u8]),
 }
 
+// Only the independent test receiver measures PHY rates. Missing optional
+// metadata must never affect whether a captured frame matches a submission.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum CaptureRate {
+    Basic(u8), // 500 kb/s units
+    Ht {
+        index: u8,
+        bandwidth: Option<u8>,
+        short_gi: Option<bool>,
+    },
+    Unknown,
+}
+
+#[cfg(test)]
+fn capture_rate<'a>(
+    bits: u32,
+    rate: Option<u8>,
+    mut take: impl FnMut(usize, usize) -> Result<&'a [u8], Rejection>,
+) -> CaptureRate {
+    // TX flags, XChannel, VHT, HE, HE-MU and unsupported higher fields.
+    if bits & ((1 << 15) | (1 << 18) | (1 << 21) | (0x3f << 23)) != 0 {
+        return CaptureRate::Unknown;
+    }
+    if bits & (1 << 19) == 0 {
+        return match rate {
+            Some(r @ 1..=127) => CaptureRate::Basic(r),
+            _ => CaptureRate::Unknown,
+        };
+    }
+    if rate.is_some() {
+        return CaptureRate::Unknown;
+    }
+    for bit in 6..=17 {
+        if bits & (1 << bit) != 0 {
+            let size = if matches!(bit, 7..=9 | 14) { 2 } else { 1 };
+            if take(size, size).is_err() {
+                return CaptureRate::Unknown;
+            }
+        }
+    }
+    let Ok(&[known, flags, index]) = take(1, 3) else {
+        return CaptureRate::Unknown;
+    };
+    if known & 2 == 0 || index > 76 {
+        return CaptureRate::Unknown;
+    }
+    CaptureRate::Ht {
+        index,
+        bandwidth: (known & 1 != 0).then_some(flags & 3),
+        short_gi: (known & 4 != 0).then_some(flags & 4 != 0),
+    }
+}
+
 pub(super) struct Radiotap {
     pub flags: u8,
     pub signal: Option<i8>,
     pub mhz: Option<u16>,
     #[cfg(test)]
     pub tsft: Option<u64>,
+    #[cfg(test)]
+    pub capture_rate: CaptureRate,
     pub rate: Option<u8>,
     pub tx: Option<(bool, Option<u8>)>,
 }
 
-pub(super) fn radiotap(rt: &[u8]) -> Option<Radiotap> {
-    let bits = u32::from_le_bytes(rt.get(4..8)?.try_into().ok()?);
+pub(super) fn radiotap(rt: &[u8]) -> Result<Radiotap, Rejection> {
+    let bits = u32::from_le_bytes(rt.get(4..8).ok_or(Rejection::Radiotap)?.try_into().unwrap());
     let mut end = 8usize;
     let mut extended_fields = false;
+    #[cfg(test)]
+    let mut extra_rate = false;
     while rt[end - 1] & 128 != 0 {
-        let word = u32::from_le_bytes(rt.get(end..end + 4)?.try_into().ok()?);
+        let word = u32::from_le_bytes(
+            rt.get(end..end + 4)
+                .ok_or(Rejection::Radiotap)?
+                .try_into()
+                .unwrap(),
+        );
         extended_fields |= word & 0x7fff_ffff != 0;
+        #[cfg(test)]
+        {
+            // Per-antenna signal/antenna fields in later namespaces are
+            // common. Do not guess if they also supply another rate.
+            extra_rate |= word & ((1 << 2) | (1 << 19) | (1 << 21) | (1 << 23)) != 0;
+        }
         end += 4;
     }
     // Offsets are aligned relative to the beginning of radiotap, including
@@ -62,7 +178,7 @@ pub(super) fn radiotap(rt: &[u8]) -> Option<Radiotap> {
     let mut take = |alignment, size| {
         let start = end.next_multiple_of(alignment);
         end = start + size;
-        rt.get(start..end)
+        rt.get(start..end).ok_or(Rejection::Radiotap)
     };
     #[cfg(test)]
     let mut tsft = None;
@@ -70,12 +186,12 @@ pub(super) fn radiotap(rt: &[u8]) -> Option<Radiotap> {
         let _timestamp = take(8, 8)?;
         #[cfg(test)]
         {
-            tsft = Some(u64::from_le_bytes(_timestamp.try_into().ok()?));
+            tsft = Some(u64::from_le_bytes(_timestamp.try_into().unwrap()));
         }
     }
     let flags = if bits & 2 != 0 { take(1, 1)?[0] } else { 0 };
     if flags & 0x40 != 0 {
-        return None; // BADFCS
+        return Err(Rejection::BadFcs);
     }
     let rate = if bits & 4 != 0 {
         Some(take(1, 1)?[0])
@@ -100,7 +216,7 @@ pub(super) fn radiotap(rt: &[u8]) -> Option<Radiotap> {
         // A delivery report must have a single, unambiguous TX_FLAGS field.
         // Reject RX_FLAGS, namespace changes and additional field sets.
         if bits & 0x6000_4000 != 0 || extended_fields {
-            return None;
+            return Err(Rejection::TxFlags);
         }
         // Noise, lock quality, attenuation, power, antenna and dB signal/noise.
         for bit in 6..=13 {
@@ -109,11 +225,11 @@ pub(super) fn radiotap(rt: &[u8]) -> Option<Radiotap> {
                 take(size, size)?;
             }
         }
-        let tx_flags = u16::from_le_bytes(take(2, 2)?.try_into().ok()?);
+        let tx_flags = u16::from_le_bytes(take(2, 2)?.try_into().unwrap());
         // Only FAIL, CTS and RTS describe an ACK-capable status. NOACK,
         // NOSEQ and ORDER include our own outgoing injection requests.
         if tx_flags & !7 != 0 {
-            return None;
+            return Err(Rejection::TxFlags);
         }
         if bits & (1 << 16) != 0 {
             take(1, 1)?; // RTS_RETRIES
@@ -127,12 +243,18 @@ pub(super) fn radiotap(rt: &[u8]) -> Option<Radiotap> {
     } else {
         None
     };
-    Some(Radiotap {
+    Ok(Radiotap {
         flags,
         signal,
         mhz,
         #[cfg(test)]
         tsft,
+        #[cfg(test)]
+        capture_rate: if extra_rate {
+            CaptureRate::Unknown
+        } else {
+            capture_rate(bits, rate, take)
+        },
         rate,
         tx,
     })
@@ -187,11 +309,17 @@ pub(super) fn tx_reply(mpdu: &[u8], mac: Mac, data_pad: bool) -> Option<(Mac, Re
     Some((peer, reply))
 }
 
-pub(super) fn parse(data: &mut [u8], mac: Mac, generic_card: bool) -> Option<Incoming<'_>> {
-    let &[0, _, lo, hi] = data.first_chunk()? else {
-        return None;
+pub(super) fn parse(
+    data: &mut [u8],
+    mac: Mac,
+    generic_card: bool,
+) -> Result<Incoming<'_>, Rejection> {
+    let &[0, _, lo, hi] = data.first_chunk().ok_or(Rejection::Radiotap)? else {
+        return Err(Rejection::Radiotap);
     };
-    let (rt, mpdu) = data.split_at_mut_checked(usize::from(u16::from_le_bytes([lo, hi])))?;
+    let (rt, mpdu) = data
+        .split_at_mut_checked(usize::from(u16::from_le_bytes([lo, hi])))
+        .ok_or(Rejection::Radiotap)?;
     let Radiotap {
         flags,
         signal,
@@ -201,7 +329,9 @@ pub(super) fn parse(data: &mut [u8], mac: Mac, generic_card: bool) -> Option<Inc
         ..
     } = radiotap(rt)?;
     let mpdu = if flags & 0x10 != 0 {
-        mpdu.split_last_chunk_mut::<4>()?.0
+        mpdu.split_last_chunk_mut::<4>()
+            .ok_or(Rejection::ShortFrame)?
+            .0
     } else {
         mpdu
     };
@@ -209,31 +339,32 @@ pub(super) fn parse(data: &mut [u8], mac: Mac, generic_card: bool) -> Option<Inc
     // measured MT7922 and receiver status layouts (optional RATE only).
     if let Some((acked, retries)) = tx {
         if !generic_card && (rt[4] & !4 != 0 || rt[5] != 0x80 || rt[7] & 0x80 != 0) {
-            return None;
+            return Err(Rejection::TxCopy);
         }
-        let (peer, mut stage) = tx_reply(mpdu, mac, flags & 0x20 != 0)?;
+        let (peer, mut stage) = tx_reply(mpdu, mac, flags & 0x20 != 0).ok_or(Rejection::TxCopy)?;
         if let Reply::Pairing(tx) = &mut stage {
             tx.rate_500kbps = rate.filter(|&r| r != 0);
             tx.retries = retries;
         }
-        return Some(Incoming {
+        return Ok(Incoming {
             peer,
             kind: Kind::Sent(stage, acked),
             signal: None,
             mhz: None,
         });
     }
-    let header = mpdu.first_chunk::<24>()?;
-    let peer: Mac = header[10..16].try_into().ok()?;
+    let header = mpdu.first_chunk::<24>().ok_or(Rejection::ShortFrame)?;
+    let peer: Mac = header[10..16].try_into().unwrap();
     if header[4..10] != mac
         || header[16..22] != mac
         || peer == mac
         || peer[0] & 1 != 0
         || peer == [0; 6]
-        || header[22] & 15 != 0
-        || header[1] & 0x84 != 0
     {
-        return None; // no fragments, four-address frames or HT control
+        return Err(Rejection::Address);
+    }
+    if header[22] & 15 != 0 || header[1] & 0x84 != 0 {
+        return Err(Rejection::FrameControl);
     }
     let kind = match (header[0], header[1] & 0x43) {
         (0x70, 0) if mpdu[24..].starts_with(&[0x70, 1]) => Kind::Pair {
@@ -256,21 +387,24 @@ pub(super) fn parse(data: &mut [u8], mac: Mac, generic_card: bool) -> Option<Inc
             seq: u16::from_le_bytes([header[22], header[23]]) >> 4,
             retry: header[1] & 8 != 0,
         },
+        (0xc8, 1) => return Err(Rejection::PollLength),
         (0x88, 1 | 0x41) => {
-            let (header, body) = mpdu.split_first_chunk_mut::<26>()?;
+            let (header, body) = mpdu
+                .split_first_chunk_mut::<26>()
+                .ok_or(Rejection::ShortFrame)?;
             if header[24] & 0x80 != 0 {
-                return None;
+                return Err(Rejection::Aggregated);
             } // reject aggregated payloads
             let body = if flags & 0x20 != 0 {
-                body.get_mut(2..)?
+                body.get_mut(2..).ok_or(Rejection::Padding)?
             } else {
                 body
             };
             Kind::Data(header, body)
         }
-        _ => return None,
+        _ => return Err(Rejection::Unsupported),
     };
-    Some(Incoming {
+    Ok(Incoming {
         peer,
         signal,
         mhz,

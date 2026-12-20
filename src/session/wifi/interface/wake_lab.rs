@@ -102,7 +102,7 @@ fn listen(
             continue;
         }
         let (rt, mpdu) = packet.split_at(len);
-        let Some(frames::Radiotap { flags, .. }) = frames::radiotap(rt) else {
+        let Ok(frames::Radiotap { flags, .. }) = frames::radiotap(rt) else {
             continue;
         };
         let frame = if flags & 0x10 != 0 {
@@ -124,8 +124,7 @@ fn listen(
             radio.interfaces.check()?;
             return frame.first_chunk().copied().ok_or_else(invalid);
         }
-        let Some(parsed) = frames::parse(&mut data[..n], radio.interfaces.channels.mac, false)
-        else {
+        let Ok(parsed) = frames::parse(&mut data[..n], radio.interfaces.channels.mac, false) else {
             continue;
         };
         if !listener.peers[..usize::from(listener.count)].contains(&parsed.peer) {

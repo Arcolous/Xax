@@ -382,6 +382,38 @@ mod tests {
     }
 
     #[test]
+    fn report_applies_each_radios_beacon_limit_and_station_mask() {
+        use super::super::{capabilities::tests::advertise, report};
+        use serde_json::json;
+
+        let shared = combination(&[(1, &[STATION]), (1, &[AP])], 2, 1);
+        let mut matching = combination(&[(1, &[STATION]), (1, &[AP])], 2, 1);
+        matching.put(3, &[]);
+        let mut phy = advertise(radio(&[], true), &[STATION, AP, MONITOR], None);
+        global(&mut phy, &shared);
+        add_radio(&mut phy, 0, &[LOW], &[&matching]);
+        add_radio(&mut phy, 1, &[HIGH], &[&shared]);
+        let mut station = Attributes::default();
+        station.number(FREQ, 2412);
+        let snapshot = |station: &Attributes| {
+            report::build(card(&phy, station), Path::new("/nonexistent"), false)
+        };
+        let all = snapshot(&station);
+        assert_eq!(all["multiple_radios"], true);
+        assert_eq!(all["shared_ap"]["channels"], json!([1, 6, 36, 161]));
+        assert_eq!(all["shared_ap"]["requires_matching_beacon"], json!([1, 6]));
+        assert_eq!(
+            all["shared_go"]["unavailable"],
+            "missing Wi-Fi Direct group owner"
+        );
+        station.number(VIF_RADIO_MASK, 2);
+        let high = snapshot(&station);
+        assert_eq!(high["shared_ap"]["channels"], json!([36, 161]));
+        assert_eq!(high["shared_ap"]["requires_matching_beacon"], json!([]));
+        assert_eq!(high["dedicated_ap"]["channels"], json!([1, 6, 36, 161]));
+    }
+
+    #[test]
     fn both_levels_constrain_beacons_monitor_slots_and_channel_contexts() {
         let dual = combination(&[(2, &[AP, STATION])], 2, 2);
         let mut matching = combination(&[(2, &[AP, STATION])], 2, 1);

@@ -23,7 +23,7 @@ mod wake;
 
 use super::{Bonds, Event, Mac, RetryBeacon, Session, Wireless, control_socket, wire};
 use crate::{gip::SYSTEM, power, status, usb};
-use frames::{Incoming, Kind, Reply};
+use frames::{Incoming, Kind, Rejection, Reply};
 pub(crate) use interface::receiver_wake;
 use interface::{Mode, Plan};
 use std::{
@@ -45,6 +45,7 @@ Usage: xax wifi [status]
        xax wifi off
        xax wifi mode [shared | dedicated]
        xax wifi probe INTERFACE [--share | --dedicated [--channel N]]
+       xax wifi report INTERFACE
        xax wifi test-radio INTERFACE [--share | --dedicated [--channel N]]
        xax wifi test-wake INTERFACE [--share | --dedicated [--channel N] [--pause-nm]]
        xax wifi run INTERFACE --auto [--share | --dedicated] [--wake]
@@ -67,6 +68,7 @@ Automatic switching
 
 Manual sessions
   probe        Check the card’s capabilities without changing its settings
+  report       Print a shareable JSON capability report without scanning
   test-radio   Briefly start the radio with pairing closed
   test-wake    Test one manual suspend and reconnect with a paired controller
                Uses the automatic profile read-only. Stop the card service first.
@@ -171,6 +173,9 @@ pub(crate) fn command(args: &[String]) -> io::Result<()> {
         }
         [cmd] if cmd == "on" => return toggle::on(None),
         [cmd, name] if cmd == "on" && interface::valid_name(name) => return toggle::on(Some(name)),
+        [cmd, name] if cmd == "report" && interface::valid_name(name) => {
+            return interface::report(name);
+        }
         [cmd, name] if cmd == "restore" && interface::valid_name(name) => {
             return nm::restore_service(name);
         }
@@ -777,6 +782,7 @@ fn run(
 // no network devices, permissions or radio transmissions.
 trait Air {
     fn generic_card(&self) -> bool;
+    fn rejected(&self, reason: Rejection);
     fn beacon(&self, pairing: bool) -> io::Result<()>;
     fn tune(&self, channel: u8, pairing: bool) -> io::Result<()>;
     fn retry_pairing(&self, frame: &[u8]) -> io::Result<()>;
@@ -1199,7 +1205,7 @@ impl<T: Air> Session<'_, Wifi<T>> {
     }
 
     fn sleep_packet(&mut self, bytes: &mut [u8], now: Instant) -> io::Result<()> {
-        let Some(frame) = frames::parse(bytes, self.r.mac, self.r.io.generic_card()) else {
+        let Ok(frame) = frames::parse(bytes, self.r.mac, self.r.io.generic_card()) else {
             return Ok(());
         };
         // Accept only wake windows. Never admit a new station, advance a
@@ -1235,6 +1241,9 @@ impl<T: Air> Session<'_, Wifi<T>> {
         now: Instant,
     ) -> io::Result<Option<Event<'a>>> {
         let Some((&slot, station)) = self.r.peers.iter_mut().find(|(_, p)| p.mac == peer) else {
+            if matches!(kind, Kind::Poll { .. } | Kind::Data(..)) {
+                self.r.io.rejected(Rejection::UnknownPeer);
+            }
             return Ok(None);
         };
         let event = match kind {
@@ -1244,6 +1253,7 @@ impl<T: Air> Session<'_, Wifi<T>> {
                 // One poll grants one receive window, even if the radio
                 // sends several copies before hearing our ACK.
                 if station.last_poll.replace((tid, seq)) == Some((tid, seq)) && retry {
+                    self.r.io.rejected(Rejection::RepeatPoll);
                     return Ok(None);
                 }
                 station.polls = station.polls.saturating_add(1);
@@ -1289,8 +1299,12 @@ impl<T: Air> Session<'_, Wifi<T>> {
                 None
             }
             Kind::Data(header, body) if header[1] & 0x40 != 0 => {
-                let Some((pn, data)) = station.key.as_ref().and_then(|k| k.open(header, body))
-                else {
+                let Some(key) = &station.key else {
+                    self.r.io.rejected(Rejection::NoKey);
+                    return Ok(None);
+                };
+                let Some((pn, data)) = key.open(header, body) else {
+                    self.r.io.rejected(Rejection::InvalidProtected);
                     return Ok(None);
                 };
                 Some(Event::Gip(slot, peer, true, data, signal, Some(pn)))
@@ -1302,6 +1316,7 @@ impl<T: Air> Session<'_, Wifi<T>> {
                 let tid = usize::from(header[24] & 15);
                 let seq = u16::from_le_bytes([header[22], header[23]]) >> 4;
                 if header[1] & 8 != 0 && station.last_setup_seq[tid] == Some(seq) {
+                    self.r.io.rejected(Rejection::RepeatSetup);
                     return Ok(None);
                 }
                 station.last_setup_seq[tid] = Some(seq);
@@ -1327,6 +1342,10 @@ impl<T: Air> Session<'_, Wifi<T>> {
                     ep.acknowledge_start(&route)?;
                 }
                 Some(Event::Gip(slot, peer, false, body, signal, None))
+            }
+            Kind::Data(..) => {
+                self.r.io.rejected(Rejection::UnexpectedClear);
+                None
             }
             _ => None,
         };
@@ -1601,10 +1620,13 @@ impl<T: Air> Wireless for Wifi<T> {
 
 impl<T: Air> Session<'_, Wifi<T>> {
     fn wifi_packet(&mut self, bytes: &mut [u8], now: Instant) -> io::Result<()> {
-        let Some(frame) = frames::parse(bytes, self.r.mac, self.r.io.generic_card()) else {
-            return Ok(());
-        };
-        self.wifi_frame(frame, None, now)
+        match frames::parse(bytes, self.r.mac, self.r.io.generic_card()) {
+            Ok(frame) => self.wifi_frame(frame, None, now),
+            Err(reason) => {
+                self.r.io.rejected(reason);
+                Ok(())
+            }
+        }
     }
 
     fn wifi_status(&mut self, report: feedback::Report, now: Instant) -> io::Result<()> {
@@ -1634,6 +1656,7 @@ impl<T: Air> Session<'_, Wifi<T>> {
                 .mhz
                 .is_some_and(|mhz| u32::from(mhz) != interface::frequency(self.r.channel()))
         {
+            self.r.io.rejected(Rejection::OldChannel);
             return Ok(());
         }
         let peer = frame.peer;

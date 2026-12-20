@@ -1,6 +1,6 @@
 //! Opt-in diagnostics for generic cards. None of these clocks or observations
 //! influence controller deadlines, delivery decisions or retransmissions.
-use super::{Mac, Reply, feedback, frames};
+use super::{Mac, Rejection, Reply, feedback, frames};
 use nix::{
     errno::Errno,
     libc,
@@ -16,14 +16,14 @@ use std::{
 const WINDOW: usize = 1024;
 const IN_FLIGHT: usize = 32;
 
-struct Samples(VecDeque<Duration>);
+pub(super) struct Samples(VecDeque<Duration>);
 
 impl Samples {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         Self(VecDeque::with_capacity(WINDOW))
     }
 
-    fn push(&mut self, delay: Duration) {
+    pub(super) fn push(&mut self, delay: Duration) {
         if self.0.len() == WINDOW {
             self.0.pop_front();
         }
@@ -31,7 +31,7 @@ impl Samples {
     }
 
     // Only sort after the input loop has stopped.
-    fn summary(&mut self) -> String {
+    pub(super) fn summary(&mut self) -> String {
         let v = self.0.make_contiguous();
         if v.is_empty() {
             return "no samples".into();
@@ -39,11 +39,12 @@ impl Samples {
         v.sort_unstable();
         let percentile = |p: usize| v[(v.len() * p).div_ceil(100) - 1].as_micros();
         format!(
-            "{} samples · p50 {} µs · p95 {} µs · p99 {} µs",
+            "{} samples · p50 {} µs · p95 {} µs · p99 {} µs · max {} µs",
             v.len(),
             percentile(50),
             percentile(95),
-            percentile(99)
+            percentile(99),
+            percentile(100)
         )
     }
 }
@@ -146,6 +147,8 @@ pub(super) struct Timing {
     read: Option<Instant>,
     pending: VecDeque<(u64, Mac, Tx, Instant)>,
     queue: Samples,
+    reads: u64,
+    rejections: [u64; Rejection::ALL.len()],
     flows: [Flow; Tx::ALL.len()],
     pairing: Delivery,
     encryption: Delivery,
@@ -164,6 +167,8 @@ impl Timing {
             read: None,
             pending: VecDeque::with_capacity(IN_FLIGHT),
             queue: Samples::new(),
+            reads: 0,
+            rejections: [0; Rejection::ALL.len()],
             flows: std::array::from_fn(|_| Flow::new()),
             pairing: Delivery::new(),
             encryption: Delivery::new(),
@@ -195,6 +200,7 @@ impl Timing {
         if msg.bytes > limit {
             self.truncated += 1;
         } else if msg.bytes > 0 {
+            self.reads += 1;
             self.read = Some(Instant::now());
             // SCM_TIMESTAMPNS uses the wall clock. Compare only to a wall
             // clock reading from this receive, and skip missing/future stamps.
@@ -218,6 +224,14 @@ impl Timing {
 
     pub fn finish_input(&mut self) {
         self.read = None;
+    }
+
+    pub fn rejected(&mut self, reason: Rejection) {
+        // Rejection ends this dispatch. A read can contribute at most
+        // one reason and cannot time a later unrelated submission.
+        if self.read.take().is_some() {
+            self.rejections[reason as usize] += 1;
+        }
     }
 
     fn record(&mut self, kind: Tx, error: Option<&io::Error>, now: Instant) {
@@ -304,6 +318,17 @@ impl Timing {
     }
 
     pub fn report(&mut self, fd: &OwnedFd, listening: bool) {
+        eprintln!(
+            "Wi-Fi RX · {} complete monitor reads · {} classified rejections",
+            self.reads,
+            self.rejections.iter().sum::<u64>()
+        );
+        for (reason, label) in Rejection::ALL {
+            let count = self.rejections[reason as usize];
+            if count != 0 {
+                eprintln!("Wi-Fi RX · {label} · {count}");
+            }
+        }
         eprintln!(
             "Wi-Fi timing · monitor timestamp to read · {} · {} truncated",
             self.queue.summary(),
@@ -397,6 +422,29 @@ mod tests {
     const PAD: Mac = [2; 6];
 
     #[test]
+    fn rx_counts_are_per_reason_and_limited_to_active_dispatch() {
+        let mut timing = Timing::new(AP);
+        for (i, (reason, _)) in Rejection::ALL.into_iter().enumerate() {
+            for _ in 0..=i {
+                timing.read = Some(Instant::now());
+                timing.rejected(reason);
+                timing.rejected(reason);
+                timing.monitor(&[0x88], false, &Ok(()), Instant::now());
+                timing.finish_input();
+            }
+            timing.rejected(reason);
+            assert_eq!(timing.rejections[reason as usize], i as u64 + 1);
+        }
+        assert!(timing.rejections.iter().all(|n| *n > 0));
+        assert!(
+            timing.flows[Tx::PlayCommand as usize]
+                .submission
+                .0
+                .is_empty()
+        );
+    }
+
+    #[test]
     fn sample_window_retains_the_latest_delays_and_uses_nearest_ranks() {
         let mut samples = Samples::new();
         assert_eq!(samples.summary(), "no samples");
@@ -405,7 +453,7 @@ mod tests {
         }
         assert_eq!(
             samples.summary(),
-            "1024 samples · p50 512 µs · p95 973 µs · p99 1014 µs"
+            "1024 samples · p50 512 µs · p95 973 µs · p99 1014 µs · max 1024 µs"
         );
     }
 
@@ -600,6 +648,7 @@ mod tests {
             Kind::Poll { tid: 1, .. }
         ));
         assert_eq!(timing.queue.0.len(), 1);
+        assert_eq!(timing.reads, 1);
         let counts = packet_stats(&rx)?;
         assert!(counts.tp_packets > counts.tp_drops);
         assert!(counts.tp_drops > 0);
@@ -625,16 +674,22 @@ mod tests {
             assert_eq!(timing.receive(&fd, &mut buf)?, 32);
             assert_eq!(buf, [val; 32]);
             assert!(timing.read.is_some());
+            timing.rejected(Rejection::Radiotap);
+            timing.finish_input();
         }
         assert_eq!(timing.queue.0.len(), 4);
         tx.send(&[1; 33])?;
         assert_eq!(timing.receive(&fd, &mut buf)?, 33);
         assert_eq!(timing.truncated, 1);
         assert!(timing.read.is_none());
+        timing.rejected(Rejection::ShortFrame);
         tx.send(&[])?;
         assert_eq!(timing.receive(&fd, &mut buf)?, 0);
         assert_eq!(timing.receive(&fd, &mut buf), Err(Errno::EAGAIN));
         assert_eq!(timing.queue.0.len(), 4);
+        assert_eq!(timing.reads, 4);
+        assert_eq!(timing.rejections[Rejection::Radiotap as usize], 4);
+        assert_eq!(timing.rejections[Rejection::ShortFrame as usize], 0);
         assert!(timing.read.is_none());
         Ok(())
     }

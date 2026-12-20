@@ -1,5 +1,6 @@
 //! Small synchronous Linux UAPI client. Large radio capabilities span multiple messages.
 //! Keep asynchronous management TX feedback off the request socket.
+mod extack;
 use nix::{
     libc,
     poll::{PollFd, PollFlags, poll},
@@ -90,6 +91,7 @@ struct Socket {
     fd: OwnedFd,
     seq: Cell<u32>,
     buffers: RefCell<Buffers>,
+    setup_diagnostics: bool,
 }
 
 #[derive(Default)]
@@ -110,6 +112,7 @@ impl Socket {
             fd,
             seq: Cell::new(0),
             buffers: RefCell::default(),
+            setup_diagnostics: false,
         })
     }
 
@@ -170,7 +173,19 @@ impl Socket {
             if !origin.is_some_and(|a| a.pid() == 0) || n == 0 {
                 return Err(invalid());
             }
-            if parse(&receive[..n], kind, seq, reply, &mut result)? {
+            let packet = &receive[..n];
+            let parsed = parse(packet, kind, seq, reply, &mut result);
+            // Preserve the original errno. A diagnostic cannot affect the
+            // caller's response to a failed submission or a busy device.
+            if let Err(e) = &parsed
+                && self.setup_diagnostics
+                && reply != Reply::Frame
+                && let Some(errno) = e.raw_os_error()
+                && let Some(detail) = extack::detail(packet, bytes, errno)
+            {
+                eprintln!("Wi-Fi setup · nl80211 command {} · {detail}", header[0]);
+            }
+            if parsed? {
                 return Ok(result);
             }
         }
@@ -259,6 +274,30 @@ fn mlme_group(data: &[u8]) -> Option<u32> {
 }
 
 impl Nl80211 {
+    pub fn setup_diagnostics(&mut self, enable: bool) {
+        if enable == self.socket.setup_diagnostics {
+            return;
+        }
+        let value = i32::from(enable);
+        // SAFETY: the kernel copies this socket-local integer during the call.
+        let result = unsafe {
+            libc::setsockopt(
+                self.socket.fd.as_raw_fd(),
+                libc::SOL_NETLINK,
+                libc::NETLINK_EXT_ACK,
+                std::ptr::from_ref(&value).cast(),
+                size_of_val(&value) as _,
+            )
+        };
+        self.socket.setup_diagnostics = enable && result == 0;
+        if result != 0 {
+            eprintln!(
+                "Could not update Wi-Fi setup diagnostics ({})",
+                io::Error::last_os_error()
+            );
+        }
+    }
+
     pub fn open() -> io::Result<Self> {
         let socket = Socket::new(SockProtocol::NetlinkGeneric)?;
         let mut attrs = Attributes::default();
@@ -358,6 +397,40 @@ pub(super) fn set_link(index: u32, up: bool, mac: Option<&crate::wire::Mac>) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires Linux nl80211 and NETLINK_EXT_ACK"]
+    fn linux_wifi_setup_diagnostics_are_socket_local() -> io::Result<()> {
+        fn enabled(nl: &Nl80211) -> io::Result<bool> {
+            let mut value = 0i32;
+            let mut len = size_of_val(&value) as libc::socklen_t;
+            // SAFETY: value and its length are writable for this call.
+            let result = unsafe {
+                libc::getsockopt(
+                    nl.socket.fd.as_raw_fd(),
+                    libc::SOL_NETLINK,
+                    libc::NETLINK_EXT_ACK,
+                    std::ptr::from_mut(&mut value).cast(),
+                    &mut len,
+                )
+            };
+            if result != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            assert_eq!(len as usize, size_of_val(&value));
+            assert_eq!(nl.socket.setup_diagnostics, value != 0);
+            Ok(value != 0)
+        }
+        let mut setup = Nl80211::open()?;
+        let other = Nl80211::open()?;
+        assert!(!enabled(&setup)?);
+        setup.setup_diagnostics(true);
+        assert!(enabled(&setup)?);
+        assert!(!enabled(&other)?);
+        setup.setup_diagnostics(false);
+        assert!(!enabled(&setup)?);
+        Ok(())
+    }
 
     #[test]
     fn ap_address_mode_targets_only_ipv6_without_changing_link_flags() {

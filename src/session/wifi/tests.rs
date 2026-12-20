@@ -32,6 +32,7 @@ fn sharing_is_the_default_and_dedicated_options_stay_explicit() {
 #[derive(Default)]
 struct Recording {
     generic_card: bool,
+    rejections: RefCell<Vec<Rejection>>,
     cookie: Cell<u64>,
     last_setup: Cell<bool>,
     beacons: RefCell<Vec<bool>>,
@@ -46,6 +47,12 @@ struct Recording {
 impl Air for Recording {
     fn generic_card(&self) -> bool {
         self.generic_card
+    }
+
+    fn rejected(&self, reason: Rejection) {
+        if self.generic_card {
+            self.rejections.borrow_mut().push(reason);
+        }
     }
 
     fn beacon(&self, pairing: bool) -> io::Result<()> {
@@ -2153,15 +2160,103 @@ fn pairing_retry_reports_only_present_tx_details() {
             rate.is_none() && retries == Some(0)
         );
         packet[rt.len() + 22] |= 1; // nonzero fragment number
-        assert!(frames::parse(&mut packet, AP, false).is_none());
+        assert!(frames::parse(&mut packet, AP, false).is_err());
     }
     for rt in [
         &[0, 0, 6, 0, 0, 128][..],            // truncated presence word
         &[0, 0, 10, 0, 0, 128, 2, 0, 1, 0],   // missing retry count
         &[0, 0, 10, 0, 0, 128, 0, 128, 1, 0], // unhandled extension
     ] {
-        assert!(frames::parse(&mut [rt, &frame].concat(), AP, false).is_none());
+        assert!(frames::parse(&mut [rt, &frame].concat(), AP, false).is_err());
     }
+}
+
+#[test]
+fn monitor_rejections_have_one_reason_and_do_not_advance_the_session() -> io::Result<()> {
+    let mut radio = Wifi::new(
+        AP,
+        vec![36, 44],
+        Recording {
+            generic_card: true,
+            ..Recording::default()
+        },
+    );
+    let now = Instant::now();
+    let mut s = Session::new(&mut radio, false, now, Bonds::fixture([FIRST]));
+    let poll = packet(FIRST, 0x01c8, &[1, 0]);
+    let mut old = vec![0, 0, 12, 0, 8, 0, 0, 0, 0x64, 0x14, 0, 0];
+    old.extend_from_slice(&poll[8..]);
+    let mut foreign = poll.clone();
+    foreign[12] ^= 1;
+    let mut aggregate = packet(FIRST, 0x0188, &[]);
+    aggregate[8 + 24] = 0x80;
+    let mut padded = vec![0, 0, 9, 0, 2, 0, 0, 0, 0x20];
+    padded.extend_from_slice(&packet(FIRST, 0x0188, &[0])[8..]);
+    let bad = [
+        (vec![0; 4], Rejection::Radiotap),
+        (vec![0, 0, 9, 0, 2, 0, 0, 0, 0x40], Rejection::BadFcs),
+        (vec![0, 0, 10, 0, 0, 128, 0, 0, 8, 0], Rejection::TxFlags),
+        (vec![0, 0, 10, 0, 0, 128, 0, 0, 0, 0], Rejection::TxCopy),
+        (poll[..30].to_vec(), Rejection::ShortFrame),
+        (foreign, Rejection::Address),
+        (packet(FIRST, 0x05c8, &[1, 0]), Rejection::FrameControl),
+        (packet(FIRST, 0x0108, &[]), Rejection::Unsupported),
+        (packet(FIRST, 0x01c8, &[0]), Rejection::PollLength),
+        (aggregate, Rejection::Aggregated),
+        (padded, Rejection::Padding),
+        (old, Rejection::OldChannel),
+        (poll.clone(), Rejection::UnknownPeer),
+    ];
+    for (mut data, reason) in bad {
+        s.wifi_packet(&mut data, now)?;
+        assert_eq!(s.r.io.rejections.take(), [reason]);
+    }
+    assert!(s.r.peers.is_empty());
+    assert!(s.r.io.frames.borrow().is_empty());
+    s.wifi_packet(&mut packet(FIRST, 0, &[0; 14]), now)?;
+    s.wifi_packet(&mut encrypted(FIRST, 1, 1, &[]), now)?;
+    s.wifi_packet(&mut poll.clone(), now)?;
+    s.wifi_packet(&mut packet(FIRST, 0x09c8, &[1, 0]), now)?;
+    s.wifi_packet(&mut packet(FIRST, 0x0188, &[]), now)?;
+    s.wifi_packet(&mut packet(FIRST, 0x0988, &[]), now)?;
+    assert_eq!(s.r.peers[&1].polls, 1);
+    assert_eq!(
+        s.r.io.rejections.take(),
+        [
+            Rejection::NoKey,
+            Rejection::RepeatPoll,
+            Rejection::RepeatSetup
+        ]
+    );
+    Ok(())
+}
+
+#[test]
+fn rejected_data_does_not_prevent_subsequent_authenticated_input() -> io::Result<()> {
+    for generic_card in [true, false] {
+        let mut radio = Wifi::new(
+            AP,
+            vec![36],
+            Recording {
+                generic_card,
+                ..Recording::default()
+            },
+        );
+        let mut s = Session::new(&mut radio, false, Instant::now(), Bonds::fixture([FIRST]));
+        connect(&mut s, 1, FIRST, 1)?;
+        let input = gip::packet(0x20, 0, 2, &[0; 14]);
+        s.wifi_packet(&mut encrypted(FIRST, 2, 3, &input), Instant::now())?;
+        s.wifi_packet(&mut packet(FIRST, 0x0188, &input), Instant::now())?;
+        let expected = [Rejection::InvalidProtected, Rejection::UnexpectedClear];
+        assert_eq!(
+            s.r.io.rejections.take(),
+            if generic_card { &expected[..] } else { &[] }
+        );
+        assert_eq!(s.clients.0[&1].wireless(Instant::now()).input_reports, 1);
+        s.wifi_packet(&mut encrypted(FIRST, 1, 3, &input), Instant::now())?;
+        assert_eq!(s.clients.0[&1].wireless(Instant::now()).input_reports, 2);
+    }
+    Ok(())
 }
 
 #[test]
@@ -2181,7 +2276,7 @@ fn generic_tx_status_walks_aligned_fields_and_rejects_ambiguous_reports() {
     rt[32] = (-57i8) as u8;
     rt[44..48].copy_from_slice(&[4, 0, 9, 7]);
     let mut data = [&rt[..], &frame].concat();
-    assert!(frames::parse(&mut data, AP, false).is_none());
+    assert!(frames::parse(&mut data, AP, false).is_err());
     let parsed = frames::parse(&mut data, AP, true).unwrap();
     assert_eq!(
         (parsed.peer, parsed.signal, parsed.mhz),
@@ -2197,7 +2292,7 @@ fn generic_tx_status_walks_aligned_fields_and_rejects_ambiguous_reports() {
     for n in 0..rt.len() {
         let mut short = [&rt[..n], &frame].concat();
         short[2] = n as u8;
-        assert!(frames::parse(&mut short, AP, true).is_none(), "length {n}");
+        assert!(frames::parse(&mut short, AP, true).is_err(), "length {n}");
     }
     for (index, bit) in [
         (5, 0x40), // RX_FLAGS as well as TX_FLAGS
@@ -2215,12 +2310,12 @@ fn generic_tx_status_walks_aligned_fields_and_rejects_ambiguous_reports() {
     ] {
         let mut bad = data.clone();
         bad[index] ^= bit;
-        assert!(frames::parse(&mut bad, AP, true).is_none(), "{index} {bit}");
+        assert!(frames::parse(&mut bad, AP, true).is_err(), "{index} {bit}");
     }
     // A TX copy addressed like an incoming controller data cannot be input.
     let poll = packet(FIRST, 0x01c8, &[0, 0]);
     let mut copy = [&rt[..], &poll[8..], &[0; 4]].concat();
-    assert!(frames::parse(&mut copy, AP, true).is_none());
+    assert!(frames::parse(&mut copy, AP, true).is_err());
 }
 
 #[test]
@@ -2249,7 +2344,7 @@ fn generic_ht_vht_and_he_metadata_preserve_tx_outcomes_and_protected_input() -> 
         for failure in [0, 1] {
             // FLAGS, ANTENNA, TX_FLAGS, DATA_RETRIES.
             let mut data = capture(0x28802, &[0x10, 1, failure, 0, 3], &reply);
-            assert!(frames::parse(&mut data, AP, false).is_none());
+            assert!(frames::parse(&mut data, AP, false).is_err());
             let Kind::Sent(Reply::Pairing(tx), ack) =
                 frames::parse(&mut data, AP, true).unwrap().kind
             else {
@@ -2260,7 +2355,7 @@ fn generic_ht_vht_and_he_metadata_preserve_tx_outcomes_and_protected_input() -> 
                 (None, Some(3), failure == 0)
             );
             data[10] |= 0x20;
-            assert!(frames::parse(&mut data, AP, true).is_none());
+            assert!(frames::parse(&mut data, AP, true).is_err());
         }
 
         let mut radio = Wifi::new(
@@ -2307,7 +2402,7 @@ fn generic_tx_alignment_skips_odd_padding_and_preserves_failure() {
         frames::parse(&mut data, AP, true).unwrap().kind,
         Kind::Sent(Reply::Encryption, false)
     ));
-    assert!(frames::parse(&mut data, AP, false).is_none());
+    assert!(frames::parse(&mut data, AP, false).is_err());
 }
 
 fn power_on_request(peer: Mac) -> Vec<u8> {
@@ -4613,7 +4708,7 @@ fn metadata_tx_status_never_reaches_the_input_handler() {
             for i in [12, 21, 27, 37, 38, 40] {
                 let mut bad = data.clone();
                 bad[i] ^= 1;
-                assert!(frames::parse(&mut bad, AP, false).is_none());
+                assert!(frames::parse(&mut bad, AP, false).is_err());
             }
         }
     }
@@ -4697,7 +4792,7 @@ fn padded_identify_needs_explicit_flags_exact_layout_and_matching_request() -> i
     data.extend([0xab, 0xcd]);
     data.extend(&frame[26..]);
     data.extend([1, 2, 3, 4]);
-    assert!(frames::parse(&mut data, AP, false).is_none());
+    assert!(frames::parse(&mut data, AP, false).is_err());
     for index in [
         24,
         26,
@@ -4720,14 +4815,14 @@ fn padded_identify_needs_explicit_flags_exact_layout_and_matching_request() -> i
         } else {
             1
         };
-        assert!(frames::parse(&mut bad, AP, true).is_none(), "index {index}");
+        assert!(frames::parse(&mut bad, AP, true).is_err(), "index {index}");
     }
     for n in 0..data.len() {
-        assert!(frames::parse(&mut data[..n], AP, true).is_none());
+        assert!(frames::parse(&mut data[..n], AP, true).is_err());
     }
     let mut extra = data.clone();
     extra.push(0);
-    assert!(frames::parse(&mut extra, AP, true).is_none());
+    assert!(frames::parse(&mut extra, AP, true).is_err());
     for i in [26, 29 + 23, 29 + 30] {
         // failed, stale sequence, other request
         let mut unrelated = data.clone();
@@ -4788,7 +4883,7 @@ fn extended_radiotap_preserves_channel_signal_and_protected_input() -> io::Resul
     let parsed = frames::parse(&mut packet, AP, false).unwrap();
     assert_eq!((parsed.mhz, parsed.signal), (Some(5180), Some(-54)));
     for n in [8, 255, 511, 512, 535] {
-        assert!(frames::parse(&mut packet[..n], AP, false).is_none());
+        assert!(frames::parse(&mut packet[..n], AP, false).is_err());
     }
     for _ in 0..2 {
         s.wifi_packet(&mut packet.clone(), Instant::now())?;
@@ -4807,7 +4902,7 @@ fn radiotap_padding_signal_fcs_address_and_truncation() {
     assert_eq!(frame.signal, Some(-48));
     assert!(matches!(frame.kind, Kind::Data(_, [1, 2, 3])));
     for n in 0..data.len() - 3 {
-        assert!(frames::parse(&mut data[..n], AP, false).is_none());
+        assert!(frames::parse(&mut data[..n], AP, false).is_err());
     }
     for (index, xor) in [
         (0, 1),
@@ -4823,7 +4918,7 @@ fn radiotap_padding_signal_fcs_address_and_truncation() {
     ] {
         let mut wrong = data.clone();
         wrong[index] ^= xor;
-        assert!(frames::parse(&mut wrong, AP, false).is_none(), "{index}");
+        assert!(frames::parse(&mut wrong, AP, false).is_err(), "{index}");
     }
 }
 
@@ -5032,7 +5127,7 @@ fn polls_allow_exact_radiotap_padding_only_when_flagged() {
     let is_poll = |flags, extra: &[u8]| {
         matches!(
             frames::parse(&mut make(flags, extra), AP, false).map(|f| f.kind),
-            Some(Kind::Poll { tid: 1, .. })
+            Ok(Kind::Poll { tid: 1, .. })
         )
     };
     assert!(is_poll(0, &[]));

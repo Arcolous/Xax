@@ -8,6 +8,7 @@ mod health;
 #[cfg(test)]
 mod isolation;
 pub(super) mod powersave;
+mod report;
 mod suspend;
 #[cfg(all(test, xax_wake_lab))]
 mod wake_lab;
@@ -804,6 +805,35 @@ pub(super) fn probe(name: &str, mode: Mode) -> io::Result<()> {
     Ok(())
 }
 
+pub(super) fn report(name: &str) -> io::Result<()> {
+    // No station changes, scan requests, profile access or admission checks.
+    // A card that cannot start is precisely when this report is useful.
+    computer(name, Mode::Dedicated(None))?;
+    let path = Path::new("/sys/class/net").join(name);
+    let parent = index(&path)?;
+    let nl = Nl80211::open()?;
+    let station = query(&nl, parent)?;
+    if number(&station, IFTYPE) != Some(STATION) {
+        return Err(io::Error::other("select a managed Wi-Fi interface"));
+    }
+    let phy = number(&station, WIPHY).ok_or_else(invalid)?;
+    let data = hardware(&nl, phy)?;
+    let radio = Radio {
+        data: &data,
+        station: &station,
+        channels: &permitted_channels(&data),
+    };
+    let device = path.join("phy80211/device").canonicalize()?;
+    let capabilities = report::build(radio, &device, mt7922(&device));
+    if index(&path)? != parent
+        || fs::read_to_string(path.join("phy80211/index"))?.trim() != phy.to_string()
+    {
+        return Err(super::station_changed());
+    }
+    println!("{capabilities}");
+    Ok(())
+}
+
 impl Plan {
     pub fn inspect(name: &str, mode: Mode, cache_only: bool) -> io::Result<Self> {
         Survey::read(name, mode, false)?.plan(name, mode, cache_only)
@@ -1022,7 +1052,7 @@ impl Plan {
         Ok(idx)
     }
 
-    pub fn start(self) -> io::Result<Interfaces> {
+    pub fn start(mut self) -> io::Result<Interfaces> {
         let channel = self.scan[0];
         let monitor_name = format!("xax{}rx", self.phy);
         let watch = nm::StationWatch::new(self.concurrent);
@@ -1043,6 +1073,9 @@ impl Plan {
             if station_uses(&station, self.mac)? {
                 return Err(io::Error::other("Wi-Fi address conflict during startup"));
             }
+        }
+        if self.generic_card {
+            self.nl.setup_diagnostics(true);
         }
         let ap = self
             .create(self.ap_role, &format!("xax{}ap", self.phy), Some(&self.mac))
@@ -1065,7 +1098,7 @@ impl Plan {
             channel: Arc::new(Mutex::new(self.scan[0])),
         };
         channels.check_parent(&self.nl, self.scan[0])?;
-        let interfaces = Interfaces {
+        let mut interfaces = Interfaces {
             generic_card: self.generic_card,
             feedback: if self.generic_card {
                 super::feedback::Listener::open(&self.nl, self.phy, ap, self.mac)
@@ -1085,6 +1118,7 @@ impl Plan {
             .start_ap(&interfaces.nl, channel, false)?;
         interfaces.check()?;
         if self.generic_card {
+            interfaces.nl.setup_diagnostics(false);
             let role = if self.ap_role == P2P_GO {
                 "P2P-GO"
             } else {

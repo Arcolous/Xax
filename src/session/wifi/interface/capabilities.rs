@@ -166,7 +166,7 @@ impl ModeSupport {
         Ok(self.role)
     }
 
-    fn unavailable(self) -> Option<&'static str> {
+    pub(super) fn unavailable(self) -> Option<&'static str> {
         if self.role == P2P_GO && !self.advertised {
             Some("missing Wi-Fi Direct group owner required for safe sharing")
         } else if !self.advertised {

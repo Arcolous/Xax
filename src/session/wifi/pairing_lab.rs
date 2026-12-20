@@ -59,7 +59,7 @@ impl Fallback {
                 Err(Errno::EAGAIN | Errno::EINTR) => break,
                 Err(e) => return Err(e.into()),
             };
-            if let Some(frame) = frames::parse(&mut buf[..n], self.old, false)
+            if let Ok(frame) = frames::parse(&mut buf[..n], self.old, false)
                 && frame.peer == self.peer
                 && matches!(frame.kind, Kind::Associate { .. } | Kind::Reassociate)
             {
@@ -165,7 +165,7 @@ fn silent_control(
         let Some(n) = radio.io.read(&mut buf, power::POLL)? else {
             continue;
         };
-        let Some(frame) = frames::parse(&mut buf[..n], radio.mac, radio.io.generic_card()) else {
+        let Ok(frame) = frames::parse(&mut buf[..n], radio.mac, radio.io.generic_card()) else {
             continue;
         };
         let waiting = observer.first.is_none();
@@ -255,9 +255,15 @@ fn isolated_enrollment() -> io::Result<()> {
     let invalid = || io::Error::other("select a trial mode or a supported channel");
     let variant = std::env::var("XAX_PAIR_MODE").map_err(|_| invalid())?;
     let reference = variant == "--reference";
-    let timing = matches!(variant.as_str(), "--timing" | "--qos");
+    let timing = match variant.as_str() {
+        "--timing" => Some(air::Trial::Management),
+        "--qos" => Some(air::Trial::Qos { long: false }),
+        "--qos-long" => Some(air::Trial::Qos { long: true }),
+        _ => None,
+    };
     let prepared = variant == "--prepared" || variant == "--restore";
-    let dual = reference || timing || matches!(variant.as_str(), "--prepared" | "--observe");
+    let dual =
+        reference || timing.is_some() || matches!(variant.as_str(), "--prepared" | "--observe");
     let adapters = usb::adapters()?;
     let observer = match adapters.as_slice() {
         [adapter]
@@ -278,14 +284,15 @@ fn isolated_enrollment() -> io::Result<()> {
         ));
     }
     let silent = variant == "--silent";
-    let fresh = timing
+    let fresh = timing.is_some()
         || matches!(
             variant.as_str(),
             "--new-address" | "--prepared" | "--observe"
         );
     let mode = match variant.as_str() {
         "--share" | "--monitor-first" | "--silent" | "--new-address" | "--observe"
-        | "--reference" | "--prepared" | "--restore" | "--timing" | "--qos" => Mode::Share,
+        | "--reference" | "--prepared" | "--restore" => Mode::Share,
+        _ if timing.is_some() => Mode::Share,
         ch => Mode::Dedicated(Some(ch.parse().map_err(|_| invalid())?)),
     };
     interface::computer(&name, mode)?;
@@ -337,8 +344,8 @@ fn isolated_enrollment() -> io::Result<()> {
                 "need independent radios on the same channel and the original receiver for the reference",
             ));
         }
-        if timing {
-            let result = air::timing(plan, passive, &name, &stop, variant == "--qos");
+        if let Some(trial) = timing {
+            let result = air::timing(plan, passive, &name, &stop, trial);
             if let Some(shared) = shared.as_mut() {
                 shared.restore()?;
             }
