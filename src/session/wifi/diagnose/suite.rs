@@ -1,9 +1,159 @@
 //! One station, profile reservation and optional shared connection for the
 //! whole run. Every comparison gets fresh temporary interfaces and session.
 use super::*;
+use evidence::Assessment;
 use interface::{Link, fixture::Selection};
 use nm::Lowered;
+use std::collections::VecDeque;
 use std::os::unix::process::CommandExt;
+
+// Track effective plans rather than variant names. A rate comparison on
+// a GO is distinct from the same comparison on a conventional AP.
+struct Attempts {
+    baseline: Config,
+    other_band: Option<u8>,
+    adaptive: bool,
+    progress: u8,
+    rejected: [bool; 2],
+    queue: VecDeque<(Variant, Config)>,
+    tried: Vec<Config>,
+}
+
+impl Attempts {
+    fn new(baseline: Config, other_band: Option<u8>, adaptive: bool) -> Self {
+        Self {
+            baseline,
+            other_band,
+            adaptive,
+            progress: 0,
+            rejected: [false; 2],
+            queue: VecDeque::from([(Variant::Baseline, baseline)]),
+            tried: Vec::new(),
+        }
+    }
+
+    fn next(&mut self) -> Option<(Variant, Config)> {
+        if self.tried.len() >= 6 {
+            return None;
+        }
+        let trial = self.queue.pop_front()?;
+        self.tried.push(trial.1);
+        Some(trial)
+    }
+
+    fn reconnect(&mut self, variant: Variant, config: Config) {
+        self.tried.clear();
+        self.queue.clear();
+        self.progress = 0;
+        self.queue.push_back((
+            variant,
+            Config {
+                prepare_first_pairing: false,
+                ..config
+            },
+        ));
+    }
+
+    fn reject_role(&mut self, go: bool) {
+        self.rejected[usize::from(go)] = true;
+        self.queue.retain(|(_, pending)| pending.go != go);
+    }
+
+    fn compare(&mut self, a: &Assessment, cause: End, caps: Selection) {
+        use Variant::*;
+        let Some(current) = a.config else { return };
+        if self.adaptive {
+            if a.inconclusive_delivery() || a.last_failure_is_terminal() {
+                self.queue.clear();
+                return;
+            }
+            // Startup and association replies precede any data rate choice.
+            // Changing rates cannot repair either refusal on this role.
+            if cause == End::Error && (!a.radio || a.association_refused()) {
+                self.reject_role(current.go);
+            }
+            if a.progress() < self.progress {
+                return;
+            }
+            if a.progress() > self.progress {
+                self.progress = a.progress();
+                self.queue.clear();
+            }
+        }
+        for variant in a.comparisons(cause, caps) {
+            let mut base = if self.adaptive {
+                current
+            } else {
+                self.baseline
+            };
+            match variant {
+                OtherRole => base.go = !base.go,
+                StationDown => base.up = false,
+                OtherBand => {
+                    let Some(channel) = self.other_band else {
+                        continue;
+                    };
+                    base.channel = channel;
+                }
+                _ => (),
+            }
+            let config = if self.adaptive {
+                base.change(caps, a.goal, variant)
+            } else {
+                Config::select(
+                    caps,
+                    a.goal,
+                    variant,
+                    base.shared,
+                    base.go,
+                    base.channel,
+                    base.up,
+                )
+            };
+            let Some(config) = config else { continue };
+            if !self.rejected[usize::from(config.go)]
+                && !self.tried.contains(&config)
+                && !self.queue.iter().any(|(_, c)| *c == config)
+            {
+                self.queue.push_back((variant, config));
+            }
+        }
+    }
+}
+
+// Only live, verified trials can offer a preference. A replay never
+// receives the controller address or access to the state directory.
+fn observation(a: &Assessment, peer: Mac) -> Option<adaptive::Observation> {
+    let config = a.config?;
+    if !config.shared
+        || !config.up
+        || !a.station_receiving()
+        || a.grade(End::Done) != Grade::Pass
+        || a.goal == Goal::Radio
+        || a.host_fallback
+    {
+        return None;
+    }
+    let reply = a.enrollment.confirmed_reply();
+    let tx = if config.driver_uapsd {
+        adaptive::Tx::Uapsd
+    } else if config.driver_rate {
+        adaptive::Tx::DriverRate
+    } else {
+        adaptive::Tx::Fixed
+    };
+    Some(adaptive::Observation {
+        peer,
+        profile: adaptive::Profile {
+            go: config.go,
+            channel: config.channel,
+            down: false,
+            tx,
+            reply: reply.unwrap_or_default(),
+        },
+        reply_confirmed: reply.is_some(),
+    })
+}
 
 struct Service(Option<String>);
 impl Service {
@@ -72,6 +222,7 @@ pub(super) struct Suite<'a> {
 
 struct Run<'a> {
     profile: Mac,
+    observations: &'a mut Vec<adaptive::Observation>,
     phy: u32,
     link: (u32, u64),
     baseline: u8,
@@ -193,6 +344,7 @@ impl<'a> Suite<'a> {
             return Err(station_changed());
         }
         let phy = plan.phy;
+        let native = plan.mac;
         let dir = Bonds::state_dir()?;
         let profile = log.checked(Step::Profile, saved::automatic(&dir, plan.mac))?;
         let _identity = log.checked(Step::Reservation, control_socket::reserve(profile))?;
@@ -200,7 +352,7 @@ impl<'a> Suite<'a> {
         log.add(Evidence::Profile {
             empty: bonds.paired().is_empty(),
         })?;
-        let _active = power::try_active_lock(&dir, Path::new(power::SLEEP))?
+        let active = power::try_active_lock(&dir, Path::new(power::SLEEP))?
             .ok_or_else(|| io::Error::from(io::ErrorKind::Interrupted))?;
         if goal == Goal::Saved && bonds.paired().is_empty() {
             println!(
@@ -233,6 +385,12 @@ impl<'a> Suite<'a> {
                 .transpose(),
         )?;
         let mut shared = log.checked(Step::Prepare, plan.prepare_share(self.name))?;
+        let mut observations = Vec::new();
+        let cache = (self.mode == Mode::Share
+            && adaptive::eligible(self.mode, plan.policy)
+            && goal != Goal::Radio)
+            .then(|| adaptive::Cache::open(&plan, native, &bonds))
+            .flatten();
         let result = (|| {
             self.validate()?;
             let link = interface::connection(&self.path)?;
@@ -269,6 +427,7 @@ impl<'a> Suite<'a> {
             }
             let mut run = Run {
                 profile,
+                observations: &mut observations,
                 phy,
                 baseline: plan.scan[0],
                 link,
@@ -286,7 +445,33 @@ impl<'a> Suite<'a> {
             return Err(e);
         }
         log.check(Step::Cleanup, Grade::Pass, Reason::Complete)?;
-        result
+        result?;
+        drop(active);
+        if let Some(mut cache) = cache
+            && let [first, second] = observations.as_slice()
+            && first.peer == second.peer
+            && first.profile.same_radio(second.profile)
+            && first.profile.tx == second.profile.tx
+            && !self.stop.load(Ordering::Relaxed)
+            && !Path::new(power::SLEEP).try_exists()?
+        {
+            println!("  Encrypted input and Wi-Fi reception passed on both connections.");
+            if matches!(
+                answer(
+                    "Remember these settings for this controller on this card? [y/N]",
+                    Some(self.stop)
+                )?
+                .as_str(),
+                "y" | "yes"
+            ) {
+                self.validate()?;
+                if Bonds::open(profile)?.paired().contains_key(&first.peer) {
+                    cache.store(observations)?;
+                    println!("  Saved the verified shared Wi-Fi settings.");
+                }
+            }
+        }
+        Ok(())
     }
 
     fn trials(
@@ -296,27 +481,39 @@ impl<'a> Suite<'a> {
         mut goal: Goal,
         plan: Plan,
     ) -> io::Result<()> {
+        let shared = self.mode == Mode::Share;
+        let baseline = Config::select(
+            self.selected,
+            goal,
+            Variant::Baseline,
+            shared,
+            plan.is_go(),
+            run.baseline,
+            interface::interface_up(&self.path)?,
+        )
+        .ok_or(io::ErrorKind::Unsupported)?;
+        let other_band = plan
+            .scan
+            .iter()
+            .copied()
+            .find(|&ch| pairing::band(ch) != pairing::band(run.baseline));
+        let mut attempts =
+            Attempts::new(baseline, other_band, shared && self.selected.adaptive_setup);
         let mut first = Some(plan);
-        let mut queue = std::collections::VecDeque::from([Variant::Baseline]);
-        let mut tried = Vec::new();
         let mut verified = false;
-        while let Some(variant) = queue.pop_front() {
+        while let Some((variant, config)) = attempts.next() {
             self.validate()?;
             if interface::connection(&self.path)? != run.link {
                 return Err(station_changed());
             }
-            if tried.contains(&variant) || tried.len() >= 6 {
-                continue;
-            }
-            if !tried.is_empty() {
+            if attempts.tried.len() > 1 {
                 println!("  Trying another setting. Stay with the same controller.");
             }
-            tried.push(variant);
             log.begin(goal, variant)?;
             let _capture = Capture::start();
             let mut lowered = None;
             let outcome = (|| {
-                if variant == Variant::StationDown {
+                if !config.up && baseline.up {
                     if self.mode == Mode::Share {
                         return Ok(End::Ineligible);
                     }
@@ -340,7 +537,7 @@ impl<'a> Suite<'a> {
                         p
                     }
                 };
-                self.attempt(log, run, goal, variant, plan)
+                self.attempt(log, run, goal, config, plan)
             })();
             let removed = roam::wait_for_removal(run.phy);
             let restored = lowered.as_mut().map_or(Ok(()), Lowered::restore);
@@ -360,7 +557,9 @@ impl<'a> Suite<'a> {
                         End::Changed
                     } else if e.kind() == io::ErrorKind::Interrupted {
                         End::Interrupted
-                    } else if e.kind() == io::ErrorKind::Unsupported && variant != Variant::Baseline
+                    } else if !attempts.adaptive
+                        && e.kind() == io::ErrorKind::Unsupported
+                        && variant != Variant::Baseline
                     {
                         End::Ineligible
                     } else {
@@ -380,9 +579,25 @@ impl<'a> Suite<'a> {
                 return outcome.map(drop);
             }
             if cause == End::Ineligible {
+                if attempts.adaptive && a.config.is_none() {
+                    attempts.reject_role(config.go);
+                }
                 continue;
             }
+            if attempts.adaptive
+                && let Err(e) = &outcome
+                && !a.retryable_error(e)
+            {
+                return outcome.map(drop);
+            }
             let pass = a.grade(cause) == Grade::Pass;
+            if attempts.adaptive
+                && pass
+                && let Some(peer) = self.target
+                && let Some(setting) = observation(&a, peer)
+            {
+                run.observations.push(setting);
+            }
 
             if goal == Goal::Reconnect {
                 log.check(
@@ -415,11 +630,9 @@ impl<'a> Suite<'a> {
             }
             if pass {
                 if goal != Goal::Radio && goal != Goal::Reconnect {
-                    tried.clear();
                     verified = true;
                     goal = Goal::Reconnect;
-                    queue.clear();
-                    queue.push_back(variant);
+                    attempts.reconnect(variant, config);
                     continue;
                 }
                 break;
@@ -427,11 +640,7 @@ impl<'a> Suite<'a> {
             if a.last_failure_is_terminal() {
                 break;
             }
-            for candidate in a.comparisons(cause, self.selected) {
-                if !tried.contains(&candidate) && !queue.contains(&candidate) {
-                    queue.push_back(candidate);
-                }
-            }
+            attempts.compare(&a, cause, self.selected);
             // A controller saved before this test is not evidence that
             // the invitation succeeded. Keep comparing pairing attempts
             // unless this trial actually authorized the credential.
@@ -456,43 +665,29 @@ impl<'a> Suite<'a> {
         log: &mut Log,
         run: &mut Run,
         goal: Goal,
-        variant: Variant,
+        config: Config,
         mut plan: Plan,
     ) -> io::Result<End> {
-        use Variant::*;
-        let channel = if variant == OtherBand {
-            let Some(channel) = plan
-                .scan
-                .iter()
-                .find(|&&ch| pairing::band(ch) != pairing::band(run.baseline))
-            else {
-                return Ok(End::Ineligible);
-            };
-            *channel
-        } else {
-            run.baseline
-        };
-        plan.scan = vec![channel];
-        if variant == OtherRole {
-            plan.alternate_role()?;
+        let channel = config.channel;
+        if !plan.scan.contains(&channel) || interface::interface_up(&self.path)? != config.up {
+            return Err(station_changed());
         }
-        let Some(config) = Config::select(
-            self.selected,
-            goal,
-            variant,
-            self.mode == Mode::Share,
-            plan.is_go(),
-            channel,
-            interface::interface_up(&self.path)?,
-        ) else {
-            return Ok(End::Ineligible);
-        };
+        plan.scan = vec![channel];
+        if plan.is_go() != config.go
+            && let Err(error) = plan.alternate_role()
+        {
+            if error.kind() == io::ErrorKind::Unsupported && error.raw_os_error().is_none() {
+                return Ok(End::Ineligible);
+            }
+            return Err(error);
+        }
         plan.policy.delivery = if config.driver_uapsd {
             ControllerDelivery::DriverUapsd
         } else {
             ControllerDelivery::HostManaged
         };
         plan.policy.driver_rate = config.driver_rate;
+        plan.policy.retry_missed_pairing = self.selected.retry_missed_pairing;
         plan.policy.prepare_first_pairing = config.prepare_first_pairing;
         let mut pairing_support = plan.pairing_support;
         pairing_support[pairing::band(channel)] = config.pairing();
@@ -522,5 +717,327 @@ impl<'a> Suite<'a> {
             name: self.name,
         }
         .run(radio, bonds)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use Variant::*;
+    use interface::fixture::simulated;
+
+    fn generic() -> (Selection, Config) {
+        let mut fixture = simulated();
+        fixture.report["driver"] = "generic".into();
+        let caps = fixture.selection();
+        let config = Config::select(caps, Goal::Saved, Baseline, true, false, 36, true).unwrap();
+        (caps, config)
+    }
+
+    #[test]
+    fn comparisons_keep_the_role_that_reached_hello_and_repeat_it_on_reconnect() {
+        let (caps, base) = generic();
+        let mut attempts = Attempts::new(base, None, true);
+        assert_eq!(attempts.next(), Some((Baseline, base)));
+        let mut a = Assessment::new(Goal::Saved, Baseline, 0);
+        a.config = Some(base);
+        a.stage = Step::StartAp;
+        attempts.compare(&a, End::Error, caps);
+        let go = Config { go: true, ..base };
+        assert_eq!(attempts.next(), Some((OtherRole, go)));
+        a.config = Some(go);
+        a.radio = true;
+        a.associations = 1;
+        a.hello = true;
+        attempts.compare(&a, End::Timeout, caps);
+        let driver = Config {
+            driver_rate: true,
+            ..go
+        };
+        assert_eq!(attempts.next(), Some((DriverRate, driver)));
+        // A worse attempt cannot replace the role or enqueue more changes.
+        a.config = Some(driver);
+        a.observe(
+            1,
+            &Evidence::Step {
+                step: Step::Association,
+            },
+        );
+        a.observe(2_000_001, &Evidence::Polls { count: 240 });
+        attempts.compare(&a, End::Timeout, caps);
+        let queued = Config {
+            driver_uapsd: true,
+            ..driver
+        };
+        assert_eq!(attempts.next(), Some((DriverUapsd, queued)));
+        assert!(attempts.next().is_none());
+        attempts.reconnect(DriverUapsd, queued);
+        assert_eq!(attempts.next(), Some((DriverUapsd, queued)));
+        assert!(attempts.next().is_none());
+    }
+
+    #[test]
+    fn rejected_role_stays_excluded_after_rate_changes_and_reconnect() {
+        let (caps, base) = generic();
+        for denied in [Step::StartAp, Step::Association] {
+            let mut attempts = Attempts::new(base, None, true);
+            attempts.next();
+            let mut a = Assessment::new(Goal::Saved, Baseline, 0);
+            a.config = Some(base);
+            a.observe(1, &Evidence::Step { step: denied });
+            if denied == Step::Association {
+                a.radio = true;
+                a.observe(
+                    2,
+                    &Evidence::SendError {
+                        route: Route::Ap,
+                        subtype: 0x10,
+                        errno: Some(nix::libc::EINVAL),
+                        timed_out: false,
+                    },
+                );
+            }
+            attempts.compare(&a, End::Error, caps);
+            let (variant, go) = attempts.next().unwrap();
+            assert_eq!(variant, OtherRole);
+            assert!(go.go);
+            for goal in [Goal::Saved, Goal::Reconnect] {
+                if goal == Goal::Reconnect {
+                    attempts.reconnect(variant, go);
+                    assert_eq!(attempts.next(), Some((variant, go)));
+                }
+                let mut a = Assessment::new(goal, variant, 0);
+                a.config = Some(go);
+                a.radio = true;
+                a.associations = 1;
+                a.hello = true;
+                attempts.compare(&a, End::Timeout, caps);
+                let mut count = 0;
+                while let Some((_, config)) = attempts.next() {
+                    assert!(config.go, "revisited {denied:?} refusal on {goal:?}");
+                    count += 1;
+                    a.config = Some(config);
+                    attempts.compare(&a, End::Timeout, caps);
+                }
+                assert_eq!(count, 2);
+            }
+        }
+    }
+
+    #[test]
+    fn a_rate_comparison_needs_sustained_live_polls_on_the_same_association() {
+        let (caps, base) = generic();
+        let mut a = Assessment::new(Goal::Saved, Baseline, 0);
+        a.config = Some(base);
+        a.radio = true;
+        let association = Evidence::Step {
+            step: Step::Association,
+        };
+        a.observe(1, &association);
+        a.observe(100_001, &Evidence::Polls { count: 128 });
+        assert!(a.comparisons(End::Timeout, caps).is_empty());
+        a.observe(2_000_001, &Evidence::Polls { count: 128 });
+        assert!(a.comparisons(End::Timeout, caps).is_empty());
+        a.observe(3_000_000, &Evidence::Polls { count: 236 });
+        assert_eq!(
+            a.comparisons(End::Timeout, caps),
+            [DriverRate, DriverUapsd, OtherRole]
+        );
+        a.observe(3_000_001, &association);
+        a.observe(6_000_001, &Evidence::Removed { polls: 300 });
+        assert!(a.comparisons(End::Timeout, caps).is_empty());
+    }
+
+    #[test]
+    fn only_a_definite_association_refusal_can_compare_roles_on_a_send_error() {
+        let (caps, base) = generic();
+        for errno in [nix::libc::EINVAL, nix::libc::EOPNOTSUPP] {
+            let mut a = Assessment::new(Goal::Saved, Baseline, 0);
+            a.config = Some(base);
+            a.radio = true;
+            a.observe(
+                1,
+                &Evidence::Step {
+                    step: Step::Association,
+                },
+            );
+            let error = io::Error::from_raw_os_error(errno);
+            assert!(!a.retryable_error(&error));
+            a.observe(
+                2,
+                &Evidence::SendError {
+                    route: Route::Ap,
+                    subtype: 0x10,
+                    errno: Some(errno),
+                    timed_out: false,
+                },
+            );
+            assert!(a.retryable_error(&error));
+            assert!(!a.retryable_error(&io::Error::from_raw_os_error(nix::libc::EIO)));
+            assert_eq!(a.comparisons(End::Error, caps), [OtherRole]);
+        }
+    }
+
+    #[test]
+    fn no_signal_ambiguous_delivery_and_authentication_do_not_start_another_radio() {
+        let (caps, base) = generic();
+        for i in 0..5 {
+            let mut attempts = Attempts::new(base, None, true);
+            attempts.next();
+            let mut a = Assessment::new(Goal::Pair, Baseline, 0);
+            a.config = Some(base);
+            a.radio = true;
+            if i > 0 {
+                a.request = true;
+                a.observe(
+                    1,
+                    &Evidence::Submitted {
+                        route: Route::Ap,
+                        accepted: i != 4,
+                    },
+                );
+            }
+            if i == 2 {
+                a.associations = 1;
+                a.observe(
+                    2,
+                    &Evidence::Step {
+                        step: Step::Authentication,
+                    },
+                );
+            }
+            if i == 3 {
+                a.associations = 1;
+                a.observe(
+                    2,
+                    &Evidence::SendError {
+                        route: Route::Ap,
+                        subtype: 0x10,
+                        errno: None,
+                        timed_out: true,
+                    },
+                );
+            }
+            attempts.compare(&a, End::Timeout, caps);
+            assert!(attempts.next().is_none());
+        }
+    }
+
+    #[test]
+    fn comparisons_deduplicate_complete_configs_and_stop_at_six() {
+        let (caps, base) = generic();
+        let mut attempts = Attempts::new(base, None, true);
+        let mut seen = Vec::new();
+        while let Some((variant, config)) = attempts.next() {
+            assert!(!seen.contains(&config));
+            seen.push(config);
+            let mut a = Assessment::new(Goal::Pair, variant, 0);
+            a.config = Some(config);
+            a.radio = true;
+            a.request = true;
+            a.observe(
+                1,
+                &Evidence::Submitted {
+                    route: if config.monitor_first {
+                        Route::Monitor
+                    } else {
+                        Route::Ap
+                    },
+                    accepted: true,
+                },
+            );
+            a.observe(
+                2,
+                &Evidence::Status {
+                    reply: ReplyKind::Pairing,
+                    ack: false,
+                    netlink: false,
+                    rate_500kbps: None,
+                    retries: None,
+                },
+            );
+            attempts.compare(&a, End::Timeout, caps);
+        }
+        assert_eq!(seen.len(), 6);
+        assert!(seen.iter().any(|p| p.go && p.monitor_first));
+    }
+
+    #[test]
+    fn a_guided_pairing_route_needs_one_acknowledged_reply_and_verified_pairing() {
+        for (route, expected) in [
+            (Route::Ap, adaptive::Reply::Ap),
+            (Route::Monitor, adaptive::Reply::Monitor),
+            (Route::TemporaryStation, adaptive::Reply::Prepared),
+        ] {
+            let mut trace = enrollment::Trace::default();
+            let reply = Evidence::Submitted {
+                route,
+                accepted: true,
+            };
+            trace.observe(1, &reply);
+            trace.observe(
+                2,
+                &Evidence::Status {
+                    reply: ReplyKind::Pairing,
+                    ack: true,
+                    netlink: true,
+                    rate_500kbps: None,
+                    retries: None,
+                },
+            );
+            assert_eq!(trace.confirmed_reply(), None);
+            for state in [Milestone::Saved, Milestone::Verified] {
+                trace.observe(3, &Evidence::Enrollment { state, errno: None });
+            }
+            assert_eq!(trace.confirmed_reply(), Some(expected));
+            trace.observe(4, &reply);
+            assert_eq!(trace.confirmed_reply(), None);
+        }
+    }
+
+    #[test]
+    fn a_guided_hint_requires_both_encrypted_input_and_station_reception() {
+        let (_, config) = generic();
+        let mut a = Assessment::new(Goal::Saved, DriverRate, 0);
+        a.config = Some(Config {
+            driver_rate: true,
+            go: true,
+            ..config
+        });
+        let peer = [2; 6];
+        for step in [
+            Step::Beacon,
+            Step::Association,
+            Step::Hello,
+            Step::Encryption,
+            Step::Confirmed,
+            Step::ProtectedMetadata,
+            Step::Input,
+        ] {
+            a.observe(2, &Evidence::Step { step });
+        }
+        a.reports = 5;
+        assert!(observation(&a, peer).is_none());
+        a.observe(
+            4,
+            &Evidence::Link {
+                station_rx: 7,
+                carrier_changes: 0,
+            },
+        );
+        let hint = observation(&a, peer).unwrap();
+        assert_eq!(hint.profile.tx, adaptive::Tx::DriverRate);
+        assert!(hint.profile.go && !hint.reply_confirmed);
+        a.reports = 0;
+        assert!(observation(&a, peer).is_none());
+        a.reports = 5;
+        a.observe(
+            5,
+            &Evidence::Link {
+                station_rx: 7,
+                carrier_changes: 1,
+            },
+        );
+        assert!(observation(&a, peer).is_none());
     }
 }

@@ -1,7 +1,7 @@
 //! Project the inputs to the policy and role selectors. Rebuild synthetic
 //! nl80211 records offline, with no raw payloads or network identifiers.
 use super::*;
-use capabilities::{ModeSupport, SUPPORTED_COMMANDS, supports_command};
+use capabilities::{ModeSupport, SUPPORTED_COMMANDS, SharedStart, supports_command};
 use combinations::*;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -113,6 +113,8 @@ pub(in crate::session::wifi) struct Selection {
     pub prepare_first_pairing: bool,
     #[serde(default)]
     pub retry_missed_pairing: bool,
+    #[serde(default)]
+    pub adaptive_setup: bool,
     pub can_test_uapsd: bool,
     pub require_go: bool,
     pub shared_go: Option<bool>,
@@ -289,27 +291,30 @@ impl Fixture {
         } else {
             Mode::Independent
         };
-        let shared = ModeSupport::read(radio, mode, policy.shared_role);
-        let shared_go = shared
-            .check()
-            .ok()
-            .and_then(|_| {
-                if mode == Mode::Share {
-                    shared.shared_role(radio, || self.beacon_tu).ok()
-                } else {
-                    Some(shared.role)
-                }
-            })
-            .map(|r| r == P2P_GO);
+        let shared = ModeSupport::for_policy(radio, mode, policy);
+        let shared_go = match self.mhz {
+            Some(mhz) => shared
+                .shared_start(radio, policy, mhz, || self.beacon_tu)
+                .ok()
+                .and_then(|start| match start {
+                    SharedStart::Current(role) => Some(role),
+                    SharedStart::Roam(choices) => choices.first().map(|c| c.role),
+                }),
+            None => shared.check().ok().map(|_| shared.role),
+        }
+        .map(|role| role == P2P_GO);
         let dedicated = ModeSupport::for_policy(radio, Mode::Dedicated(None), policy)
             .check()
             .is_ok();
         let support = pairing::Support::select(mode, self.tx);
+        let adaptive_setup = super::super::adaptive::eligible(mode, policy);
         Selection {
+            adaptive_setup,
             driver_uapsd: policy.delivery == ControllerDelivery::DriverUapsd,
             driver_rate: policy.driver_rate,
             prepare_first_pairing: policy.prepare_first_pairing,
-            retry_missed_pairing: policy.retry_missed_pairing,
+            retry_missed_pairing: policy.retry_missed_pairing
+                || (mode == Mode::Share && adaptive_setup),
             can_test_uapsd: policy.diagnostics && self.tx.new_station && self.tx.ap_uapsd,
             require_go: matches!(policy.shared_role, SharedRole::RequireGroupOwner(_)),
             shared_go,

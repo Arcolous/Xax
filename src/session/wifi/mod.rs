@@ -426,7 +426,27 @@ impl<T: Air> Session<'_, Wifi<T>> {
                 }
                 station.polls = station.polls.saturating_add(1);
                 if station.polls != 1 || tid != 7 || !station.pending.get_mut().is_empty() {
+                    let previous = (station.last_seen, station.sequence.get());
                     station.respond(&self.r.io, now)?;
+                    // Count only consecutive submitted replies before Hello.
+                    // Gaps during scans and backpressure break the sample.
+                    if self.r.shared
+                        && station.key.is_none()
+                        && station.tx == Some(adaptive::Tx::Fixed)
+                        && station.last_setup_seq.iter().all(Option::is_none)
+                    {
+                        if now.saturating_duration_since(previous.0) >= Duration::from_millis(100)
+                            || previous.1 == station.sequence.get()
+                            || self.pair.opened_at.is_some()
+                            || self.pair.candidate.is_some()
+                            || !self.bonds.paired().contains_key(&peer)
+                        {
+                            station.before_hello = None;
+                        } else {
+                            let (_, count) = station.before_hello.get_or_insert((now, 0));
+                            *count = count.saturating_add(1);
+                        }
+                    }
                     if let Some(client) = self.clients.0.get_mut(&slot) {
                         client.rx_stats.wake(now);
                     }
@@ -596,11 +616,33 @@ impl<T: Air> Wireless for Wifi<T> {
             // A refused repeat must leave the current link intact.
             if !self.peers.contains_key(&id) {
                 self.stations.remove(&self.io, peer)?;
+                // A definite refusal on a new link need not evict other players.
+                // Leave cleanup errors, missing radios and repeated requests alone.
+                if self.shared
+                    && self.adaptive.is_some()
+                    && !self.peers.is_empty()
+                    && sent.as_ref().is_err_and(|e| {
+                        matches!(
+                            e.raw_os_error(),
+                            Some(nix::libc::EINVAL | nix::libc::EOPNOTSUPP)
+                        )
+                    })
+                {
+                    return Ok(false);
+                }
             }
             return sent;
         }
         diagnose::milestone(diagnose::Milestone::AssociationReply);
         let mut station = Peer::new(self.mac, peer, delivery);
+        // Only a submitted new association replaces the previous window.
+        if let Some(previous) = self.peers.get(&id)
+            && previous.mac == peer
+            && let Some(adaptive) = &mut self.adaptive
+            && let Some(rate) = adaptive.finish_poll_trial(previous, channel)
+        {
+            tx = Some(rate);
+        }
         station.tx = tx;
         self.peers.insert(id, station);
         Ok(true)
@@ -641,6 +683,12 @@ impl<T: Air> Wireless for Wifi<T> {
         };
         mark(Evidence::Removed { polls: peer.polls });
         self.stations.release_peer(&self.io, peer.mac)?;
+        let channel = self.channel();
+        if !self.stopping
+            && let Some(adaptive) = &mut self.adaptive
+        {
+            adaptive.finish_poll_trial(&peer, channel);
+        }
         if self.io.policy().diagnostics && peer.setup && !self.stopping {
             eprintln!(
                 "Slot {id} · Wi-Fi setup ended on channel {} · {} · {} polls",
@@ -850,6 +898,20 @@ impl<T: Air> Session<'_, Wifi<T>> {
                 return self.prepare_early_reply(peer, now);
             }
             Kind::Associate { .. } => {
+                // A saved reconnect can end just as the user opens pairing.
+                // Drop only its pre-Hello evidence, preserving proven settings
+                // and the normal Identify policy for this controller.
+                if self.r.shared && (self.pair.opened_at.is_some() || self.pair.candidate.is_some())
+                {
+                    let channel = self.r.channel();
+                    if let Some(id) = self.clients.existing_slot(peer)
+                        && let Some(station) = self.r.peers.get_mut(&id)
+                    {
+                        station.before_hello = None;
+                    } else if let Some(adaptive) = &mut self.r.adaptive {
+                        adaptive.cancel_poll_trial(peer, channel);
+                    }
+                }
                 // Until the first poll or Hello, a duplicate can mean the
                 // AP reply was lost. Answer without renewing the slot or
                 // resetting discovery. Later requests use normal admission.

@@ -22,6 +22,15 @@ pub(super) struct Radio<'a> {
     pub channels: &'a [u8],
 }
 
+// Missing and zero both allow every radio. Conflicting or truncated
+// attributes cannot establish permission or a change in eligibility.
+pub(super) fn radio_mask(station: &[u8]) -> Option<u32> {
+    match netlink::fields(station, [VIF_RADIO_MASK])? {
+        [None] => Some(0),
+        [Some(bytes)] => Some(u32::from_ne_bytes(bytes.try_into().ok()?)),
+    }
+}
+
 impl<'a> Radio<'a> {
     pub fn multi(self) -> bool {
         attributes(self.data)
@@ -35,14 +44,7 @@ impl<'a> Radio<'a> {
     // A shared station may be restricted to a subset of the physical radios.
     // The mask is an allowance, not evidence of where a link is active.
     fn allows(self, index: u32) -> bool {
-        match netlink::fields(self.station, [VIF_RADIO_MASK]) {
-            Some([None]) => true,
-            Some([Some(bytes)]) => <[u8; 4]>::try_from(bytes).is_ok_and(|v| {
-                let mask = u32::from_ne_bytes(v);
-                mask == 0 || mask & (1 << index) != 0
-            }),
-            None => false,
-        }
+        radio_mask(self.station).is_some_and(|mask| mask == 0 || mask & (1 << index) != 0)
     }
 
     fn limits(self, mode: Mode, role: u32, contexts: u32, radio: Option<&[u8]>) -> Sharing {
@@ -489,5 +491,128 @@ mod tests {
             card(&hardware_monitor, &idle).support(Mode::Independent, AP, 1),
             Sharing::Unsupported
         );
+    }
+
+    #[test]
+    fn sharing_checks_the_destination_before_rejecting_the_current_band() {
+        use super::super::capabilities::{ModeSupport, tests::advertise};
+        let single = combination(&[(1, &[STATION, AP])], 1, 1);
+        let shared = combination(&[(1, &[STATION]), (1, &[AP])], 2, 1);
+        let mut phy = advertise(radio(&[&single], true), &[STATION, AP, MONITOR], None);
+        global(&mut phy, &shared);
+        add_radio(&mut phy, 0, &[LOW], &[&single]);
+        add_radio(&mut phy, 1, &[HIGH], &[&shared]);
+        for mhz in [2437, 2422] {
+            let mut station = Attributes::default();
+            station.number(FREQ, mhz);
+            let view = card(&phy, &station);
+            let gates = ModeSupport::for_policy(view, Mode::Share, RadioPolicy::CARD);
+            assert_eq!(gates.combination, Sharing::Unsupported);
+            assert!(gates.check().is_err());
+            let super::super::capabilities::SharedStart::Roam(candidates) = gates
+                .shared_start(view, RadioPolicy::CARD, mhz, || None)
+                .unwrap()
+            else {
+                panic!("expected a 5 GHz destination")
+            };
+            assert!(
+                gates
+                    .shared_start(view, RadioPolicy::REFERENCE, mhz, || None)
+                    .is_err()
+            );
+            assert_eq!(
+                candidates.iter().map(|c| c.channel).collect::<Vec<_>>(),
+                [36, 161]
+            );
+            station.number(VIF_RADIO_MASK, 1);
+            let masked = card(&phy, &station);
+            assert!(
+                ModeSupport::for_policy(masked, Mode::Share, RadioPolicy::CARD)
+                    .shared_start(masked, RadioPolicy::CARD, mhz, || None)
+                    .is_err()
+            );
+            assert!(
+                ModeSupport::roam_channels(card(&phy, &station), SharedRole::Automatic).is_empty()
+            );
+        }
+    }
+
+    #[test]
+    fn disconnected_start_chooses_only_the_role_supporting_the_preferred_channel() {
+        use super::super::capabilities::{ModeSupport, tests::advertise};
+        let ap = combination(&[(1, &[STATION]), (1, &[AP])], 2, 1);
+        let go = combination(&[(1, &[STATION]), (1, &[P2P_GO])], 2, 2);
+        let mut phy = advertise(radio(&[&ap], true), &[STATION, AP, P2P_GO, MONITOR], None);
+        global(&mut phy, &ap);
+        global(&mut phy, &go);
+        add_radio(&mut phy, 0, &[LOW], &[&ap]);
+        add_radio(&mut phy, 1, &[HIGH], &[&go]);
+        let station = Attributes::default();
+        let view = card(&phy, &station);
+        let chosen = ModeSupport::for_policy(view, Mode::Independent, RadioPolicy::CARD);
+        assert_eq!(chosen.role, AP);
+        assert_eq!(view.available(Mode::Independent, chosen.role), [1, 6]);
+        assert_eq!(view.available(Mode::Independent, P2P_GO), [36, 161]);
+        let alternative = |scan: &[u8]| {
+            super::super::plan::IndependentRole::other(view, RadioPolicy::CARD, chosen.role, scan)
+                .unwrap()
+        };
+        for (hint, role, expected) in [
+            (Some(161), Some(P2P_GO), vec![161, 36]),
+            (Some(6), None, vec![6, 1]),
+            (None, None, vec![1, 6]),
+        ] {
+            let mut scan = view.available(Mode::Independent, chosen.role);
+            let other = alternative(&scan);
+            assert_eq!(other.choose(&mut scan, hint).map(|(role, _)| role), role);
+            Mode::Independent.prefer_saved(&mut scan, hint);
+            assert_eq!(scan, expected);
+        }
+        for (failed_go, channel, role, expected) in [
+            (true, 161, None, vec![1, 6]),
+            (false, 6, Some(P2P_GO), vec![36, 161]),
+        ] {
+            let mut scan = view.available(Mode::Independent, chosen.role);
+            let retry = alternative(&scan).after_refusal(&mut scan, failed_go, channel);
+            assert_eq!(retry.unwrap().map(|(r, _)| r), role);
+            assert_eq!(scan, expected);
+        }
+        let mut scan = view.available(Mode::Independent, chosen.role);
+        assert!(
+            alternative(&scan)
+                .after_refusal(&mut scan, true, 149)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn beacon_mismatch_can_seek_five_ghz_but_never_relaxes_width_or_five_ghz_rules() {
+        use super::super::capabilities::{ModeSupport, SharedStart, tests::advertise};
+        let mut shared = combination(&[(2, &[STATION, AP])], 2, 1);
+        shared.put(3, &[]);
+        let phy = advertise(radio(&[&shared], true), &[STATION, AP, MONITOR], None);
+        let start = |mhz, tu, width| {
+            let mut station = Attributes::default();
+            station.number(FREQ, mhz);
+            station.number(WIDTH, width);
+            let view = card(&phy, &station);
+            ModeSupport::for_policy(view, Mode::Share, RadioPolicy::CARD).shared_start(
+                view,
+                RadioPolicy::CARD,
+                mhz,
+                || Some(tu),
+            )
+        };
+        assert_eq!(start(2437, 100, 1).unwrap(), SharedStart::Current(AP));
+        let SharedStart::Roam(choices) = start(2437, 200, 1).unwrap() else {
+            panic!("expected a roam")
+        };
+        assert!(
+            choices
+                .iter()
+                .all(|c| c.channel >= 36 && c.independent.is_none())
+        );
+        assert!(start(2437, 200, 6).is_err());
+        assert!(start(5180, 200, 1).is_err());
     }
 }

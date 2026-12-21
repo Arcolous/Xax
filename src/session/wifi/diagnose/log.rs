@@ -307,7 +307,7 @@ fn read(mut input: impl BufRead, verbose: bool) -> io::Result<()> {
                 }
                 if now != selected {
                     println!("  Radio policy has changed since capture.");
-                    if now.retry_missed_pairing && !selected.retry_missed_pairing {
+                    if now.driver_rate && !now.driver_uapsd && !selected.driver_rate {
                         println!(
                             "  This build starts with host replies and driver-selected rates."
                         );
@@ -391,7 +391,12 @@ fn read(mut input: impl BufRead, verbose: bool) -> io::Result<()> {
                         plan.channel,
                         plan.up,
                     );
-                    if predicted != Some(plan) && verbose {
+                    // A combined trial intentionally carries forward settings
+                    // from a prior attempt. A single variant cannot reconstruct it.
+                    if predicted != Some(plan)
+                        && verbose
+                        && !(plan.shared && caps.adaptive_setup && a.variant != Variant::Baseline)
+                    {
                         println!("  Current TX settings for this trial  {predicted:?}");
                     }
                     if score.grade == Grade::Pass && verbose {

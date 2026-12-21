@@ -284,6 +284,12 @@ pub(crate) fn command(args: &[String]) -> io::Result<()> {
         } else {
             Plan::inspect(name, session_mode, false)
         };
+        // Only a read-only planning failure may resume on a change
+        // without carrier loss. Never retry a run or cleanup error here.
+        let admission = plan
+            .as_ref()
+            .err()
+            .and_then(interface::Admission::from_error);
         match plan.and_then(|mut plan| {
             plan.preference = preference.clone();
             run(plan, name, &port, start, pause, &stop, role)
@@ -313,10 +319,16 @@ pub(crate) fn command(args: &[String]) -> io::Result<()> {
                     if !automatic {
                         return Err(e);
                     }
-                    eprintln!(
-                        "Cannot use {name}: {e}. Waiting for a Wi-Fi link change. To retry, turn Xax Wi-Fi off and on."
-                    );
-                    sharing.failed(&station, attempted);
+                    if admission.is_some() {
+                        eprintln!(
+                            "Cannot use {name}: {e}. Waiting for a channel or interface change."
+                        );
+                    } else {
+                        eprintln!(
+                            "Cannot use {name}: {e}. Waiting for a Wi-Fi link change. To retry, turn Xax Wi-Fi off and on."
+                        );
+                    }
+                    sharing.failed(&station, attempted, admission);
                     return Ok(());
                 }
             }

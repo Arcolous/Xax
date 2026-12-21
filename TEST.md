@@ -25,17 +25,22 @@ The log records whether the profile started empty and whether the controller tha
 
 The suite uses the driver’s channel, role, authentication and input paths. A shared preflight checks the station alone, the AP or group owner alone, the monitor alone, and both temporary interfaces together when a private Wi-Fi gateway answers. It stops after three unanswered probes. These short checks can miss delayed failures. For a longer test see [receive stall isolation](#isolate-a-shared-wi-fi-receive-stall).
 
+On generic cards sharing a connection, each comparison keeps the settings that got the controller furthest through setup. For example, if only a group owner reached Hello, Xax can test another rate on that group owner. It skips duplicate configurations. If the driver refuses to start a role or send its association response, the suite excludes that role for the rest of the run. Silence, uncertain transmission, failed authentication or a changed station stop comparisons.
+
 | Evidence | Possible comparison |
 | --- | --- |
 | Radio setup failed | Another eligible shared role, or another permitted band on a dedicated card |
 | Association without Hello | An idle, unmanaged dedicated station temporarily down |
-| No sync request | Another eligible shared role or permitted dedicated band |
+| No sync request | On dedicated cards or cards with a device-specific policy, another permitted band or eligible shared role |
+| Generic shared card receiving sustained polls without Hello | Driver-selected rates from the first poll, then driver-managed U-APSD where supported |
 | Intel `8086:43f0` tried to create a temporary station at sync and the pairing replies failed to establish the link | Skip setup at sync while retaining the previous power-on and recovery paths |
 | Pairing request without association, or two missed replies followed by a stall before Hello on Intel `8086:43f0` | Monitor first, AP only, monitor retry without temporary station preparation, or another eligible role or band |
 | Setup stalled before key installation | Host delivery with fixed or driver-selected rates, then driver-managed U-APSD where supported |
 | Lost input or wake gaps of at least 250 ms during activity | Another permitted dedicated band or an eligible shared role |
 
 Trials have deadlines and stop after a working configuration or six attempts per test stage. Reconnection uses a fresh socket and requires newly authenticated input from the same controller. The trial records the chosen configuration, each failure and the checks that could run. Each comparison lists checks that started or stopped passing relative to the first trial for the same goal and the change in time to input when measured. Without a TX report or subsequent controller response, delivery stays unknown. Results describe this session and cannot establish the exact over-the-air behavior or prove a firmware defect.
+
+After cleanup, Xax can offer to remember a generic card’s shared settings. The same controller must deliver encrypted input twice, including a fresh reconnect with the same role, channel and delivery settings. The Wi-Fi station must receive traffic on both runs. Press Enter to keep the results in the diagnostic file only. Replay and `--report-only` never save settings.
 
 ### Replay a submission
 
@@ -151,7 +156,7 @@ cargo fmt --check
 
 When adding a card-specific rule, register it in [hardware.rs](src/session/wifi/hardware.rs) and keep the driver and device matches in the corresponding [vendor module](src/session/wifi/hardware/). Test the matching device, a similar device that must stay unaffected and missing capabilities. Run `bash tests/wifi-hwsim.sh --check` to check the result through role selection, reporting and simulated controller sessions.
 
-The generic card simulations run the same poll recovery through pairing and reconnect on nine controller profiles. They check rate selection in the queued Identify retry, delivery changes across associations, rejected or ambiguous station creation, another active player and saved settings across restarts. Run `bash tests/wifi-pair.sh --check` for the release build or `bash tests/wifi-hwsim.sh --check` for the full offline Wi-Fi suite.
+The generic card simulations cover pairing and reconnect on nine controller profiles. Shared cases exercise AP and group owner settings on channels 6, 36 and 161, both on the first try and after two missed pairing replies. Separate tests cover sustained polling without Hello, rate selection in the queued Identify retry, delivery changes across associations, ambiguous station creation, continued encrypted input from player one after player two’s response was refused, and saved settings across restarts. Run `bash tests/wifi-pair.sh --check` for the release build or `bash tests/wifi-hwsim.sh --check` for the full offline Wi-Fi suite. These simulations cannot establish how a physical card behaves during simultaneous controller and internet traffic.
 
 The Intel simulations select `iwlwifi` through the same rules as startup. For PCI `8086:43f0` they check host replies and driver-selected rates from the first poll through reconnect. One pairs a second controller on its first reply and checks that the other record survives. Another reproduces two missed replies, an association without Hello, a fresh sync, encrypted input and a reconnect. They also cover a busy AP, refused station setup, an unaffected second player, late ACKs, cancellation and the original time limit. A nearby device still uses driver delivery when station creation and AP-side U-APSD are available.
 

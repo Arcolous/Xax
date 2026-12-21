@@ -53,6 +53,12 @@ pub(super) struct Profile {
     pub reply: Reply,
 }
 
+impl Profile {
+    pub(super) fn same_radio(self, other: Self) -> bool {
+        self.go == other.go && self.channel == other.channel && self.down == other.down
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(super) struct Observation {
     pub peer: Mac,
@@ -61,10 +67,19 @@ pub(super) struct Observation {
 }
 
 #[derive(Default)]
+enum PollTrial {
+    #[default]
+    Idle,
+    StalledOnce,
+    Compare,
+}
+
+#[derive(Default)]
 struct Trial {
     next: Option<Tx>,
     failed: [bool; 3],
     exhausted: bool,
+    polling: PollTrial,
     reply: Option<Reply>,
 }
 
@@ -73,7 +88,7 @@ pub(super) struct Adaptive {
     uapsd: bool,
     go: bool,
     down: bool,
-    preferred: Option<(Mac, Profile)>,
+    preferred: Vec<(Mac, Profile)>,
     pub cacheable: bool,
     trials: BTreeMap<(Mac, u8), Trial>,
 }
@@ -84,7 +99,7 @@ impl Adaptive {
         caps: hardware::TxCapabilities,
         go: bool,
         down: bool,
-        preferred: Option<(Mac, Profile)>,
+        preferred: impl IntoIterator<Item = (Mac, Profile)>,
     ) -> Self {
         let uapsd = caps.new_station && caps.ap_uapsd;
         Self {
@@ -94,14 +109,18 @@ impl Adaptive {
             down,
             cacheable: true,
             preferred: preferred
-                .filter(|(_, p)| p.go == go && p.down == down && (p.tx != Tx::Uapsd || uapsd)),
+                .into_iter()
+                .filter(|(_, p)| p.go == go && p.down == down && (p.tx != Tx::Uapsd || uapsd))
+                .collect(),
             trials: BTreeMap::new(),
         }
     }
 
     fn preferred(&self, peer: Mac, channel: u8) -> Option<Profile> {
         self.preferred
-            .and_then(|(mac, p)| (mac == peer && p.channel == channel).then_some(p))
+            .iter()
+            .copied()
+            .find_map(|(mac, p)| (mac == peer && p.channel == channel).then_some(p))
     }
 
     pub(super) fn reply(&self, peer: Mac, channel: u8) -> Reply {
@@ -125,9 +144,61 @@ impl Adaptive {
     pub(super) fn select(&self, peer: Mac, channel: u8) -> Tx {
         self.trials
             .get(&(peer, channel))
-            .and_then(|t| t.next)
+            .and_then(|t| {
+                t.next
+                    .or_else(|| matches!(t.polling, PollTrial::Compare).then_some(Tx::DriverRate))
+            })
             .or_else(|| self.preferred(peer, channel).map(|p| p.tx))
             .unwrap_or_default()
+    }
+
+    pub(super) fn cancel_poll_trial(&mut self, peer: Mac, channel: u8) {
+        if let Some(trial) = self.trials.get_mut(&(peer, channel)) {
+            trial.polling = PollTrial::Idle;
+        }
+    }
+
+    // A fresh association is the earliest safe point to try driver rates
+    // from the first poll. Never change delivery for a live controller.
+    pub(super) fn finish_poll_trial(&mut self, peer: &super::Peer, channel: u8) -> Option<Tx> {
+        if self.mode != Mode::Share || !self.cacheable || peer.key.is_some() {
+            return None;
+        }
+        let no_setup = peer.last_setup_seq.iter().all(Option::is_none);
+        let stalled = peer.before_hello.is_some_and(|(start, count)| {
+            super::peer::poll_stall(peer.last_seen.saturating_duration_since(start), count)
+        }) && no_setup
+            && !peer.shutdown_pending();
+        if let Some(trial) = self.trials.get_mut(&(peer.mac, channel)) {
+            if matches!(trial.polling, PollTrial::Compare) {
+                // Only one comparison. A successful Hello or an Identify
+                // timeout now belongs to the normal discovery policy.
+                trial.polling = PollTrial::Idle;
+                if no_setup {
+                    trial.next = Some(Tx::Fixed);
+                    return trial.next;
+                }
+            }
+            if !stalled {
+                trial.polling = PollTrial::Idle;
+            }
+        }
+        if !stalled || peer.tx != Some(Tx::Fixed) {
+            return None;
+        }
+        let trial = self.trial(peer.mac, channel);
+        if trial.next.is_some() || trial.exhausted {
+            return None;
+        }
+        if matches!(trial.polling, PollTrial::Idle) {
+            trial.polling = PollTrial::StalledOnce;
+            return None;
+        }
+        trial.polling = PollTrial::Compare;
+        session_info!(
+            "Repeated polling without Hello. Trying driver rates on the next association."
+        );
+        Some(Tx::DriverRate)
     }
 
     // Only a pre-key Identify timeout counts. A missing TX status, a
@@ -184,7 +255,7 @@ impl Adaptive {
     }
 
     pub(super) fn handoff(&mut self) {
-        self.preferred = None;
+        self.preferred.clear();
         self.trials.clear();
         self.cacheable = false;
     }

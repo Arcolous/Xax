@@ -39,6 +39,12 @@ fn basic_rates(data: &[u8]) -> [bool; 2] {
     rates
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum SharedStart {
+    Current(u32),
+    Roam(Vec<roam::Channel>),
+}
+
 #[derive(Clone, Copy)]
 pub(super) struct ModeSupport {
     pub(super) role: u32,
@@ -127,6 +133,45 @@ impl ModeSupport {
             combination: radio.support(mode, role, 1),
             channels: !radio.channels.is_empty(),
         }
+    }
+
+    // A split radio can reject the current 2.4 GHz combination while
+    // supporting the same station and Xbox interfaces at the destination.
+    // Never relax a device-specific policy or move away from 5 GHz.
+    pub(super) fn shared_start(
+        self,
+        radio: Radio<'_>,
+        policy: RadioPolicy,
+        mhz: u32,
+        interval: impl FnOnce() -> Option<u16>,
+    ) -> io::Result<SharedStart> {
+        check_shared_width(station_link(radio.station)?)?;
+        let low = matches!(mhz, 2400..=2500);
+        let required = matches!(mhz, 5925..=7125)
+            || (low && xbox_channel(mhz).is_none_or(|ch| !radio.channels.contains(&ch)));
+        let direct = self.check().and_then(|()| {
+            if required {
+                Ok(None)
+            } else {
+                self.shared_role(radio, interval).map(Some)
+            }
+        });
+        let rejection = match direct {
+            Ok(Some(role)) => return Ok(SharedStart::Current(role)),
+            Ok(None) => None,
+            Err(e) if low && super::super::adaptive::eligible(Mode::Share, policy) => Some(e),
+            Err(e) => return Err(e),
+        };
+        let choices = Self::roam_channels(radio, policy.shared_role);
+        if choices.is_empty() {
+            return Err(rejection.unwrap_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "no permitted 5 GHz channel supports sharing. Wi-Fi was left unchanged",
+                )
+            }));
+        }
+        Ok(SharedStart::Roam(choices))
     }
 
     // A destination can be served by a different physical radio from
@@ -344,7 +389,18 @@ impl Survey {
             dedicated.missing_reply.is_none()
         );
         println!("  Dedicated mode    {}", dedicated.describe());
-        println!("  Shared mode       {}", shared.describe());
+        if mode == Mode::Share
+            && matches!(self.current, Some(2400..=2500))
+            && shared.unavailable().is_some()
+            && super::super::adaptive::eligible(mode, self.policy)
+        {
+            println!("  Current channel   {}", shared.describe());
+            let choices = ModeSupport::roam_channels(self.radio(), self.policy.shared_role);
+            let permitted: Vec<_> = choices.iter().map(|c| c.channel).collect();
+            println!("  5 GHz candidates  {permitted:?} before network and beacon checks");
+        } else {
+            println!("  Shared mode       {}", shared.describe());
+        }
         if selected.unavailable().is_none() {
             if mode == Mode::Share && matches!(self.current, Some(2400..=2500 | 5925..=7125)) {
                 channels = ModeSupport::roam_channels(self.radio(), self.policy.shared_role)

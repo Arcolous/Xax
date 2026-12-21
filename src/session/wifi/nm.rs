@@ -1,7 +1,7 @@
 //! Reserve the temporary AP and optionally a disconnected station during a run.
 //! No saved connection or permanent managed setting is changed.
 use super::{
-    interface::{self, Link, Mode},
+    interface::{self, Admission, Link, Mode},
     netlink,
 };
 use futures_lite::{StreamExt, future};
@@ -193,20 +193,50 @@ pub(super) enum Action {
     Pause,
 }
 
+// Standby is polled by the existing card watcher. Two matching samples
+// after a change prevent a transient channel switch from starting a radio.
+pub(super) struct Recheck {
+    failed: Admission,
+    candidate: Option<Admission>,
+    next: Instant,
+}
+
+impl Recheck {
+    fn changed(&mut self, now: Instant, read: impl FnOnce() -> io::Result<Admission>) -> bool {
+        if now < self.next {
+            return false;
+        }
+        let next = read().ok().filter(|sample| *sample != self.failed);
+        self.next = now + Duration::from_secs(if next.is_some() { 1 } else { 3 });
+        let stable = next.is_some() && self.candidate == next;
+        self.candidate = next;
+        stable
+    }
+}
+
 // Suppress repeated setup failures only on the link that failed. A change
 // in either direction gives the other shared-mode session a fresh start.
 #[derive(Default)]
 pub(super) enum Sharing {
     #[default]
     Ready,
-    Failed(Link, Option<(u32, u64)>),
+    Failed(Link, Option<(u32, u64)>, Option<Recheck>),
 }
 
 impl Sharing {
     pub fn next(&mut self, station: &Path, name: &str) -> io::Result<Option<Mode>> {
         let link = interface::link(station)?;
         if !self.eligible(link, || interface::connection(station))? {
-            return Ok(None);
+            let Self::Failed(_, Some((parent, _)), Some(recheck)) = self else {
+                return Ok(None);
+            };
+            let failed = recheck.failed;
+            if link == Link::Blocked
+                || !recheck.changed(Instant::now(), || failed.current(station, *parent))
+            {
+                return Ok(None);
+            }
+            *self = Self::Ready;
         }
         Self::select(link, device_state(name)?, started)
     }
@@ -232,9 +262,12 @@ impl Sharing {
         connection: impl FnOnce() -> io::Result<(u32, u64)>,
     ) -> io::Result<bool> {
         if link == Link::Blocked {
+            if let Self::Failed(_, _, Some(recheck)) = self {
+                recheck.candidate = None;
+            }
             return Ok(false);
         }
-        if let Self::Failed(failed, previous) = self
+        if let Self::Failed(failed, previous, _) = self
             && *failed == link
         {
             // If we lost the station during cleanup we have no baseline
@@ -250,11 +283,16 @@ impl Sharing {
         Ok(true)
     }
 
-    pub fn failed(&mut self, station: &Path, attempted: Link) {
+    pub fn failed(&mut self, station: &Path, attempted: Link, admission: Option<Admission>) {
         let link = interface::connection(station).inspect_err(|e| {
             eprintln!("Cannot track the Wi-Fi connection for automatic retry: {e}");
         });
-        *self = Self::Failed(attempted, link.ok());
+        let recheck = admission.map(|failed| Recheck {
+            failed,
+            candidate: None,
+            next: Instant::now() + Duration::from_secs(1),
+        });
+        *self = Self::Failed(attempted, link.ok(), recheck);
     }
 }
 
@@ -968,7 +1006,7 @@ mod tests {
         ] {
             let mut sharing = Sharing::default();
             assert!(sharing.eligible(link, never)?);
-            sharing = Sharing::Failed(link, Some((3, 34)));
+            sharing = Sharing::Failed(link, Some((3, 34)), None);
             assert!(!sharing.eligible(Link::Blocked, never)?);
             assert!(
                 sharing
@@ -977,14 +1015,52 @@ mod tests {
             );
             assert!(!sharing.eligible(link, || Ok((3, 34)))?);
             assert!(sharing.eligible(link, || Ok((3, 36)))?);
-            sharing = Sharing::Failed(link, Some((3, 34)));
+            sharing = Sharing::Failed(link, Some((3, 34)), None);
             assert!(sharing.eligible(link, || Ok((4, 34)))?);
-            sharing = Sharing::Failed(link, None);
+            sharing = Sharing::Failed(link, None, None);
             assert!(!sharing.eligible(link, never)?);
             assert!(sharing.eligible(other, never)?);
             assert!(sharing.eligible(link, never)?);
         }
         Ok(())
+    }
+
+    #[test]
+    fn admission_rechecks_need_a_stable_change_and_ignore_failed_reads() {
+        let channel = |mhz| Admission::Channel {
+            phy: 7,
+            mhz,
+            narrow: false,
+            mask: 0,
+        };
+        for (failed, changed) in [
+            (channel(2437), channel(5180)),
+            (
+                Admission::Occupied { phy: 7, busy: true },
+                Admission::Occupied {
+                    phy: 7,
+                    busy: false,
+                },
+            ),
+        ] {
+            let start = Instant::now();
+            let at = |secs| start + Duration::from_secs(secs);
+            let mut watch = Recheck {
+                failed,
+                next: at(1),
+                candidate: None,
+            };
+            assert!(!watch.changed(start, || panic!("too early")));
+            assert!(!watch.changed(at(1), || Ok(failed)));
+            assert!(!watch.changed(at(4), || Ok(changed)));
+            assert!(!watch.changed(at(5), || Ok(failed)));
+            assert!(!watch.changed(at(8), || Ok(changed)));
+            assert!(!watch.changed(at(9), || Err(io::ErrorKind::NotFound.into())));
+            assert!(!watch.changed(at(12), || Ok(changed)));
+            assert!(watch.changed(at(13), || Ok(changed)));
+        }
+        assert!(Admission::from_error(&io::Error::other(super::super::ReceptionStalled)).is_none());
+        assert!(Admission::from_error(&io::ErrorKind::PermissionDenied.into()).is_none());
     }
 
     #[test]
@@ -1248,6 +1324,36 @@ mod tests {
         StationWatch::new(Handoff::SameChannel).start(name)?;
         assert_eq!(next("1", "70", &mut sharing)?, None);
         assert_eq!(next("1", "100", &mut sharing)?, Some(Mode::Share));
+        // A sibling can release the last slot without a single change to
+        // this station's carrier, index or NetworkManager activation.
+        fs::write(station.join("carrier_changes"), "9")?;
+        let sibling = station.join("phy80211/device/net/wl-other");
+        fs::create_dir_all(sibling.join("phy80211"))?;
+        fs::write(sibling.join("phy80211/index"), "5")?;
+        fs::write(sibling.join("operstate"), "up")?;
+        sharing.failed(
+            station,
+            Link::Connected,
+            Some(Admission::Occupied { phy: 5, busy: true }),
+        );
+        let check = |sharing: &mut Sharing| {
+            let Sharing::Failed(_, _, Some(recheck)) = sharing else {
+                panic!("standby cleared without a stable change")
+            };
+            recheck.next = Instant::now();
+            sharing.next(station, name)
+        };
+        assert_eq!(check(&mut sharing)?, None);
+        fs::write(sibling.join("operstate"), "down")?;
+        assert_eq!(check(&mut sharing)?, None);
+        fs::write(sibling.join("operstate"), "up")?;
+        assert_eq!(check(&mut sharing)?, None);
+        fs::write(sibling.join("operstate"), "down")?;
+        assert_eq!(check(&mut sharing)?, None);
+        assert_eq!(check(&mut sharing)?, Some(Mode::Share));
+        assert_eq!(interface::connection(station)?, (23, 9));
+        sharing.failed(station, Link::Connected, None);
+        assert_eq!(sharing.next(station, name)?, None);
         assert_eq!(next("0", "110", &mut sharing)?, None);
         assert_eq!(next("0", "30", &mut sharing)?, Some(Mode::Independent));
         let watch = StationWatch::new(Handoff::SameChannel);

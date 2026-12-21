@@ -1,6 +1,87 @@
 //! Inspect the selected interface and driver without modifying the radio.
 use super::*;
 
+// Only recheck a failure that occurred before any radio changes and can
+// be resolved without a carrier change. Keep the original error for the CLI.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::session::wifi) enum Admission {
+    Occupied {
+        phy: u32,
+        busy: bool,
+    },
+    Channel {
+        phy: u32,
+        mhz: u32,
+        narrow: bool,
+        mask: u32,
+    },
+}
+
+#[derive(Debug)]
+struct Refusal {
+    admission: Admission,
+    cause: io::Error,
+}
+
+impl std::fmt::Display for Refusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.cause.fmt(f)
+    }
+}
+impl std::error::Error for Refusal {}
+
+impl Admission {
+    pub fn from_error(error: &io::Error) -> Option<Self> {
+        Some(error.get_ref()?.downcast_ref::<Refusal>()?.admission)
+    }
+
+    fn refusal(self, cause: io::Error) -> io::Error {
+        io::Error::new(
+            cause.kind(),
+            Refusal {
+                admission: self,
+                cause,
+            },
+        )
+    }
+
+    fn channel(phy: u32, station: &[u8]) -> io::Result<Self> {
+        let link = station_link(station)?;
+        let mhz = number(link, FREQ).filter(|&v| v != 0).ok_or_else(invalid)?;
+        if get(link, WIDTH).is_some() && number(link, WIDTH).is_none() {
+            return Err(invalid());
+        }
+        Ok(Self::Channel {
+            phy,
+            mhz,
+            narrow: check_shared_width(link).is_err(),
+            mask: combinations::radio_mask(station).ok_or_else(invalid)?,
+        })
+    }
+
+    // No scan, interface creation, network manager call or station change.
+    pub fn current(self, path: &Path, parent: u32) -> io::Result<Self> {
+        match self {
+            Self::Occupied { phy, .. } => Ok(Self::Occupied {
+                phy,
+                busy: busy(path, phy, false)?,
+            }),
+            Self::Channel { phy, .. } => {
+                let station = query(&Nl80211::open()?, parent)?;
+                if number(&station, WIPHY) != Some(phy) || number(&station, IFTYPE) != Some(STATION)
+                {
+                    return Err(invalid());
+                }
+                let sample = Self::channel(phy, &station)?;
+                if matches!(sample, Self::Channel { narrow: true, .. }) {
+                    return Ok(self);
+                }
+                Ok(sample)
+            }
+        }
+    }
+}
+
 // A read-only survey is useful even when this radio already has an active
 // session. Only turn it into a startable plan after checking the live link.
 pub(super) struct Survey {
@@ -64,37 +145,93 @@ impl Survey {
                 survey.report(mode);
             }
         }
-        survey.support(mode).check()?;
-        if !probe && survey.busy(&path, false)? {
-            return Err(io::Error::other(
-                "another interface is active on this radio",
-            ));
+        // A blocked or busy probe can finish before planning. In that case
+        // still require hardware support here, including any legal destination.
+        if let (Mode::Share, Some(mhz)) = (mode, current)
+            && super::super::adaptive::eligible(mode, policy)
+        {
+            if probe {
+                let support = survey.support(mode);
+                if support.unavailable().is_some() {
+                    support.shared_start(survey.radio(), policy, mhz, || None)?;
+                }
+            }
+        } else {
+            survey.support(mode).check()?;
+        }
+        if !probe && busy(&path, phy, false)? {
+            let cause = io::Error::other("another interface is active on this radio");
+            return Err(
+                if mode.is_shared() && super::super::adaptive::eligible(mode, policy) {
+                    Admission::Occupied { phy, busy: true }.refusal(cause)
+                } else {
+                    cause
+                },
+            );
         }
         Ok(survey)
     }
 
-    fn busy(&self, path: &Path, report_slots: bool) -> io::Result<bool> {
-        let radio = path.join("phy80211");
-        // Check only siblings on the selected hardware. A receiver session
-        // has no reason to enumerate the computer's other network devices.
-        for other in fs::read_dir(radio.join("device/net"))? {
-            let p = other?.path();
-            if p.file_name() != path.file_name()
-                && fs::read_to_string(p.join("phy80211/index"))
-                    .is_ok_and(|v| v.trim().parse::<u32>() == Ok(self.phy))
-            {
-                if fs::read_to_string(p.join("operstate"))?.trim() != "down" {
-                    return Ok(true);
-                }
-                if report_slots && interface_up(&p).unwrap_or(false) {
-                    println!(
-                        "Another interface is up without carrier and may occupy a radio slot."
-                    );
-                }
+    pub(super) fn channel_refusal(&self, cause: io::Error) -> io::Error {
+        if super::super::adaptive::eligible(Mode::Share, self.policy)
+            && !super::super::is_station_change(&cause)
+            && matches!(
+                cause.kind(),
+                io::ErrorKind::Other | io::ErrorKind::Unsupported | io::ErrorKind::NetworkDown
+            )
+            // A different station mask may make a radio usable. Check the
+            // hardware here and reapply the actual mask on every plan.
+            && capabilities::ModeSupport::for_policy(
+                Radio { station: &[], ..self.radio() }, Mode::Independent, self.policy
+            ).check().is_ok()
+            && let Ok(channel) = Admission::channel(self.phy, &self.station)
+        {
+            channel.refusal(cause)
+        } else {
+            cause
+        }
+    }
+}
+
+fn busy(path: &Path, phy: u32, report_slots: bool) -> io::Result<bool> {
+    let radio = path.join("phy80211");
+    // Check only siblings on the selected hardware. A receiver session
+    // has no reason to enumerate the computer's other network devices.
+    for other in fs::read_dir(radio.join("device/net"))? {
+        let p = other?.path();
+        if p.file_name() != path.file_name()
+            && fs::read_to_string(p.join("phy80211/index"))
+                .is_ok_and(|v| v.trim().parse::<u32>() == Ok(phy))
+        {
+            if fs::read_to_string(p.join("operstate"))?.trim() != "down" {
+                return Ok(true);
+            }
+            if report_slots && interface_up(&p).unwrap_or(false) {
+                println!("Another interface is up without carrier and may occupy a radio slot.");
             }
         }
-        Ok(false)
     }
+    Ok(false)
+}
+
+#[test]
+fn standby_uses_only_channel_attributes_that_affect_sharing() {
+    let sample = |mhz, width, masks: &[u32]| {
+        let mut station = Attributes::default();
+        station.number(FREQ, mhz);
+        station.number(WIDTH, width);
+        for &mask in masks {
+            station.number(combinations::VIF_RADIO_MASK, mask);
+        }
+        Admission::channel(4, station.bytes())
+    };
+    let failed = sample(2437, 1, &[]).unwrap();
+    assert_eq!(failed, sample(2437, 3, &[0]).unwrap());
+    assert_ne!(failed, sample(2437, 6, &[]).unwrap());
+    assert_ne!(failed, sample(2437, 1, &[1]).unwrap());
+    assert_ne!(failed, sample(5180, 1, &[]).unwrap());
+    assert!(sample(0, 1, &[]).is_err());
+    assert!(sample(2437, 1, &[1, 2]).is_err());
 }
 
 pub(in crate::session::wifi) fn probe(name: &str, mode: Mode) -> io::Result<()> {
@@ -102,7 +239,7 @@ pub(in crate::session::wifi) fn probe(name: &str, mode: Mode) -> io::Result<()> 
     let path = Path::new("/sys/class/net").join(name);
     if link(&path)? == Link::Blocked {
         println!("Radio blocked. Xax leaves the radio switch unchanged.");
-    } else if survey.busy(&path, survey.policy.diagnostics)? {
+    } else if busy(&path, survey.phy, survey.policy.diagnostics)? {
         println!("Radio already in use. Stop the active session before testing.");
     } else if mode == Mode::Dedicated(None) && survey.current.is_some() {
         println!(

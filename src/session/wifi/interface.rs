@@ -24,7 +24,7 @@ use super::{nm, pairing, passive, roam, saved};
 use crate::session::ReconnectChannel;
 use crate::wire::{self, Mac};
 use combinations::{Radio, Sharing};
-pub(super) use plan::Plan;
+pub(super) use plan::{Plan, rejection};
 pub(super) use report::report;
 use std::{
     fs, io,
@@ -38,7 +38,7 @@ use std::{
     time::{Duration, Instant},
 };
 use survey::Survey;
-pub(super) use survey::probe;
+pub(super) use survey::{Admission, probe};
 
 const GET_WIPHY: u8 = 1;
 const GET_INTERFACE: u8 = 5;
@@ -104,7 +104,7 @@ pub(super) enum Mode {
 
 // Try both bands early instead of crossing nine 5 GHz channels before
 // advertising on 2.4 GHz. The kernel still filters every channel.
-const CHANNELS: [u8; 12] = [36, 1, 40, 6, 44, 11, 48, 149, 153, 157, 161, 165];
+pub(super) const CHANNELS: [u8; 12] = [36, 1, 40, 6, 44, 11, 48, 149, 153, 157, 161, 165];
 
 pub(super) fn frequency(channel: u8) -> u32 {
     let base = if channel <= 11 { 2407 } else { 5000 };

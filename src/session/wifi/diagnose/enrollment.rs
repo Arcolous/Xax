@@ -234,6 +234,21 @@ impl Trace {
         self.states.contains(&state)
     }
 
+    pub(super) fn delivery_unknown(&self) -> bool {
+        self.submitted > 0 && self.acknowledged == 0 && self.negative < self.submitted
+    }
+
+    pub(super) fn confirmed_reply(&self) -> Option<adaptive::Reply> {
+        if !self.verified() || self.submitted != 1 || self.acknowledged != 1 || self.negative != 0 {
+            return None;
+        }
+        Some(match self.first_route? {
+            Route::Ap => adaptive::Reply::Ap,
+            Route::TemporaryStation => adaptive::Reply::Prepared,
+            Route::Monitor => adaptive::Reply::Monitor,
+        })
+    }
+
     pub fn missed_both(&self) -> bool {
         self.submitted == 2 && self.negative == 2 && self.acknowledged == 0
     }

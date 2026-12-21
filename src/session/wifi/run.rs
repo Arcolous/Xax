@@ -160,8 +160,7 @@ pub(super) fn run(
         ));
     }
     let mac = plan.mac;
-    let (saved, mut reconnect) =
-        saved::Channel::prepare(plan.mode, start, &mut plan.scan, &bonds, native, mac);
+    let (saved, mut reconnect) = plan.prepare_channels(start, &bonds, native);
     let mut status = status::Server::bind(port)?;
     let shared_radio = plan.mode == Mode::Share;
     let shared_mode = plan.mode.is_shared();
@@ -176,8 +175,14 @@ pub(super) fn run(
     let cache = adapt
         .then(|| adaptive::Cache::open(&plan, native, &bonds))
         .flatten();
-    let hint = |scan: &[u8]| cache.as_ref().and_then(|c| c.preferred(scan, tx));
-    let profile = hint(&plan.scan);
+    let preferred = cache
+        .as_ref()
+        .map(|c| c.profiles(&bonds, tx))
+        .unwrap_or_default();
+    let profile = preferred
+        .iter()
+        .map(|&(_, p)| p)
+        .find(|p| plan.scan.contains(&p.channel));
     let first = startup_hint(mode, &mut plan.scan, &mut reconnect, profile);
     // Release an idle desktop station before AP creation. Declare the
     // guards above the owner so teardown runs in the inverse order.
@@ -201,10 +206,10 @@ pub(super) fn run(
     }
     // A roam may have changed the channel. Only use a matching, currently
     // legal hint. Explicit channels and the station's primary always win.
-    let preferred = hint(&plan.scan).filter(|p| p.down == down);
-    if let Some(profile) = preferred
+    if let Some((_, profile)) = preferred
+        .iter()
+        .find(|(_, p)| p.down == down && p.channel == plan.scan[0])
         && plan.wake.is_none()
-        && profile.channel == plan.scan[0]
         && profile.go != plan.is_go()
         && let Err(e) = plan.alternate_role()
     {
@@ -213,7 +218,6 @@ pub(super) fn run(
         }
         eprintln!("Saved Wi-Fi role unavailable ({e}). Using the current plan.");
     }
-    let preferred = preferred.and_then(|p| Some((cache.as_ref()?.controller(&bonds)?, p)));
     let channel = match mode {
         Mode::Share if !start.read_only() => Some(saved::Channel::load(&bonds, native)),
         _ => saved,

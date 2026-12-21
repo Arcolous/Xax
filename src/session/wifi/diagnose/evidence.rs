@@ -166,12 +166,11 @@ impl Config {
         channel: u8,
         up: bool,
     ) -> Option<Self> {
-        use Variant::*;
         let band = pairing::band(channel);
         if shared && caps.require_go && !go || !shared && go {
             return None;
         }
-        let mut c = Self {
+        let c = Self {
             shared,
             go,
             channel,
@@ -181,8 +180,15 @@ impl Config {
             monitor_first: false,
             monitor_retry: caps.monitor_retry[band],
             temporary_station: caps.temporary_station[band],
-            prepare_first_pairing: false,
+            prepare_first_pairing: caps.prepare_first_pairing && caps.temporary_station[band],
         };
+        c.change(caps, goal, variant)
+    }
+
+    // Apply just the requested change to an already admitted configuration.
+    pub(super) fn change(self, caps: Selection, goal: Goal, variant: Variant) -> Option<Self> {
+        use Variant::*;
+        let mut c = self;
         match variant {
             DriverUapsd if caps.can_test_uapsd => {
                 c.driver_uapsd = true;
@@ -201,13 +207,14 @@ impl Config {
             }
             NoStation if c.temporary_station => c.temporary_station = false,
             ApOnly => {
+                c.monitor_first = false;
                 c.temporary_station = false;
                 c.monitor_retry = false;
             }
             MonitorFirst | NoStation => return None,
             _ => (),
         }
-        c.prepare_first_pairing = goal == Goal::Pair
+        c.prepare_first_pairing &= goal == Goal::Pair
             && caps.prepare_first_pairing
             && c.temporary_station
             && variant != DeferredStation;
@@ -550,6 +557,9 @@ pub(super) struct Assessment {
     pub ack: u32,
     pub negative: u32,
     pub lost: bool,
+    uncertain: bool,
+    refused: Option<i32>,
+    sustained_polls: bool,
     pub unstable: bool,
     pub poll_stall: Option<u32>,
     pub host_fallback: bool,
@@ -585,6 +595,9 @@ impl Assessment {
             ack: 0,
             negative: 0,
             lost: false,
+            uncertain: false,
+            refused: None,
+            sustained_polls: false,
             unstable: false,
             poll_stall: None,
             host_fallback: false,
@@ -616,6 +629,8 @@ impl Assessment {
                     Step::Association => {
                         self.associations += 1;
                         self.associated = Some(us);
+                        self.refused = None;
+                        self.sustained_polls = false;
                         self.hello = false;
                         self.installed = false;
                         self.verified = false;
@@ -658,7 +673,10 @@ impl Assessment {
                 self.requested.get_or_insert(us);
             }
             Evidence::Failure { reason } => self.last_failure = Some(*reason),
-            Evidence::Submitted { accepted, .. } => self.submitted |= *accepted,
+            Evidence::Submitted { accepted: true, .. } => {
+                self.submitted = true;
+                self.refused = None;
+            }
             Evidence::Link {
                 station_rx,
                 carrier_changes,
@@ -679,19 +697,23 @@ impl Assessment {
             }
             Evidence::Resync { .. } => {
                 self.poll_stall = None;
+                self.sustained_polls = false;
                 self.requested = None;
                 self.paired_ms = None;
             }
             Evidence::Polls { count } | Evidence::Removed { polls: count } => {
+                let receiving = *count > self.polls;
                 self.polls = self.polls.max(*count);
                 if matches!(e, Evidence::Polls { .. })
                     && !self.hello
                     && !self.installed
-                    && self.enrollment.could_resync(us)
                     && let Some(at) = self.associated
                     && peer::poll_stall(Duration::from_micros(us.saturating_sub(at)), *count)
                 {
-                    self.poll_stall.get_or_insert(*count);
+                    self.sustained_polls |= receiving;
+                    if self.enrollment.could_resync(us) {
+                        self.poll_stall.get_or_insert(*count);
+                    }
                 }
             }
             Evidence::Sample {
@@ -710,6 +732,22 @@ impl Assessment {
                         .is_some_and(|n| n >= 250_000)
                 {
                     self.unstable = true;
+                }
+            }
+            Evidence::SendError {
+                subtype,
+                errno,
+                timed_out,
+                ..
+            } => {
+                if !timed_out
+                    && matches!(*errno, Some(nix::libc::EINVAL | nix::libc::EOPNOTSUPP))
+                    && (*subtype == 0x10
+                        || (*subtype == 0x70 && self.associations == 0 && self.request))
+                {
+                    self.refused = *errno;
+                } else {
+                    self.uncertain = true;
                 }
             }
             Evidence::Overflow { .. } => self.lost = true,
@@ -858,6 +896,37 @@ impl Assessment {
         }
     }
 
+    pub(super) fn progress(&self) -> u8 {
+        if self.first.is_some() {
+            6
+        } else if self.installed {
+            5
+        } else if self.hello {
+            4
+        } else if self.polls > 0 {
+            3
+        } else if self.associations > 0 {
+            2
+        } else {
+            u8::from(self.request)
+        }
+    }
+
+    pub(super) fn station_receiving(&self) -> bool {
+        !self.changed && !self.uncertain && self.station_rx.is_some_and(|count| count > 0)
+    }
+
+    pub(super) fn association_refused(&self) -> bool {
+        self.associations > 0 && self.refused.is_some()
+    }
+
+    pub(super) fn retryable_error(&self, error: &io::Error) -> bool {
+        interface::rejection(error).is_some()
+            || self
+                .refused
+                .is_some_and(|errno| error.raw_os_error() == Some(errno))
+    }
+
     pub fn last_failure_is_terminal(&self) -> bool {
         self.lost
             || self.enrollment.terminal()
@@ -866,6 +935,23 @@ impl Assessment {
                 self.last_failure,
                 Some(Reason::AuthenticationFailed | Reason::LinuxInput | Reason::MetadataRejected)
             )
+    }
+
+    // The same stop conditions apply to pending comparisons and replay.
+    pub(super) fn inconclusive_delivery(&self) -> bool {
+        self.uncertain
+            || (self.radio
+                && self.associations == 0
+                && (!self.request
+                    || (!self.submitted && self.refused.is_none())
+                    || self.enrollment.delivery_unknown()))
+            || (self.seen.contains(&Step::Authentication) && !self.installed)
+            || (self.associations > 0
+                && !self.hello
+                && !self.installed
+                && !self.sustained_polls
+                && self.refused.is_none()
+                && !self.enrollment.missed_both())
     }
 
     // Ordered, bounded comparisons. Do not start another radio after a
@@ -883,6 +969,10 @@ impl Assessment {
         let Some(plan) = self.config else {
             return vec![];
         };
+        let adaptive = plan.shared && caps.adaptive_setup;
+        if adaptive && self.inconclusive_delivery() {
+            return vec![];
+        }
         let mut tests = Vec::new();
         if !self.radio {
             if plan.shared
@@ -896,6 +986,11 @@ impl Assessment {
                         | Step::Beacon
                 )
             {
+                tests.push(OtherRole);
+            }
+        } else if adaptive && self.association_refused() {
+            // A rejected association response precedes any data rate choice.
+            if !caps.require_go {
                 tests.push(OtherRole);
             }
         } else if self.goal == Goal::Pair
@@ -945,6 +1040,21 @@ impl Assessment {
         }
         if !plan.shared {
             tests.push(OtherBand);
+        }
+        if adaptive {
+            // A role can beacon correctly but fail to deliver controller
+            // traffic. Test it only after evidence from actual setup.
+            if !tests.is_empty()
+                && !caps.require_go
+                && !self.installed
+                && (self.hello || self.sustained_polls)
+                && !tests.contains(&OtherRole)
+            {
+                tests.push(OtherRole);
+            }
+            // The runner deduplicates complete configurations, so a rate
+            // attempted on the original role can still be tried on another.
+            return tests;
         }
         // A comparison can itself fail. Do not schedule a different
         // variant that would recreate the original rate and delivery.

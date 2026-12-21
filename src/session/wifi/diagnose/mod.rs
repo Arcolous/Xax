@@ -1,4 +1,4 @@
-//! Guided diagnostics. The normal driver gets no new policy overrides.
+//! Guided diagnostics. Saving a verified shared configuration is opt-in.
 //! The offline reader shares the policy engine and evidence reducer only.
 mod enrollment;
 mod evidence;
@@ -110,6 +110,8 @@ Use one controller. Select a card if prompted. Choose a saved controller,
 first pairing (no saved controller needed), or a radio-only test.
 Active tests require administrator access and can interrupt Wi-Fi.
 Keep another connection available.
+After a successful shared reconnect, you may be offered the option
+to remember the verified settings for this controller.
 Without a terminal or with --report-only, only inspect capabilities.
 Xax creates one new JSONL file locally and never uploads it.
 Review it with xax wifi replay FILE. Add --verbose for the full trace.";

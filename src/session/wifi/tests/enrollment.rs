@@ -87,7 +87,7 @@ fn saved_profile_reconnect_stays_closed_and_preserves_original_records() -> io::
 #[test]
 fn enrollment_and_saved_reconnect_verify_finished_and_require_fresh_keys() -> io::Result<()> {
     for case in v2_gamepads() {
-        enrollment(crate::trust::Issuer::Microsoft, case, Miss::None)?;
+        enrollment(None, crate::trust::Issuer::Microsoft, case, Miss::None)?;
     }
     Ok(())
 }
@@ -95,7 +95,7 @@ fn enrollment_and_saved_reconnect_verify_finished_and_require_fresh_keys() -> io
 #[test]
 fn missed_pairing_reply_then_fresh_enrollment_and_encrypted_reconnect() -> io::Result<()> {
     for case in v2_gamepads() {
-        enrollment(crate::trust::Issuer::Microsoft, case, Miss::Pairing)?;
+        enrollment(None, crate::trust::Issuer::Microsoft, case, Miss::Pairing)?;
     }
     Ok(())
 }
@@ -111,27 +111,40 @@ fn missed_pairing_replies_on_original_xbox_one_then_v1_enrollment_and_reconnect(
         metadata::gamepad_example((1, 1), 14, false),
     );
     enrollment(
+        None,
         crate::trust::Issuer::Microsoft,
         original.clone(),
         Miss::Pairing,
     )?;
     enrollment(
+        None,
         crate::trust::Issuer::Microsoft,
         original.clone(),
         Miss::AllPairing,
     )?;
     enrollment(
+        None,
         crate::trust::Issuer::Microsoft,
         original.clone(),
         Miss::PowerOn,
     )?;
-    enrollment(crate::trust::Issuer::Microsoft, original, Miss::Station)
+    enrollment(
+        None,
+        crate::trust::Issuer::Microsoft,
+        original,
+        Miss::Station,
+    )
 }
 
 #[test]
 fn missed_encryption_reply_during_v2_enrollment_and_saved_reconnect() -> io::Result<()> {
     for case in v2_gamepads() {
-        enrollment(crate::trust::Issuer::Microsoft, case, Miss::Encryption)?;
+        enrollment(
+            None,
+            crate::trust::Issuer::Microsoft,
+            case,
+            Miss::Encryption,
+        )?;
     }
     Ok(())
 }
@@ -139,7 +152,7 @@ fn missed_encryption_reply_during_v2_enrollment_and_saved_reconnect() -> io::Res
 #[test]
 fn first_use_requires_consent_and_encryption_then_recognizes_the_same_key() -> io::Result<()> {
     for case in v2_gamepads() {
-        enrollment(crate::trust::Issuer::Unknown, case, Miss::None)?;
+        enrollment(None, crate::trust::Issuer::Unknown, case, Miss::None)?;
     }
     Ok(())
 }
@@ -159,6 +172,7 @@ enum Miss {
 }
 
 fn enrollment(
+    shared_plan: Option<(u8, bool)>,
     issuer: crate::trust::Issuer,
     (product, major, minor, length, descriptor): GamepadCase,
     miss: Miss,
@@ -202,11 +216,11 @@ fn enrollment(
             assert_eq!(saved::select(&dir, other_card)?, mac);
         }
         // Exercise both bands used in the failed hardware trials.
-        let channel = match miss {
+        let channel = shared_plan.map(|(ch, _)| ch).unwrap_or(match miss {
             Miss::AllPairing => 6,
             Miss::IntelFirstReply | Miss::PollStall => 161,
             _ => 36,
-        };
+        });
         let mut radio = Wifi::new(mac, vec![channel], Recording::default());
         // Acknowledging the temporary power-on hint releases it before
         // association. The controller still needs its own U-APSD queue
@@ -216,7 +230,11 @@ fn enrollment(
             new_station: intel || poll_stall || matches!(miss, Miss::Station | Miss::PowerOn),
             ap_uapsd: intel || miss == Miss::PowerOn,
         };
-        if miss == Miss::GenericPollStall {
+        if let Some((_, go)) = shared_plan {
+            radio.shared = true;
+            radio.io.policy = hardware::Device::default().card_policy(tx);
+            radio.adaptive = Some(adaptive::Adaptive::new(Mode::Share, tx, go, false, None));
+        } else if miss == Miss::GenericPollStall {
             radio.io.policy = hardware::Device::default().card_policy(tx);
             radio.adaptive = Some(adaptive::Adaptive::new(
                 Mode::Dedicated(None),
@@ -230,10 +248,18 @@ fn enrollment(
         } else if tx.ap_uapsd {
             radio.io.policy = intel_card().card_policy(tx);
         }
-        radio.pairing_support = pairing::Support::select(Mode::Dedicated(Some(channel)), tx);
+        let mode = if shared_plan.is_some() {
+            Mode::Share
+        } else {
+            Mode::Dedicated(Some(channel))
+        };
+        radio.pairing_support = pairing::Support::select(mode, tx);
         let bonds = Bonds::load(&dir, mac)?;
         radio.diagnostic = intel || miss == Miss::Diagnostic;
         let mut s = Session::new(&mut radio, false, Instant::now(), bonds);
+        if shared_plan.is_some() {
+            s.passive = Some(Default::default());
+        }
         if !reconnect {
             let mut reply = Vec::new();
             s.adapter_command("pair", Instant::now(), &mut reply)?;
@@ -421,6 +447,17 @@ fn enrollment(
             assert_eq!(s.r.target, Some(FIRST));
             diagnose::tests::sample(&mut s, reconnect);
         }
+        if let Some((ch, go)) = shared_plan {
+            let guard = interface::Guard::default();
+            s.confirm_channel(&guard);
+            assert!(s.r.shared && s.passive.is_some());
+            assert_eq!(s.r.scan, [ch]);
+            assert!(s.r.io.changes.borrow().is_empty());
+            let obs = guard.observations.lock().unwrap();
+            assert_eq!(obs.len(), 1);
+            assert_eq!(obs[0].profile.go, go);
+            assert_eq!(obs[0].profile.channel, ch);
+        }
         let view = s.snapshot(Instant::now());
         assert_eq!(view.connected, 1);
         assert_eq!(
@@ -464,6 +501,7 @@ fn enrollment(
 fn intel_first_reply_pairs_a_second_controller_and_preserves_the_other_record() -> io::Result<()> {
     diagnose::tests::enrollment(diagnose::tests::Scenario::IntelFirstReply, || {
         enrollment(
+            None,
             crate::trust::Issuer::Microsoft,
             (
                 0x02d1,
@@ -482,6 +520,7 @@ fn original_pad_completes_first_pairing_after_poll_recovery_then_reconnects_norm
 -> io::Result<()> {
     diagnose::tests::enrollment(diagnose::tests::Scenario::IntelRecovery, || {
         enrollment(
+            None,
             crate::trust::Issuer::Microsoft,
             (
                 0x02d1,
@@ -499,6 +538,7 @@ fn original_pad_completes_first_pairing_after_poll_recovery_then_reconnects_norm
 fn guided_pairing_and_reconnect_make_one_replayable_submission() -> io::Result<()> {
     diagnose::tests::enrollment(diagnose::tests::Scenario::Generic, || {
         enrollment(
+            None,
             crate::trust::Issuer::Microsoft,
             v2_gamepads().into_iter().next().unwrap(),
             Miss::Diagnostic,
@@ -563,6 +603,7 @@ fn guided_first_pairing_distinguishes_failed_stages_without_any_saved_controller
 fn guided_pairing_keeps_the_existing_first_use_approval_requirement() -> io::Result<()> {
     diagnose::tests::enrollment(diagnose::tests::Scenario::Generic, || {
         enrollment(
+            None,
             crate::trust::Issuer::Unknown,
             v2_gamepads().into_iter().next().unwrap(),
             Miss::Diagnostic,
@@ -581,10 +622,23 @@ fn generic_poll_recovery_enrolls_and_reconnects_every_gamepad() -> io::Result<()
     );
     for case in std::iter::once(original).chain(v2_gamepads()) {
         enrollment(
+            None,
             crate::trust::Issuer::Microsoft,
-            case,
+            case.clone(),
             Miss::GenericPollStall,
         )?;
+        for channel in [6, 36, 161] {
+            for go in [false, true] {
+                for miss in [Miss::None, Miss::GenericPollStall] {
+                    enrollment(
+                        Some((channel, go)),
+                        crate::trust::Issuer::Microsoft,
+                        case.clone(),
+                        miss,
+                    )?;
+                }
+            }
+        }
     }
     Ok(())
 }

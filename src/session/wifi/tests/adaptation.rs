@@ -603,3 +603,243 @@ fn exhausted_delivery_can_prioritize_the_other_band_across_scan_wrap() -> io::Re
     }
     Ok(())
 }
+
+fn connected_shared_card(go: bool) -> Wifi<Recording> {
+    let mut r = card(FULL_TX, None);
+    r.scan = vec![36];
+    r.shared = true;
+    r.adaptive = Some(Adaptive::new(Mode::Share, FULL_TX, go, false, None));
+    r.pairing_support = pairing::Support::select(Mode::Share, FULL_TX);
+    r
+}
+
+#[test]
+fn shared_second_controller_refusal_is_local_after_cleanup() -> io::Result<()> {
+    use nix::libc::{EIO, ENODEV};
+    for go in [false, true] {
+        for errno in [EOPNOTSUPP, EINVAL, EBUSY, ENODEV, EIO, EPERM] {
+            for uapsd in [false, true] {
+                let mut r = connected_shared_card(go);
+                if uapsd {
+                    let profile = Profile {
+                        go,
+                        channel: 36,
+                        down: false,
+                        tx: Tx::Uapsd,
+                        reply: Reply::Ap,
+                    };
+                    r.adaptive = Some(Adaptive::new(
+                        Mode::Share,
+                        FULL_TX,
+                        go,
+                        false,
+                        Some((SECOND, profile)),
+                    ));
+                }
+                let mut s = Session::new(
+                    &mut r,
+                    false,
+                    Instant::now(),
+                    Bonds::fixture([FIRST, SECOND]),
+                );
+                connect(&mut s, 1, FIRST, 1)?;
+                s.expire_wifi(Instant::now())?;
+                s.r.io.error.set(Some(errno));
+                let result = s.wifi_packet(&mut packet(SECOND, 0, &[0; 14]), Instant::now());
+                assert!(s.clients.0[&1].input_ready());
+                assert!(!s.clients.0.contains_key(&2));
+                assert!(s.r.stations.owned.is_empty());
+                if uapsd {
+                    assert_eq!(
+                        s.r.io.stations.borrow().as_slice(),
+                        [(SECOND, true), (SECOND, false)]
+                    );
+                }
+                if matches!(errno, ENODEV | EIO | EPERM) {
+                    assert_eq!(result.unwrap_err().raw_os_error(), Some(errno));
+                    continue;
+                }
+                result?;
+                let before = s.clients.0[&1].wireless(Instant::now()).input_reports;
+                let input = gip::packet(0x20, 0, 2, &[1; 14]);
+                s.wifi_packet(&mut encrypted(FIRST, 1, 3, &input), Instant::now())?;
+                assert_eq!(
+                    s.clients.0[&1].wireless(Instant::now()).input_reports,
+                    before + 1
+                );
+                s.wifi_packet(&mut packet(SECOND, 0, &[0; 14]), Instant::now())?;
+                assert!(s.clients.0.contains_key(&2));
+                assert!(s.r.io.changes.borrow().is_empty());
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn shared_isolation_preserves_other_session_errors() -> io::Result<()> {
+    for (other, shared, generic) in [
+        (false, true, true),
+        (true, false, true),
+        (true, true, false),
+    ] {
+        let mut r = connected_shared_card(false);
+        r.shared = shared;
+        if !generic {
+            r.io.policy = RadioPolicy::REFERENCE;
+            r.adaptive = None;
+        }
+        let mut s = Session::new(
+            &mut r,
+            false,
+            Instant::now(),
+            Bonds::fixture([FIRST, SECOND]),
+        );
+        if other {
+            connect(&mut s, 1, FIRST, 1)?;
+        }
+        s.r.io.error.set(Some(EOPNOTSUPP));
+        let result = s.wifi_packet(&mut packet(SECOND, 0, &[0; 14]), Instant::now());
+        assert_eq!(result.unwrap_err().raw_os_error(), Some(EOPNOTSUPP));
+    }
+    Ok(())
+}
+
+#[test]
+fn saved_shared_poll_stalls_change_only_the_next_fresh_association() -> io::Result<()> {
+    for go in [false, true] {
+        let mut radio = connected_shared_card(go);
+        let mut s = Session::new(
+            &mut radio,
+            false,
+            Instant::now(),
+            Bonds::fixture([FIRST, SECOND]),
+        );
+        connect(&mut s, 1, FIRST, 1)?;
+        let mut now = Instant::now();
+        for expected in [
+            Tx::Fixed,
+            Tx::Fixed,
+            Tx::DriverRate,
+            Tx::Fixed,
+            Tx::Fixed,
+            Tx::Fixed,
+        ] {
+            if let Some(c) = s.clients.0.get_mut(&2) {
+                c.last_association = Instant::now() - Duration::from_secs(3);
+            }
+            s.wifi_packet(&mut packet(SECOND, 0, &[0; 14]), now)?;
+            assert_eq!(s.r.peers[&2].tx, Some(expected));
+            for _ in 0..300 {
+                now += Duration::from_millis(8);
+                s.wifi_packet(&mut packet(SECOND, 0x11c8, &[1, 0]), now)?;
+            }
+            assert_eq!(s.r.peers[&2].tx, Some(expected));
+            assert_eq!(
+                s.r.io.rates.borrow().last(),
+                Some(&(expected == Tx::DriverRate))
+            );
+            assert_eq!(s.r.peers[&1].tx, Some(Tx::Fixed));
+            assert!(s.clients.0[&1].input_ready());
+            assert!(s.r.io.changes.borrow().is_empty());
+            assert!(!s.pair.accepts(now));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_pending_saved_rate_comparison_cannot_change_a_new_invitation() -> io::Result<()> {
+    for remove in [false, true] {
+        let mut radio = connected_shared_card(false);
+        let mut s = Session::new(&mut radio, false, Instant::now(), Bonds::fixture([FIRST]));
+        let mut now = Instant::now();
+        for attempt in 0..2 {
+            s.wifi_packet(&mut packet(FIRST, 0, &[0; 14]), now)?;
+            for _ in 0..300 {
+                now += Duration::from_millis(8);
+                s.wifi_packet(&mut packet(FIRST, 0x11c8, &[1, 0]), now)?;
+            }
+            if remove || attempt == 0 {
+                s.remove(1, "saved association ended")?;
+            }
+        }
+        s.start_pairing(now)?;
+        let until = s.pair.until;
+        s.wifi_packet(&mut packet(FIRST, 0, &[0; 14]), now)?;
+        assert_eq!(s.r.peers[&1].tx, Some(Tx::Fixed));
+        assert_eq!(s.pair.until, until);
+        assert!(s.pair.accepts(now));
+    }
+    Ok(())
+}
+
+#[test]
+fn short_interrupted_or_invited_polling_never_selects_another_rate() -> io::Result<()> {
+    for scenario in 0..5 {
+        let mut r = connected_shared_card(false);
+        let mut s = Session::new(&mut r, false, Instant::now(), Bonds::fixture([FIRST]));
+        let mut now = Instant::now();
+        if scenario == 0 {
+            s.start_pairing(now)?;
+        }
+        for _ in 0..3 {
+            s.wifi_packet(&mut packet(FIRST, 0, &[0; 14]), now)?;
+            for i in 0..300 {
+                if scenario == 1 && i == 150 {
+                    now += Duration::from_millis(200);
+                }
+                if scenario == 2 && i == 150 {
+                    s.r.io.error.set(Some(EBUSY));
+                }
+                now += Duration::from_millis(if scenario == 3 { 1 } else { 8 });
+                s.wifi_packet(&mut packet(FIRST, 0x11c8, &[1, 0]), now)?;
+            }
+            if scenario == 4 {
+                let hello = hello(0, 0x045e, 0x02d1, [1, 1, 279, 2]);
+                s.wifi_packet(&mut packet(FIRST, 0x1188, &hello), now)?;
+            }
+            s.remove(1, "test")?;
+            assert_eq!(s.r.adaptive.as_ref().unwrap().select(FIRST, 36), Tx::Fixed);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn shared_refusal_does_not_hide_failed_station_cleanup_or_reset_an_existing_slot() -> io::Result<()>
+{
+    use nix::libc::EIO;
+    let mut r = connected_shared_card(true);
+    assert!(r.associate(1, FIRST)?);
+    let mut profile = preference(Tx::Uapsd, Reply::Ap);
+    profile.go = true;
+    profile.down = false;
+    r.adaptive = Some(Adaptive::new(
+        Mode::Share,
+        FULL_TX,
+        true,
+        false,
+        Some((SECOND, profile)),
+    ));
+    // Simulate an owned U-APSD entry transferred by the pairing path.
+    r.stations.owned.insert(SECOND, 2);
+    r.io.error.set(Some(EINVAL));
+    r.io.station_error.set(Some(EIO));
+    assert_eq!(
+        r.associate(2, SECOND).unwrap_err().raw_os_error(),
+        Some(EIO)
+    );
+    assert!(r.stations.owned.contains_key(&SECOND));
+    assert!(!r.peers.contains_key(&2));
+    assert!(r.associate(2, SECOND)?);
+    r.peers.get_mut(&2).unwrap().polls = 17;
+    r.io.error.set(Some(EOPNOTSUPP));
+    assert_eq!(
+        r.associate(2, SECOND).unwrap_err().raw_os_error(),
+        Some(EOPNOTSUPP)
+    );
+    assert_eq!(r.peers[&2].polls, 17);
+    assert!(r.stations.owned.contains_key(&SECOND));
+    Ok(())
+}

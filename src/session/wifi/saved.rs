@@ -23,6 +23,20 @@ pub(super) struct Channel {
 }
 
 impl Channel {
+    pub(super) fn hint(
+        &self,
+        bonds: &Bonds,
+        radio: Mac,
+        profile: Mac,
+        allowed: impl Fn(u8) -> bool,
+    ) -> Option<u8> {
+        match self.last {
+            Some(ch) if allowed(ch) => Some(ch),
+            _ if radio != profile => Self::load(bonds, profile).last.filter(|&ch| allowed(ch)),
+            _ => None,
+        }
+    }
+
     // The channel file always belongs to the physical radio. A borrowed
     // profile can seed the first scan, but never receives the card's writes.
     pub fn prepare(
@@ -38,11 +52,7 @@ impl Channel {
         }
         let saved = Self::load(bonds, radio);
         let reconnect = (!bonds.paired().is_empty()).then(|| {
-            let hint = match saved.last {
-                Some(ch) if scan.contains(&ch) => Some(ch),
-                _ if radio != profile => Self::load(bonds, profile).last,
-                _ => None,
-            };
+            let hint = saved.hint(bonds, radio, profile, |ch| scan.contains(&ch));
             mode.prefer_saved(scan, hint)
         });
         if start == Start::TestWake {

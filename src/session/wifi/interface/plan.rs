@@ -2,6 +2,7 @@
 //! interfaces only after rechecking the station and any required roam.
 use super::*;
 use crate::session::wifi::{ReceptionStalled, feedback, hardware::ReceptionCheck, station_changed};
+use capabilities::{ModeSupport, SharedStart};
 
 pub(in crate::session::wifi) struct Plan {
     pub(super) nl: Nl80211,
@@ -13,6 +14,7 @@ pub(in crate::session::wifi) struct Plan {
     pub(super) roam: Option<roam::Target>,
     pub preference: roam::Preference,
     preferred: Vec<roam::Channel>,
+    independent: Option<IndependentRole>,
     pub mac: Mac,
     pub scan: Vec<u8>,
     pub mode: Mode,
@@ -23,10 +25,85 @@ pub(in crate::session::wifi) struct Plan {
     pub tx: TxCapabilities,
 }
 
+// A multi-radio card can advertise disjoint AP and GO channels. Choose
+// the role once, before creating interfaces, using the normal saved-channel
+// order. Never feed a channel from another role to a live AP.
+pub(super) struct IndependentRole {
+    role: u32,
+    channels: Vec<u8>,
+    handoff: nm::Handoff,
+}
+
+impl IndependentRole {
+    pub(super) fn other(
+        radio: Radio<'_>,
+        policy: RadioPolicy,
+        primary: u32,
+        scan: &[u8],
+    ) -> Option<Self> {
+        if !radio.multi()
+            || !super::super::adaptive::eligible(Mode::Independent, policy)
+            || policy.shared_role != SharedRole::Automatic
+        {
+            return None;
+        }
+        let role = if primary == AP { P2P_GO } else { AP };
+        ModeSupport::for_role(radio, Mode::Independent, role)
+            .check()
+            .ok()?;
+        let channels = radio.available(Mode::Independent, role);
+        channels.iter().any(|ch| !scan.contains(ch)).then(|| Self {
+            role,
+            channels,
+            handoff: radio.handoff(role, policy.shared_role),
+        })
+    }
+
+    pub(super) fn choose(
+        self,
+        primary: &mut Vec<u8>,
+        hint: Option<u8>,
+    ) -> Option<(u32, nm::Handoff)> {
+        // Select the role before preferring 5 GHz. Otherwise a different
+        // role's 5 GHz channel can displace the only proven reconnect path.
+        if hint.is_some_and(|ch| !primary.contains(&ch) && self.channels.contains(&ch)) {
+            *primary = self.channels;
+            Some((self.role, self.handoff))
+        } else {
+            None
+        }
+    }
+
+    // Reinspection starts with the default role even when the saved
+    // channel selected the other one. Validate the failed role, then
+    // give the single startup retry only the alternate role's channels.
+    pub(super) fn after_refusal(
+        self,
+        primary: &mut Vec<u8>,
+        failed_go: bool,
+        channel: u8,
+    ) -> io::Result<Option<(u32, nm::Handoff)>> {
+        let other_failed = (self.role == P2P_GO) == failed_go;
+        let failed = if other_failed {
+            &self.channels
+        } else {
+            &*primary
+        };
+        if !failed.contains(&channel) {
+            return Err(station_changed());
+        }
+        if other_failed {
+            return Ok(None);
+        }
+        *primary = self.channels;
+        Ok(Some((self.role, self.handoff)))
+    }
+}
+
 // Only retry a definite rejection while creating a private interface or
 // starting its beacon. Preserve station changes and ambiguous I/O failures.
 #[derive(Debug)]
-struct Refused {
+pub(in crate::session::wifi) struct Refused {
     message: String,
     channel: Option<u8>,
 }
@@ -49,7 +126,7 @@ pub(super) fn setup_error(context: &str, channel: Option<u8>, e: io::Error) -> i
     }
 }
 
-fn rejection(e: &io::Error) -> Option<&Refused> {
+pub(in crate::session::wifi) fn rejection(e: &io::Error) -> Option<&Refused> {
     e.get_ref()?.downcast_ref()
 }
 
@@ -99,36 +176,39 @@ impl Survey {
         let history = get(station, SSID)
             .filter(|_| mode == Mode::Share && !probe)
             .and_then(|ssid| passive::History::open(mac, ssid));
-        // Xbox only uses channels 1, 6 and 11 on 2.4 GHz. A different
-        // primary still allows a move to a compatible 5 GHz AP.
-        let needs_five = current.filter(|&mhz| {
-            mode == Mode::Share
-                && (matches!(mhz, 5925..=7125)
-                    || (matches!(mhz, 2400..=2500)
-                        && xbox_channel(mhz).is_none_or(|ch| !radio.channels.contains(&ch))))
-        });
-        if mode == Mode::Share && needs_five.is_none() {
-            ap_role = support.shared_role(radio, || health::station_interval(nl, parent))?;
-            if ap_role != support.role {
-                println!("The Wi-Fi beacon interval rules out AP mode. Using P2P-GO.");
+        let roam = if mode == Mode::Share {
+            let mhz = current.ok_or_else(station_changed)?;
+            match support
+                .shared_start(radio, self.policy, mhz, || {
+                    health::station_interval(nl, parent)
+                })
+                .map_err(|e| self.channel_refusal(e))?
+            {
+                SharedStart::Current(role) => {
+                    ap_role = role;
+                    if role != support.role {
+                        println!("The Wi-Fi beacon interval rules out AP mode. Using P2P-GO.");
+                    }
+                    None
+                }
+                SharedStart::Roam(choices) => {
+                    let search = if probe {
+                        roam::Search::Probe
+                    } else {
+                        roam::Search::Startup(history.as_ref())
+                    };
+                    let target =
+                        roam::Target::find(name, mhz, &choices, search, || recent_aps(parent))
+                            .map_err(|e| self.channel_refusal(e))?;
+                    ap_role = target.role;
+                    if probe {
+                        println!(
+                            "Sharing would roam from {mhz} MHz to 5 GHz on this network. Wi-Fi is unchanged."
+                        );
+                    }
+                    Some(target)
+                }
             }
-        }
-        let roam = if let Some(mhz) = needs_five {
-            support.combination.check(station, || None)?;
-            let choices = capabilities::ModeSupport::roam_channels(radio, self.policy.shared_role);
-            let search = if probe {
-                roam::Search::Probe
-            } else {
-                roam::Search::Startup(history.as_ref())
-            };
-            let target = roam::Target::find(name, mhz, &choices, search, || recent_aps(parent))?;
-            ap_role = target.role;
-            if probe {
-                println!(
-                    "Sharing would roam from {mhz} MHz to 5 GHz on this network. Wi-Fi is unchanged."
-                );
-            }
-            Some(target)
         } else {
             None
         };
@@ -148,7 +228,13 @@ impl Survey {
             Some(target) => vec![target.channel],
             None => {
                 let channels = radio.available(mode, ap_role);
-                let channel = check_channel(mode, current, &channels)?;
+                let channel = check_channel(mode, current, &channels).map_err(|e| {
+                    if mode == Mode::Share {
+                        self.channel_refusal(e)
+                    } else {
+                        e
+                    }
+                })?;
                 mode.scan_order(channels, channel)
             }
         };
@@ -156,6 +242,11 @@ impl Survey {
             radio.handoff(ap_role, self.policy.shared_role)
         } else {
             nm::Handoff::Release
+        };
+        let independent = if mode == Mode::Independent {
+            IndependentRole::other(radio, self.policy, ap_role, &scan)
+        } else {
+            None
         };
         let pairing_support = pairing::Support::select(mode, self.tx);
         Ok(Plan {
@@ -168,6 +259,7 @@ impl Survey {
             roam,
             preference: roam::Preference::default(),
             preferred,
+            independent,
             mac,
             scan,
             mode,
@@ -203,6 +295,39 @@ impl Plan {
         }
         plan.wake = wake;
         Ok(plan)
+    }
+
+    pub(in crate::session::wifi) fn prepare_channels(
+        &mut self,
+        start: super::super::Start,
+        bonds: &super::super::Bonds,
+        native: Mac,
+    ) -> (Option<saved::Channel>, Option<ReconnectChannel>) {
+        use super::super::Start;
+        let Some(other) = self.independent.take().filter(|_| {
+            self.wake.is_none()
+                && !matches!(start, Start::TestWake | Start::Triggers)
+                && !bonds.paired().is_empty()
+        }) else {
+            return saved::Channel::prepare(
+                self.mode,
+                start,
+                &mut self.scan,
+                bonds,
+                native,
+                self.mac,
+            );
+        };
+        let saved = saved::Channel::load(bonds, native);
+        let hint = saved.hint(bonds, native, self.mac, |ch| {
+            self.scan.contains(&ch) || other.channels.contains(&ch)
+        });
+        if let Some((role, handoff)) = other.choose(&mut self.scan, hint) {
+            self.ap_role = role;
+            self.handoff = handoff;
+        }
+        let first = self.mode.prefer_saved(&mut self.scan, hint);
+        ((!start.read_only()).then_some(saved), Some(first))
     }
 
     // Reserve the saved Xbox identity and validate its bonds before touching
@@ -506,8 +631,15 @@ impl Plan {
             || retry.policy != policy
             || retry.tx != tx
             || retry.roam.is_some()
-            || !retry.scan.contains(&scan[0])
         {
+            return Err(station_changed());
+        }
+        if let Some(other) = retry.independent.take() {
+            if let Some((role, handoff)) = other.after_refusal(&mut retry.scan, go, scan[0])? {
+                retry.ap_role = role;
+                retry.handoff = handoff;
+            }
+        } else if !retry.scan.contains(&scan[0]) {
             return Err(station_changed());
         }
         if mode == Mode::Share
