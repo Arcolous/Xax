@@ -48,17 +48,18 @@ Manual sessions
                priority, NetworkManager 1.58+ pauses scans and auto-connect.
   --channel N  Lock the card to one channel (implies --dedicated)
   --pause-nm   Require paused scans (implies --dedicated, requires NM 1.58+)
-  --share      Use the card independently until Wi-Fi connects, then share
-               the active connection. On 6 GHz, run and test-radio
-               request a temporary roam to 5 GHz on the same network using
-               NetworkManager and wpa_supplicant. Xax holds the selected AP
-               during sharing and pauses station power saving where supported.
+  --share      Use the card independently until Wi-Fi connects. Prefer 5 GHz
+               on the same network with NetworkManager and wpa_supplicant.
+               Compatible 2.4 GHz connections remain available as a fallback.
+               On 6 GHz, request a temporary roam to 5 GHz and hold that AP.
+               Xax pauses station power saving where supported.
                Probe only reads the cache.
 
   Disconnected cards scan permitted Xbox channels for pairing and reconnects.
   After repeated link problems, Xax can try a better channel once everyone
-  disconnects. While connected, Xax measures quality on the network’s channel.
-  It uses history only when a 6 GHz connection already needs a 5 GHz move.
+  disconnects. Compatible radios can keep live controllers on their channel
+  when Wi-Fi connects on another channel. Xax uses shared channel history
+  to choose between similar 5 GHz access points at startup.
   Use xax status SLOT to see channel changes or passive measurements.
   Only one radio can use a saved profile at a time. Check connected devices
   with xax status --port wifi:INTERFACE. Sharing can disrupt Wi-Fi even after
@@ -223,6 +224,7 @@ pub(crate) fn command(args: &[String]) -> io::Result<()> {
     let station = Path::new("/sys/class/net").join(name);
     let mut waiting = false;
     let mut sharing = nm::Sharing::default();
+    let preference = roam::Preference::default();
     let mut card = || {
         if Path::new(power::SLEEP).is_dir() {
             return Ok(());
@@ -269,7 +271,10 @@ pub(crate) fn command(args: &[String]) -> io::Result<()> {
         } else {
             Plan::inspect(name, session_mode, false)
         };
-        match plan.and_then(|plan| run(plan, name, &port, start, pause, &stop, role)) {
+        match plan.and_then(|mut plan| {
+            plan.preference = preference.clone();
+            run(plan, name, &port, start, pause, &stop, role)
+        }) {
             // Handle a confirmed stall before a concurrent carrier change
             // can hide it. Exit without a systemd restart or a second roam.
             Err(e) if reception_stalled(&e) => return Err(e),

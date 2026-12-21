@@ -113,18 +113,7 @@ pub(super) fn run(
     let mac = plan.mac;
     let (saved, reconnect) =
         saved::Channel::prepare(plan.mode, start, &mut plan.scan, &bonds, native, mac);
-    let saved = match plan.mode {
-        Mode::Share if !start.read_only() => Some(saved::Channel::load(&bonds, native)),
-        _ => saved,
-    }
-    .map(|channel| saved::Writer {
-        channel,
-        radio: native,
-        history: plan.history.take(),
-    });
     let mut status = status::Server::bind(port)?;
-    let channel = plan.scan[0];
-    let scan = plan.scan.clone();
     let shared_radio = plan.mode == Mode::Share;
     let shared_mode = plan.mode.is_shared();
     let cancelled = || stop.load(Ordering::Relaxed) || Path::new(power::SLEEP).is_dir();
@@ -135,6 +124,19 @@ pub(super) fn run(
     if cancelled() {
         return Ok(None);
     }
+    // A best-effort 5 GHz move can change the initial channel. Publish
+    // only the verified final plan and keep history available for selection.
+    let channel = plan.scan[0];
+    let scan = plan.scan.clone();
+    let saved = match plan.mode {
+        Mode::Share if !start.read_only() => Some(saved::Channel::load(&bonds, native)),
+        _ => saved,
+    }
+    .map(|channel| saved::Writer {
+        channel,
+        radio: native,
+        history: plan.history.take(),
+    });
     let pairing_support = plan.pairing_support;
     let trigger = plan.wake;
     let phy = plan.phy;

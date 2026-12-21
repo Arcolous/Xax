@@ -11,12 +11,14 @@ pub(in crate::session::wifi) struct Plan {
     pub pairing_support: [pairing::Support; 2],
     pub(super) parent: u32,
     pub(super) roam: Option<roam::Target>,
+    pub preference: roam::Preference,
+    preferred: Vec<roam::Channel>,
     pub mac: Mac,
     pub scan: Vec<u8>,
     pub mode: Mode,
     pub wake: Option<wow::Trigger>,
     pub(super) ap_role: u32,
-    concurrent: bool,
+    handoff: nm::Handoff,
     pub policy: RadioPolicy,
 }
 
@@ -53,37 +55,64 @@ impl Survey {
         let history = get(station, SSID)
             .filter(|_| mode == Mode::Share && !probe)
             .and_then(|ssid| passive::History::open(mac, ssid));
-        let from_6ghz = current.filter(|mhz| mode == Mode::Share && (5925..=7125).contains(mhz));
-        if mode == Mode::Share && from_6ghz.is_none() {
+        // Xbox only uses channels 1, 6 and 11 on 2.4 GHz. A different
+        // primary still allows a move to a compatible 5 GHz AP.
+        let needs_five = current.filter(|&mhz| {
+            mode == Mode::Share
+                && (matches!(mhz, 5925..=7125)
+                    || (matches!(mhz, 2400..=2500)
+                        && xbox_channel(mhz).is_none_or(|ch| !radio.channels.contains(&ch))))
+        });
+        if mode == Mode::Share && needs_five.is_none() {
             ap_role = support.shared_role(radio, || health::station_interval(nl, parent))?;
             if ap_role != support.role {
                 println!("The Wi-Fi beacon interval rules out AP mode. Using P2P-GO.");
             }
         }
-        let roam = if let Some(mhz) = from_6ghz {
+        let roam = if let Some(mhz) = needs_five {
             support.combination.check(station, || None)?;
             let choices = capabilities::ModeSupport::roam_channels(radio, self.policy.shared_role);
-            let target = roam::Target::find(name, parent, mhz, &choices, !probe, history.as_ref())?;
+            let search = if probe {
+                roam::Search::Probe
+            } else {
+                roam::Search::Startup(history.as_ref())
+            };
+            let target = roam::Target::find(name, mhz, &choices, search, || recent_aps(parent))?;
             ap_role = target.role;
             if probe {
                 println!(
-                    "Sharing would roam from 6 GHz to 5 GHz on this network. Wi-Fi is unchanged."
+                    "Sharing would roam from {mhz} MHz to 5 GHz on this network. Wi-Fi is unchanged."
                 );
             }
             Some(target)
         } else {
             None
         };
+        let preferred = if mode == Mode::Share
+            && roam.is_none()
+            && matches!(current, Some(2400..=2500))
+            && !probe
+        {
+            capabilities::ModeSupport::roam_channels(radio, self.policy.shared_role)
+        } else {
+            Vec::new()
+        };
         if ap_role == P2P_GO {
             println!("Sharing with a Wi-Fi Direct group owner.");
         }
-        let channels = radio.available(mode, ap_role);
-        let channel = match &roam {
-            Some(target) => target.channel,
-            None => check_channel(mode, current, &channels)?,
+        let scan = match &roam {
+            Some(target) => vec![target.channel],
+            None => {
+                let channels = radio.available(mode, ap_role);
+                let channel = check_channel(mode, current, &channels)?;
+                mode.scan_order(channels, channel)
+            }
         };
-        let scan = mode.scan_order(channels, channel);
-        let concurrent = mode.is_shared() && radio.concurrent(ap_role);
+        let handoff = if mode.is_shared() {
+            radio.handoff(ap_role, self.policy.shared_role)
+        } else {
+            nm::Handoff::Release
+        };
         let pairing_support = pairing::Support::select(mode, self.tx);
         Ok(Plan {
             nl: self.nl,
@@ -93,12 +122,14 @@ impl Survey {
             pairing_support,
             parent,
             roam,
+            preference: roam::Preference::default(),
+            preferred,
             mac,
             scan,
             mode,
             wake: None,
             ap_role,
-            concurrent,
+            handoff,
             policy: self.policy,
         })
     }
@@ -139,10 +170,33 @@ impl Plan {
         if self.mode != Mode::Share {
             return Ok(None);
         }
-        let Some(target) = self.roam.take() else {
-            return roam::SharedConnection::start(name, self.parent, self.phy, None);
-        };
-        let guard = roam::SharedConnection::start(name, self.parent, self.phy, Some(target))?;
+        let required = self.roam.is_some();
+        let guard = roam::SharedConnection::start(
+            name,
+            self.parent,
+            self.phy,
+            self.roam.take(),
+            &self.preference,
+        )?;
+        if !required {
+            if self.wake.is_some() || self.preferred.is_empty() {
+                return Ok(guard);
+            }
+            let Some((channel, role)) = guard.as_ref().and_then(|connection| {
+                connection.prefer_five(
+                    frequency(self.scan[0]),
+                    &self.preferred,
+                    roam::Search::Startup(self.history.as_ref()),
+                    || recent_aps(self.parent),
+                )
+            }) else {
+                // start() still checks the actual station before creating
+                // either Xbox interface, even after an unsuccessful roam.
+                return Ok(guard);
+            };
+            self.scan[0] = channel;
+            self.ap_role = role;
+        }
         let channel = self.scan[0];
         let station = query(&self.nl, self.parent)?;
         check_station(&station, Some(frequency(channel)))?;
@@ -162,13 +216,16 @@ impl Plan {
         };
         let support = capabilities::ModeSupport::for_role(radio, self.mode, self.ap_role);
         support.check()?;
+        if !radio.available(self.mode, self.ap_role).contains(&channel) {
+            return Err(station_changed());
+        }
         let role =
             support.shared_role(radio, || health::station_interval(&self.nl, self.parent))?;
         if role != self.ap_role {
             println!("The new Wi-Fi beacon interval rules out AP mode. Using P2P-GO.");
             self.ap_role = role;
         }
-        self.concurrent = radio.concurrent(role);
+        self.handoff = radio.handoff(role, self.policy.shared_role);
         Ok(guard)
     }
 
@@ -327,7 +384,7 @@ impl Plan {
     pub fn start(mut self) -> io::Result<Interfaces> {
         let channel = self.scan[0];
         let monitor_name = format!("xax{}rx", self.phy);
-        let watch = nm::StationWatch::new(self.concurrent);
+        let watch = nm::StationWatch::new(std::mem::take(&mut self.handoff));
         if self.mode == Mode::Independent {
             watch.start(&self.name)?;
             watch.check()?;
@@ -364,6 +421,7 @@ impl Plan {
             parent: self.parent,
             phy: self.phy,
             station,
+            preference: self.preference,
             ap,
             ap_role: self.ap_role,
             mac: self.mac,

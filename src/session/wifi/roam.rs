@@ -1,5 +1,5 @@
 //! Scope station settings to a shared session and keep the active connection
-//! through a same-network move from 6 GHz to a compatible 5 GHz access point.
+//! through a same-network move to a compatible 5 GHz access point.
 use super::{
     interface::{RecentAp, XBOX_BEACON_TU, frequency, index, powersave, recent_aps, xbox_channel},
     nm::{marker, nmcli},
@@ -12,6 +12,7 @@ use std::{
     os::unix::process::CommandExt,
     path::Path,
     process::Command,
+    sync::{Arc, Mutex},
     thread,
     time::{Duration, Instant},
 };
@@ -159,12 +160,25 @@ pub(super) struct Target {
     pub role: u32,
 }
 
+enum Landing {
+    Requested,
+    Other(u8),
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum Search<'a> {
+    Probe,
+    Startup(Option<&'a History>),
+    // NetworkManager has just scanned for its own activation. Never
+    // request another scan with a controller on this channel.
+    Handoff(u8),
+}
+
 // A probe can use cached intervals to rule out incompatible APs. Only
 // an actual move requires fresh evidence and can use passive history.
 struct Selection<'a> {
     recent: &'a dyn Fn(&str, u32) -> Option<RecentAp>,
-    require_recent: bool,
-    history: Option<&'a History>,
+    search: Search<'a>,
 }
 
 impl Target {
@@ -175,15 +189,23 @@ impl Target {
         live: Option<Selection<'_>>,
     ) -> io::Result<Self> {
         let from = active(rows)
-            .filter(|a| a.mhz == current && (5925..=7125).contains(&a.mhz))
-            .ok_or_else(|| io::Error::other("cannot identify the active 6 GHz Wi-Fi network"))?;
+            .filter(|a| {
+                a.mhz == current
+                    && matches!(current, 2400..=2500 | 5925..=7125)
+                    && !matches!(a.security.trim(), "" | "--")
+            })
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "cannot identify a secured active Wi-Fi network",
+                )
+            })?;
         // Use the binary SSID, including embedded separators and non-UTF8 bytes.
         // Do not select a weaker-only or open AP advertising the same name.
         let eligible = |ap: &Ap<'_>| {
-            ap.ssid == from.ssid
-                && ap.bssid != from.bssid
-                && ap.signal > 0
-                && !matches!(from.security.trim(), "" | "--")
+            ap.ssid.eq_ignore_ascii_case(from.ssid)
+                && !ap.bssid.eq_ignore_ascii_case(from.bssid)
+                && (1..=100).contains(&ap.signal)
                 && from
                     .security
                     .split_whitespace()
@@ -199,6 +221,16 @@ impl Target {
                     .iter()
                     .find(|c| c.channel >= 36 && frequency(c.channel) == ap.mhz)?;
                 let observed = live.as_ref().and_then(|s| (s.recent)(ap.bssid, ap.mhz));
+                // For a preference, use the strongest fresh destination even
+                // if NetworkManager still lists a stronger, expired one.
+                if current <= 2500
+                    && live
+                        .as_ref()
+                        .is_some_and(|s| !matches!(s.search, Search::Probe))
+                    && observed.is_none()
+                {
+                    return None;
+                }
                 let role = if observed
                     .and_then(|o| o.interval)
                     .is_some_and(|tu| tu != XBOX_BEACON_TU)
@@ -218,24 +250,34 @@ impl Target {
             .max_by_key(|(_, _, ap, _)| ap.signal)
             .ok_or_else(|| if mismatched {
                 io::Error::new(io::ErrorKind::Unsupported,
-                    "no 5 GHz access point on this network has a compatible beacon interval. The 6 GHz connection was left unchanged")
+                    "no 5 GHz access point on this network has a compatible beacon interval. Wi-Fi was left unchanged")
             } else {
-                io::Error::other("no compatible 5 GHz access point on this network. The 6 GHz connection was left unchanged")
+                io::Error::other("no compatible 5 GHz access point on this network. Wi-Fi was left unchanged")
             })?;
-        if let Some(Selection {
-            require_recent,
-            history,
-            ..
-        }) = live
-        {
+        if let Some(Selection { search, .. }) = live {
             // Keep the freshness requirement on the strongest viable AP.
             // A stale preferred channel must never trigger a scan.
-            if require_recent && !fresh {
+            if !matches!(search, Search::Probe) && !fresh {
                 return Err(io::Error::other(
                     "no recent kernel scan result for the selected 5 GHz access point",
                 ));
             }
-            if let Some(history) = history
+            // Avoid splitting airtime if a comparably strong AP is already
+            // on the live controller channel.
+            if let Search::Handoff(xbox) = search
+                && let Some((_, same_role, ap, _)) = candidates
+                    .iter()
+                    .copied()
+                    .filter(|(ch, _, ap, fresh)| {
+                        *fresh && *ch == xbox && to.signal - ap.signal <= 5
+                    })
+                    .max_by_key(|(_, _, ap, _)| ap.signal)
+            {
+                channel = xbox;
+                role = same_role;
+                to = ap;
+            }
+            if let Search::Startup(Some(history)) = search
                 && from.ssid.eq_ignore_ascii_case(&crate::hex(history.ssid()))
             {
                 let rank = |ch| match history.quality(ch) {
@@ -270,56 +312,45 @@ impl Target {
         })
     }
 
-    pub fn find(
+    pub fn find<F: Fn(&str, u32) -> Option<RecentAp>>(
         name: &str,
-        parent: u32,
         current: u32,
         channels: &[Channel],
-        refresh: bool,
-        history: Option<&History>,
+        search: Search<'_>,
+        cache: impl Fn() -> io::Result<F>,
     ) -> io::Result<Self> {
         if channels.is_empty() {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
-                "no permitted 5 GHz channel supports sharing. The 6 GHz connection was left unchanged",
+                "no permitted 5 GHz channel supports sharing. Wi-Fi was left unchanged",
             ));
         }
         let rows = access_points(name, false)?;
-        if !refresh {
+        if matches!(search, Search::Probe) {
             // The read-only probe never requires scan privileges or initiates
             // a scan. Use cached intervals only when they affect the role.
             let cache = channels
                 .iter()
                 .any(|c| c.independent != Some(c.role))
-                .then(|| recent_aps(parent).ok())
+                .then(|| cache().ok())
                 .flatten();
             return Self::select(
                 &rows,
                 current,
                 channels,
-                cache.as_ref().map(|recent| Selection {
-                    recent,
-                    require_recent: false,
-                    history: None,
-                }),
+                cache.as_ref().map(|recent| Selection { recent, search }),
             );
         }
         let choose = |rows: &str, recent: &dyn Fn(&str, u32) -> Option<RecentAp>| {
-            Self::select(
-                rows,
-                current,
-                channels,
-                Some(Selection {
-                    recent,
-                    require_recent: true,
-                    history,
-                }),
-            )
+            Self::select(rows, current, channels, Some(Selection { recent, search }))
         };
-        match choose(&rows, &recent_aps(parent)?) {
-            Err(e) if e.kind() != io::ErrorKind::Unsupported => {
+        match choose(&rows, &cache()?) {
+            Err(e)
+                if matches!(search, Search::Startup(_))
+                    && e.kind() != io::ErrorKind::Unsupported =>
+            {
                 let rows = access_points(name, true)?;
-                choose(&rows, &recent_aps(parent)?)
+                choose(&rows, &cache()?)
             }
             result => result,
         }
@@ -487,6 +518,19 @@ fn activation(name: &str) -> io::Result<Option<String>> {
     Ok(Some(path))
 }
 
+// A profile can require a particular radio even when it has no BSSID
+// lock. nmcli trims the two empty fields preceding an unset channel.
+fn unrestricted(activation: &str) -> io::Result<bool> {
+    Ok(nmcli(&[
+        "-g",
+        "802-11-wireless.bssid,802-11-wireless.band,802-11-wireless.channel",
+        "connection",
+        "show",
+        "apath",
+        activation,
+    ])? == "0")
+}
+
 fn station_aps(name: &str, parent: u32) -> io::Result<String> {
     if index(&Path::new("/sys/class/net").join(name))? != parent {
         return Err(io::Error::other("Wi-Fi station identity changed"));
@@ -645,10 +689,28 @@ pub(super) fn restore_service(name: &str) -> io::Result<()> {
     removed
 }
 
+// A replan can follow a rejected roam, a move to a different AP, or
+// the last controller leaving a split-channel session. Respect the AP
+// NetworkManager chose for the rest of that activation.
+#[derive(Clone, Default)]
+pub(super) struct Preference(Arc<Mutex<Option<String>>>);
+
+impl Preference {
+    fn first(&self, activation: &str) -> bool {
+        self.0
+            .lock()
+            .unwrap()
+            .replace(activation.to_owned())
+            .as_deref()
+            != Some(activation)
+    }
+}
+
 pub(super) struct SharedConnection {
     name: String,
     changes: Changes,
     target: Option<Target>,
+    first: bool,
     armed: bool,
     restore_on_exit: bool,
 }
@@ -659,6 +721,7 @@ impl SharedConnection {
         parent: u32,
         phy: u32,
         target: Option<Target>,
+        preference: &Preference,
     ) -> io::Result<Option<Self>> {
         // Only cold startup can wait for temporary interfaces to disappear.
         if let Some(path) = marker(name, "shared")
@@ -681,22 +744,15 @@ impl SharedConnection {
             Err(e) => return Err(e),
         };
         let network = if let Some(to) = &target {
-            let fixed = nmcli(&[
-                "-g",
-                "802-11-wireless.bssid",
-                "connection",
-                "show",
-                "apath",
-                &activation_path,
-            ])?;
-            if !fixed.is_empty() {
+            if !unrestricted(&activation_path)? {
                 return Err(io::Error::other(
-                    "the active Wi-Fi profile requires a specific access point",
+                    "the active Wi-Fi profile restricts the access point, band or channel",
                 ));
             }
             let network = Network::active(name)?;
-            if active(&station_aps(name, parent)?).is_none_or(|ap| ap.bssid != to.original)
-                || activation(name)?.as_ref() != Some(&activation_path)
+            if active(&station_aps(name, parent)?).is_none_or(|ap| {
+                ap.mhz != to.original_mhz || !ap.bssid.eq_ignore_ascii_case(&to.original)
+            }) || activation(name)?.as_ref() != Some(&activation_path)
             {
                 return Err(io::Error::other("Wi-Fi changed before sharing could start"));
             }
@@ -706,6 +762,7 @@ impl SharedConnection {
         };
         let mut guard = SharedConnection {
             name: name.to_owned(),
+            first: preference.first(&activation_path),
             changes: Changes {
                 parent,
                 phy,
@@ -723,13 +780,19 @@ impl SharedConnection {
                 "Sharing Wi-Fi on 5 GHz using the existing network connection (channel {}).",
                 to.channel
             );
-            if let Err(error) = guard.move_to(network, &to.destination) {
-                if super::is_station_change(&error) {
-                    // No overrides were applied. Leave the AP chosen by
-                    // NetworkManager alone, including during Drop.
-                    guard.target = None;
-                }
-                return Err(error);
+            // A 2.4 GHz channel outside the Xbox channel list also needs
+            // a move, but only a 6 GHz origin owns a pin and return roam.
+            let temporary = to.original_mhz >= 5925;
+            let result = guard.move_to(network, &to.destination, Some(&to.original));
+            if !temporary {
+                guard.target = None;
+                guard.changes.network = None;
+            }
+            if let Landing::Other(_) = result? {
+                // No overrides were applied. Leave the AP chosen by
+                // NetworkManager alone, including during Drop.
+                guard.target = None;
+                return Err(super::station_changed());
             }
         }
         // Drivers without station power-saving control need no override.
@@ -761,6 +824,62 @@ impl SharedConnection {
             println!("Paused Wi-Fi power saving for this session.");
         }
         Ok(Some(guard))
+    }
+
+    // A working 2.4 GHz connection is a valid fallback. Make one request
+    // on this activation, without a BSSID lock or a forced return to 2.4 GHz.
+    // The caller rechecks the actual kernel channel before using it.
+    pub fn prefer_five<F: Fn(&str, u32) -> Option<RecentAp>>(
+        &self,
+        current: u32,
+        channels: &[Channel],
+        search: Search<'_>,
+        cache: impl Fn() -> io::Result<F>,
+    ) -> Option<(u8, u32)> {
+        if !self.first
+            || !(2400..=2500).contains(&current)
+            || channels.is_empty()
+            || self.target.is_some()
+            || matches!(search, Search::Probe)
+            || !unrestricted(&self.changes.activation).unwrap_or(false)
+        {
+            return None;
+        }
+        let network = Network::active(&self.name).ok()?;
+        let parent = self.changes.parent;
+        let to = Target::find(&self.name, current, channels, search, &cache).ok()?;
+        // A refresh, an interactive network selection or a device replacement
+        // can invalidate the original evidence while finding a candidate.
+        let rows = station_aps(&self.name, parent).ok()?;
+        let from = active(&rows)?;
+        if from.mhz != current
+            || !from.bssid.eq_ignore_ascii_case(&to.original)
+            || !self.changes.same_station(&self.name).ok()?
+            || !network.matches(false).ok()?
+            || cache().ok()?(&to.destination, frequency(to.channel)).is_none()
+            || Path::new(crate::power::SLEEP).try_exists().ok()?
+        {
+            return None;
+        }
+        println!(
+            "Preferring 5 GHz on this Wi-Fi network (channel {}).",
+            to.channel
+        );
+        match self.move_to(&network, &to.destination, Some(&to.original)) {
+            Ok(Landing::Requested) => Some((to.channel, to.role)),
+            // During a handoff the AP role is fixed. The caller verifies
+            // the actual station channel and concurrency again before resume.
+            Ok(Landing::Other(channel)) if matches!(search, Search::Handoff(_)) => {
+                Some((channel, to.role))
+            }
+            Ok(Landing::Other(_)) => None,
+            Err(e) => {
+                eprintln!(
+                    "Optional 5 GHz move did not complete ({e}). Checking the current channel."
+                );
+                None
+            }
+        }
     }
 
     // Called on the watcher thread, only when the first controller becomes
@@ -801,7 +920,7 @@ impl SharedConnection {
         Ok(())
     }
 
-    fn move_to(&self, network: &Network, bssid: &str) -> io::Result<()> {
+    fn move_to(&self, network: &Network, bssid: &str, source: Option<&str>) -> io::Result<Landing> {
         busctl(&[
             "call",
             &network.owner,
@@ -816,15 +935,12 @@ impl SharedConnection {
             thread::sleep(Duration::from_millis(100));
             let rows = station_aps(&self.name, self.changes.parent)?;
             let Some(ap) = active(&rows) else { continue };
-            // Only a startup roam may yield to another compatible AP.
-            // A return roam must still reach the exact original BSSID.
-            let alternate = self.target.as_ref().is_some_and(|target| {
-                bssid == target.destination
-                    && ap.bssid != bssid
-                    && ap.bssid != target.original
-                    && xbox_channel(ap.mhz).is_some()
-            });
-            if (ap.bssid == bssid || alternate)
+            // A return roam must reach the exact original BSSID.
+            let requested = ap.bssid.eq_ignore_ascii_case(bssid);
+            let alternate = source
+                .filter(|original| !requested && !ap.bssid.eq_ignore_ascii_case(original))
+                .and_then(|_| xbox_channel(ap.mhz));
+            if (requested || alternate.is_some())
                 && busctl(&[
                     "get-property",
                     &network.owner,
@@ -833,19 +949,17 @@ impl SharedConnection {
                     "State",
                 ])? == r#"s "completed""#
             {
-                if alternate {
-                    // Recheck activation, hardware permissions and the
-                    // station's actual channel through normal shared setup.
+                if !self.changes.same_station(&self.name)? || !network.matches(false)? {
+                    return Err(io::Error::other("Wi-Fi connection changed during roam"));
+                }
+                if let Some(channel) = alternate {
                     println!(
                         "Wi-Fi settled on {} MHz. Checking that connection for sharing.",
                         ap.mhz
                     );
-                    return Err(super::station_changed());
+                    return Ok(Landing::Other(channel));
                 }
-                if !self.changes.same_station(&self.name)? || !network.matches(false)? {
-                    return Err(io::Error::other("Wi-Fi connection changed during roam"));
-                }
-                return Ok(());
+                return Ok(Landing::Requested);
             }
         }
         Err(io::Error::new(
@@ -941,7 +1055,7 @@ impl SharedConnection {
                 return Ok(());
             }
         }
-        self.move_to(network, &target.original)?;
+        self.move_to(network, &target.original, None)?;
         println!("Returned to the original 6 GHz access point.");
         Ok(())
     }
@@ -1002,7 +1116,9 @@ mod tests {
         let name = "wl-card";
         let file = marker(name, "shared").expect("missing simulated service directory");
         assert!(!Path::new("/sys/class/net/wl-card").is_symlink());
-        let mut shared = SharedConnection::start(name, 23, 5, None)?.unwrap();
+        let preference = Preference::default();
+        let mut shared = SharedConnection::start(name, 23, 5, None, &preference)?.unwrap();
+        assert!(shared.first);
         let network = Network::active(name)?;
         assert!(network.has_scan(NORMAL_SCAN)?);
         shared.set_playing(true)?;
@@ -1017,7 +1133,8 @@ mod tests {
         assert!(!file.try_exists()?);
         // Losing carrier must restore the scan interval even though the
         // controller AP and monitor remain live and no activation exists.
-        let mut shared = SharedConnection::start(name, 23, 5, None)?.unwrap();
+        let mut shared = SharedConnection::start(name, 23, 5, None, &preference)?.unwrap();
+        assert!(!shared.first);
         shared.set_playing(true)?;
         fs::write("/tmp/activation", "")?;
         for path in ["/sys/class/net/xax5ap", "/sys/class/net/xax5rx"] {
@@ -1032,7 +1149,8 @@ mod tests {
         // without waiting for the controller interfaces or pinning a BSSID.
         let activation = "/org/freedesktop/NetworkManager/ActiveConnection/9";
         fs::write("/tmp/activation", activation)?;
-        let mut shared = SharedConnection::start(name, 23, 5, None)?.unwrap();
+        let mut shared = SharedConnection::start(name, 23, 5, None, &preference)?.unwrap();
+        assert!(shared.first);
         shared.set_playing(true)?;
         let changes: Changes = serde_json::from_slice(&fs::read(&file)?)?;
         assert_eq!(changes.activation, activation);
@@ -1062,6 +1180,119 @@ mod tests {
     // The SSID bytes include both ':' and non-UTF-8 data.
     const SOURCE: &str = "*:6135 MHz:97:413AFF:WPA3:02:00:00:00:00:01";
     const GOOD: &str = ":5220 MHz:65:413AFF:WPA2 WPA3:02:00:00:00:00:02";
+    const LOW: &str = "*:2437 MHz:97:413AFF:WPA3:02:00:00:00:00:01";
+
+    #[test]
+    fn prefer_a_fresh_compatible_five_ghz_ap_and_avoid_splitting_similar_signals() {
+        let neighbor = ":5180 MHz:60:413aff:WPA3:02:00:00:00:00:03";
+        let rows = format!("{LOW}\n{GOOD}\n{neighbor}");
+        let select = |rows: &str, search, stale| {
+            Target::select(
+                rows,
+                2437,
+                &choices(&[1, 6, 36, 44]),
+                Some(Selection {
+                    recent: &|_, mhz| (mhz != stale).then(RecentAp::default),
+                    search,
+                }),
+            )
+            .ok()
+            .map(|t| t.channel)
+        };
+        let startup = Search::Startup(None);
+        let handoff = Search::Handoff(36);
+        assert_eq!(select(&rows, startup, 0), Some(44));
+        assert_eq!(select(&rows, startup, 5220), Some(36));
+        assert_eq!(select(&rows, handoff, 0), Some(36));
+        assert_eq!(select(&rows, handoff, 5180), Some(44));
+        assert_eq!(select(&rows.replace(":60:", ":59:"), handoff, 0), Some(44));
+        assert_eq!(select(&format!("{LOW}\n{GOOD}"), handoff, 5220), None);
+        for other in [
+            GOOD.replace("413AFF", "413AFE"),
+            GOOD.replace("WPA2 WPA3", "WPA2"),
+            GOOD.replace("WPA2 WPA3", "--"),
+            GOOD.replace("5220", "5240"),
+            GOOD.replace("5220", "2412"),
+            GOOD.replace("5220", "6135"),
+        ] {
+            assert_eq!(select(&format!("{LOW}\n{other}"), startup, 0), None);
+        }
+    }
+
+    #[test]
+    #[ignore = "requires the isolated station and simulated supplicant in tests/wifi-toggle.sh"]
+    fn optional_five_ghz_roam_preserves_the_activation_and_profile() -> io::Result<()> {
+        let name = "wl-card";
+        let file = marker(name, "shared").unwrap();
+        assert!(!Path::new("/sys/class/net/wl-card").is_symlink());
+        let guard = SharedConnection::start(name, 23, 5, None, &Preference::default())?.unwrap();
+        let channels = choices(&[44]);
+        let handoff = Search::Handoff(36);
+        let cache = || Ok(|_: &str, mhz| (mhz == 5220).then(RecentAp::default));
+        let prefer = |search| guard.prefer_five(2437, &channels, search, cache);
+        fs::write("/tmp/roam-aps", LOW)?;
+        assert!(prefer(handoff).is_none());
+        fs::write("/tmp/roam-aps", format!("{LOW}\n{GOOD}"))?;
+        for lock in ["02:00:00:00:00:01\n\n0", "\nbg\n0", "\n\n6"] {
+            fs::write("/tmp/locked", lock)?;
+            assert!(prefer(handoff).is_none());
+        }
+        fs::remove_file("/tmp/locked")?;
+        assert!(prefer(Search::Probe).is_none());
+        assert!(
+            guard
+                .prefer_five(2437, &channels, handoff, || Ok(|_: &str, _| None))
+                .is_none()
+        );
+        assert!(!Path::new("/tmp/roams").exists());
+        assert_eq!(prefer(handoff), Some((44, 3)));
+        assert!(guard.changes.same_station(name)?);
+        assert_eq!(active(&station_aps(name, 23)?).unwrap().mhz, 5220);
+        let changes: Changes = serde_json::from_slice(&fs::read(&file)?)?;
+        assert!(changes.network.is_none());
+        drop(guard);
+        assert!(!file.try_exists()?);
+        assert_eq!(fs::read_to_string("/tmp/roams")?, "requested\n");
+        assert!(!Path::new("/tmp/scans").exists());
+
+        // NetworkManager may complete on a different permitted AP. Report
+        // its real channel to the watcher instead of tearing down the GO.
+        fs::write("/tmp/roam-aps", format!("{LOW}\n{GOOD}"))?;
+        fs::write("/tmp/other-ap", "")?;
+        let guard = SharedConnection::start(name, 23, 5, None, &Preference::default())?.unwrap();
+        assert_eq!(
+            guard.prefer_five(2437, &channels, handoff, cache),
+            Some((161, 3))
+        );
+        drop(guard);
+        fs::remove_file("/tmp/other-ap")?;
+        assert!(!Path::new("/tmp/scans").exists());
+
+        // Only a cold start can refresh a missing candidate, once.
+        fs::write("/tmp/roam-aps", LOW)?;
+        fs::write("/tmp/refreshed", format!("{LOW}\n{GOOD}"))?;
+        let guard = SharedConnection::start(name, 23, 5, None, &Preference::default())?.unwrap();
+        assert_eq!(
+            guard.prefer_five(2437, &channels, Search::Startup(None), cache),
+            Some((44, 3))
+        );
+        drop(guard);
+        assert_eq!(fs::read_to_string("/tmp/scans")?, "requested\n");
+
+        // Channel 3 can't host an Xbox session. Even with no co-channel
+        // fallback, a move from 2.4 GHz must not pin or force a return.
+        let rows = format!("{}\n{GOOD}", LOW.replace("2437", "2422"));
+        fs::write("/tmp/roam-aps", &rows)?;
+        let target = Target::find(name, 2422, &channels, Search::Startup(None), cache)?;
+        let guard =
+            SharedConnection::start(name, 23, 5, Some(target), &Preference::default())?.unwrap();
+        assert!(guard.target.is_none() && guard.changes.network.is_none());
+        drop(guard);
+        assert_eq!(active(&station_aps(name, 23)?).unwrap().mhz, 5220);
+        assert_eq!(fs::read_to_string("/tmp/roams")?, "requested\n".repeat(4));
+        assert!(!Path::new("/tmp/nm-changes").exists());
+        Ok(())
+    }
 
     #[test]
     #[ignore = "requires the isolated station and simulated supplicant in tests/wifi-toggle.sh"]
@@ -1074,12 +1305,22 @@ mod tests {
         fs::write("/tmp/roam-aps", rows)?;
         fs::write("/tmp/associating", "")?;
         let start = Instant::now();
-        let result = SharedConnection::start(name, 23, 5, Some(target));
+        let preference = Preference::default();
+        let result = SharedConnection::start(name, 23, 5, Some(target), &preference);
         assert!(result.as_ref().is_err_and(super::super::is_station_change));
         assert!(start.elapsed() < Duration::from_secs(4));
         assert_eq!(
             xbox_channel(active(&station_aps(name, 23)?).unwrap().mhz),
             Some(6)
+        );
+        // A replan on the same activation accepts NetworkManager's choice.
+        let fallback = SharedConnection::start(name, 23, 5, None, &preference)?.unwrap();
+        assert!(
+            fallback
+                .prefer_five(2437, &choices(&[44]), Search::Startup(None), || recent_aps(
+                    23
+                ))
+                .is_none()
         );
         Ok(())
     }
@@ -1123,6 +1364,7 @@ mod tests {
     fn a_receive_stall_skips_roaming_and_prevents_service_restart() {
         let mut guard = SharedConnection {
             name: "test".into(),
+            first: true,
             changes: Changes {
                 parent: 3,
                 phy: 0,
@@ -1149,9 +1391,9 @@ mod tests {
 
     #[test]
     fn no_permitted_destination_never_queries_or_refreshes_wifi() {
-        for refresh in [false, true] {
+        for search in [Search::Probe, Search::Startup(None), Search::Handoff(36)] {
             assert!(
-                Target::find("", 0, 6135, &[], refresh, None)
+                Target::find("", 6135, &[], search, || recent_aps(0))
                     .is_err_and(|e| e.kind() == io::ErrorKind::Unsupported)
             );
         }
@@ -1171,8 +1413,11 @@ mod tests {
                             interval: if freq == 5220 { interval } else { Some(100) },
                         })
                     },
-                    require_recent: live,
-                    history: None,
+                    search: if live {
+                        Search::Startup(None)
+                    } else {
+                        Search::Probe
+                    },
                 }),
             )
         };
@@ -1235,8 +1480,7 @@ mod tests {
                 &choices(&[1, 36, 44]),
                 Some(Selection {
                     recent: &|_, mhz| (mhz != stale).then(RecentAp::default),
-                    require_recent: true,
-                    history: Some(history),
+                    search: Search::Startup(Some(history)),
                 }),
             )
             .map(|target| target.channel)
@@ -1259,8 +1503,7 @@ mod tests {
                             interval: Some(102),
                         })
                     },
-                    require_recent: true,
-                    history: Some(&history),
+                    search: Search::Startup(Some(&history)),
                 }),
             )
             .map(|t| (t.channel, t.role))
@@ -1298,8 +1541,7 @@ mod tests {
                 &choices(&[44]),
                 Some(Selection {
                     recent: &|_, _| Some(RecentAp::default()),
-                    require_recent: true,
-                    history: Some(&history),
+                    search: Search::Startup(Some(&history)),
                 })
             )?
             .channel,

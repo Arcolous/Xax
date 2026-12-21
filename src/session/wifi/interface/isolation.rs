@@ -90,10 +90,15 @@ impl Trial<'_> {
             .then(|| plan.create(MONITOR, &monitor, None))
             .transpose()?;
         let channels = ap.map(|ap| Channels {
+            preference: roam::Preference::default(),
             parent: plan.parent,
             phy: plan.phy,
             ap_role: plan.ap_role,
-            station: Station::shared(plan.name.clone(), rx, nm::StationWatch::new(false)),
+            station: Station::shared(
+                plan.name.clone(),
+                rx,
+                nm::StationWatch::new(nm::Handoff::Release),
+            ),
             ap,
             mac: plan.mac,
             channel: Arc::new(Mutex::new(self.channel)),

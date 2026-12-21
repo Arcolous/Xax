@@ -55,10 +55,14 @@ case "$*" in
     '--wait 4 --colors no -g STARTUP general status') cat /tmp/startup ;;
     '--wait 4 --colors no -g VERSION general status') echo 1.58.1 ;;
     '--wait 4 --colors no --version') echo 'nmcli tool, version 1.58.1' ;;
-    '--wait 4 --colors no -g 802-11-wireless.bssid connection show apath /org/freedesktop/NetworkManager/ActiveConnection/8')
-        [[ -f /tmp/roam-aps ]] || exit 99 ;;
+    '--wait 4 --colors no -g 802-11-wireless.bssid,802-11-wireless.band,802-11-wireless.channel connection show apath /org/freedesktop/NetworkManager/ActiveConnection/8')
+        [[ -f /tmp/roam-aps ]] || exit 99
+        if [[ -f /tmp/locked ]]; then cat /tmp/locked; else printf '\n\n0\n'; fi ;;
     '--wait 4 --colors no -t -e no -f IN-USE,FREQ,SIGNAL,SSID-HEX,SECURITY,BSSID device wifi list ifname wl-card --rescan no')
         cat /tmp/roam-aps ;;
+    '--wait 4 --colors no -t -e no -f IN-USE,FREQ,SIGNAL,SSID-HEX,SECURITY,BSSID device wifi list ifname wl-card --rescan yes')
+        echo requested >> /tmp/scans
+        cat /tmp/refreshed > /tmp/roam-aps && cat /tmp/roam-aps ;;
     '--wait 4 --colors no -g GENERAL.CON-PATH device show wl-card')
         if [[ -e /tmp/fail-once ]]; then
             unlink /tmp/fail-once
@@ -108,6 +112,7 @@ xax wifi on 2>warning | grep 'standby, Xbox receiver preferred'
 grep -q 'Warning.*wl-card' warning
 grep -q 'xax pair --wait' warning
 grep -q '6 GHz to 5 GHz' warning
+grep -q 'prefers 5 GHz on the same network' warning
 grep -q '30 seconds' warning
 grep -q '60 seconds' warning
 xax wifi > overview
@@ -217,7 +222,7 @@ def step():
         bus.release_name(nm)
     return True
 for case in ["interface::tests::live_ap_yields_to_activation",
-             "nm::tests::live_same_channel_reconnect", "nm::tests::shared_auto_connect"]:
+             "nm::tests::live_controller_reconnect", "nm::tests::shared_auto_connect"]:
     test = "session::wifi::" + case
     Path("startup").write_text("starting")
     process = subprocess.Popen(["./scan-test", "--ignored", "--exact", test])
@@ -268,7 +273,13 @@ case "$*" in
     "call :1.8 $interface fi.w1.wpa_supplicant1.Interface Roam s 02:00:00:00:00:02")
         [[ -f /tmp/roam-aps ]] || exit 99
         echo requested >> /tmp/roams
-        echo '*:2437 MHz:93:413AFF:WPA3:02:00:00:00:00:03' > /tmp/roam-aps ;;
+        if [[ -e /tmp/other-ap ]]; then
+            echo '*:5805 MHz:80:413AFF:WPA3:02:00:00:00:00:04' > /tmp/roam-aps
+        elif grep -q '^\*:24' /tmp/roam-aps; then
+            echo '*:5220 MHz:65:413AFF:WPA2 WPA3:02:00:00:00:00:02' > /tmp/roam-aps
+        else
+            echo '*:2437 MHz:93:413AFF:WPA3:02:00:00:00:00:03' > /tmp/roam-aps
+        fi ;;
     "get-property :1.8 $interface fi.w1.wpa_supplicant1.Interface State")
         if [[ -e /tmp/associating ]]; then
             unlink /tmp/associating
@@ -315,9 +326,15 @@ echo "$active" > activation
 trial=session::wifi::roam::tests::shared_roam_lands_on_another_channel
 ./scan-test --list --ignored --exact "$trial" | grep -Fxq "$trial: test"
 ./scan-test --ignored --exact "$trial"
-[[ $(< roams) == requested && -s completions && ! -e associating ]]
+[[ $(< roams) == requested && -s completions && ! -e associating && ! -e scans ]]
 test ! -e "$RUNTIME_DIRECTORY/shared"
 test ! -e nm-changes
+unlink roam-aps
+unlink roams
+# No forced scan or BSSID lock during a live 2.4 GHz to 5 GHz handoff.
+trial=session::wifi::roam::tests::optional_five_ghz_roam_preserves_the_activation_and_profile
+./scan-test --list --ignored --exact "$trial" | grep -Fxq "$trial: test"
+./scan-test --ignored --exact "$trial"
 unlink roam-aps
 # Recover a direct session without changing its BSSID, and never overwrite
 # a replacement scan policy, supplicant object, or NetworkManager activation.

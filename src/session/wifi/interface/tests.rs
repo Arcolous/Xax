@@ -6,9 +6,14 @@ fn live_ap_yields_to_activation() -> io::Result<()> {
     assert_eq!(std::env::var("XAX_TEST_PRIVATE_NM").as_deref(), Ok("1"));
     let station = Path::new("/sys/class/net/wl-card");
     let radio = || Channels {
+        preference: roam::Preference::default(),
         parent: 23,
         phy: 5,
-        station: Station::shared("wl-card".into(), Some(25), nm::StationWatch::new(true)),
+        station: Station::shared(
+            "wl-card".into(),
+            Some(25),
+            nm::StationWatch::new(nm::Handoff::SameChannel),
+        ),
         ap: 24,
         ap_role: P2P_GO,
         mac: [2; 6],
@@ -203,6 +208,22 @@ fn dedicated_card_uses_a_permitted_receiver_hint_or_prefers_five_ghz() -> io::Re
     assert!(check_channel(mode, None, &[]).is_err());
     assert!(check_channel(mode, Some(5180), &CHANNELS).is_err());
     Ok(())
+}
+
+#[test]
+fn disconnected_sharing_prefers_five_ghz_and_keeps_a_saved_fallback() {
+    use ReconnectChannel::{Candidate, Confirmed};
+    for (mut channels, saved, first, order) in [
+        (vec![36, 1, 40, 6], 6, Candidate, vec![36, 6, 1, 40]),
+        (vec![36, 1, 40, 6], 40, Confirmed, vec![40, 36, 1, 6]),
+        (vec![1, 6], 6, Confirmed, vec![6, 1]),
+    ] {
+        assert_eq!(
+            Mode::Independent.prefer_saved(&mut channels, Some(saved)),
+            first
+        );
+        assert_eq!(channels, order);
+    }
 }
 
 #[test]

@@ -198,6 +198,7 @@ fn wifi_observe() -> io::Result<()> {
     };
     check_monitor(&nl)?;
     let channels = Channels {
+        preference: roam::Preference::default(),
         parent,
         phy,
         ap,
@@ -205,7 +206,11 @@ fn wifi_observe() -> io::Result<()> {
         mac,
         channel: Arc::new(Mutex::new(channel)),
         station: if number(station_link(&station)?, FREQ).is_some() {
-            Station::shared(name.clone(), Some(monitor), nm::StationWatch::new(false))
+            Station::shared(
+                name.clone(),
+                Some(monitor),
+                nm::StationWatch::new(nm::Handoff::Release),
+            )
         } else {
             Station::Exclusive
         },

@@ -161,6 +161,20 @@ impl<'a> Radio<'a> {
                 .into_iter()
                 .all(|ch| self.on_channel(Mode::Independent, role, 2, ch) == Sharing::Supported)
     }
+
+    pub fn handoff(self, role: u32, sharing: SharedRole) -> nm::Handoff {
+        if !self.concurrent(role) {
+            return nm::Handoff::Release;
+        }
+        // Keep an established GO only. A multi-radio dump does not prove
+        // the two channels can be used together, and the MT7922 needs
+        // both roles on one channel even with two advertised contexts.
+        if role == P2P_GO && !self.multi() && sharing == SharedRole::Automatic {
+            nm::Handoff::Separate(self.channels.to_vec())
+        } else {
+            nm::Handoff::SameChannel
+        }
+    }
 }
 
 // Limits in a single combination apply together. Distinct combinations
@@ -287,7 +301,7 @@ mod tests {
     }
 
     #[test]
-    fn six_ghz_roam_resolves_the_role_for_each_destination_radio() {
+    fn roam_resolves_the_role_for_each_destination_radio_from_either_band() {
         use super::super::capabilities::{ModeSupport, tests::advertise, tx_capabilities};
         use crate::session::wifi::hardware::tests::mt7922_card;
         let mut ap = combination(&[(2, &[STATION, AP])], 2, 1);
@@ -323,12 +337,45 @@ mod tests {
             ModeSupport::roam_channels(card(&phy, &station), sharing),
             choices[1..]
         );
+        let mut low = Attributes::default();
+        low.number(FREQ, 2437);
+        assert_eq!(
+            ModeSupport::roam_channels(card(&phy, &low), SharedRole::Automatic),
+            choices
+        );
         station.number(VIF_RADIO_MASK, 1);
         assert_eq!(
             ModeSupport::roam_channels(card(&phy, &station), SharedRole::Automatic),
             choices[..1]
         );
         assert!(ModeSupport::roam_channels(card(&phy, &station), sharing).is_empty());
+    }
+
+    #[test]
+    fn only_an_eligible_two_context_go_can_keep_a_different_live_channel() {
+        use nm::Handoff;
+        let station = Attributes::default();
+        let ap = combination(&[(1, &[STATION]), (1, &[AP])], 2, 1);
+        let go = combination(&[(1, &[STATION]), (1, &[P2P_GO])], 2, 2);
+        let mut phy = radio(&[&ap, &go], true);
+        let intel = card(&phy, &station);
+        let handoff = intel.handoff(P2P_GO, SharedRole::Automatic);
+        assert!(handoff.allows(36, 6));
+        assert!(handoff.allows(36, 161));
+        assert!(!handoff.allows(36, 44));
+        assert!(!handoff.allows(44, 6));
+        assert_eq!(intel.handoff(AP, SharedRole::Automatic), Handoff::Release);
+        assert_eq!(
+            intel.handoff(P2P_GO, SharedRole::RequireGroupOwner("MT7922")),
+            Handoff::SameChannel
+        );
+        global(&mut phy, &go);
+        add_radio(&mut phy, 0, &[LOW], &[&go]);
+        add_radio(&mut phy, 1, &[HIGH], &[&go]);
+        assert_eq!(
+            card(&phy, &station).handoff(P2P_GO, SharedRole::Automatic),
+            Handoff::SameChannel
+        );
     }
 
     #[test]

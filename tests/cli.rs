@@ -169,6 +169,8 @@ fn wireless_commands_are_available_in_the_standard_build() {
         "--auto",
         "xax unpair",
         "6 GHz",
+        "Prefer 5 GHz",
+        "2.4 GHz connections",
         "temporary roam to 5 GHz",
         "30 seconds",
     ] {

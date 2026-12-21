@@ -197,9 +197,9 @@ when switching adapters and 60 seconds during shared Wi-Fi transitions.
 Card wake is off by default. Check support with xax wifi probe INTERFACE.
 
 Shared mode works independently while disconnected and leaves automatic
-connections enabled. Xax shares Wi-Fi when it connects. Sharing may
-interrupt Wi-Fi and can temporarily move a 6 GHz connection to 5 GHz on
-the same network. Use --dedicated to reserve an idle card manually.
+connections enabled. Xax prefers 5 GHz on the same network and can use
+2.4 GHz as a fallback. Sharing may interrupt Wi-Fi. A 6 GHz connection
+needs a temporary move to 5 GHz. Use --dedicated to reserve an idle card.
 
   xax pair --wait              Pair a controller without a dongle
   xax paired                   List saved controllers
@@ -365,7 +365,7 @@ pub(super) fn on(requested: Option<&str>) -> io::Result<()> {
     }
     let warning = match preference()? {
         Preference::Shared => {
-            "Sharing can interrupt Wi-Fi and temporarily move 6 GHz to 5 GHz on the same network.\nXax works independently when disconnected and leaves automatic connections enabled.\nGames keep their gamepads for up to 60 seconds during Wi-Fi transitions."
+            "Sharing can interrupt Wi-Fi. Xax prefers 5 GHz on the same network with 2.4 GHz as a fallback.\nSharing can temporarily move 6 GHz to 5 GHz.\nXax works independently when disconnected and leaves automatic connections enabled.\nGames keep their gamepads for up to 60 seconds during Wi-Fi transitions."
         }
         Preference::Dedicated => {
             "Dedicated mode waits for a disconnected card. NetworkManager 1.58+ pauses scans and automatic connections while Xax uses it."

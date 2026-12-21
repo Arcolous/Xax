@@ -205,12 +205,14 @@ fn check_card_scan(mode: Mode) -> io::Result<()> {
     )?);
     let profile = dir.join(crate::hex(&AP));
     let before = fs::read(&profile)?;
-    saved::Channel::load(&bonds, AP).remember(6);
+    let hint = if mode == Mode::Independent { 40 } else { 6 };
+    saved::Channel::load(&bonds, AP).remember(hint);
     let mut scan = mode.scan_order(vec![36, 1, 40, 6], 36);
     let (writer, first) =
         saved::Channel::prepare(mode, Start::Automatic, &mut scan, &bonds, card, AP);
     assert_eq!(first, Some(ReconnectChannel::Confirmed));
-    assert_eq!(scan, [6, 36, 1, 40]);
+    let other = if hint == 40 { 6 } else { 40 };
+    assert_eq!(scan, [hint, 36, 1, other]);
     let mut writer = writer.unwrap();
     let mut radio = Wifi::new(AP, scan, Recording::default());
     let start = now - Duration::from_secs(16);
@@ -229,9 +231,9 @@ fn check_card_scan(mode: Mode) -> io::Result<()> {
     s.confirm_channel(&guard);
     writer.remember(guard.confirmed_channel.load(Ordering::Relaxed));
     assert!(s.pair.next_scan.is_none());
-    assert_eq!(s.r.scan, [36, 6, 1, 40]);
+    assert_eq!(s.r.scan, [36, hint, 1, other]);
     assert_eq!(saved::Channel::load(&s.bonds, card).last, Some(36));
-    assert_eq!(saved::Channel::load(&s.bonds, AP).last, Some(6));
+    assert_eq!(saved::Channel::load(&s.bonds, AP).last, Some(hint));
     assert_eq!(fs::read(&profile)?, before);
     assert_eq!(saved::automatic(&dir, card)?, AP);
     // Once the station connects its channel takes priority over both hints.
@@ -256,8 +258,8 @@ fn check_card_scan(mode: Mode) -> io::Result<()> {
     }
     // A regulatory change can rule out either hint, or both.
     for (mut scan, channel, dwell) in [
-        (vec![40, 6], 6, ReconnectChannel::Confirmed),
-        (vec![40, 11], 40, ReconnectChannel::Candidate),
+        (vec![44, hint], hint, ReconnectChannel::Confirmed),
+        (vec![44, 11], 44, ReconnectChannel::Candidate),
     ] {
         let (writer, first) =
             saved::Channel::prepare(mode, Start::Saved, &mut scan, &s.bonds, card, AP);
@@ -421,7 +423,7 @@ fn same_channel_reconnect_keeps_live_controllers_and_only_scans_offline() -> io:
     );
     s.passive = Some(Default::default());
     s.pair.close();
-    let watch = std::sync::Arc::new(nm::StationWatch::new(true));
+    let watch = std::sync::Arc::new(nm::StationWatch::new(nm::Handoff::SameChannel));
     let guard = interface::Guard::new(Some(watch.clone()));
     for (slot, mac) in [(1, FIRST), (2, SECOND)] {
         connect(&mut s, slot, mac, slot)?;

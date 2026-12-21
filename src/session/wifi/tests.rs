@@ -332,6 +332,47 @@ fn connect(s: &mut Session<Wifi<Recording>>, slot: u8, mac: Mac, key: u8) -> io:
     Ok(())
 }
 
+// Run the private NetworkManager activation with two established peers,
+// then deliver the next encrypted input on each existing association.
+pub(super) fn with_live_controllers(
+    watch: std::sync::Arc<nm::StationWatch>,
+    activate: impl FnOnce() -> io::Result<()>,
+) -> io::Result<()> {
+    let mut radio = Wifi::new(AP, vec![36, 6, 161], Recording::default());
+    let mut session = Session::new(
+        &mut radio,
+        false,
+        Instant::now(),
+        Bonds::fixture([FIRST, SECOND]),
+    );
+    session.pair.close();
+    let guard = interface::Guard::new(Some(watch.clone()));
+    for (slot, mac) in [(1, FIRST), (2, SECOND)] {
+        connect(&mut session, slot, mac, slot)?;
+    }
+    session.confirm_channel(&guard);
+    assert_eq!(watch.live_channel(), Some(36));
+    let associations = session.r.io.stations.borrow().clone();
+    let beacons = session.r.io.beacons.borrow().clone();
+    activate()?;
+    assert!(!guard.ended());
+    guard.transition(interface::Transition::Shared);
+    session.confirm_channel(&guard);
+    assert!(guard.playing.load(Ordering::Relaxed));
+    assert_eq!(session.r.scan, [36]);
+    for (slot, mac) in [(1, FIRST), (2, SECOND)] {
+        let now = Instant::now();
+        let input = gip::packet(0x20, 0, 2, &[0; 14]);
+        session.wifi_packet(&mut encrypted(mac, slot, 3, &input), now)?;
+        assert_eq!(session.r.peers[&slot].last_seen, now);
+        assert!(session.clients.0[&slot].input_ready());
+    }
+    assert_eq!(*session.r.io.stations.borrow(), associations);
+    assert_eq!(*session.r.io.beacons.borrow(), beacons);
+    assert!(session.r.io.changes.borrow().is_empty());
+    Ok(())
+}
+
 fn begin_security(s: &mut Session<Wifi<Recording>>, slot: u8, peer: Mac) -> io::Result<()> {
     begin_pad_security(s, slot, peer, 0x02d1)
 }

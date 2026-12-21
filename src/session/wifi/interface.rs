@@ -531,8 +531,8 @@ impl Mode {
     pub(super) fn scan_order(self, mut available: Vec<u8>, first: u8) -> Vec<u8> {
         prefer_channel(&mut available, first);
         if !self.automatic_channels() {
-            // Shared mode must stay on the station's primary channel, even
-            // when the driver advertises multiple channel contexts.
+            // New shared sessions always start on the station's primary.
+            // Only a live handoff may retain a different Xbox channel.
             available.truncate(1);
         }
         available
@@ -550,6 +550,15 @@ impl Mode {
         }
         if let Some(ch) = saved {
             prefer_channel(scan, ch);
+            // A card returning from dedicated mode may have learned a
+            // 2.4 GHz channel. Keep it next in line behind the first
+            // permitted 5 GHz channel while waiting for Wi-Fi.
+            if self == Self::Independent
+                && ch <= 11
+                && let Some(&five) = scan.iter().find(|&&candidate| candidate >= 36)
+            {
+                prefer_channel(scan, five);
+            }
             if scan[0] == ch {
                 return ReconnectChannel::Confirmed;
             }
@@ -598,6 +607,10 @@ impl Station {
             .is_some_and(|w| w.phase() == nm::Phase::Sharing)
     }
 
+    fn channel(&self, xbox: u8) -> u8 {
+        self.watch().map_or(xbox, |w| w.station_channel(xbox))
+    }
+
     fn can_tune(&self) -> io::Result<()> {
         if let Some(watch) = self.watch() {
             watch.check()?;
@@ -614,6 +627,7 @@ pub(super) struct Channels {
     parent: u32,
     phy: u32,
     station: Station,
+    preference: roam::Preference,
     ap: u32,
     ap_role: u32,
     mac: Mac,
@@ -651,11 +665,9 @@ impl Channels {
         {
             return Err(io::Error::other("Wi-Fi station changed while sharing"));
         }
-        let expected = match self.station.watch().map(|w| w.phase()) {
-            None | Some(nm::Phase::Idle) => None,
-            Some(nm::Phase::Connecting) if number(station_link(&station)?, FREQ).is_none() => None,
-            Some(nm::Phase::End) => return Err(super::station_changed()),
-            _ => Some(frequency(channel)),
+        let expected = match self.station.watch() {
+            Some(watch) => watch.expected(channel, number(station_link(&station)?, FREQ))?,
+            None => None,
         };
         check_station(&station, expected)?;
         Ok(station)
@@ -729,19 +741,28 @@ impl Channels {
             station: &station,
             channels: &channels,
         };
-        if self
-            .station
-            .watch()
-            .is_some_and(|w| w.phase() == nm::Phase::Activated)
-            && !radio.concurrent(self.ap_role)
+        let available = radio.available(Mode::Independent, self.ap_role);
+        if let Some(watch) = self.station.watch()
+            && watch.phase() == nm::Phase::Activated
         {
-            return Err(super::station_changed());
+            let xbox = *self.channel.lock().unwrap();
+            let wifi = watch.station_channel(xbox);
+            // Recheck permissions and concurrency against the new wiphy
+            // dump. No retune or change of the running AP role is allowed.
+            if !watch.allows(xbox, wifi)
+                || !radio.concurrent(self.ap_role)
+                || !available.contains(&wifi)
+                || !available.contains(&xbox)
+                || (wifi != xbox && radio.multi())
+            {
+                return Err(super::station_changed());
+            }
         }
-        Ok(radio.available(Mode::Independent, self.ap_role))
+        Ok(available)
     }
 
     fn reception_watch(&self) -> io::Result<health::Watch> {
-        let channel = *self.channel.lock().unwrap();
+        let channel = self.station.channel(*self.channel.lock().unwrap());
         health::Watch::new(&format!("xax{}rx", self.phy), frequency(channel))
     }
 
@@ -800,20 +821,47 @@ impl Channels {
                 || Path::new(crate::power::SLEEP).is_dir()
                 || index(&path)? != self.parent
                 || link(&path)? != Link::Connected
-                || !self.verified_channels(nl, *monitor)?.contains(&channel)
             {
                 return Err(super::station_changed());
             }
+            let available = self.verified_channels(nl, *monitor)?;
             // The AP, monitor and all peers stay in place. Only attach
             // station settings after association and IP setup have finished.
-            *health = Some(self.reception_watch()?);
-            *shared = roam::SharedConnection::start(name, self.parent, self.phy, None)?;
+            *shared =
+                roam::SharedConnection::start(name, self.parent, self.phy, None, &self.preference)?;
+            let wifi = watch.station_channel(channel);
+            if wifi <= 11
+                && let Some(connection) = shared.as_ref()
+            {
+                let preferred: Vec<_> = available
+                    .into_iter()
+                    .filter(|&ch| ch >= 36 && watch.allows(channel, ch))
+                    .map(|channel| roam::Channel {
+                        channel,
+                        role: self.ap_role,
+                        independent: Some(self.ap_role),
+                    })
+                    .collect();
+                if let Some((selected, _)) = connection.prefer_five(
+                    frequency(wifi),
+                    &preferred,
+                    roam::Search::Handoff(channel),
+                    || recent_aps(self.parent),
+                ) {
+                    watch.moved(selected)?;
+                    self.verified_channels(nl, *monitor)?;
+                }
+            }
             let station = self.check(nl)?;
+            *health = Some(self.reception_watch()?);
             watch.resume()?;
             *playing = false;
             guard.controller_timeout.store(false, Ordering::Relaxed);
             guard.transition(Transition::Shared);
-            println!("Wi-Fi reconnected. Keeping controllers on channel {channel}.");
+            let wifi = watch.station_channel(channel);
+            println!(
+                "Wi-Fi connected on channel {wifi}. Keeping controllers on channel {channel}."
+            );
             return Ok(station);
         }
         let Some(watch) = health else {
@@ -824,6 +872,17 @@ impl Channels {
             guard.controller_timeout.swap(false, Ordering::Relaxed),
         ) {
             return Err(io::Error::other(super::ReceptionStalled));
+        }
+        if let Some(watch) = self.station.watch()
+            && watch.live_channel().is_none()
+            && {
+                let xbox = *self.channel.lock().unwrap();
+                watch.station_channel(xbox) != xbox
+            }
+        {
+            // After the last player leaves, start the next session on
+            // Wi-Fi's own channel. Never start a new split-channel AP.
+            return Err(super::station_changed());
         }
         let active = guard.playing.load(Ordering::Relaxed);
         if active != *playing {
@@ -949,7 +1008,11 @@ impl Channels {
                     writer.history = None;
                 } else if let Some(quality) = guard.passive_quality() {
                     let channel = *self.channel.lock().unwrap();
-                    network.remember(channel, quality);
+                    // Split-channel timing isn't evidence for a future
+                    // single-channel session on either frequency.
+                    if self.station.channel(channel) == channel {
+                        network.remember(channel, quality);
+                    }
                 }
             }
             check_at = Instant::now() + Duration::from_secs(1);

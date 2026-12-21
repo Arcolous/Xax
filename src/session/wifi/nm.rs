@@ -299,12 +299,37 @@ pub(super) enum Phase {
 const SHARING: u8 = 0;
 const END: u8 = u8::MAX;
 
+// The second channel context must be available to the *current* Xbox
+// role. Some devices can tolerate activation but need to share one
+// channel once the station has associated.
+#[derive(Default, Debug, PartialEq, Eq)]
+pub(super) enum Handoff {
+    #[default]
+    Release,
+    SameChannel,
+    Separate(Vec<u8>),
+}
+
+impl Handoff {
+    pub fn allows(&self, xbox: u8, station: u8) -> bool {
+        xbox != 0
+            && match self {
+                Self::Release => false,
+                Self::SameChannel => station == xbox,
+                Self::Separate(channels) => channels.contains(&xbox) && channels.contains(&station),
+            }
+    }
+}
+
 #[derive(Default)]
 struct State {
     // NetworkManager device state during independent use and activation.
     device: AtomicU8,
     live_channel: AtomicU8,
-    concurrent: bool,
+    handoff: Handoff,
+    // Zero means ordinary co-channel startup. During activation remember
+    // the selected station separately from the live controller channel.
+    station_channel: AtomicU8,
 }
 
 // Use the device's current selection, never a saved network, an earlier
@@ -342,7 +367,13 @@ impl State {
         let target =
             tokio::time::timeout(Duration::from_millis(150), target_frequency(device)).await;
         match target {
-            Ok(Ok(Some(mhz))) if mhz == interface::frequency(channel) => return true,
+            Ok(Ok(Some(mhz)))
+                if let Some(selected) = interface::xbox_channel(mhz)
+                    && self.handoff.allows(channel, selected) =>
+            {
+                self.station_channel.store(selected, Ordering::Release);
+                return true;
+            }
             Ok(Ok(Some(mhz))) => eprintln!(
                 "Releasing the Xbox AP on channel {channel}. Wi-Fi selected {mhz} MHz in state {stage}."
             ),
@@ -355,7 +386,9 @@ impl State {
 
     async fn follow(&self, device: &Proxy<'static>, old: u32, new: u32) -> bool {
         let channel = self.live_channel.load(Ordering::Acquire);
-        if !self.concurrent || channel == 0 || u32::from(self.device.load(Ordering::Acquire)) != old
+        if self.handoff == Handoff::Release
+            || channel == 0
+            || u32::from(self.device.load(Ordering::Acquire)) != old
         {
             return false;
         }
@@ -386,10 +419,10 @@ pub(super) struct StationWatch {
 }
 
 impl StationWatch {
-    pub fn new(concurrent: bool) -> Self {
+    pub fn new(handoff: Handoff) -> Self {
         Self {
             state: Arc::new(State {
-                concurrent,
+                handoff,
                 ..State::default()
             }),
             runtime: Mutex::default(),
@@ -409,6 +442,50 @@ impl StationWatch {
         }
     }
 
+    pub fn station_channel(&self, xbox: u8) -> u8 {
+        match self.state.station_channel.load(Ordering::Acquire) {
+            0 => xbox,
+            selected => selected,
+        }
+    }
+
+    pub fn allows(&self, xbox: u8, station: u8) -> bool {
+        self.state.handoff.allows(xbox, station)
+    }
+
+    // The kernel can report association before NetworkManager settles on
+    // a BSS. Once activated, require the exact verified station frequency.
+    pub fn expected(&self, xbox: u8, observed: Option<u32>) -> io::Result<Option<u32>> {
+        match self.phase() {
+            Phase::Idle => Ok(None),
+            Phase::Connecting
+                if observed.is_none_or(|mhz| {
+                    interface::xbox_channel(mhz).is_some_and(|ch| self.allows(xbox, ch))
+                }) =>
+            {
+                Ok(observed)
+            }
+            Phase::Activated | Phase::Sharing => {
+                Ok(Some(interface::frequency(self.station_channel(xbox))))
+            }
+            Phase::Connecting | Phase::End => Err(super::station_changed()),
+        }
+    }
+
+    // An optional same-network move can complete between NetworkManager's
+    // final state signal and the kernel checks before resume.
+    pub fn moved(&self, station: u8) -> io::Result<()> {
+        if self.phase() != Phase::Activated
+            || !self
+                .live_channel()
+                .is_some_and(|xbox| self.allows(xbox, station))
+        {
+            return Err(super::station_changed());
+        }
+        self.state.station_channel.store(station, Ordering::Release);
+        Ok(())
+    }
+
     pub fn phase(&self) -> Phase {
         match self.state.device.load(Ordering::Acquire) {
             SHARING => Phase::Sharing,
@@ -426,6 +503,7 @@ impl StationWatch {
         if self.phase() != Phase::Sharing {
             return Err(super::station_changed());
         }
+        self.state.station_channel.store(0, Ordering::Release);
         if network_manager_present() || Path::new("/run/dbus/system_bus_socket").exists() {
             let rt = tokio::runtime::Builder::new_multi_thread()
                 .worker_threads(1)
@@ -451,7 +529,7 @@ impl StationWatch {
         Ok(())
     }
 
-    // Only after both the manager and kernel confirm the same channel.
+    // Only after both the manager and kernel confirm the station channel.
     pub fn resume(&self) -> io::Result<()> {
         let mut runtime = self.runtime.lock().unwrap();
         if self.phase() != Phase::Activated {
@@ -513,7 +591,7 @@ impl StationWatch {
                         if stage == 50 {
                             // Give the supplicant up to one second to settle
                             // on a BSS. A signal ends the wait immediately.
-                            // Only a matching target earns the rest of CONFIG's
+                            // Only a compatible target earns the rest of CONFIG's
                             // existing deadline. Kernel channel checks continue.
                             if let Ok(message) =
                                 tokio::time::timeout(Duration::from_secs(1), changes.next()).await
@@ -828,7 +906,7 @@ mod tests {
         println!("NetworkManager active AP frequency {mhz:?} MHz");
         // Mimic a stale disconnected plan. Only inspect the D-Bus guard,
         // without opening an AP or changing the running connection.
-        match StationWatch::new(true).start(&name) {
+        match StationWatch::new(Handoff::SameChannel).start(&name) {
             Err(e) if super::super::is_station_change(&e) => Ok(()),
             Err(e) => Err(e),
             Ok(_) => Err(io::Error::other("active station accepted independent use")),
@@ -837,7 +915,7 @@ mod tests {
 
     #[test]
     #[ignore = "requires the private NetworkManager bus and station in tests/wifi-toggle.sh"]
-    fn live_same_channel_reconnect() -> io::Result<()> {
+    fn live_controller_reconnect() -> io::Result<()> {
         assert_eq!(std::env::var("XAX_TEST_PRIVATE_NM").as_deref(), Ok("1"));
         let name = "wl-card";
         fs::write("/tmp/startup", "started")?;
@@ -871,7 +949,7 @@ mod tests {
             emit(watch, &new.to_string(), mhz, expected)
         };
 
-        let watch = StationWatch::new(true);
+        let watch = StationWatch::new(Handoff::SameChannel);
         for idle in [10, 30] {
             start(&watch, idle)?;
             if idle == 10 {
@@ -918,31 +996,65 @@ mod tests {
         advance(&watch, 100, "5805", 100)?;
         watch.resume()?;
 
+        // Intel AX1650s after leaving dedicated mode. The controller GO
+        // stays on 36 through a slow association on 6, with or without
+        // a subsequent same-network preference for 5 GHz.
+        let dual = Arc::new(StationWatch::new(Handoff::Separate(vec![6, 36, 161])));
+        for wifi in [6, 161] {
+            start(&dual, 30)?;
+            dual.controller(None);
+            super::super::tests::with_live_controllers(dual.clone(), || {
+                assert_eq!(dual.station_channel(36), 36);
+                emit(&dual, "40 50 60 40 50", "2437", 50)?;
+                thread::sleep(Duration::from_millis(1250));
+                assert_eq!(dual.phase(), Phase::Connecting);
+                assert_eq!(dual.station_channel(36), 6);
+                assert_eq!(dual.expected(36, None)?, None);
+                assert_eq!(dual.expected(36, Some(2437))?, Some(2437));
+                assert!(dual.expected(36, Some(6135)).is_err());
+                assert!(dual.moved(161).is_err());
+                emit(&dual, "70 80 90 100", "2437", 100)?;
+                assert_eq!(dual.expected(36, Some(5180))?, Some(2437));
+                assert!(dual.moved(44).is_err());
+                if wifi == 161 {
+                    dual.moved(wifi)?;
+                }
+                dual.resume()
+            })?;
+            assert_eq!(dual.live_channel(), Some(36));
+            assert_eq!(dual.expected(36, None)?, Some(interface::frequency(wifi)));
+        }
+        for mhz in ["-", "5220", "6135"] {
+            let dual = StationWatch::new(Handoff::Separate(vec![6, 36, 161]));
+            start(&dual, 30)?;
+            emit(&dual, "40 50 70", mhz, END)?;
+        }
+
         // Never constrain association to this channel. Unknown targets,
         // incompatible bands and a late change of candidate all release it.
         for mhz in ["-", "0", "5180", "6135"] {
-            let watch = StationWatch::new(true);
+            let watch = StationWatch::new(Handoff::SameChannel);
             start(&watch, 30)?;
             advance(&watch, 40, "-", 40)?;
             advance(&watch, 50, mhz, END)?;
             assert!(watch.check().is_err());
         }
         for (new, mhz) in [(70, "5180"), (70, "-"), (100, "6135"), (120, "5805")] {
-            let watch = StationWatch::new(true);
+            let watch = StationWatch::new(Handoff::SameChannel);
             start(&watch, 30)?;
             advance(&watch, 40, "5805", 40)?;
             advance(&watch, 50, "5805", 50)?;
             advance(&watch, new, mhz, END)?;
         }
         for (states, mhz) in [("40 50", "5180"), ("40 50 60", "5805"), ("120", "5805")] {
-            let watch = StationWatch::new(true);
+            let watch = StationWatch::new(Handoff::SameChannel);
             start(&watch, 30)?;
             emit(&watch, "40 50 60", "5805", 60)?;
             assert_eq!(watch.phase(), Phase::Connecting);
             emit(&watch, states, mhz, END)?;
         }
         // A credential prompt with no response must release promptly.
-        let waiting = StationWatch::new(true);
+        let waiting = StationWatch::new(Handoff::SameChannel);
         start(&waiting, 30)?;
         emit(&waiting, "40 50 60", "5805", END)?;
         drop(waiting);
@@ -953,7 +1065,7 @@ mod tests {
         assert!(watch.check().is_err());
         drop(watch);
 
-        let single = StationWatch::new(false);
+        let single = StationWatch::new(Handoff::Release);
         start(&single, 30)?;
         advance(&single, 40, "5805", END)?;
         assert!(!Path::new("/tmp/nm-changes").exists());
@@ -981,7 +1093,7 @@ mod tests {
         assert_eq!(next("0", "30", &mut sharing)?, Some(Mode::Independent));
         assert_eq!(dedicated(name, Link::Disconnected)?, Action::Pause);
         assert_eq!(dedicated(name, Link::Connected)?, Action::Wait);
-        let watch = StationWatch::new(true);
+        let watch = StationWatch::new(Handoff::SameChannel);
         watch.start(name)?;
         let yield_on = |watch: &StationWatch, event: &str| -> io::Result<()> {
             watch.check()?;
@@ -996,21 +1108,21 @@ mod tests {
         yield_on(&watch, "/tmp/activate")?;
         assert_eq!(interface::link(station)?, Link::Disconnected);
         assert_eq!(sharing.next(station, name)?, None);
-        assert!(StationWatch::new(true).start(name).is_err());
+        assert!(StationWatch::new(Handoff::SameChannel).start(name).is_err());
         drop(watch);
         // An unsuccessful activation can return to idle without carrier.
         assert_eq!(next("0", "30", &mut sharing)?, Some(Mode::Independent));
-        StationWatch::new(true).start(name)?;
+        StationWatch::new(Handoff::SameChannel).start(name)?;
         assert_eq!(next("1", "70", &mut sharing)?, None);
         assert_eq!(next("1", "100", &mut sharing)?, Some(Mode::Share));
         assert_eq!(next("0", "110", &mut sharing)?, None);
         assert_eq!(next("0", "30", &mut sharing)?, Some(Mode::Independent));
-        let watch = StationWatch::new(true);
+        let watch = StationWatch::new(Handoff::SameChannel);
         watch.start(name)?;
         yield_on(&watch, "/tmp/stop-manager")?;
         assert_eq!(next("0", "10", &mut sharing)?, Some(Mode::Independent));
         assert_eq!(dedicated(name, Link::Disconnected)?, Action::Leave);
-        StationWatch::new(true).start(name)?;
+        StationWatch::new(Handoff::SameChannel).start(name)?;
         assert!(!Path::new("/tmp/nm-changes").exists());
         Ok(())
     }

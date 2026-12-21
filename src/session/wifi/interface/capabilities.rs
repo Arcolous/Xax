@@ -61,7 +61,7 @@ impl ModeSupport {
             return ap;
         }
         // Prefer an unrestricted second channel context when only a group
-        // owner has one. Play still stays on the station's primary channel.
+        // owner has one. Connected startup still uses the station's primary.
         let go = Self::for_role(radio, mode, P2P_GO);
         if go.unavailable().is_none() && (ap.unavailable().is_some() || radio.prefers_go(mode)) {
             go
@@ -126,7 +126,10 @@ impl ModeSupport {
                     channels: std::slice::from_ref(&channel),
                     ..radio
                 };
-                let support = Self::read(view, Mode::Share, sharing);
+                // Evaluate the candidate channel, not the station's current
+                // 2.4 GHz channel. Independent uses the same station + AP +
+                // monitor limits without filtering to the current frequency.
+                let support = Self::read(view, Mode::Independent, sharing);
                 support.check().ok()?;
                 // Keep a mandatory GO through the post-roam interval check.
                 let independent = if matches!(sharing, SharedRole::RequireGroupOwner(_))
@@ -134,7 +137,7 @@ impl ModeSupport {
                 {
                     Some(support.role)
                 } else {
-                    support.independent_go(view)
+                    support.independent_go(view, Mode::Independent)
                 };
                 Some(roam::Channel {
                     channel,
@@ -145,11 +148,11 @@ impl ModeSupport {
             .collect()
     }
 
-    fn independent_go(self, radio: Radio<'_>) -> Option<u32> {
+    fn independent_go(self, radio: Radio<'_>, mode: Mode) -> Option<u32> {
         if self.role != AP {
             return None;
         }
-        let go = Self::for_role(radio, Mode::Share, P2P_GO);
+        let go = Self::for_role(radio, mode, P2P_GO);
         (go.unavailable().is_none() && go.combination == Sharing::Supported).then_some(P2P_GO)
     }
 
@@ -164,7 +167,7 @@ impl ModeSupport {
             .then(interval)
             .flatten();
         if tu.is_some_and(|v| v != XBOX_BEACON_TU)
-            && let Some(role) = self.independent_go(radio)
+            && let Some(role) = self.independent_go(radio, Mode::Share)
         {
             check_shared_width(station_link(radio.station)?)?;
             return Ok(role);
@@ -327,10 +330,7 @@ impl Survey {
         println!("  Dedicated mode    {}", dedicated.describe());
         println!("  Shared mode       {}", shared.describe());
         if selected.unavailable().is_none() {
-            if mode == Mode::Share
-                && self.policy.shared_role == SharedRole::Automatic
-                && matches!(self.current, Some(5925..=7125))
-            {
+            if mode == Mode::Share && matches!(self.current, Some(2400..=2500 | 5925..=7125)) {
                 channels = ModeSupport::roam_channels(self.radio(), self.policy.shared_role)
                     .into_iter()
                     .map(|choice| choice.channel)
@@ -344,7 +344,7 @@ impl Survey {
             }
             let policy = match mode {
                 Mode::Share if self.current.is_some() => {
-                    "Fixed to the Wi-Fi connection · passive optimization"
+                    "Prefer 5 GHz on the current network · passive optimization"
                 }
                 Mode::Share | Mode::Independent => {
                     "Independent while disconnected · Wi-Fi auto-connect stays enabled"
