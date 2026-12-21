@@ -155,45 +155,95 @@ fn observation(a: &Assessment, peer: Mac) -> Option<adaptive::Observation> {
     })
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum Unit {
+    Inactive,
+    Failed,
+    Active(i32),
+    Stopping,
+}
+
+impl Unit {
+    fn parse(properties: &str) -> io::Result<Self> {
+        let property = |name: &str| properties.lines().find_map(|line| line.strip_prefix(name));
+        let pid = property("MainPID=").and_then(|p| p.parse::<i32>().ok());
+        match (property("ActiveState="), pid) {
+            (Some("inactive"), Some(0)) => Ok(Self::Inactive),
+            (Some("failed"), Some(0)) => Ok(Self::Failed),
+            (Some("active"), Some(pid)) if pid > 0 => Ok(Self::Active(pid)),
+            (Some("deactivating"), _) => Ok(Self::Stopping),
+            _ => Err(io::Error::other(
+                "cannot confirm a stable Xax Wi-Fi service state",
+            )),
+        }
+    }
+
+    fn read(unit: &str) -> io::Result<Self> {
+        let state = Command::new("systemctl")
+            .args([
+                "show",
+                "-p",
+                "ActiveState",
+                "-p",
+                "MainPID",
+                "-p",
+                "LoadState",
+                unit,
+            ])
+            .output()?;
+        let properties = String::from_utf8_lossy(&state.stdout);
+        if properties.lines().any(|line| line == "LoadState=not-found") {
+            return Ok(Self::Inactive);
+        }
+        if !state.status.success() {
+            return Err(io::Error::other(format!("cannot inspect {unit}")));
+        }
+        Self::parse(&properties)
+    }
+}
+
 struct Service(Option<String>);
 impl Service {
-    fn change(unit: &str, action: &str) -> io::Result<()> {
-        if !Command::new("systemctl")
-            .args([action, unit])
-            .process_group(0)
-            .status()?
-            .success()
-        {
-            return Err(io::Error::other(format!("could not {action} {unit}")));
-        }
-        Ok(())
-    }
     fn pause(name: &str, port: &str) -> io::Result<Self> {
-        let mut guard = Self(None);
         if !Path::new("/run/systemd/system").is_dir() {
-            return Ok(guard);
+            return Ok(Self(None));
         }
         let unit = toggle::escape(&[toggle::TEMPLATE, name])?;
-        let state = Command::new("systemctl")
-            .args(["is-active", &unit])
-            .output()?;
-        if !state.status.success() {
-            return Ok(guard);
-        }
-        if status::read(port)?.busy_for_diagnostics() {
-            return Err(io::Error::new(
-                io::ErrorKind::ResourceBusy,
-                "wait for pairing or recovery to finish and turn off connected controllers before running diagnostics",
-            ));
-        }
+        let pid = match Unit::read(&unit)? {
+            Unit::Inactive | Unit::Failed => return Ok(Self(None)),
+            Unit::Active(pid) => pid,
+            Unit::Stopping => return Err(io::ErrorKind::ResourceBusy.into()),
+        };
+        watcher::request_pause(port, pid)?;
         println!("Pausing the idle Xax Wi-Fi service.");
-        Self::change(&unit, "stop")?;
-        guard.0 = Some(unit);
-        Ok(guard)
+        // Wait for ExecStopPost to finish restoring the network. Never issue
+        // a stop by unit name, which could affect a replacement process.
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            match Unit::read(&unit)? {
+                Unit::Inactive => return Ok(Self(Some(unit))),
+                Unit::Active(current) if current == pid => (),
+                Unit::Stopping => (),
+                _ => return Err(io::Error::other(format!("{unit} did not stop cleanly"))),
+            }
+            if Instant::now() >= deadline {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    format!("waiting for {unit} to stop"),
+                ));
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
     }
     fn restore(&mut self) -> io::Result<()> {
-        if let Some(unit) = self.0.take() {
-            Self::change(&unit, "start")?;
+        if let Some(unit) = self.0.take()
+            && !Command::new("systemctl")
+                .args(["start", &unit])
+                .process_group(0)
+                .status()?
+                .success()
+        {
+            return Err(io::Error::other(format!("could not start {unit}")));
         }
         Ok(())
     }
@@ -324,7 +374,7 @@ impl<'a> Suite<'a> {
             if log.checked(
                 Step::NetworkManager,
                 nm::Sharing::default().next(&self.path, self.name),
-            )? != Some(Mode::Share)
+            )? != nm::Decision::Start(Mode::Share)
             {
                 return Err(station_changed());
             }
@@ -340,7 +390,7 @@ impl<'a> Suite<'a> {
             }
         };
         let mut plan = Plan::inspect(self.name, self.mode, false)?;
-        if plan.policy != self.policy || plan.tx != self.tx {
+        if plan.setup.policy != self.policy || plan.tx != self.tx {
             return Err(station_changed());
         }
         let phy = plan.phy;
@@ -368,15 +418,8 @@ impl<'a> Suite<'a> {
             println!("Controller setup is unavailable. Running radio checks only.");
             goal = Goal::Radio;
         }
-        saved::Channel::prepare(
-            self.mode,
-            Start::Saved,
-            &mut plan.scan,
-            &bonds,
-            plan.mac,
-            profile,
-        );
         plan.use_saved(profile)?;
+        plan.prepare_channels(Start::Saved, &bonds, native);
         self.validate()?;
         let mut paused = log.checked(
             Step::NetworkManager,
@@ -386,9 +429,7 @@ impl<'a> Suite<'a> {
         )?;
         let mut shared = log.checked(Step::Prepare, plan.prepare_share(self.name))?;
         let mut observations = Vec::new();
-        let cache = (self.mode == Mode::Share
-            && adaptive::eligible(self.mode, plan.policy)
-            && goal != Goal::Radio)
+        let cache = (self.mode == Mode::Share && plan.setup.adaptive && goal != Goal::Radio)
             .then(|| adaptive::Cache::open(&plan, native, &bonds))
             .flatten();
         let result = (|| {
@@ -527,7 +568,7 @@ impl<'a> Suite<'a> {
                     None => {
                         let mut p = Plan::inspect(self.name, self.mode, false)?;
                         if p.phy != run.phy
-                            || p.policy != self.policy
+                            || p.setup.policy != self.policy
                             || p.tx != self.tx
                             || !p.scan.contains(&run.baseline)
                         {
@@ -681,15 +722,15 @@ impl<'a> Suite<'a> {
             }
             return Err(error);
         }
-        plan.policy.delivery = if config.driver_uapsd {
+        plan.setup.policy.delivery = if config.driver_uapsd {
             ControllerDelivery::DriverUapsd
         } else {
             ControllerDelivery::HostManaged
         };
-        plan.policy.driver_rate = config.driver_rate;
-        plan.policy.retry_missed_pairing = self.selected.retry_missed_pairing;
-        plan.policy.prepare_first_pairing = config.prepare_first_pairing;
-        let mut pairing_support = plan.pairing_support;
+        plan.setup.policy.driver_rate = config.driver_rate;
+        plan.setup.policy.retry_missed_pairing = self.selected.retry_missed_pairing;
+        plan.setup.policy.prepare_first_pairing = config.prepare_first_pairing;
+        let mut pairing_support = plan.setup.pairing;
         pairing_support[pairing::band(channel)] = config.pairing();
         ui::settings(&config);
         log.add(Evidence::Plan { config })?;
@@ -725,6 +766,62 @@ mod tests {
     use super::*;
     use Variant::*;
     use interface::fixture::simulated;
+
+    #[test]
+    #[ignore = "uses the private service manager in tests/wifi-toggle.sh"]
+    fn idle_service_handoff() -> io::Result<()> {
+        use std::thread;
+        assert_eq!(
+            std::env::var("XAX_TEST_PRIVATE_SERVICE").as_deref(),
+            Ok("1")
+        );
+        let port = "wifi:wlsim";
+        let watcher = watcher::Watcher::bind(port)?;
+        let stop = AtomicBool::new(false);
+        let mut service = thread::scope(|scope| {
+            let request = scope.spawn(|| Service::pause("wlsim", port));
+            while !request.is_finished() {
+                if watcher.pause(&stop, || false) {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(1));
+            }
+            drop(watcher);
+            request.join().unwrap()
+        })?;
+        assert!(stop.load(Ordering::Relaxed));
+        assert!(Path::new("/tmp/inactive").exists());
+        drop(status::Server::bind(port)?);
+        service.restore()?;
+        assert!(Path::new("/tmp/restarted").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn service_pause_needs_an_unambiguous_systemd_state() -> io::Result<()> {
+        assert_eq!(
+            Unit::parse("MainPID=427\nActiveState=active\n")?,
+            Unit::Active(427)
+        );
+        assert_eq!(
+            Unit::parse("ActiveState=inactive\nMainPID=0")?,
+            Unit::Inactive
+        );
+        assert_eq!(
+            Unit::parse("ActiveState=deactivating\nMainPID=0")?,
+            Unit::Stopping
+        );
+        for invalid in [
+            "",
+            "ActiveState=active",
+            "ActiveState=active\nMainPID=0",
+            "ActiveState=activating\nMainPID=37",
+            "ActiveState=inactive\nMainPID=37",
+        ] {
+            assert!(Unit::parse(invalid).is_err());
+        }
+        Ok(())
+    }
 
     fn generic() -> (Selection, Config) {
         let mut fixture = simulated();

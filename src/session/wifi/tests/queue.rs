@@ -426,12 +426,15 @@ fn pending_rumble_uses_the_latest_levels_and_never_replays_an_expired_pulse() ->
         s.r.gip(1, FIRST, true, &play(0, seq as u8))?;
     }
     s.r.gip(1, FIRST, true, &stop)?;
-    assert!(!s.r.peers[&1].stalled.get());
+    assert!(s.r.peers[&1].tx_failure.get().is_none());
     assert_eq!(s.r.peers[&1].pending.borrow().len(), 3);
     let now = Instant::now();
     let later = now + Duration::from_secs(1);
     for (time, expected) in [(now, other), (now, system), (later, stop)] {
-        s.r.peers.get_mut(&1).unwrap().respond(&s.r.io, time)?;
+        s.r.peers
+            .get_mut(&1)
+            .unwrap()
+            .respond(&s.r.io, time, false)?;
         let mut sent = s.r.io.frames.borrow_mut().pop().unwrap();
         let (header, body) = sent.split_first_chunk_mut::<26>().unwrap();
         assert_eq!(
@@ -440,7 +443,10 @@ fn pending_rumble_uses_the_latest_levels_and_never_replays_an_expired_pulse() ->
         );
     }
     s.r.gip(1, FIRST, true, &play(0, 8))?;
-    s.r.peers.get_mut(&1).unwrap().respond(&s.r.io, later)?;
+    s.r.peers
+        .get_mut(&1)
+        .unwrap()
+        .respond(&s.r.io, later, false)?;
     assert!(s.r.peers[&1].pending.borrow().is_empty());
     assert!(s.r.io.frames.borrow().iter().all(|frame| frame[0] == 0xc8));
     Ok(())
@@ -496,9 +502,9 @@ fn stalled_output_retires_only_that_peer_and_reassociation_starts_empty() -> io:
         s.r.gip(1, FIRST, false, &[5, SYSTEM, sequence as u8, 1, 0])?;
     }
     assert_eq!(s.r.peers[&1].pending.borrow().len(), MAX_PENDING);
-    assert!(!s.r.peers[&1].stalled.get());
+    assert!(s.r.peers[&1].tx_failure.get().is_none());
     s.r.gip(1, FIRST, false, &[4, SYSTEM, 1, 0])?;
-    assert!(s.r.peers[&1].stalled.get());
+    assert!(s.r.peers[&1].tx_failure.get().is_some());
     assert!(!s.expire_wifi(now)?);
     assert!(!s.r.peers.contains_key(&1));
     assert_eq!(s.r.peers[&2].mac, SECOND);
@@ -538,59 +544,61 @@ fn wifi_processing_latency() -> io::Result<()> {
 
 #[test]
 fn refused_empty_reply_is_local_to_one_established_peer() -> io::Result<()> {
-    let mut radio = Wifi::new(AP, vec![36], Recording::default());
-    let mut s = Session::new(
-        &mut radio,
-        false,
-        Instant::now(),
-        Bonds::fixture([FIRST, SECOND]),
-    );
-    connect(&mut s, 1, FIRST, 1)?;
-    connect(&mut s, 2, SECOND, 2)?;
-    let start = Instant::now();
-    s.expire_wifi(start)?;
-    s.r.io.frames.borrow_mut().clear();
-    let seq = s.r.peers[&1].sequence.get();
-    s.r.io.error.set(Some(nix::libc::EOPNOTSUPP));
-    s.wifi_packet(&mut packet(FIRST, 0x11c8, &[1, 0]), start)?;
-    assert_eq!(s.r.io.error.get(), None);
-    assert_eq!(s.r.peers[&1].sequence.get(), seq);
-    for (slot, mac) in [(1, FIRST), (2, SECOND)] {
-        let input = gip::packet(0x20, 0, 2, &[0; 14]);
-        s.wifi_packet(
-            &mut encrypted(mac, slot, 3, &input),
-            start + Duration::from_millis(8),
-        )?;
-        assert_eq!(
-            s.clients.0[&slot]
-                .wireless(start + Duration::from_millis(9))
-                .input_reports,
-            2
+    for errno in [nix::libc::EOPNOTSUPP, nix::libc::EINVAL] {
+        let mut radio = Wifi::new(AP, vec![36], Recording::default());
+        let mut s = Session::new(
+            &mut radio,
+            false,
+            Instant::now(),
+            Bonds::fixture([FIRST, SECOND]),
         );
+        connect(&mut s, 1, FIRST, 1)?;
+        connect(&mut s, 2, SECOND, 2)?;
+        let start = Instant::now();
+        s.expire_wifi(start)?;
+        s.r.io.frames.borrow_mut().clear();
+        let seq = s.r.peers[&1].sequence.get();
+        s.r.io.error.set(Some(errno));
+        s.wifi_packet(&mut packet(FIRST, 0x11c8, &[1, 0]), start)?;
+        assert_eq!(s.r.io.error.get(), None);
+        assert_eq!(s.r.peers[&1].sequence.get(), seq);
+        for (slot, mac) in [(1, FIRST), (2, SECOND)] {
+            let input = gip::packet(0x20, 0, 2, &[0; 14]);
+            s.wifi_packet(
+                &mut encrypted(mac, slot, 3, &input),
+                start + Duration::from_millis(8),
+            )?;
+            assert_eq!(
+                s.clients.0[&slot]
+                    .wireless(start + Duration::from_millis(9))
+                    .input_reports,
+                2
+            );
+        }
+        assert!(s.r.peers[&1].skip_empty);
+        assert!(!s.r.peers[&2].skip_empty);
+        let due = start + Duration::from_millis(8) + EMPTY_INTERVAL;
+        s.r.io.frames.borrow_mut().clear();
+        for mac in [FIRST, SECOND] {
+            s.wifi_packet(&mut packet(mac, 0x11c8, &[1, 0]), due)?;
+        }
+        assert_eq!(s.r.io.frames.borrow().len(), 1);
+        assert_eq!(&s.r.io.frames.borrow()[0][4..10], &SECOND);
+        s.r.gip(1, FIRST, true, &[5, SYSTEM, 3, 1, 0])?;
+        s.wifi_packet(
+            &mut packet(FIRST, 0x11c8, &[1, 0]),
+            due + Duration::from_millis(8),
+        )?;
+        let frames = s.r.io.frames.borrow();
+        assert_eq!(frames.len(), 2);
+        assert_eq!(&frames[1][..2], &[0x88, 0x42]);
+        assert_eq!(&frames[1][4..10], &FIRST);
+        assert_eq!(&frames[1][22..24], &seq.to_le_bytes());
+        drop(frames);
+        s.r.remove(1)?;
+        s.r.associate(1, FIRST)?;
+        assert!(!s.r.peers[&1].skip_empty);
     }
-    assert!(s.r.peers[&1].skip_empty);
-    assert!(!s.r.peers[&2].skip_empty);
-    let due = start + Duration::from_millis(8) + EMPTY_INTERVAL;
-    s.r.io.frames.borrow_mut().clear();
-    for mac in [FIRST, SECOND] {
-        s.wifi_packet(&mut packet(mac, 0x11c8, &[1, 0]), due)?;
-    }
-    assert_eq!(s.r.io.frames.borrow().len(), 1);
-    assert_eq!(&s.r.io.frames.borrow()[0][4..10], &SECOND);
-    s.r.gip(1, FIRST, true, &[5, SYSTEM, 3, 1, 0])?;
-    s.wifi_packet(
-        &mut packet(FIRST, 0x11c8, &[1, 0]),
-        due + Duration::from_millis(8),
-    )?;
-    let frames = s.r.io.frames.borrow();
-    assert_eq!(frames.len(), 2);
-    assert_eq!(&frames[1][..2], &[0x88, 0x42]);
-    assert_eq!(&frames[1][4..10], &FIRST);
-    assert_eq!(&frames[1][22..24], &seq.to_le_bytes());
-    drop(frames);
-    s.r.remove(1)?;
-    s.r.associate(1, FIRST)?;
-    assert!(!s.r.peers[&1].skip_empty);
     Ok(())
 }
 
@@ -618,4 +626,77 @@ fn empty_reply_fallback_never_hides_setup_data_or_radio_errors() -> io::Result<(
         assert!(!s.r.peers[&1].skip_empty);
     }
     Ok(())
+}
+
+#[test]
+fn refused_controller_output_retires_only_its_link() -> io::Result<()> {
+    use nix::libc::{EINVAL, ENODEV, EOPNOTSUPP};
+    for errno in [EOPNOTSUPP, EINVAL, ENODEV] {
+        let mut radio = Wifi::new(AP, vec![36], Recording::default());
+        let mut s = Session::new(
+            &mut radio,
+            false,
+            Instant::now(),
+            Bonds::fixture([FIRST, SECOND]),
+        );
+        connect(&mut s, 1, FIRST, 1)?;
+        connect(&mut s, 2, SECOND, 2)?;
+        s.expire_wifi(Instant::now())?;
+        s.r.gip(2, SECOND, true, &[5, SYSTEM, 3, 1, 0])?;
+        s.r.io.error.set(Some(errno));
+        let result = poll(&mut s, SECOND);
+        if errno == ENODEV {
+            assert_eq!(result.unwrap_err().raw_os_error(), Some(ENODEV));
+            continue;
+        }
+        result?;
+        s.expire_wifi(Instant::now())?;
+        assert!(!s.clients.0.contains_key(&2));
+        let input = gip::packet(0x20, 0, 2, &[1; 14]);
+        s.wifi_packet(&mut encrypted(FIRST, 1, 3, &input), Instant::now())?;
+        assert_eq!(s.clients.0[&1].wireless(Instant::now()).input_reports, 2);
+    }
+    Ok(())
+}
+
+#[test]
+fn slow_maintenance_never_queues_checks_or_overrides_a_newer_mute() -> io::Result<()> {
+    use crate::session::{Maintenance, worker::Worker};
+    use std::sync::mpsc;
+    let mut radio = Wifi::new(AP, vec![36], Recording::default());
+    let mut s = Session::new(&mut radio, false, Instant::now(), Bonds::fixture([FIRST]));
+    connect(&mut s, 1, FIRST, 1)?;
+    let (started, requests) = mpsc::channel();
+    let (release, blocked) = mpsc::channel();
+    let worker = Worker::start("maintenance-test", move |active| {
+        started.send(active).unwrap();
+        blocked.recv_timeout(Duration::from_secs(2)).unwrap();
+        Ok(false)
+    })?;
+    let mut maintenance = Maintenance { worker };
+    let now = Instant::now();
+    let mut salt = [0; 8];
+    openssl::rand::rand_bytes(&mut salt)?;
+    let dir = std::env::temp_dir().join(format!("xax-mute-{}", crate::hex(&salt)));
+    s.bonds = Bonds::load(&dir, AP)?;
+    maintenance.update(&mut s, now)?;
+    requests.recv_timeout(Duration::from_secs(2)).unwrap();
+    let input = gip::packet(0x20, 0, 2, &[1; 14]);
+    s.wifi_packet(&mut encrypted(FIRST, 1, 3, &input), now)?;
+    assert_eq!(s.clients.0[&1].wireless(now).input_reports, 2);
+    // The marker read started before the user disabled rumble.
+    let mut reply = Vec::new();
+    s.adapter_command("rumble off", now, &mut reply)?;
+    assert!(reply.starts_with(b"OK "));
+    maintenance.update(&mut s, now)?;
+    release.send(()).unwrap();
+    let end = now + Duration::from_secs(2);
+    while maintenance.worker.pending.is_some() {
+        maintenance.poll(&mut s.bonds)?;
+        assert!(Instant::now() < end);
+        std::thread::yield_now();
+    }
+    assert!(!s.bonds.global_rumble);
+    assert!(requests.try_recv().is_err());
+    std::fs::remove_dir_all(dir)
 }

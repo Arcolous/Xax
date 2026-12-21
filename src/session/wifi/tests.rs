@@ -42,6 +42,7 @@ struct Recording {
     monitor_retries: Cell<u8>,
     monitor_error: Cell<Option<i32>>,
     stations: RefCell<Vec<(Mac, bool)>>,
+    async_stations: Arc<std::sync::Mutex<Vec<(Mac, u16)>>>,
     station_error: Cell<Option<i32>>,
     error: Cell<Option<i32>>,
 }
@@ -61,6 +62,7 @@ impl Default for Recording {
             monitor_retries: Cell::default(),
             monitor_error: Cell::default(),
             stations: RefCell::default(),
+            async_stations: Arc::default(),
             station_error: Cell::default(),
             error: Cell::default(),
         }
@@ -91,6 +93,13 @@ impl Air for Recording {
         Ok(())
     }
 
+    fn station_installer(&self) -> io::Result<stations::Installer> {
+        let installed = self.async_stations.clone();
+        stations::Installer::start("test-station", move |request| {
+            installed.lock().unwrap().push(request);
+            Ok(())
+        })
+    }
     fn station_with(
         &self,
         peer: Mac,
@@ -152,8 +161,8 @@ fn linux_wifi_hwsim_status() -> io::Result<()> {
     assert_ne!(present, FIRST);
     let mut plan = Plan::inspect(&station, Mode::Dedicated(Some(1)), false)?;
     // Exercise the iwlwifi queue policy on two isolated mac80211 radios.
-    plan.policy = intel_card().card_policy(FULL_TX);
-    assert_eq!(plan.policy.delivery, ControllerDelivery::DriverUapsd);
+    plan.setup.policy = intel_card().card_policy(FULL_TX);
+    assert_eq!(plan.setup.policy.delivery, ControllerDelivery::DriverUapsd);
     let phy = plan.phy;
     let mac = plan.mac;
     let io = socket::Socket::bind(plan.start()?, mac)?;
@@ -169,7 +178,9 @@ fn linux_wifi_hwsim_status() -> io::Result<()> {
         loop {
             let now = Instant::now();
             assert!(now < deadline, "missing nl80211 management TX status");
-            if let Some(socket::Input::Status(report)) = io.read_input(&mut data, deadline - now)? {
+            if let (_, Some(socket::Input::Status(report))) =
+                io.read_input(&mut data, deadline - now)?
+            {
                 assert_eq!(report.peer, peer);
                 assert_eq!(report.cookie, cookie);
                 assert_eq!(report.acked, peer == present);
@@ -286,12 +297,22 @@ fn poll(s: &mut Session<Wifi<Recording>>, mac: Mac) -> io::Result<()> {
 fn drain(s: &mut Session<Wifi<Recording>>, slot: u8) -> io::Result<()> {
     let peer = &s.r.peers[&slot];
     let mac = peer.mac;
-    assert!(!peer.stalled.get());
+    assert!(peer.tx_failure.get().is_none());
     let count = peer.pending.borrow().len();
     for _ in 0..count {
         poll(s, mac)?;
     }
     assert!(s.r.peers[&slot].pending.borrow().is_empty());
+    Ok(())
+}
+
+fn finish_install(s: &mut Session<Wifi<Recording>>, at: Instant) -> io::Result<()> {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while s.r.stations.installing() {
+        s.complete_install(at)?;
+        assert!(Instant::now() < deadline);
+        std::thread::yield_now();
+    }
     Ok(())
 }
 
@@ -315,6 +336,7 @@ fn begin_discovery_for(
     identify: &[u8],
 ) -> io::Result<()> {
     s.wifi_packet(&mut packet(mac, 0, &[0; 14]), Instant::now())?;
+    finish_install(s, Instant::now())?;
     for body in [identity, identify] {
         s.wifi_packet(&mut packet(mac, 0x1188, body), Instant::now())?;
         drain(s, slot)?;

@@ -42,6 +42,9 @@ impl Adapter {
             writeln!(out, "{}", self.name)?;
         }
         write!(out, "  Port {}  ·  ", self.port)?;
+        if let Some(state) = &self.wifi_service {
+            return writeln!(out, "{state}");
+        }
         let Some(snapshot) = &self.snapshot else {
             writeln!(out, "Status unavailable")?;
             if let Some(error) = &self.error {
@@ -69,6 +72,17 @@ impl Adapter {
         writeln!(out)?;
         let detail = selected.is_some();
         if detail {
+            if let Some(timing) = snapshot.input_timing {
+                write!(
+                    out,
+                    "  Session peaks · input loop work {} µs",
+                    timing.max_work_us
+                )?;
+                if let Some(us) = timing.max_queue_us {
+                    write!(out, " · monitor queue {us} µs")?;
+                }
+                writeln!(out)?;
+            }
             if let Some(passive) = snapshot.passive_channel {
                 let quality = match passive.quality {
                     Some(super::ChannelQuality::Stable) => "stable",

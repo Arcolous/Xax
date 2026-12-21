@@ -494,5 +494,37 @@ xax wifi status | grep 'is off'
 xax wifi off
 test ! -L /run/systemd/system/multi-user.target.wants/xax-wifi@wl2.service
 if grep -E 'wlan0|wlan1|xax@' log; then exit 1; fi
+# The watcher acknowledges its own stop. The diagnostic must wait for
+# ExecStopPost, then start exactly the unit that released the port.
+mkdir -p /run/systemd/system
+cat > bin/systemctl <<'EOF'
+#!/bin/bash
+set -eu
+[[ ${!#} == xax-wifi@wlsim.service ]]
+case $1 in
+    show)
+        [[ "$*" == *ActiveState* && "$*" == *MainPID* ]]
+        if [[ ! -e /tmp/offered ]]; then
+            touch /tmp/offered
+            echo ActiveState=active
+            echo MainPID=$PPID
+        elif [[ ! -e /tmp/stopping ]]; then
+            touch /tmp/stopping
+            echo ActiveState=deactivating
+            echo MainPID=0
+        else
+            touch /tmp/inactive
+            echo ActiveState=inactive
+            echo MainPID=0
+        fi ;;
+    start)
+        [[ -e /tmp/inactive && ! -e /tmp/restarted ]]
+        touch /tmp/restarted ;;
+    *) exit 99 ;;
+esac
+EOF
+trial=session::wifi::diagnose::suite::tests::idle_service_handoff
+XAX_TEST_PRIVATE_SERVICE=1 ./scan-test --ignored --exact "$trial"
+test -e /tmp/restarted
 echo 'Wi-Fi toggle passed.'
 TEST

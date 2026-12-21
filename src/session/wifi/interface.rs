@@ -1130,6 +1130,19 @@ impl Interfaces {
         self.station_with(target, aid, self.policy.delivery)
     }
 
+    pub(super) fn station_installer(&self) -> io::Result<super::stations::Installer> {
+        // Give NEW_STATION its own reply stream. The AP owner continues to
+        // submit management frames and match cookies on its original socket.
+        let ap = self.channels.ap;
+        let nl = self.nl.independent()?;
+        super::stations::Installer::start("xax-station", move |(peer, aid)| {
+            nl.apply(
+                NEW_STATION,
+                &station_attrs(ap, peer, Some(aid), ControllerDelivery::DriverUapsd),
+            )
+        })
+    }
+
     pub(super) fn station_with(
         &self,
         target: Mac,

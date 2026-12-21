@@ -4,12 +4,31 @@ use super::*;
 use crate::session::wifi::{ReceptionStalled, feedback, hardware::ReceptionCheck, station_changed};
 use capabilities::{ModeSupport, SharedStart};
 
+// The live planner and offline fixtures resolve the same per-radio defaults.
+// Per-controller observations and explicit diagnostic trials are applied later.
+#[derive(Clone, Copy)]
+pub(in crate::session::wifi) struct Setup {
+    pub policy: RadioPolicy,
+    pub pairing: [pairing::Support; 2],
+    pub adaptive: bool,
+}
+
+impl Setup {
+    pub(super) fn resolve(mode: Mode, policy: RadioPolicy, tx: TxCapabilities) -> Self {
+        Self {
+            policy,
+            pairing: pairing::Support::select(mode, tx),
+            adaptive: super::super::adaptive::eligible(mode, policy),
+        }
+    }
+}
+
 pub(in crate::session::wifi) struct Plan {
     pub(super) nl: Nl80211,
     pub(super) name: String,
     pub history: Option<passive::History>,
     pub phy: u32,
-    pub pairing_support: [pairing::Support; 2],
+    pub setup: Setup,
     pub(in crate::session::wifi) parent: u32,
     pub(super) roam: Option<roam::Target>,
     pub preference: roam::Preference,
@@ -21,7 +40,6 @@ pub(in crate::session::wifi) struct Plan {
     pub wake: Option<wow::Trigger>,
     pub(super) ap_role: u32,
     handoff: nm::Handoff,
-    pub policy: RadioPolicy,
     pub tx: TxCapabilities,
 }
 
@@ -248,13 +266,12 @@ impl Survey {
         } else {
             None
         };
-        let pairing_support = pairing::Support::select(mode, self.tx);
         Ok(Plan {
             nl: self.nl,
             name: name.to_owned(),
             history,
             phy,
-            pairing_support,
+            setup: Setup::resolve(mode, self.policy, self.tx),
             parent,
             roam,
             preference: roam::Preference::default(),
@@ -266,7 +283,6 @@ impl Survey {
             wake: None,
             ap_role,
             handoff,
-            policy: self.policy,
             tx: self.tx,
         })
     }
@@ -395,7 +411,7 @@ impl Plan {
             println!("The new Wi-Fi beacon interval rules out AP mode. Using P2P-GO.");
             self.ap_role = role;
         }
-        self.handoff = radio.handoff(role, self.policy.shared_role);
+        self.handoff = radio.handoff(role, self.setup.policy.shared_role);
         Ok(guard)
     }
 
@@ -436,7 +452,12 @@ impl Plan {
             return Err(invalid());
         }
         let next = if self.is_go() { AP } else { P2P_GO };
-        if next == AP && matches!(self.policy.shared_role, SharedRole::RequireGroupOwner(_)) {
+        if next == AP
+            && matches!(
+                self.setup.policy.shared_role,
+                SharedRole::RequireGroupOwner(_)
+            )
+        {
             return Err(io::ErrorKind::Unsupported.into());
         }
         let phy = hardware(&self.nl, self.phy)?;
@@ -463,7 +484,7 @@ impl Plan {
                 .check(&station, || health::station_interval(&self.nl, self.parent))?;
         }
         if self.mode.is_shared() {
-            self.handoff = radio.handoff(next, self.policy.shared_role);
+            self.handoff = radio.handoff(next, self.setup.policy.shared_role);
         }
         self.scan.retain(|ch| allowed.contains(ch));
         self.ap_role = next;
@@ -603,7 +624,7 @@ impl Plan {
             self.parent,
             self.mac,
         );
-        let (policy, tx, go) = (self.policy, self.tx, self.is_go());
+        let (policy, tx, go) = (self.setup.policy, self.tx, self.is_go());
         let preference = self.preference.clone();
         let path = Path::new("/sys/class/net").join(&name);
         let link_before = connection(&path).ok();
@@ -628,7 +649,7 @@ impl Plan {
         if retry.phy != phy
             || retry.parent != parent
             || retry.mac != native
-            || retry.policy != policy
+            || retry.setup.policy != policy
             || retry.tx != tx
             || retry.roam.is_some()
         {
@@ -699,7 +720,7 @@ impl Plan {
                 return Err(io::Error::other("Wi-Fi address conflict during startup"));
             }
         }
-        if self.policy.diagnostics {
+        if self.setup.policy.diagnostics {
             self.nl.setup_diagnostics(true);
         }
         use crate::session::wifi::diagnose::{Step, step};
@@ -728,8 +749,8 @@ impl Plan {
         };
         channels.check_parent(&self.nl, self.scan[0])?;
         let mut interfaces = Interfaces {
-            policy: self.policy,
-            feedback: if self.policy.feedback == Feedback::TryNl80211 {
+            policy: self.setup.policy,
+            feedback: if self.setup.policy.feedback == Feedback::TryNl80211 {
                 feedback::Listener::open(&self.nl, self.phy, ap, self.mac)
                     .inspect_err(|e| {
                         eprintln!("Optional nl80211 management TX status unavailable ({e})")
@@ -747,7 +768,7 @@ impl Plan {
             .channels
             .start_ap(&interfaces.nl, channel, false)?;
         interfaces.check()?;
-        if self.policy.diagnostics {
+        if self.setup.policy.diagnostics {
             interfaces.nl.setup_diagnostics(false);
             let role = if self.ap_role == P2P_GO {
                 "P2P-GO"

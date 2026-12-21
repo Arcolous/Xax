@@ -111,6 +111,10 @@ fn probe() -> io::Result<()> {
     if let Some(port) = session::wifi::automatic_port(&adapters)? {
         println!("{port}   Xbox Wireless over Wi-Fi (experimental)");
         match status::read(&port) {
+            Ok(status::Snapshot {
+                wifi_service: Some(state),
+                ..
+            }) => println!("  {state}"),
             Ok(view) => {
                 if let Some(channel) = view.channel {
                     println!("  Channel {channel}");

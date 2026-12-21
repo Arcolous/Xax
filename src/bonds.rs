@@ -54,6 +54,7 @@ pub struct Bonds {
     file: PathBuf,
     pub global_rumble: bool,
     rumble_read_failed: bool,
+    pub(crate) rumble_revision: u64,
     records: BTreeMap<Mac, SavedDevice>,
     pending: Option<(Mac, Instant)>,
 }
@@ -122,7 +123,7 @@ impl Bonds {
 
     pub fn set_global_rumble(&mut self, enabled: bool) -> io::Result<()> {
         Self::write_global_rumble(self.file.parent().unwrap(), enabled)?;
-        self.global_rumble = enabled;
+        self.observe_rumble(Ok(!enabled));
         Ok(())
     }
 
@@ -147,9 +148,19 @@ impl Bonds {
         File::open(dir)?.sync_all()
     }
 
+    pub(crate) fn mute_marker(&self) -> PathBuf {
+        self.file.with_file_name(Self::MUTE)
+    }
+
     pub fn refresh_global_rumble(&mut self) {
+        self.observe_rumble(self.mute_marker().try_exists());
+    }
+
+    pub(crate) fn observe_rumble(&mut self, muted: io::Result<bool>) {
+        // A periodic read submitted before this observation is now stale.
+        self.rumble_revision = self.rumble_revision.wrapping_add(1);
         // Keep the last known setting and warn once per outage, even when polled.
-        match self.file.with_file_name(Self::MUTE).try_exists() {
+        match muted {
             Ok(muted) => {
                 self.global_rumble = !muted;
                 self.rumble_read_failed = false;
@@ -200,6 +211,7 @@ impl Bonds {
             // Stay muted until the first successful read.
             global_rumble: false,
             rumble_read_failed: false,
+            rumble_revision: 0,
             records,
             pending: None,
         };
@@ -375,6 +387,7 @@ impl Bonds {
             file: PathBuf::new(),
             global_rumble: true,
             rumble_read_failed: false,
+            rumble_revision: 0,
             records: peers.into_iter().map(|mac| (mac, device.clone())).collect(),
             pending: None,
         }

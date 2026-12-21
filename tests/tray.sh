@@ -394,6 +394,29 @@ wait_for(lambda: card == ["identify 080808080808"])
 (wants / "xax-wifi@wl0.service").rename(wants / "xax-wifi@wl1.service")
 wait_for(lambda: ("Wi-Fi  ·  wl1  ·  Driver offline",) in layout())
 assert icon() == empty
+
+# The watcher owns the status even if a local link sample has changed.
+block = station.parent / "wl1/phy80211/rfkill0"
+block.mkdir()
+(block / "soft").write_text("1")
+pending = dict(state="failed", reason="Channel unavailable", retry="channel_change")
+def watcher_status(server):
+    while True:
+        peer, _ = server.accept()
+        with peer:
+            peer.sendall(json.dumps(dict(wifi_service=pending, pairing=False,
+                                         pairing_seconds=0, connected=0, devices=[])).encode())
+server = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+server.bind("\0xax.status.wifi:wl1")
+server.listen()
+threading.Thread(target=watcher_status, args=(server,), daemon=True).start()
+wait_for(lambda: any(path[0].startswith("Wi-Fi  ·  wl1  ·  Channel unavailable") for path in layout() if path))
+assert ("Start pairing",) not in layout()
+assert icon() == empty
+view = json.loads(subprocess.check_output(["/tmp/build", "status", "--json"]))["adapters"][0]
+assert view["wifi_service"] == pending and not view["online"] and "devices" not in view
+assert b"Channel unavailable" in subprocess.check_output(["/tmp/build", "probe"])
+assert b"Waiting for a compatible channel" in subprocess.check_output(["/tmp/build", "wifi", "status"])
 click("Hide tray icon")
 assert process.wait(timeout=4) == 0
 assert "hidden" in tray("status")

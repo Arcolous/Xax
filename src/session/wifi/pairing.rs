@@ -148,7 +148,7 @@ impl<T: Air> Wifi<T> {
     }
 
     pub(super) fn retry_missed(&self) -> bool {
-        self.io.policy().retry_missed_pairing || self.adaptive.is_some()
+        self.io.policy().retry_missed(self.adaptive.is_some())
     }
 
     fn preferred_reply(&self, peer: Mac) -> adaptive::Reply {
@@ -249,7 +249,7 @@ impl<T: Air> Wifi<T> {
         {
             let result = self.via_monitor(peer);
             if !matches!(result, Ok(true)) && self.delivery.sent == 0 {
-                self.release_pairing_peer()?;
+                self.stations.release_hint(&self.io)?;
             }
             if other_players && result.as_ref().is_err_and(unsupported) {
                 // Both routes were definitely refused. Keep the original
@@ -259,7 +259,7 @@ impl<T: Air> Wifi<T> {
             return result;
         }
         if !matches!(sent, Ok(Some(_))) && self.delivery.sent == 0 {
-            self.release_pairing_peer()?;
+            self.stations.release_hint(&self.io)?;
         }
         if other_players && sent.as_ref().is_err_and(unsupported) {
             return Ok(false);
@@ -434,7 +434,7 @@ impl<T: Air> Session<'_, Wifi<T>> {
                 .hint
                 .is_some_and(|address| address != peer || self.r.delivery.sent == 0)
             {
-                self.r.release_pairing_peer()?;
+                self.r.stations.release_hint(&self.r.io)?;
             }
             #[cfg(test)]
             if let Some(start) = self.r.trial_start
@@ -505,7 +505,7 @@ impl<T: Air> Session<'_, Wifi<T>> {
             self.r.delivery.acknowledged = true;
             self.r.delivery.failed_at = None;
             self.close_retry_beacon()?;
-            self.r.release_pairing_peer()?;
+            self.r.stations.release_hint(&self.r.io)?;
             session_info!("Pairing ACK · {tx} · {elapsed} ms after first submission.");
         } else if self.r.delivery.miss(tx.sequence, cookie.is_some(), now) {
             diagnose::status(ReplyKind::Pairing, false, cookie.is_some(), Some(tx));
@@ -535,7 +535,7 @@ impl<T: Air> Session<'_, Wifi<T>> {
                 session_info!("Advertising a pairing retry for the selected controller.");
             }
             if self.r.delivery.failed_at.is_some() {
-                self.r.release_pairing_peer()?;
+                self.r.stations.release_hint(&self.r.io)?;
                 eprintln!(
                     "No ACK reported for any of the {ATTEMPTS} pairing replies. Waiting for a late association."
                 );
@@ -664,7 +664,7 @@ impl<T: Air> Session<'_, Wifi<T>> {
         if self.r.stations.hint.is_some()
             && self.r.delivery.window.is_some_and(|until| now >= until)
         {
-            self.r.release_pairing_peer()?;
+            self.r.stations.release_hint(&self.r.io)?;
         }
         if self.r.delivery.resync
             && self.r.delivery.missed_both()

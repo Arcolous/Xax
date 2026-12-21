@@ -31,6 +31,7 @@ mod tests;
 mod timing;
 mod toggle;
 mod wake;
+mod watcher;
 
 use super::{Bonds, Event, Mac, RetryBeacon, Session, Wireless, control_socket, wire};
 #[cfg(test)]
@@ -130,6 +131,7 @@ trait Air {
     fn beacon(&self, pairing: bool) -> io::Result<()>;
     fn tune(&self, channel: u8, pairing: bool) -> io::Result<()>;
     fn retry_pairing(&self, frame: &[u8]) -> io::Result<()>;
+    fn station_installer(&self) -> io::Result<stations::Installer>;
     fn station_with(
         &self,
         peer: Mac,
@@ -143,10 +145,12 @@ trait Air {
     fn transmit(&self, frame: &[u8], setup: bool, driver_rate: bool) -> io::Result<()>;
 }
 
+// Only a definite rejection by the kernel permits a different delivery
+// method or a local refusal. A missing ACK or a radio failure does not.
 fn unsupported(error: &io::Error) -> bool {
     matches!(
-        error.kind(),
-        io::ErrorKind::Unsupported | io::ErrorKind::InvalidInput
+        error.raw_os_error(),
+        Some(nix::libc::EINVAL | nix::libc::EOPNOTSUPP)
     )
 }
 
@@ -162,10 +166,11 @@ struct Wifi<T> {
     mac: Mac,
     scan: Vec<u8>,
     selected: usize,
+    // Join the station worker before dropping the AP owner socket.
+    stations: stations::Stations,
     io: T,
     indicator: Option<Arc<AtomicU8>>,
     peers: BTreeMap<u8, Peer>,
-    stations: stations::Stations,
     pairing_support: [pairing::Support; 2],
     delivery: pairing::Delivery,
     adaptive: Option<adaptive::Adaptive>,
@@ -225,10 +230,30 @@ impl<T: Air> Wifi<T> {
         }
     }
 
+    fn other_player(&self, peer: Mac) -> bool {
+        self.peers
+            .values()
+            .any(|p| p.mac != peer && p.key.is_some())
+    }
+
     // A management response is specific to this request and channel.
     // Never queue a stale reply or stall other players waiting to retry.
-    fn send(&self, peer: Mac, kind: u16, body: &[u8]) -> io::Result<bool> {
-        Ok(self.submit(peer, kind, body)?.is_some())
+    fn reply(&self, peer: Mac, kind: u16, body: &[u8]) -> io::Result<Option<u64>> {
+        match self.submit(peer, kind, body) {
+            // A definite refusal concerns this frame only. Protect existing
+            // slots from a new request, and live players from another slot's
+            // retries. Pairing handles its own submission evidence separately.
+            Err(e)
+                if self.shared
+                    && self.adaptive.is_some()
+                    && unsupported(&e)
+                    && !self.peers.is_empty()
+                    && (!self.peers.values().any(|p| p.mac == peer) || self.other_player(peer)) =>
+            {
+                Ok(None)
+            }
+            result => result,
+        }
     }
 
     fn submit(&self, peer: Mac, kind: u16, body: &[u8]) -> io::Result<Option<u64>> {
@@ -355,6 +380,7 @@ impl<T: Air> Session<'_, Wifi<T>> {
     // The stock radio has no firmware queue for sleeping pads. Supersede
     // outstanding work and deliver shutdown in each pad's own wake windows.
     fn prepare_sleep(&mut self) -> io::Result<()> {
+        self.r.stations.cancel_install(&self.r.io)?;
         // The wake listener can take over only a closed beacon. Cancel
         // pairing before draining outputs so no invitation survives sleep.
         if self.pair.opened_at.is_some() || self.pair.candidate.is_some() {
@@ -362,7 +388,7 @@ impl<T: Air> Session<'_, Wifi<T>> {
         }
         for peer in self.r.peers.values_mut() {
             peer.pending.get_mut().clear();
-            peer.stalled.set(false);
+            peer.tx_failure.set(None);
         }
         for (&id, client) in &mut self.clients.0 {
             client.stop_outputs(id, self.r);
@@ -395,7 +421,7 @@ impl<T: Air> Session<'_, Wifi<T>> {
             && client.fresh(pn)
             && let Some(peer) = self.r.peers.get_mut(&id)
         {
-            peer.respond(&self.r.io, now)?;
+            peer.respond(&self.r.io, now, false)?;
         }
         Ok(())
     }
@@ -408,6 +434,7 @@ impl<T: Air> Session<'_, Wifi<T>> {
         cookie: Option<u64>,
         now: Instant,
     ) -> io::Result<Option<Event<'a>>> {
+        let multiple = !self.r.stopping && self.r.peers.len() > 1;
         let Some((&slot, station)) = self.r.peers.iter_mut().find(|(_, p)| p.mac == peer) else {
             if matches!(kind, Kind::Poll { .. } | Kind::Data(..)) {
                 self.r.io.rejected(Rejection::UnknownPeer);
@@ -427,7 +454,7 @@ impl<T: Air> Session<'_, Wifi<T>> {
                 station.polls = station.polls.saturating_add(1);
                 if station.polls != 1 || tid != 7 || !station.pending.get_mut().is_empty() {
                     let previous = (station.last_seen, station.sequence.get());
-                    station.respond(&self.r.io, now)?;
+                    station.respond(&self.r.io, now, multiple)?;
                     // Count only consecutive submitted replies before Hello.
                     // Gaps during scans and backpressure break the sample.
                     if self.r.shared
@@ -477,7 +504,7 @@ impl<T: Air> Session<'_, Wifi<T>> {
                         );
                     }
                     // Keep potentially blocking log writes out of the reply window.
-                    let accepted = self.r.send(peer, 0x70, &wire::ENCRYPT_CONFIRM)?;
+                    let accepted = self.r.reply(peer, 0x70, &wire::ENCRYPT_CONFIRM)?.is_some();
                     if defer_log {
                         let outcome = if accepted { "submitted" } else { "unconfirmed" };
                         eprintln!(
@@ -568,8 +595,10 @@ impl<T: Air> Wireless for Wifi<T> {
                 .iter()
                 .position(|&ch| ch == channel)
                 .ok_or_else(|| io::Error::other("unavailable Xbox channel"))?;
+            // Never let a late ACK grant ownership on a different AP.
+            self.stations.cancel_install(&self.io)?;
             // A directed pairing hint belongs to the AP about to be stopped.
-            self.release_pairing_peer()?;
+            self.stations.release_hint(&self.io)?;
             self.io.tune(channel, pairing)?;
             self.stations.ap_stopped();
             self.selected = next;
@@ -585,7 +614,12 @@ impl<T: Air> Wireless for Wifi<T> {
     fn pair(&mut self, peer: Mac) -> io::Result<bool> {
         self.submit_pairing(peer)
     }
-    fn release_pairing_peer(&mut self) -> io::Result<()> {
+    fn release_pairing_peer(&mut self, candidate: Option<Mac>) -> io::Result<()> {
+        // A saved pad still passes normal admission after an invitation
+        // closes. It must send a new request before reconnecting.
+        if let Some(peer) = candidate {
+            self.stations.invalidate(peer);
+        }
         self.stations.release_hint(&self.io)
     }
     fn associate(&mut self, id: u8, peer: Mac) -> io::Result<bool> {
@@ -598,7 +632,8 @@ impl<T: Air> Wireless for Wifi<T> {
             tx = current.tx;
         }
         let mut delivery = tx.map_or(self.io.policy().delivery, adaptive::Tx::delivery);
-        match self.stations.admit(&self.io, id, peer, delivery)? {
+        let playing = self.other_player(peer);
+        match self.stations.admit(&self.io, peer, delivery, playing)? {
             stations::Admission::Ready => (),
             stations::Admission::Unsupported
                 if tx == Some(adaptive::Tx::Uapsd) && !self.peers.contains_key(&id) =>
@@ -611,27 +646,13 @@ impl<T: Air> Wireless for Wifi<T> {
             }
             _ => return Ok(false),
         }
-        let sent = self.send(peer, 0x10, &wire::ASSOC_RESPONSE);
-        if !matches!(sent, Ok(true)) {
-            // A refused repeat must leave the current link intact.
+        let sent = self.reply(peer, 0x10, &wire::ASSOC_RESPONSE);
+        if !matches!(sent, Ok(Some(_))) {
+            // A refused repeat leaves the original station and deadline intact.
             if !self.peers.contains_key(&id) {
                 self.stations.remove(&self.io, peer)?;
-                // A definite refusal on a new link need not evict other players.
-                // Leave cleanup errors, missing radios and repeated requests alone.
-                if self.shared
-                    && self.adaptive.is_some()
-                    && !self.peers.is_empty()
-                    && sent.as_ref().is_err_and(|e| {
-                        matches!(
-                            e.raw_os_error(),
-                            Some(nix::libc::EINVAL | nix::libc::EOPNOTSUPP)
-                        )
-                    })
-                {
-                    return Ok(false);
-                }
             }
-            return sent;
+            return sent.map(|_| false);
         }
         diagnose::milestone(diagnose::Milestone::AssociationReply);
         let mut station = Peer::new(self.mac, peer, delivery);
@@ -649,7 +670,7 @@ impl<T: Air> Wireless for Wifi<T> {
     }
     fn disassociate(&self, peer: Mac) -> io::Result<()> {
         // Always finish local teardown even if the peer cannot be notified.
-        self.send(peer, 0xa0, &[1, 0]).map(drop)
+        self.reply(peer, 0xa0, &[1, 0]).map(drop)
     }
     fn power_off_unpaired(&mut self, id: u8, peer: Mac, packet: &[u8]) -> io::Result<()> {
         let station = self
@@ -701,11 +722,12 @@ impl<T: Air> Wireless for Wifi<T> {
     }
     fn received(&mut self, id: u8, at: Instant, data: &[u8]) -> io::Result<()> {
         // Session has already checked the link state and replay counter.
+        let multiple = !self.stopping && self.peers.len() > 1;
         if let Some(peer) = self.peers.get_mut(&id) {
             if (peer.setup || data.first() == Some(&4)) && peer.setup_window(data) {
                 self.response_window = Some(id);
             } else {
-                peer.respond(&self.io, at)?;
+                peer.respond(&self.io, at, multiple)?;
             }
         }
         Ok(())
@@ -730,7 +752,7 @@ impl<T: Air> Wireless for Wifi<T> {
         else {
             return Err(io::Error::other("missing Wi-Fi link key"));
         };
-        let Some(cookie) = self.submit(peer, 0x70, &wire::ENCRYPT_CONFIRM)? else {
+        let Some(cookie) = self.reply(peer, 0x70, &wire::ENCRYPT_CONFIRM)? else {
             return Ok(false);
         };
         // A successfully submitted response to a repeated request already
@@ -853,6 +875,9 @@ impl<T: Air> Session<'_, Wifi<T>> {
         {
             return Ok(());
         }
+        if matches!(frame.kind, Kind::Pair { .. } | Kind::Disconnect) {
+            self.r.stations.invalidate(peer);
+        }
         let candidate = self.pair.candidate == Some(peer) && self.bonds.invited(peer, now);
         let invited = candidate && self.clients.existing_slot(peer).is_none();
         let event = match frame.kind {
@@ -922,7 +947,7 @@ impl<T: Air> Session<'_, Wifi<T>> {
                     && matches!(self.clients.0[&id].link, super::Link::Open { deadline } if now < deadline)
                     && self.bonds.admits(peer, now)
                 {
-                    self.r.send(peer, 0x10, &wire::ASSOC_RESPONSE)?;
+                    self.r.reply(peer, 0x10, &wire::ASSOC_RESPONSE)?;
                     return Ok(());
                 }
                 Some(Event::Associate(peer))
@@ -931,7 +956,7 @@ impl<T: Air> Session<'_, Wifi<T>> {
             // starting over. A management frame never resets the keys, CCMP
             // counters, input device or the deadline for fresh traffic.
             Kind::Reassociate if self.clients.existing_slot(peer).is_some() => {
-                self.r.send(peer, 0x30, &wire::ASSOC_RESPONSE)?;
+                self.r.reply(peer, 0x30, &wire::ASSOC_RESPONSE)?;
                 None
             }
             Kind::Probe
@@ -950,7 +975,7 @@ impl<T: Air> Session<'_, Wifi<T>> {
                 // invitation. A probe never grants admission.
                 let beacon = wire::beacon_frame(self.r.mac, self.r.channel(), pairing);
                 // Unpaired probes cannot hold the scan on one channel.
-                if self.r.send(peer, 0x50, &beacon[24..])? && admitted {
+                if self.r.reply(peer, 0x50, &beacon[24..])?.is_some() && admitted {
                     self.pair.activity(now);
                 }
                 None
@@ -971,6 +996,7 @@ impl<T: Air> Session<'_, Wifi<T>> {
             if invited && self.clients.existing_slot(peer).is_some() {
                 self.pairing_associated(now)?;
             }
+            let multiple = self.r.peers.len() > 1;
             if let Some(id) = self.r.response_window.take()
                 && let Some(station) = self.r.peers.get_mut(&id)
             {
@@ -987,7 +1013,7 @@ impl<T: Air> Session<'_, Wifi<T>> {
                     cmd.security_fragment()
                         .is_none_or(|fragment| Some(fragment) == current)
                 });
-                station.respond(&self.r.io, now)?;
+                station.respond(&self.r.io, now, multiple)?;
             }
         }
         Ok(())
@@ -1009,8 +1035,8 @@ impl<T: Air> Session<'_, Wifi<T>> {
             else {
                 continue;
             };
-            if peer.stalled.get() {
-                self.link_lost(slot, "Wi-Fi controller transmit queue full")?;
+            if let Some(reason) = peer.tx_failure.get() {
+                self.link_lost(slot, reason)?;
             } else if matches!(client.link, super::Link::Open { .. })
                 && client.endpoints.is_empty()
                 && now.saturating_duration_since(peer.last_seen) >= Duration::from_secs(4)
@@ -1064,7 +1090,7 @@ impl Session<'_, Wifi<socket::Socket>> {
         status: &mut status::Server,
         mut observe: impl FnMut(&mut Self, Instant) -> io::Result<bool>,
     ) -> io::Result<()> {
-        let mut inhibitor = power::Inhibitor::default();
+        let mut maintenance = super::Maintenance::start(&self.bonds)?;
         let mut next_power = Instant::now();
         let mut data = [0; 4096];
         while !stop.load(Ordering::Relaxed) && !guard.ended() {
@@ -1096,33 +1122,50 @@ impl Session<'_, Wifi<socket::Socket>> {
                     return Ok(());
                 }
                 if !prioritize_input {
-                    self.maintenance(&mut inhibitor, now);
+                    maintenance.update(self, now)?;
                 }
                 self.confirm_channel(guard);
                 next_power = now + power::POLL;
             }
-            // Give one already queued packet its wake window
-            // before maintenance touches the filesystem or sleep inhibitor.
+            // Give one already queued packet its wake window before
+            // sampling link health and scheduling the periodic checks.
             // Never wait for traffic when that work is due.
             let timeout = if prioritize_input {
                 Duration::ZERO
             } else {
-                self.poll_timeout(now)
+                let timeout = self.poll_timeout(now);
+                if self.r.stations.installing() {
+                    timeout.min(Duration::from_millis(1))
+                } else {
+                    timeout
+                }
             };
-            match self.r.io.read_input(&mut data, timeout)? {
+            let (waited, input) = self.r.io.read_input(&mut data, timeout)?;
+            let dispatch = Instant::now();
+            match input {
                 Some(socket::Input::Monitor(n)) => {
-                    self.wifi_packet(&mut data[..n], Instant::now())?;
+                    self.wifi_packet(&mut data[..n], dispatch)?;
                     self.r.io.finish_input();
                 }
-                Some(socket::Input::Status(report)) => self.wifi_status(report, Instant::now())?,
+                Some(socket::Input::Status(report)) => self.wifi_status(report, dispatch)?,
                 None => (),
             }
             if prioritize_input {
-                self.maintenance(&mut inhibitor, Instant::now());
+                maintenance.update(self, Instant::now())?;
             }
+            maintenance.poll(&mut self.bonds)?;
             self.tick()?;
-            let now = Instant::now();
-            self.service(control.as_deref_mut(), Some(status), now)?;
+            self.service(control.as_deref_mut(), Some(status), Instant::now())?;
+            // Process disconnects, expired invitations and control commands
+            // before admitting a peer whose station ACK just arrived.
+            if self.r.stations.installing() && !stop.load(Ordering::Relaxed) && !guard.ended() {
+                self.complete_install(Instant::now())?;
+            }
+            let timing = self.input_timing.get_or_insert_default();
+            timing.max_queue_us = self.r.io.max_queue_us();
+            timing.max_work_us = timing
+                .max_work_us
+                .max(now.elapsed().saturating_sub(waited).as_micros() as u64);
         }
         Ok(())
     }

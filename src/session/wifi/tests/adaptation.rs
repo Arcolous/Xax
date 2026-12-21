@@ -277,14 +277,12 @@ fn only_repeated_plain_identify_timeouts_enable_uapsd_on_a_fresh_association() -
         };
         for tx in [Tx::Fixed, Tx::DriverRate, last] {
             s.wifi_packet(&mut packet(SECOND, 0, &[0; 14]), Instant::now())?;
+            finish_install(&mut s, Instant::now())?;
             assert_eq!(s.r.peers[&2].tx, Some(tx));
             assert_eq!(s.r.peers[&2].delivery, tx.delivery());
             assert_eq!(s.r.stations.owned.contains_key(&SECOND), tx == Tx::Uapsd);
             if tx == Tx::Uapsd {
-                assert_eq!(
-                    s.r.io.deliveries.borrow().last(),
-                    Some(&ControllerDelivery::DriverUapsd)
-                );
+                assert_eq!(*s.r.io.async_stations.lock().unwrap(), [(SECOND, 1)]);
             }
             expire_identify(&mut s, 2, SECOND)?;
             assert!(s.r.stations.owned.is_empty());
@@ -645,15 +643,15 @@ fn shared_second_controller_refusal_is_local_after_cleanup() -> io::Result<()> {
                 connect(&mut s, 1, FIRST, 1)?;
                 s.expire_wifi(Instant::now())?;
                 s.r.io.error.set(Some(errno));
-                let result = s.wifi_packet(&mut packet(SECOND, 0, &[0; 14]), Instant::now());
+                let result = s
+                    .wifi_packet(&mut packet(SECOND, 0, &[0; 14]), Instant::now())
+                    .and_then(|()| finish_install(&mut s, Instant::now()));
                 assert!(s.clients.0[&1].input_ready());
                 assert!(!s.clients.0.contains_key(&2));
                 assert!(s.r.stations.owned.is_empty());
                 if uapsd {
-                    assert_eq!(
-                        s.r.io.stations.borrow().as_slice(),
-                        [(SECOND, true), (SECOND, false)]
-                    );
+                    assert_eq!(*s.r.io.async_stations.lock().unwrap(), [(SECOND, 1)]);
+                    assert_eq!(*s.r.io.stations.borrow(), [(SECOND, false)]);
                 }
                 if matches!(errno, ENODEV | EIO | EPERM) {
                     assert_eq!(result.unwrap_err().raw_os_error(), Some(errno));
@@ -668,6 +666,7 @@ fn shared_second_controller_refusal_is_local_after_cleanup() -> io::Result<()> {
                     before + 1
                 );
                 s.wifi_packet(&mut packet(SECOND, 0, &[0; 14]), Instant::now())?;
+                finish_install(&mut s, Instant::now())?;
                 assert!(s.clients.0.contains_key(&2));
                 assert!(s.r.io.changes.borrow().is_empty());
             }
@@ -841,5 +840,219 @@ fn shared_refusal_does_not_hide_failed_station_cleanup_or_reset_an_existing_slot
     );
     assert_eq!(r.peers[&2].polls, 17);
     assert!(r.stations.owned.contains_key(&SECOND));
+    Ok(())
+}
+
+#[test]
+fn shared_repeat_refusal_preserves_live_input() -> io::Result<()> {
+    for go in [false, true] {
+        for errno in [EBUSY, EINVAL, EOPNOTSUPP] {
+            let mut radio = connected_shared_card(go);
+            let mut s = Session::new(
+                &mut radio,
+                false,
+                Instant::now(),
+                Bonds::fixture([FIRST, SECOND]),
+            );
+            connect(&mut s, 1, FIRST, 1)?;
+            s.expire_wifi(Instant::now())?;
+            let before = s.clients.0[&1].wireless(Instant::now()).input_reports;
+
+            // The first answer was submitted. A duplicate arrives before any poll or Hello.
+            let now = Instant::now();
+            s.wifi_packet(&mut packet(SECOND, 0, &[0; 14]), now)?;
+            let pending = s.clients.0[&2].link;
+            s.r.io.error.set(Some(errno));
+            let retry = now + Duration::from_millis(1);
+            let result = s.wifi_packet(&mut packet(SECOND, 0, &[0; 14]), retry);
+            assert!(result.is_ok(), "go={go}, errno={errno}, result={result:?}");
+            assert!(s.clients.0[&2].link == pending);
+            assert_eq!(s.r.peers[&2].polls, 0);
+
+            let input = gip::packet(0x20, 0, 2, &[1; 14]);
+            s.wifi_packet(&mut encrypted(FIRST, 1, 3, &input), retry)?;
+            assert_eq!(s.clients.0[&1].wireless(retry).input_reports, before + 1);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn peer_management_refusals_preserve_other_players_but_surface_radio_loss() -> io::Result<()> {
+    for kind in [0, 0x20, 0x40] {
+        for errno in [EINVAL, EOPNOTSUPP, nix::libc::ENODEV, nix::libc::EIO, EPERM] {
+            let mut radio = connected_shared_card(true);
+            let mut s = Session::new(
+                &mut radio,
+                false,
+                Instant::now(),
+                Bonds::fixture([FIRST, SECOND]),
+            );
+            connect(&mut s, 1, FIRST, 1)?;
+            if kind != 0x40 {
+                s.wifi_packet(&mut packet(SECOND, 0, &[0; 14]), Instant::now())?;
+            }
+            if kind == 0 {
+                // A repeat after the first poll takes the full admission path.
+                s.r.peers.get_mut(&2).unwrap().polls = 1;
+                s.clients.0.get_mut(&2).unwrap().last_association =
+                    Instant::now() - Duration::from_secs(1);
+            }
+            s.r.io.error.set(Some(errno));
+            let result = s.wifi_packet(&mut packet(SECOND, kind, &[0; 14]), Instant::now());
+            assert!(s.r.io.error.get().is_none());
+            if !matches!(errno, EINVAL | EOPNOTSUPP) {
+                assert_eq!(result.unwrap_err().raw_os_error(), Some(errno));
+                continue;
+            }
+            result?;
+            if kind == 0 {
+                assert_eq!(s.r.peers[&2].polls, 1);
+            }
+            let before = s.clients.0[&1].wireless(Instant::now()).input_reports;
+            let input = gip::packet(0x20, 0, 2, &[1; 14]);
+            s.wifi_packet(&mut encrypted(FIRST, 1, 3, &input), Instant::now())?;
+            assert_eq!(
+                s.clients.0[&1].wireless(Instant::now()).input_reports,
+                before + 1
+            );
+        }
+    }
+    Ok(())
+}
+
+fn second_uapsd() -> Wifi<Recording> {
+    let mut radio = connected_shared_card(false);
+    let profile = Profile {
+        down: false,
+        ..preference(Tx::Uapsd, Reply::Ap)
+    };
+    radio.adaptive = Some(Adaptive::new(
+        Mode::Share,
+        FULL_TX,
+        false,
+        false,
+        Some((SECOND, profile)),
+    ));
+    radio
+}
+
+#[test]
+fn pending_station_cannot_cross_a_cancelled_invitation_or_suspend() -> io::Result<()> {
+    for sleep in [false, true] {
+        let mut radio = second_uapsd();
+        let now = Instant::now();
+        let mut s = Session::new(&mut radio, false, now, Bonds::fixture([FIRST, SECOND]));
+        connect(&mut s, 1, FIRST, 1)?;
+        s.start_pairing(now)?;
+        s.handle(Some(Event::Pair(SECOND)), now)?;
+        assert!(s.bonds.invited(SECOND, now));
+        s.wifi_packet(&mut packet(SECOND, 0, &[0; 14]), now)?;
+        assert!(s.r.stations.installing());
+        if sleep {
+            s.prepare_sleep()?;
+        } else {
+            s.end_pairing(status::PairingFeedback::Cancelled)?;
+            assert!(s.bonds.admits(SECOND, now), "the older bond remains valid");
+            finish_install(&mut s, now)?;
+        }
+        assert!(!s.r.stations.installing());
+        assert!(!s.r.stations.owned.contains_key(&SECOND));
+        assert_eq!(*s.r.io.stations.borrow(), [(SECOND, false)]);
+        assert!(!s.clients.0.contains_key(&2));
+        if !sleep {
+            s.wifi_packet(&mut packet(SECOND, 0, &[0; 14]), now)?;
+            finish_install(&mut s, now)?;
+            assert!(s.clients.0.contains_key(&2));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn pending_station_does_not_block_input_or_admit_stale_requests() -> io::Result<()> {
+    use nix::libc::{EIO, ENODEV};
+    use std::sync::mpsc;
+    for (error, cancelled, late) in [
+        (None, false, false),
+        (None, true, false),
+        (None, false, true),
+        (Some(EOPNOTSUPP), false, false),
+        (Some(EEXIST), false, false),
+        (Some(ETIMEDOUT), false, false),
+        (Some(ENODEV), false, false),
+        (Some(EIO), false, false),
+        (Some(nix::libc::ENETDOWN), false, false),
+        (Some(nix::libc::EACCES), false, false),
+        (Some(ENOBUFS), false, false),
+    ] {
+        let mut radio = second_uapsd();
+        let (started, requested) = mpsc::channel();
+        let (release, blocked) = mpsc::channel();
+        radio.stations.installer = Some(stations::Installer::start(
+            "xax-station",
+            move |(peer, aid)| {
+                started.send((peer, aid)).unwrap();
+                blocked.recv_timeout(Duration::from_secs(2)).unwrap();
+                error.map_or(Ok(()), |e| Err(io::Error::from_raw_os_error(e)))
+            },
+        )?);
+        let mut s = Session::new(
+            &mut radio,
+            false,
+            Instant::now(),
+            Bonds::fixture([FIRST, SECOND]),
+        );
+        connect(&mut s, 1, FIRST, 1)?;
+        s.expire_wifi(Instant::now())?;
+        let before = s.clients.0[&1].wireless(Instant::now()).input_reports;
+        let now = Instant::now();
+        s.wifi_packet(&mut packet(SECOND, 0, &[0; 14]), now)?;
+        let (peer, aid) = requested.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(peer, SECOND);
+        s.wifi_packet(&mut packet(SECOND, 0, &[0; 14]), now)?;
+        s.complete_install(now)?;
+        assert!(!s.clients.0.contains_key(&2));
+        assert!(!s.r.stations.owned.contains_key(&SECOND));
+        let input = gip::packet(0x20, 0, 2, &[1; 14]);
+        s.wifi_packet(&mut encrypted(FIRST, 1, 3, &input), Instant::now())?;
+        assert_eq!(
+            s.clients.0[&1].wireless(Instant::now()).input_reports,
+            before + 1
+        );
+        if cancelled {
+            s.wifi_packet(&mut packet(SECOND, 0xa0, &[1, 0]), now)?;
+        }
+        release.send(()).unwrap();
+        let end = Instant::now() + Duration::from_secs(2);
+        let result = finish_install(&mut s, if late { end } else { now });
+        assert!(requested.try_recv().is_err());
+        if matches!(
+            error,
+            Some(ETIMEDOUT | ENODEV | EIO | nix::libc::ENETDOWN | nix::libc::EACCES | ENOBUFS)
+        ) {
+            assert_eq!(result.unwrap_err().raw_os_error(), error);
+            assert!(!s.r.stations.owned.contains_key(&SECOND));
+            continue;
+        }
+        result?;
+        let expected = !late && !cancelled && error.is_none();
+        assert_eq!(
+            s.r.stations.owned.get(&SECOND).copied(),
+            expected.then_some(aid)
+        );
+        assert_eq!(
+            s.clients.0.contains_key(&2),
+            expected || error == Some(EOPNOTSUPP)
+        );
+        assert_eq!(
+            s.r.io.stations.borrow().as_slice(),
+            if late || cancelled {
+                &[(SECOND, false)][..]
+            } else {
+                &[]
+            }
+        );
+    }
     Ok(())
 }

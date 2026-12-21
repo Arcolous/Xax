@@ -718,3 +718,57 @@ fn native_wifi_is_explicit_and_keeps_usb_status_separate() -> io::Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn wifi_waiting_state_is_not_an_online_empty_radio() -> io::Result<()> {
+    let state = WifiState::Failed {
+        reason: "Unsupported Wi-Fi channel".into(),
+        retry: Retry::ChannelChange,
+    };
+    let mut options = parse("--port wifi:wlan0").unwrap();
+    for json in [true, false] {
+        options.json = json;
+        let mut out = Vec::new();
+        options.write(&mut out, false, vec![], |_| {
+            Ok(Snapshot {
+                wifi_service: Some(state.clone()),
+                ..Default::default()
+            })
+        })?;
+        if json {
+            let report: serde_json::Value = serde_json::from_slice(&out)?;
+            let radio = &report["adapters"][0];
+            assert_eq!(radio["online"], false);
+            assert_eq!(radio["wifi_service"]["retry"], "channel_change");
+            assert_eq!(radio["wifi_service"]["reason"], "Unsupported Wi-Fi channel");
+            assert!(radio.get("devices").is_none());
+        } else {
+            let text = String::from_utf8(out).unwrap();
+            assert!(text.contains(&state.to_string()));
+            assert!(!text.contains("Online"));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn wifi_status_includes_only_observed_queue_and_dispatch_peaks() -> io::Result<()> {
+    for queue in [None, Some(50_000)] {
+        let mut out = Vec::new();
+        parse("1 --port wifi:wlan0")
+            .unwrap()
+            .write(&mut out, false, vec![], |_| {
+                Ok(Snapshot {
+                    input_timing: Some(InputTiming {
+                        max_queue_us: queue,
+                        max_work_us: 220,
+                    }),
+                    ..Default::default()
+                })
+            })?;
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("input loop work 220 µs"));
+        assert_eq!(text.contains("monitor queue 50000 µs"), queue.is_some());
+    }
+    Ok(())
+}

@@ -382,7 +382,7 @@ fn protected_identify_uses_distinct_nonces_even_if_retry_is_cancelled() -> io::R
                 .peers
                 .get_mut(&1)
                 .unwrap()
-                .respond(&radio.io, Instant::now())?;
+                .respond(&radio.io, Instant::now(), false)?;
         }
         let mut frames = radio.io.frames.borrow_mut();
         let pn = 2 * u64::from(sequence) - 1;

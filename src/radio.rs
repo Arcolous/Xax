@@ -181,7 +181,7 @@ pub trait Wireless {
     // For handshake replies, false means submission was not confirmed.
     // Leave the current step intact for the controller's next request.
     fn pair(&mut self, peer: Mac) -> io::Result<bool>;
-    fn release_pairing_peer(&mut self) -> io::Result<()> {
+    fn release_pairing_peer(&mut self, _candidate: Option<Mac>) -> io::Result<()> {
         Ok(())
     }
     fn associate(&mut self, id: u8, peer: Mac) -> io::Result<bool>;

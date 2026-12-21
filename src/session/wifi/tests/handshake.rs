@@ -453,10 +453,10 @@ fn delayed_poll_cannot_collect_multiple_copies_of_one_security_fragment() -> io:
     }
     radio.gip(1, FIRST, false, &next)?;
     let peer = radio.peers.get_mut(&1).unwrap();
-    assert!(!peer.stalled.get());
+    assert!(peer.tx_failure.get().is_none());
     assert_eq!(peer.pending.borrow().len(), 2);
     for message in [&fragment, &next] {
-        peer.respond(&radio.io, Instant::now())?;
+        peer.respond(&radio.io, Instant::now(), false)?;
         assert_eq!(&radio.io.frames.borrow().last().unwrap()[26..], message);
     }
     // A genuine GIP retry after transmission still goes through.

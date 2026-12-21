@@ -69,7 +69,6 @@ pub(crate) struct Settings {
     pub card: Option<String>,
     pub available: Vec<String>,
     pub mode: Preference,
-    pub waiting: Option<&'static str>,
 }
 
 fn waiting(link: interface::Link, mode: Preference) -> Option<&'static str> {
@@ -85,10 +84,6 @@ pub(crate) fn settings() -> io::Result<Settings> {
     let mode = preference()?;
     Ok(Settings {
         available: if card.is_none() { cards()? } else { Vec::new() },
-        waiting: card.as_deref().and_then(|name| {
-            let link = interface::link(&Path::new("/sys/class/net").join(name)).ok()?;
-            waiting(link, mode)
-        }),
         card,
         mode,
     })
@@ -254,8 +249,14 @@ pub(super) fn status() -> io::Result<()> {
             "active" if crate::watch::dongle_present(&usb::adapters()?) => {
                 "standby, Xbox receiver preferred".to_owned()
             }
-            "active" => {
-                if let Ok(snapshot) = super::status::read(&format!("wifi:{name}")) {
+            "active" => match super::status::read(&format!("wifi:{name}")) {
+                Ok(super::status::Snapshot {
+                    wifi_service: Some(state),
+                    ..
+                }) => {
+                    format!("{}, {state}", mode.name())
+                }
+                Ok(snapshot) => {
                     ready = true;
                     let pairing = if snapshot.pairing {
                         ", pairing open"
@@ -268,7 +269,9 @@ pub(super) fn status() -> io::Result<()> {
                         mode.name()
                     };
                     format!("{role}, {} connected{pairing}", snapshot.connected)
-                } else {
+                }
+                // The unit may be active before the process binds its port.
+                Err(e) if e.kind() == io::ErrorKind::ConnectionRefused => {
                     let link = interface::link(&Path::new("/sys/class/net").join(&name)).ok();
                     if let Some(reason) = link.and_then(|link| waiting(link, mode)) {
                         format!("{}, waiting for {reason}", mode.name())
@@ -282,7 +285,8 @@ pub(super) fn status() -> io::Result<()> {
                         "waiting for the card or starting".into()
                     }
                 }
-            }
+                Err(e) => format!("status unavailable, {e}"),
+            },
             other => other.to_owned(),
         };
         println!("Supplemental Wi-Fi is on for {name} ({state}).");

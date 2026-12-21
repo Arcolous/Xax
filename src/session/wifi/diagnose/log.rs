@@ -400,15 +400,7 @@ fn read(mut input: impl BufRead, verbose: bool) -> io::Result<()> {
                         println!("  Current TX settings for this trial  {predicted:?}");
                     }
                     if score.grade == Grade::Pass && verbose {
-                        let default = Config::select(
-                            caps,
-                            a.goal,
-                            Variant::Baseline,
-                            plan.shared,
-                            plan.go,
-                            plan.channel,
-                            plan.up,
-                        );
+                        let default = plan.baseline(caps, a.goal);
                         if default == Some(plan) {
                             println!(
                                 "  Current default TX settings match this passing configuration."

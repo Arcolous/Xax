@@ -38,7 +38,7 @@ pub(crate) fn receiver(
     run(
         plan,
         &name,
-        &adapter.port,
+        (&adapter.port, None),
         start,
         false,
         stop,
@@ -113,7 +113,7 @@ fn confirmed_saved_channels_override_older_settings_even_without_a_writer() {
 pub(super) fn run(
     mut plan: Plan,
     name: &str,
-    port: &str,
+    (port, watcher): (&str, Option<&watcher::Watcher>),
     start: Start,
     pause: bool,
     stop: &AtomicBool,
@@ -161,7 +161,10 @@ pub(super) fn run(
     }
     let mac = plan.mac;
     let (saved, mut reconnect) = plan.prepare_channels(start, &bonds, native);
-    let mut status = status::Server::bind(port)?;
+    let mut status = match watcher {
+        Some(service) => service.session()?,
+        None => status::Server::bind(port)?,
+    };
     let shared_radio = plan.mode == Mode::Share;
     let shared_mode = plan.mode.is_shared();
     let cancelled = || stop.load(Ordering::Relaxed) || Path::new(power::SLEEP).is_dir();
@@ -170,8 +173,7 @@ pub(super) fn run(
     }
     let mode = plan.mode;
     let tx = plan.tx;
-    let adapt = adaptive::eligible(mode, plan.policy)
-        && !matches!(start, Start::TestWake | Start::Triggers);
+    let adapt = plan.setup.adaptive && !matches!(start, Start::TestWake | Start::Triggers);
     let cache = adapt
         .then(|| adaptive::Cache::open(&plan, native, &bonds))
         .flatten();
@@ -229,7 +231,7 @@ pub(super) fn run(
             radio: native,
             history: plan.history.take(),
         });
-    let pairing_support = plan.pairing_support;
+    let pairing_support = plan.setup.pairing;
     let trigger = plan.wake;
     let phy = plan.phy;
     cleanup = (shared.is_none() && !matches!(role, Role::Receiver(..))).then(|| InterfaceCleanup {
@@ -316,18 +318,36 @@ pub(super) fn run(
     if trial.is_none() {
         session.resume_gamepads(mac);
     }
-    let result =
-        channels.guard(role, saved, &mut shared, |guard| {
-            let result = session.listen(stop, guard, Some(&mut control), &mut status, |s, now| {
-                match &mut trial {
-                    Some(test) => test.observe(s, now),
-                    None => Ok(false),
-                }
-            });
-            // The last report can arrive just before shutdown or a handoff.
-            session.confirm_channel(guard);
-            result
+    let result = channels.guard(role, saved, &mut shared, |guard| {
+        if let Some(service) = watcher {
+            service.live();
+        }
+        let result = session.listen(stop, guard, Some(&mut control), &mut status, |s, now| {
+            if watcher.is_some_and(|service| {
+                service.pause(stop, || {
+                    s.r.stations.installing()
+                        || !s.r.stations.power_offs.is_empty()
+                        || s.reconnects
+                            .0
+                            .iter()
+                            .any(|p| p.pad.as_ref().is_some_and(|pad| now < pad.until))
+                        || s.snapshot(now).busy_for_diagnostics()
+                })
+            }) {
+                return Ok(true);
+            }
+            match &mut trial {
+                Some(test) => test.observe(s, now),
+                None => Ok(false),
+            }
         });
+        if let Some(service) = watcher {
+            service.publish(status::WifiState::Recovering);
+        }
+        // The last report can arrive just before shutdown or a handoff.
+        session.confirm_channel(guard);
+        result
+    });
     session.r.io.report_timing();
     if shared_mode {
         // The station guard owns the wait if it has settings to restore.

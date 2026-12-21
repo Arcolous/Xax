@@ -362,7 +362,7 @@ fn isolated_enrollment() -> io::Result<()> {
         None
     };
     let phy = plan.phy;
-    let mut support = plan.pairing_support[pairing::band(channel)];
+    let mut support = plan.setup.pairing[pairing::band(channel)];
     if variant == "--monitor-first" {
         if !matches!(
             support,

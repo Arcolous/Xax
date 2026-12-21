@@ -164,8 +164,70 @@ pub enum Transport {
     DirectUsb,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Copy, Default, Serialize, Deserialize)]
+pub struct InputTiming {
+    pub max_queue_us: Option<u64>,
+    pub max_work_us: u64,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Retry {
+    ChannelChange,
+    InterfaceChange,
+    LinkChange,
+    NextCheck,
+}
+
+impl std::fmt::Display for Retry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::ChannelChange => "Waiting for a compatible channel or a new connection",
+            Self::InterfaceChange => {
+                "Waiting for the radio to become available or a new connection"
+            }
+            Self::LinkChange => {
+                "Waiting for a Wi-Fi link change. Turn Xax Wi-Fi off and on to retry now"
+            }
+            Self::NextCheck => "Retrying automatically",
+        })
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum WifiState {
+    Starting,
+    WaitingForNetwork,
+    WaitingForDisconnect,
+    Blocked,
+    Standby,
+    Recovering,
+    Suspended,
+    Failed { reason: String, retry: Retry },
+}
+
+impl std::fmt::Display for WifiState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Starting => "Starting Wi-Fi session",
+            Self::WaitingForNetwork => "Waiting for Wi-Fi to settle",
+            Self::WaitingForDisconnect => "Waiting for Wi-Fi to disconnect",
+            Self::Blocked => "Waiting for the radio to be unblocked",
+            Self::Standby => "Standby, Xbox receiver preferred",
+            Self::Recovering => "Rechecking Wi-Fi after a network change",
+            Self::Suspended => "Waiting for resume",
+            Self::Failed { reason, retry } => return write!(f, "{reason}. {retry}"),
+        })
+    }
+}
+
+#[derive(Default, Serialize, Deserialize)]
 pub struct Snapshot {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub wifi_service: Option<WifiState>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub input_timing: Option<InputTiming>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub transport: Option<Transport>,
     #[serde(default = "rumble_on")]
@@ -217,6 +279,8 @@ struct Adapter {
     name: &'static str,
     product_id: Option<String>,
     online: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    wifi_service: Option<WifiState>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     radio_blocked: bool,
     error: Option<String>,
@@ -289,6 +353,8 @@ impl Options {
                 snapshot.devices.retain(|d| d.slot == slot);
                 snapshot.offline.retain(|d| d.slot == slot);
             }
+            let wifi_service = reply.as_mut().ok().and_then(|s| s.wifi_service.take());
+            let online = reply.is_ok() && wifi_service.is_none();
             report.adapters.push(Adapter {
                 name: adapter.map_or(
                     "Xbox Wireless over Wi-Fi (experimental)",
@@ -296,7 +362,8 @@ impl Options {
                 ),
                 port: port.to_owned(),
                 product_id: adapter.map(|a| a.pid.clone()),
-                online: reply.is_ok(),
+                online,
+                wifi_service,
                 radio_blocked,
                 error: reply.as_ref().err().map(|e| match e.kind() {
                     io::ErrorKind::ConnectionRefused if adapter.is_none() => {
@@ -307,7 +374,7 @@ impl Options {
                     }
                     _ => e.to_string(),
                 }),
-                snapshot: reply.ok(),
+                snapshot: reply.ok().filter(|_| online),
             });
         };
         if let Some(port) = self.port.as_ref().filter(|p| crate::session::wifi::port(p)) {

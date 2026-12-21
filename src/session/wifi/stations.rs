@@ -2,7 +2,7 @@
 //! and U-APSD can keep a station briefly after its slot is released.
 //! Only an acknowledged NEW_STATION gives us ownership of an entry.
 use super::{
-    Air, ControllerDelivery, Evidence, Kind, Mac, Session, Wifi, Wireless, diagnose, mark,
+    Air, ControllerDelivery, Event, Evidence, Kind, Mac, Session, Wifi, Wireless, diagnose, mark,
     tx_rejected,
 };
 use std::{
@@ -20,6 +20,19 @@ fn station_add_uncertain(error: &io::Error) -> bool {
     ) || error.raw_os_error() == Some(nix::libc::ENOBUFS)
 }
 
+fn refused(e: io::Error) -> io::Result<Admission> {
+    use nix::libc::{EAGAIN, EBUSY, EEXIST, ENOSPC};
+    // Only a definite per-station rejection is recoverable. Other errors
+    // can indicate a lost interface or leave kernel ownership uncertain.
+    let admission = match e.raw_os_error() {
+        _ if super::unsupported(&e) => Admission::Unsupported,
+        Some(EAGAIN | EBUSY | EEXIST | ENOSPC) => Admission::Deferred,
+        _ => return Err(e),
+    };
+    eprintln!("Could not add Xbox AP station ({e}).");
+    Ok(admission)
+}
+
 // The slot, link key and all ordinary output are released immediately.
 // After a U-APSD submission, keep only the station until the deadline
 // so its next poll can release the queued frame. Never submit it twice.
@@ -35,14 +48,43 @@ pub(super) enum Admission {
     Deferred,
 }
 
+// At most one additional player can be waiting for a kernel station ACK.
+// The session remains the sole owner of the station table and of admission.
+pub(super) type Installer = super::super::worker::Worker<(Mac, u16), io::Result<()>, Pending>;
+
+pub(super) struct Pending {
+    peer: Mac,
+    aid: u16,
+    started: Instant,
+    cancelled: bool,
+}
+
 #[derive(Default)]
 pub(super) struct Stations {
+    pub(super) installer: Option<Installer>,
     pub(super) owned: BTreeMap<Mac, u16>,
     pub(super) hint: Option<Mac>,
     pub(super) power_offs: BTreeMap<Mac, PowerOff>,
 }
 
 impl Stations {
+    fn pending(&self) -> Option<&Pending> {
+        self.installer.as_ref()?.pending.as_ref()
+    }
+
+    fn next_aid(&self) -> io::Result<u16> {
+        (1..=2007)
+            .find(|id| {
+                self.pending().is_none_or(|p| p.aid != *id)
+                    && !self.owned.values().any(|used| used == id)
+            })
+            .ok_or_else(|| io::Error::other("no free Xbox AP association ID"))
+    }
+
+    pub(super) fn installing(&self) -> bool {
+        self.pending().is_some()
+    }
+
     pub(super) fn add(&mut self, io: &impl Air, peer: Mac) -> io::Result<()> {
         self.add_with(io, peer, io.policy().delivery)
     }
@@ -54,9 +96,7 @@ impl Stations {
         delivery: ControllerDelivery,
     ) -> io::Result<()> {
         // A slot can be reassigned while its old owner's power-off is pending.
-        let aid = (1..=2007)
-            .find(|id| !self.owned.values().any(|used| used == id))
-            .ok_or_else(|| io::Error::other("no free Xbox AP association ID"))?;
+        let aid = self.next_aid()?;
         io.station_with(peer, Some(aid), delivery)?;
         self.owned.insert(peer, aid);
         Ok(())
@@ -88,7 +128,7 @@ impl Stations {
         if let Some(station) = self.hint {
             return Ok(station == peer);
         }
-        if self.owned.contains_key(&peer) {
+        if self.owned.contains_key(&peer) || self.pending().is_some_and(|p| p.peer == peer) {
             return Ok(false);
         }
         if let Err(e) = self.add(io, peer) {
@@ -123,10 +163,13 @@ impl Stations {
     pub(super) fn admit(
         &mut self,
         io: &impl Air,
-        id: u8,
         peer: Mac,
         delivery: ControllerDelivery,
+        playing: bool,
     ) -> io::Result<Admission> {
+        if self.pending().is_some_and(|p| p.peer == peer) {
+            return Ok(Admission::Deferred);
+        }
         if delivery == ControllerDelivery::DriverUapsd {
             // A plain temporary entry lacks the U-APSD queue attributes.
             if self.hint == Some(peer) && io.policy().delivery != delivery {
@@ -137,23 +180,76 @@ impl Stations {
             if self.hint == Some(peer) {
                 self.hint = None;
             }
-            if !self.owned.contains_key(&peer)
-                && let Err(e) = self.add_with(io, peer, delivery)
-            {
-                if station_add_uncertain(&e) {
-                    return Err(e);
+            if self.owned.contains_key(&peer) {
+                return Ok(Admission::Ready);
+            }
+            if playing {
+                if self.installing() {
+                    return Ok(Admission::Deferred);
                 }
-                eprintln!("Slot {id} · Could not add Xbox AP station ({e}).");
-                return Ok(if super::unsupported(&e) {
-                    Admission::Unsupported
-                } else {
-                    Admission::Deferred
-                });
+                let aid = self.next_aid()?;
+                let installer = match &mut self.installer {
+                    Some(worker) => worker,
+                    None => match io.station_installer() {
+                        Ok(worker) => self.installer.insert(worker),
+                        // No request reached the kernel. Leave existing players
+                        // alone and wait for another association request.
+                        Err(e) => {
+                            eprintln!("Cannot start Xbox station installer ({e}).");
+                            return Ok(Admission::Deferred);
+                        }
+                    },
+                };
+                installer.submit(
+                    (peer, aid),
+                    Pending {
+                        peer,
+                        aid,
+                        started: Instant::now(),
+                        cancelled: false,
+                    },
+                )?;
+                return Ok(Admission::Deferred);
+            }
+            if let Err(e) = self.add_with(io, peer, delivery) {
+                return refused(e);
             }
         } else if self.hint == Some(peer) {
             self.release_hint(io)?;
         }
         Ok(Admission::Ready)
+    }
+
+    pub(super) fn invalidate(&mut self, peer: Mac) {
+        if let Some(p) = self.installer.as_mut().and_then(|w| w.pending.as_mut())
+            && p.peer == peer
+        {
+            p.cancelled = true;
+        }
+    }
+
+    fn finish(&mut self, wait: bool) -> io::Result<Option<(Pending, Admission)>> {
+        let Some(installer) = &mut self.installer else {
+            return Ok(None);
+        };
+        let Some((pending, result)) = installer.result(wait)? else {
+            return Ok(None);
+        };
+        let admission = match result {
+            Ok(()) => {
+                self.owned.insert(pending.peer, pending.aid);
+                Admission::Ready
+            }
+            Err(e) => refused(e)?,
+        };
+        Ok(Some((pending, admission)))
+    }
+
+    pub(super) fn cancel_install(&mut self, io: &impl Air) -> io::Result<()> {
+        if let Some((pending, Admission::Ready)) = self.finish(true)? {
+            self.remove(io, pending.peer)?;
+        }
+        Ok(())
     }
 
     pub(super) fn release_peer(&mut self, io: &impl Air, peer: Mac) -> io::Result<()> {
@@ -174,6 +270,7 @@ impl Stations {
 
     // The AP survives suspend. Remove every station before handing it off.
     pub(super) fn drain(&mut self, io: &impl Air) -> io::Result<()> {
+        self.cancel_install(io)?;
         while let Some(&peer) = self.owned.keys().next() {
             self.remove(io, peer)?;
         }
@@ -238,6 +335,50 @@ impl Stations {
 }
 
 impl<T: Air> Session<'_, Wifi<T>> {
+    pub(super) fn complete_install(&mut self, now: Instant) -> io::Result<()> {
+        let Some((pending, admission)) = self.r.stations.finish(false)? else {
+            return Ok(());
+        };
+        let peer = pending.peer;
+        let channel = self.r.channel();
+        // A request may have expired, been cancelled, or lost its slot while
+        // the kernel was busy. Recheck both permission and the delivery plan.
+        let current = self
+            .r
+            .adaptive
+            .as_ref()
+            .map_or(self.r.io.policy().delivery, |a| {
+                a.select(peer, channel).delivery()
+            });
+        let invited = self.pair.candidate == Some(peer);
+        if !pending.cancelled
+            && (!invited
+                || (self.bonds.invited(peer, now) && !self.r.delivery.waiting_for_sync(now)))
+            && now.saturating_duration_since(pending.started) < super::super::ASSOCIATION_INTERVAL
+            && self.bonds.admits(peer, now)
+            && current == ControllerDelivery::DriverUapsd
+        {
+            match admission {
+                Admission::Ready => (),
+                Admission::Unsupported => {
+                    let Some(adaptive) = &mut self.r.adaptive else {
+                        return Ok(());
+                    };
+                    adaptive.station_refused(peer, channel);
+                }
+                Admission::Deferred => return Ok(()),
+            }
+            self.handle(Some(Event::Associate(peer)), now)?;
+            if invited && self.clients.existing_slot(peer).is_some() {
+                self.pairing_associated(now)?;
+            }
+        }
+        if self.clients.existing_slot(peer).is_none() {
+            self.r.stations.remove(&self.r.io, peer)?;
+        }
+        Ok(())
+    }
+
     pub(super) fn expire_power_offs(&mut self, now: Instant) -> io::Result<()> {
         let expired: Vec<_> = self
             .r

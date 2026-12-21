@@ -88,8 +88,6 @@ fn wifi_menu(settings: Option<&wifi::Settings>, busy: bool, usb: bool, launching
         rows.push(info(format!("Card  ·  {name}")));
         if usb {
             rows.push(info("Standby while a receiver is connected"));
-        } else if let Some(reason) = settings.waiting {
-            rows.push(info(format!("Waiting for {reason}")));
         }
     } else {
         match settings.available.as_slice() {
@@ -343,15 +341,7 @@ impl ksni::Tray for Tray {
                         items.push(controller(port, state, pad));
                     }
                 }
-                Err(error) => {
-                    if port.starts_with("wifi:")
-                        && let Some(reason) = self.view.wifi.as_ref().and_then(|s| s.waiting)
-                    {
-                        items.push(info(format!("{radio}  ·  Waiting for {reason}")));
-                    } else {
-                        items.push(info(format!("{radio}  ·  {error}")));
-                    }
-                }
+                Err(error) => items.push(info(format!("{radio}  ·  {error}"))),
             }
         }
         items.push(Item::Separator);

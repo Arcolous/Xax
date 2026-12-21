@@ -155,6 +155,25 @@ pub(in crate::session::wifi) struct Config {
 }
 
 impl Config {
+    // Recompute the default role from the captured capabilities. A recorded
+    // trial may have deliberately selected an alternate role.
+    pub(super) fn baseline(self, caps: Selection, goal: Goal) -> Option<Self> {
+        let go = if self.shared {
+            caps.shared_go
+        } else {
+            caps.dedicated.then_some(caps.dedicated_go)
+        }?;
+        Self::select(
+            caps,
+            goal,
+            Variant::Baseline,
+            self.shared,
+            go,
+            self.channel,
+            self.up,
+        )
+    }
+
     // Radio admission (including the mandatory GO guard) is rechecked on
     // the live station. These are the remaining deterministic TX choices.
     pub fn select(
@@ -167,7 +186,9 @@ impl Config {
         up: bool,
     ) -> Option<Self> {
         let band = pairing::band(channel);
-        if shared && caps.require_go && !go || !shared && go {
+        if (shared && caps.require_go && !go)
+            || (!shared && (!caps.dedicated || caps.dedicated_go != go))
+        {
             return None;
         }
         let c = Self {

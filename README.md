@@ -221,6 +221,8 @@ Run `xax status` as your regular user. It reads the running driver's state witho
 | `xax status --json` | One JSON object with an `adapters` array. |
 | `xax status --watch --json` | One complete JSON object per line for scripts. |
 
+When the automatic Wi-Fi service is waiting, `xax wifi status` and the tray show why. Use `xax status --port wifi:INTERFACE --json` to inspect that card even while an Xbox receiver is in use. A waiting card reports `online: false` with `wifi_service.state`. A failed start also includes `reason` and `retry`.
+
 Slots (1–16) and control IDs can change on reconnect. A slot filter limits the device list while `connected` counts all ready devices on the adapter. Battery percentages are estimates. Audio status indicates whether Xax has opened the desktop streams.
 
 A gamepad shows `Starting` (`starting` in JSON) while Xax waits for its first main report after encrypted discovery. If the report is missing, Xax retries START up to three times at 500 ms intervals. After about two seconds, Xax disconnects that gamepad and records the reason in `xax status SLOT`. This timeout ends with the first report and never applies to idle play.
@@ -231,6 +233,7 @@ Each connection starts with fresh signal and input readings. Unavailable values 
 - **Last input** (`last_activity_seconds_ago`) counts seconds since the controller last registered activity. Held buttons and stick or trigger movement above the idle thresholds count. Resting reports and radio traffic leave the timer alone.
 - **Report gap** measures time between successful primary input reports. A controller that sends fewer reports at rest can show long gaps while idle.
 - **Driver delay** (`wireless.driver_delay`) measures the time from the USB reader or wireless socket returning a packet to Xax delivering the primary report to Linux. It includes time waiting in Xax’s queue. The median (p50), 95th percentile (p95) and maximum cover the last 256 reports per controller, or all reports so far if fewer. The display and JSON use microseconds. Wireless travel time and game rendering are outside this measurement.
+- **Session peaks** (`input_timing`) appear in detailed Linux Wi-Fi status. `max_queue_us` measures the longest interval from a monitor packet’s kernel timestamp to the read, when available. `max_work_us` measures the longest input loop iteration excluding the socket wait. Both values cover the whole radio session and use microseconds.
 - **Profile** (`profile`) shows the most recent valid Elite Series 2 slot. Zero means Default and 1–3 are custom profiles. The original Elite does not report a slot.
 - **Signal** (`signal_dbm`) shows the strongest receive chain from the last valid radio sample for this device. Values closer to zero indicate a stronger signal. This is an approximate RSSI reading without factory receive calibration.
 

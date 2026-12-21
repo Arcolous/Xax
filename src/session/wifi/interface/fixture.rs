@@ -119,6 +119,9 @@ pub(in crate::session::wifi) struct Selection {
     pub require_go: bool,
     pub shared_go: Option<bool>,
     pub dedicated: bool,
+    // Schema 1 already records support. Only GO-only cards need a role override.
+    #[serde(default)]
+    pub dedicated_go: bool,
     pub extended_monitor: bool,
     pub try_nl80211: bool,
     pub monitor_retry: [bool; 2],
@@ -303,26 +306,24 @@ impl Fixture {
             None => shared.check().ok().map(|_| shared.role),
         }
         .map(|role| role == P2P_GO);
-        let dedicated = ModeSupport::for_policy(radio, Mode::Dedicated(None), policy)
-            .check()
-            .is_ok();
-        let support = pairing::Support::select(mode, self.tx);
-        let adaptive_setup = super::super::adaptive::eligible(mode, policy);
+        let dedicated = ModeSupport::for_policy(radio, Mode::Dedicated(None), policy);
+        let can_dedicate = dedicated.check().is_ok();
+        let setup = plan::Setup::resolve(mode, policy, self.tx);
         Selection {
-            adaptive_setup,
+            adaptive_setup: setup.adaptive,
             driver_uapsd: policy.delivery == ControllerDelivery::DriverUapsd,
             driver_rate: policy.driver_rate,
             prepare_first_pairing: policy.prepare_first_pairing,
-            retry_missed_pairing: policy.retry_missed_pairing
-                || (mode == Mode::Share && adaptive_setup),
+            retry_missed_pairing: policy.retry_missed(setup.adaptive),
             can_test_uapsd: policy.diagnostics && self.tx.new_station && self.tx.ap_uapsd,
             require_go: matches!(policy.shared_role, SharedRole::RequireGroupOwner(_)),
             shared_go,
-            dedicated,
+            dedicated: can_dedicate,
+            dedicated_go: can_dedicate && dedicated.role == P2P_GO,
             extended_monitor: policy.monitor == super::super::hardware::MonitorLayout::Extended,
             try_nl80211: policy.feedback == Feedback::TryNl80211,
-            monitor_retry: support.map(|s| s != pairing::Support::ApOnly),
-            temporary_station: support.map(|s| s == pairing::Support::Station),
+            monitor_retry: setup.pairing.map(|s| s != pairing::Support::ApOnly),
+            temporary_station: setup.pairing.map(|s| s == pairing::Support::Station),
         }
     }
 }
@@ -362,8 +363,33 @@ pub(in crate::session::wifi) fn simulated() -> Fixture {
 }
 
 #[cfg(test)]
+pub(in crate::session::wifi) fn simulated_dedicated_go() -> Fixture {
+    let mut fixture = simulated();
+    fixture.report["driver"] = "generic".into();
+    fixture.mhz = None;
+    fixture.frames.retain(|&(role, _)| role == P2P_GO as u16);
+    fixture
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn schema_one_preserves_dedicated_support_and_defaults_to_ap() {
+        let mut fixture = simulated();
+        for supported in [true, false] {
+            let selection = fixture.selection();
+            let mut json = serde_json::to_value(selection).unwrap();
+            assert_eq!(json["dedicated"], supported);
+            json.as_object_mut().unwrap().remove("dedicated_go");
+            assert_eq!(
+                serde_json::from_value::<Selection>(json).unwrap(),
+                selection
+            );
+            fixture.types.retain(|&t| t != MONITOR as u16);
+        }
+    }
+
     #[test]
     fn diagnostic_rebuilds_inputs_and_recomputes_vendor_and_role_decisions() {
         let original = simulated();
@@ -380,7 +406,7 @@ mod tests {
         fixture.report["hardware"] =
             serde_json::json!({"bus":"pci","vendor":"14c3","product":"0616"});
         let policy = fixture.selection();
-        assert!(policy.require_go && policy.dedicated);
+        assert!(policy.require_go && policy.dedicated && !policy.dedicated_go);
         assert_eq!(policy.shared_go, Some(true));
         fixture.beacon_tu = Some(200);
         assert_eq!(fixture.selection().shared_go, None);

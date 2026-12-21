@@ -44,6 +44,25 @@ impl Server {
         })
     }
 
+    // The automatic watcher and live session take turns serving the same
+    // listener. A handoff never releases the port or drops queued readers.
+    pub(crate) fn share(&self) -> io::Result<Self> {
+        Ok(Self {
+            listener: self.listener.try_clone()?,
+            next: Instant::now(),
+        })
+    }
+
+    pub(crate) fn ready(&self) -> io::Result<bool> {
+        // Respect the same response budget as the packet loop without
+        // spinning on a queued reader or sleeping under the handoff lock.
+        std::thread::sleep(self.next.saturating_duration_since(Instant::now()));
+        Ok(poll(
+            &mut [PollFd::new(self.listener.as_fd(), PollFlags::POLLIN)],
+            100u16,
+        )? > 0)
+    }
+
     // Bound work even under load. A slow or disconnected reader cannot
     // stall the radio loop or turn a status error into a session failure.
     pub fn poll(&mut self, now: Instant, snapshot: impl FnOnce() -> Snapshot) {

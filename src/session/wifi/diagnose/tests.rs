@@ -797,3 +797,25 @@ fn an_existing_controller_does_not_prove_a_new_invitation_worked() {
     assert!(trace.authorized());
     assert!(!trace.verified());
 }
+
+#[test]
+fn dedicated_go_can_start_guided_trials() {
+    let caps = interface::fixture::simulated_dedicated_go().selection();
+    assert!(caps.dedicated && caps.dedicated_go);
+    for goal in [Goal::Radio, Goal::Pair, Goal::Saved] {
+        let trial = Config::select(caps, goal, Variant::Baseline, false, true, 36, true);
+        assert!(
+            trial.is_some_and(|config| config.go && !config.shared),
+            "dedicated group owner rejected for {goal:?}"
+        );
+        let ap = config();
+        assert_eq!(ap.baseline(caps, goal), trial);
+        assert!(Config::select(caps, goal, Variant::Baseline, false, false, 36, true).is_none());
+        let ordinary = simulated().selection();
+        assert_eq!(
+            trial.unwrap().baseline(ordinary, goal).map(|c| c.go),
+            Some(false)
+        );
+        assert!(Config::select(ordinary, goal, Variant::Baseline, false, true, 36, true).is_none());
+    }
+}

@@ -4,7 +4,7 @@ use super::{
     Air, ControllerDelivery, feedback,
     hardware::{MonitorLayout, RadioPolicy},
     interface::Interfaces,
-    timing::Timing,
+    timing::{ReceiveClock, Timing},
 };
 use crate::wire::Mac;
 use nix::{
@@ -25,6 +25,7 @@ pub(super) struct Socket {
     tx: RefCell<Box<[u8; 4096]>>,
     status_due: Cell<bool>,
     timing: Option<Box<RefCell<Timing>>>,
+    clock: RefCell<ReceiveClock>,
     pub interfaces: Interfaces,
 }
 
@@ -177,6 +178,7 @@ impl Socket {
             )
         })?;
         Ok(Self {
+            clock: RefCell::new(ReceiveClock::start(&fd)),
             fd,
             tx: RefCell::new(Box::new([0; 4096])),
             status_due: Cell::new(false),
@@ -226,7 +228,7 @@ impl Socket {
     }
 
     pub fn enable_timing(&mut self, mac: Mac) {
-        self.timing = Some(Box::new(RefCell::new(Timing::start(&self.fd, mac))));
+        self.timing = Some(Box::new(RefCell::new(Timing::new(mac))));
     }
 
     pub(super) fn diagnostic_timing(&self) -> serde_json::Value {
@@ -247,18 +249,35 @@ impl Socket {
         }
     }
 
+    pub fn max_queue_us(&self) -> Option<u64> {
+        self.clock.borrow().max_queue_us
+    }
+
     pub fn finish_input(&self) {
         if let Some(timing) = &self.timing {
             timing.borrow_mut().finish_input();
         }
     }
 
-    pub fn read_input(&self, buf: &mut [u8], timeout: Duration) -> io::Result<Option<Input>> {
+    // Report only time spent polling. Receiving and decoding a status or
+    // monitor frame is input-loop work even when it yields no usable packet.
+    pub fn read_input(
+        &self,
+        buf: &mut [u8],
+        timeout: Duration,
+    ) -> io::Result<(Duration, Option<Input>)> {
+        let wait = |fds: &mut [PollFd<'_>]| -> io::Result<_> {
+            let start = Instant::now();
+            let ready = Self::ready(fds, timeout)?;
+            Ok((ready, start.elapsed()))
+        };
         let monitor = PollFd::new(self.fd.as_fd(), PollFlags::POLLIN);
+        let (ready, waited);
         if let Some(status) = &self.interfaces.feedback {
             let mut fds = [monitor, PollFd::new(status.fd.as_fd(), PollFlags::POLLIN)];
-            if !Self::ready(&mut fds, timeout)? {
-                return Ok(None);
+            (ready, waited) = wait(&mut fds)?;
+            if !ready {
+                return Ok((waited, None));
             }
             let readable =
                 |fd: &PollFd<'_>| fd.revents().is_some_and(|p| p.contains(PollFlags::POLLIN));
@@ -267,12 +286,23 @@ impl Socket {
                 if let Some(timing) = &self.timing {
                     timing.borrow_mut().status(&report, Instant::now());
                 }
-                return Ok(report.ok().flatten().map(Input::Status));
+                return Ok((waited, report.ok().flatten().map(Input::Status)));
             }
-        } else if !Self::ready(&mut [monitor], timeout)? {
-            return Ok(None);
+        } else {
+            (ready, waited) = wait(&mut [monitor])?;
+            if !ready {
+                return Ok((waited, None));
+            }
         }
-        Ok(Self::receive(&self.fd, buf, self.timing.as_deref())?.map(Input::Monitor))
+        let mut timing = self.timing.as_ref().map(|t| t.borrow_mut());
+        let result = self
+            .clock
+            .borrow_mut()
+            .receive(&self.fd, buf, timing.as_deref_mut());
+        Ok((
+            waited,
+            Self::received(result, buf.len())?.map(Input::Monitor),
+        ))
     }
 
     pub(super) fn read_fd(
@@ -284,7 +314,10 @@ impl Socket {
         if !Self::ready(&mut fds, timeout)? {
             return Ok(None);
         }
-        Self::receive(fd, buf, None)
+        Self::received(
+            socket::recv(fd.as_raw_fd(), buf, MsgFlags::MSG_TRUNC),
+            buf.len(),
+        )
     }
 
     fn inject(&self, rt: &[u8], frame: &[u8], setup: bool) -> io::Result<()> {
@@ -316,17 +349,9 @@ impl Socket {
         }
     }
 
-    fn receive(
-        fd: &OwnedFd,
-        buf: &mut [u8],
-        timing: Option<&RefCell<Timing>>,
-    ) -> io::Result<Option<usize>> {
-        let result = match timing {
-            Some(timing) => timing.borrow_mut().receive(fd, buf),
-            None => socket::recv(fd.as_raw_fd(), buf, MsgFlags::MSG_TRUNC),
-        };
+    fn received(result: nix::Result<usize>, capacity: usize) -> io::Result<Option<usize>> {
         match result {
-            Ok(n) => Ok((n > 0 && n <= buf.len()).then_some(n)),
+            Ok(n) => Ok((n > 0 && n <= capacity).then_some(n)),
             Err(Errno::EAGAIN | Errno::EINTR) => Ok(None),
             Err(e) => Err(e.into()),
         }
@@ -377,6 +402,10 @@ impl Air for Socket {
 
     fn tune(&self, channel: u8, pairing: bool) -> io::Result<()> {
         self.interfaces.tune(channel, pairing)
+    }
+
+    fn station_installer(&self) -> io::Result<super::stations::Installer> {
+        self.interfaces.station_installer()
     }
 
     fn station_with(

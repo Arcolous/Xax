@@ -16,7 +16,7 @@ pub(super) fn test(name: &str, mode: Mode, pause: bool, stop: &AtomicBool) -> io
     run(
         plan,
         name,
-        &format!("wifi:{name}"),
+        (&format!("wifi:{name}"), None),
         Start::TestWake,
         pause,
         stop,
@@ -52,7 +52,7 @@ impl<T: Air> Session<'_, Wifi<T>> {
             .r
             .peers
             .values()
-            .any(|p| p.stalled.get() || p.shutdown_pending())
+            .any(|p| p.tx_failure.get().is_some() || p.shutdown_pending())
         {
             return Err(io::Error::other(
                 "controller shutdown commands still pending",

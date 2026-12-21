@@ -118,6 +118,18 @@ fn scan() -> io::Result<Vec<Adapter>> {
         let state = control_socket::request(control_socket::adapter(&port)?, "controllers")
             .and_then(|json| Ok(serde_json::from_str(&json)?))
             .map_err(|e| match e.kind() {
+                io::ErrorKind::ConnectionRefused if wifi::port(&port) => {
+                    match crate::status::read(&port) {
+                        Ok(s) => s.wifi_service.map_or_else(
+                            || "Controls unavailable".to_owned(),
+                            |state| state.to_string(),
+                        ),
+                        Err(e) if e.kind() == io::ErrorKind::ConnectionRefused => {
+                            "Driver offline".to_owned()
+                        }
+                        Err(e) => e.to_string(),
+                    }
+                }
                 io::ErrorKind::ConnectionRefused => "Driver offline".to_owned(),
                 _ => e.to_string(),
             });

@@ -29,7 +29,7 @@ pub(super) struct Peer {
     awaiting_trigger: bool,
     pub(super) null: [u8; 26],
     pub(super) pending: RefCell<VecDeque<Command>>,
-    pub(super) stalled: Cell<bool>,
+    pub(super) tx_failure: Cell<Option<&'static str>>,
     pub(super) key: Option<ccmp::Key>,
 }
 
@@ -132,7 +132,7 @@ impl Peer {
             awaiting_trigger: false,
             null: null.try_into().unwrap(),
             pending: RefCell::new(VecDeque::with_capacity(MAX_PENDING)),
-            stalled: Cell::new(false),
+            tx_failure: Cell::new(None),
             key: None,
         }
     }
@@ -270,7 +270,15 @@ impl Peer {
         self.awaiting_trigger || !self.pending.borrow().is_empty()
     }
 
-    pub(super) fn respond(&mut self, io: &impl Air, now: Instant) -> io::Result<()> {
+    pub(super) fn respond(
+        &mut self,
+        io: &impl Air,
+        now: Instant,
+        multiple: bool,
+    ) -> io::Result<()> {
+        if self.tx_failure.get().is_some() {
+            return Ok(());
+        }
         self.last_seen = now;
         self.awaiting_trigger = false;
         let pending = self.pending.get_mut();
@@ -359,15 +367,19 @@ impl Peer {
             }
             // Only a post-setup empty reply is optional. An explicit
             // refusal applies to this association, never to queued commands.
-            Err(e)
-                if command.is_none()
-                    && !self.setup
-                    && e.raw_os_error() == Some(nix::libc::EOPNOTSUPP) =>
-            {
+            Err(e) if command.is_none() && !self.setup && super::unsupported(&e) => {
                 self.skip_empty = true;
                 eprintln!(
                     "Wi-Fi driver rejected an empty reply. Skipping these replies for this controller until reconnect."
                 );
+                Ok(())
+            }
+            // A refused data frame cannot be skipped or replayed. Retire
+            // this link like a full queue and keep the other players live.
+            Err(e) if multiple && super::unsupported(&e) => {
+                self.tx_failure
+                    .set(Some("Wi-Fi driver refused a controller frame"));
+                self.pending.get_mut().clear();
                 Ok(())
             }
             // The nonblocking socket can reject a submission under load.
@@ -472,9 +484,10 @@ impl Peer {
         if pending.len() + 1 + usize::from(identify) > MAX_PENDING {
             // A missing peer must never block the others or cause the
             // whole session to exit. Retire just its link on the next tick.
-            self.stalled.set(true);
+            self.tx_failure
+                .set(Some("Wi-Fi controller transmit queue full"));
             pending.clear();
-        } else if !self.stalled.get() {
+        } else if self.tx_failure.get().is_none() {
             // Only primary Identify gets a second wake window. Seal both
             // copies in order with distinct packet numbers. A response
             // cancels the second copy without reclaiming its number.

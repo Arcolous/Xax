@@ -471,7 +471,7 @@ fn management(
     };
     let compare = |plan: Plan| -> io::Result<()> {
         let role = if plan.is_go() { "P2P-GO" } else { "AP" };
-        if plan.pairing_support[pairing::band(channel)] != pairing::Support::Station {
+        if plan.setup.pairing[pairing::band(channel)] != pairing::Support::Station {
             return Err(io::Error::other(
                 "card lacks temporary station support on this channel",
             ));

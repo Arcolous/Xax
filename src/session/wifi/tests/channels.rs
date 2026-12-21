@@ -510,7 +510,6 @@ fn shared_mode_measures_stable_and_stalled_windows_without_retuning() -> io::Res
     connect(&mut s, 1, FIRST, 1)?;
     let start = Instant::now();
     let guard = interface::Guard::default();
-    let mut power = power::Inhibitor::default();
     for n in 0..=3125 {
         let now = start + Duration::from_millis(n * 8);
         if n > 0 && (n < 1875 || !(20..30).contains(&(n % 625))) {
@@ -518,7 +517,7 @@ fn shared_mode_measures_stable_and_stalled_windows_without_retuning() -> io::Res
         }
         if n % 25 == 0 {
             assert!(!s.expire_wifi(now)?);
-            s.maintenance(&mut power, now);
+            s.sample_health(now);
             s.confirm_channel(&guard);
         }
         if n % 625 == 0 {
@@ -587,14 +586,13 @@ fn repeated_wake_gaps_do_not_switch_a_live_or_idle_controller_until_loss() -> io
     connect(&mut s, 1, FIRST, 1)?;
     let start = Instant::now();
     let at = |ms| start + Duration::from_millis(ms);
-    let mut power = power::Inhibitor::default();
     for n in 0..=1250 {
         if n != 0 && !(20..30).contains(&(n % 625)) {
             s.wifi_packet(&mut packet(FIRST, 0x11c8, &[1, 0]), at(n * 8))?;
         }
         if n % 25 == 0 {
             assert!(!s.expire_wifi(at(n * 8))?);
-            s.maintenance(&mut power, at(n * 8));
+            s.sample_health(at(n * 8));
         }
     }
     let view = s.snapshot(at(10_000));

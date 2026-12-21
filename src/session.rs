@@ -16,6 +16,7 @@ use check::GamepadAction;
 mod diagnostics;
 pub(crate) mod gamepads;
 mod snapshot;
+mod worker;
 pub(crate) use snapshot::{Controller, ControllerList};
 pub(crate) mod wifi;
 use crate::{
@@ -1920,10 +1921,43 @@ struct Packet {
 
 type Inbox = mpsc::Receiver<io::Result<Packet>>;
 
+const ASSOCIATION_INTERVAL: Duration = Duration::from_millis(250);
+
+struct Maintenance {
+    worker: worker::Worker<bool, io::Result<bool>, u64>,
+}
+
+impl Maintenance {
+    fn start(bonds: &Bonds) -> io::Result<Self> {
+        let marker = bonds.mute_marker();
+        let mut inhibitor = crate::power::Inhibitor::default();
+        let worker = worker::Worker::start("xax-maintenance", move |active| {
+            inhibitor.update(active, Instant::now());
+            marker.try_exists()
+        })?;
+        Ok(Self { worker })
+    }
+
+    fn update<R: Wireless>(&mut self, session: &mut Session<R>, now: Instant) -> io::Result<()> {
+        let active = session.sample_health(now);
+        self.worker.submit(active, session.bonds.rumble_revision)
+    }
+
+    fn poll(&mut self, bonds: &mut Bonds) -> io::Result<()> {
+        if let Some((revision, muted)) = self.worker.result(false)?
+            && revision == bonds.rumble_revision
+        {
+            bonds.observe_rumble(muted);
+        }
+        Ok(())
+    }
+}
+
 struct Session<'a, R> {
     r: &'a mut R,
     optimizer: Option<channels::Optimizer>,
     passive: Option<channels::Passive>,
+    input_timing: Option<crate::status::InputTiming>,
     clients: Clients,
     reconnects: Reconnects,
     archive: diagnostics::Archive,
@@ -1947,6 +1981,7 @@ impl<'a, R: Wireless> Session<'a, R> {
             r,
             optimizer,
             passive: None,
+            input_timing: None,
             clients: Clients::default(),
             reconnects: Reconnects::default(),
             archive: diagnostics::Archive::default(),
@@ -1996,7 +2031,7 @@ impl<'a, R: Wireless> Session<'a, R> {
         }
         if self.pair.start(now) {
             // A command can arrive after expiry but before the next tick.
-            self.r.release_pairing_peer()?;
+            self.r.release_pairing_peer(None)?;
             // A manual request can interrupt a closed startup scan on an
             // arbitrary channel. Keep active players on their channel.
             if self.clients.0.is_empty() {
@@ -2014,7 +2049,7 @@ impl<'a, R: Wireless> Session<'a, R> {
         self.pair.close();
         self.pair.finish(feedback);
         self.bonds.cancel_invitation();
-        self.r.release_pairing_peer()?;
+        self.r.release_pairing_peer(candidate)?;
         if let Some(mac) = candidate {
             self.disconnect_unpaired(mac, "pairing ended")?;
         }
@@ -2263,7 +2298,7 @@ impl<'a, R: Wireless> Session<'a, R> {
         Ok(())
     }
 
-    fn maintenance(&mut self, inhibitor: &mut crate::power::Inhibitor, now: Instant) {
+    fn sample_health(&mut self, now: Instant) -> bool {
         let channel = self.r.channel();
         for (&slot, client) in &mut self.clients.0 {
             if let Some(window) = client.sample_health(now, channel)
@@ -2276,15 +2311,12 @@ impl<'a, R: Wireless> Session<'a, R> {
                 passive.observe(slot, client.associated, eligible.then_some(window), now);
             }
         }
-        self.bonds.refresh_global_rumble();
-        let active = self
-            .clients
+        self.clients
             .0
             .values()
             .flat_map(|client| client.endpoints.values())
             .filter_map(|ep| ep.pad.as_ref())
-            .any(|pad| pad.active(now));
-        inhibitor.update(active, now);
+            .any(|pad| pad.active(now))
     }
 
     fn service(
@@ -2296,8 +2328,14 @@ impl<'a, R: Wireless> Session<'a, R> {
         if let Some(server) = control
             && let Ok(Some((peer, request))) = server.poll(now)
         {
-            // A global mute may have changed since the last periodic check.
-            self.bonds.refresh_global_rumble();
+            // Recheck before a command that can start the motors. Read-only
+            // tray refreshes use the same periodic sample as live status.
+            if request == "test-triggers"
+                || request.starts_with("test-rumble ")
+                || request.starts_with("identify ")
+            {
+                self.bonds.refresh_global_rumble();
+            }
             if request == "pair --wait" && !self.read_only {
                 self.wait_for_pairing(now, peer)?;
             } else {
@@ -2333,7 +2371,7 @@ impl<'a, R: Wireless> Session<'a, R> {
                     if self.clients.0.get(&id).is_some_and(|c| {
                         !matches!(c.link, Link::Open { .. })
                             || received.saturating_duration_since(c.last_association)
-                                < Duration::from_millis(250)
+                                < ASSOCIATION_INTERVAL
                     }) {
                         return Ok(());
                     }
@@ -2632,7 +2670,7 @@ impl<'a, R: Wireless> Session<'a, R> {
     fn tick(&mut self) -> io::Result<()> {
         match self.pair.tick(Instant::now(), &self.clients) {
             Tick::Close => {
-                self.r.release_pairing_peer()?;
+                self.r.release_pairing_peer(None)?;
                 self.finish_scan()?;
             }
             Tick::VerificationExpired => self.end_pairing(PairingFeedback::TimedOut)?,
@@ -2841,7 +2879,7 @@ pub fn run(
         }
         drop(tx);
         let result = (|| {
-            let mut inhibitor = crate::power::Inhibitor::default();
+            let mut maintenance = Maintenance::start(&session.bonds)?;
             let mut check_sleep = Instant::now();
             while !stop.load(Ordering::Relaxed) {
                 if Instant::now() >= check_sleep {
@@ -2850,7 +2888,7 @@ pub fn run(
                         return Ok(SessionEnd::Suspend);
                     }
                     let now = Instant::now();
-                    session.maintenance(&mut inhibitor, now);
+                    maintenance.update(&mut session, now)?;
                     check_sleep = now + crate::power::POLL;
                 }
                 let now = Instant::now();
@@ -2860,6 +2898,7 @@ pub fn run(
                     Err(mpsc::RecvTimeoutError::Timeout) => {}
                     Err(_) => return Err(io::Error::other("USB readers stopped")),
                 }
+                maintenance.poll(&mut session.bonds)?;
                 session.tick()?;
                 let now = Instant::now();
                 session.service(control.as_mut(), status.as_mut(), now)?;

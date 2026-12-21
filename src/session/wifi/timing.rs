@@ -1,4 +1,4 @@
-//! Opt-in diagnostics for generic cards. None of these clocks or observations
+//! Live queue timing and opt-in delivery diagnostics. No observations
 //! influence controller deadlines, delivery decisions or retransmissions.
 use super::{Mac, Rejection, Reply, feedback, frames};
 use nix::{
@@ -143,7 +143,6 @@ impl Delivery {
 
 pub(super) struct Timing {
     mac: Mac,
-    control: Vec<u8>,
     read: Option<Instant>,
     pending: VecDeque<(u64, Mac, Tx, Instant)>,
     queue: Samples,
@@ -160,10 +159,9 @@ pub(super) struct Timing {
 }
 
 impl Timing {
-    fn new(mac: Mac) -> Self {
+    pub(super) fn new(mac: Mac) -> Self {
         Self {
             mac,
-            control: nix::cmsg_space!(libc::timespec),
             read: None,
             pending: VecDeque::with_capacity(IN_FLIGHT),
             queue: Samples::new(),
@@ -179,16 +177,35 @@ impl Timing {
             truncated: 0,
         }
     }
+}
 
-    pub fn start(fd: &OwnedFd, mac: Mac) -> Self {
+// One ancillary buffer per monitor. Only the peak is needed for live status.
+// The optional recorder retains samples for its offline percentile report.
+pub(super) struct ReceiveClock {
+    control: Vec<u8>,
+    pub max_queue_us: Option<u64>,
+}
+
+impl ReceiveClock {
+    pub fn start(fd: &OwnedFd) -> Self {
         if let Err(e) = socket::setsockopt(fd, socket::sockopt::ReceiveTimestampns, &true) {
             eprintln!("Monitor receive timestamps unavailable ({e})");
         }
-        Self::new(mac)
+        Self {
+            control: nix::cmsg_space!(libc::timespec),
+            max_queue_us: None,
+        }
     }
 
-    pub fn receive(&mut self, fd: &OwnedFd, buf: &mut [u8]) -> nix::Result<usize> {
-        self.read = None;
+    pub fn receive(
+        &mut self,
+        fd: &OwnedFd,
+        buf: &mut [u8],
+        mut timing: Option<&mut Timing>,
+    ) -> nix::Result<usize> {
+        if let Some(t) = timing.as_deref_mut() {
+            t.read = None;
+        }
         let limit = buf.len();
         let mut iov = [IoSliceMut::new(buf)];
         let msg = socket::recvmsg::<()>(
@@ -198,13 +215,16 @@ impl Timing {
             MsgFlags::MSG_TRUNC,
         )?;
         if msg.bytes > limit {
-            self.truncated += 1;
+            if let Some(t) = timing {
+                t.truncated += 1;
+            }
         } else if msg.bytes > 0 {
-            self.reads += 1;
-            self.read = Some(Instant::now());
+            if let Some(t) = timing.as_deref_mut() {
+                t.reads += 1;
+                t.read = Some(Instant::now());
+            }
             // SCM_TIMESTAMPNS uses the wall clock. Compare only to a wall
             // clock reading from this receive, and skip missing/future stamps.
-            let now = SystemTime::now();
             if let Ok(mut cmsgs) = msg.cmsgs()
                 && let Some(stamp) = cmsgs.find_map(|c| match c {
                     ControlMessageOwned::ScmTimestampns(ts) => Some(ts),
@@ -212,16 +232,21 @@ impl Timing {
                 })
                 && let Ok(seconds) = u64::try_from(stamp.tv_sec())
                 && (0..1_000_000_000).contains(&stamp.tv_nsec())
-                && let Ok(elapsed) = now.duration_since(UNIX_EPOCH)
+                && let Ok(elapsed) = SystemTime::now().duration_since(UNIX_EPOCH)
                 && let Some(delay) =
                     elapsed.checked_sub(Duration::new(seconds, stamp.tv_nsec() as u32))
             {
-                self.queue.push(delay);
+                self.max_queue_us = self.max_queue_us.max(Some(delay.as_micros() as u64));
+                if let Some(t) = timing {
+                    t.queue.push(delay);
+                }
             }
         }
         Ok(msg.bytes)
     }
+}
 
+impl Timing {
     pub fn finish_input(&mut self) {
         self.read = None;
     }
@@ -663,7 +688,8 @@ mod tests {
         let rx = Socket::monitor_fd(1, AP, MonitorLayout::Extended)?;
         let tx = Socket::monitor_fd(1, AP, MonitorLayout::Extended)?;
         socket::setsockopt(&rx, socket::sockopt::RcvBuf, &4096)?;
-        let mut timing = Timing::start(&rx, AP);
+        let mut clock = ReceiveClock::start(&rx);
+        let mut timing = Timing::new(AP);
         let mut poll = vec![0; 24];
         poll[2] = 24;
         poll[4..8].copy_from_slice(&0x8000_0001u32.to_le_bytes());
@@ -674,7 +700,7 @@ mod tests {
             socket::send(tx.as_raw_fd(), &poll, MsgFlags::empty())?;
         }
         let mut buf = [0; 4096];
-        let n = timing.receive(&rx, &mut buf)?;
+        let n = clock.receive(&rx, &mut buf, Some(&mut timing))?;
         assert_eq!(&buf[..n], poll);
         assert!(matches!(
             frames::parse(&mut buf[..n], AP, MonitorLayout::Extended)
@@ -699,14 +725,23 @@ mod tests {
         let fd = OwnedFd::from(rx);
         let mut buf = [0; 32];
         let mut timing = Timing::new(AP);
+        let mut clock = ReceiveClock {
+            control: nix::cmsg_space!(libc::timespec),
+            max_queue_us: None,
+        };
         tx.send(&[7; 32])?;
-        assert_eq!(timing.receive(&fd, &mut buf)?, 32);
+        assert_eq!(clock.receive(&fd, &mut buf, Some(&mut timing))?, 32);
         assert_eq!(buf, [7; 32]);
         assert!(timing.queue.0.is_empty()); // missing timestamps are never invented
-        let mut timing = Timing::start(&fd, AP);
+        assert!(clock.max_queue_us.is_none());
+        clock = ReceiveClock::start(&fd);
+        tx.send(&[6; 32])?;
+        assert_eq!(clock.receive(&fd, &mut buf, None)?, 32);
+        assert!(clock.max_queue_us.is_some());
+        let mut timing = Timing::new(AP);
         for val in 0..4 {
             tx.send(&[val; 32])?;
-            assert_eq!(timing.receive(&fd, &mut buf)?, 32);
+            assert_eq!(clock.receive(&fd, &mut buf, Some(&mut timing))?, 32);
             assert_eq!(buf, [val; 32]);
             assert!(timing.read.is_some());
             timing.rejected(Rejection::Radiotap);
@@ -714,13 +749,16 @@ mod tests {
         }
         assert_eq!(timing.queue.0.len(), 4);
         tx.send(&[1; 33])?;
-        assert_eq!(timing.receive(&fd, &mut buf)?, 33);
+        assert_eq!(clock.receive(&fd, &mut buf, Some(&mut timing))?, 33);
         assert_eq!(timing.truncated, 1);
         assert!(timing.read.is_none());
         timing.rejected(Rejection::ShortFrame);
         tx.send(&[])?;
-        assert_eq!(timing.receive(&fd, &mut buf)?, 0);
-        assert_eq!(timing.receive(&fd, &mut buf), Err(Errno::EAGAIN));
+        assert_eq!(clock.receive(&fd, &mut buf, Some(&mut timing))?, 0);
+        assert_eq!(
+            clock.receive(&fd, &mut buf, Some(&mut timing)),
+            Err(Errno::EAGAIN)
+        );
         assert_eq!(timing.queue.0.len(), 4);
         assert_eq!(timing.reads, 4);
         assert_eq!(timing.rejections[Rejection::Radiotap as usize], 4);

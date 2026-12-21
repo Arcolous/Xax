@@ -107,6 +107,10 @@ pub(super) struct RadioPolicy {
 }
 
 impl RadioPolicy {
+    pub(super) fn retry_missed(self, adaptive: bool) -> bool {
+        self.retry_missed_pairing || adaptive
+    }
+
     // Both reference radios have measured monitor layouts and reply timing.
     pub const REFERENCE: Self = Self {
         wake_hint: WakeHint::Unknown,

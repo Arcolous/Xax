@@ -199,9 +199,10 @@ pub(crate) fn command(args: &[String]) -> io::Result<()> {
     if !running {
         let mode = if mode == Mode::Share {
             let station = Path::new("/sys/class/net").join(name);
-            nm::Sharing::default()
-                .next(&station, name)?
-                .ok_or_else(|| io::Error::other("Wi-Fi is blocked or changing state"))?
+            match nm::Sharing::default().next(&station, name)? {
+                nm::Decision::Start(mode) => mode,
+                nm::Decision::Wait(reason) => return Err(io::Error::other(reason.to_string())),
+            }
         } else {
             mode
         };
@@ -235,11 +236,28 @@ pub(crate) fn command(args: &[String]) -> io::Result<()> {
     crate::check_inputs()?;
     let port = format!("wifi:{name}");
     let station = Path::new("/sys/class/net").join(name);
+    use status::{Retry, WifiState};
+    let watcher = automatic
+        .then(|| watcher::Watcher::bind(&port))
+        .transpose()?;
+    let publish = |state| {
+        if let Some(service) = &watcher {
+            service.publish(state);
+        }
+    };
+    use nm::Decision;
     let mut waiting = false;
     let mut sharing = nm::Sharing::default();
     let preference = roam::Preference::default();
     let mut card = || {
         if Path::new(power::SLEEP).is_dir() {
+            publish(WifiState::Suspended);
+            return Ok(());
+        }
+        if watcher
+            .as_ref()
+            .is_some_and(|service| service.pause(&stop, || false))
+        {
             return Ok(());
         }
         let (session_mode, pause) = if mode == Mode::Share {
@@ -248,36 +266,49 @@ pub(crate) fn command(args: &[String]) -> io::Result<()> {
                     if !waiting {
                         eprintln!("Cannot check Wi-Fi on {name}: {e}");
                     }
-                    None
+                    publish(WifiState::Failed {
+                        reason: e.to_string(),
+                        retry: Retry::NextCheck,
+                    });
+                    waiting = true;
+                    return Ok(());
                 }
                 result => result?,
             };
             (selected, false)
         } else if supplement {
-            match nm::dedicated(name, interface::link(&station)?)? {
-                nm::Action::Wait => (None, false),
-                nm::Action::Pause => (Some(mode), true),
-                nm::Action::Leave => (Some(mode), false),
+            let link = interface::link(&station)?;
+            match nm::dedicated(name, link)? {
+                nm::Action::Wait => (
+                    Decision::Wait(match link {
+                        interface::Link::Blocked => WifiState::Blocked,
+                        interface::Link::Connected => WifiState::WaitingForDisconnect,
+                        interface::Link::Disconnected => WifiState::WaitingForNetwork,
+                    }),
+                    false,
+                ),
+                nm::Action::Pause => (Decision::Start(mode), true),
+                nm::Action::Leave => (Decision::Start(mode), false),
             }
         } else {
             if pause {
                 nm::require_reset()?;
             }
-            (Some(mode), pause)
+            (Decision::Start(mode), pause)
         };
-        let Some(session_mode) = session_mode else {
-            if !waiting {
-                let condition = if mode == Mode::Share {
-                    "Wi-Fi to be unblocked and settle"
-                } else {
-                    "a disconnected, unblocked radio"
-                };
-                println!("Waiting for {condition} on {name}.");
-                waiting = true;
+        let session_mode = match session_mode {
+            Decision::Start(mode) => mode,
+            Decision::Wait(reason) => {
+                if !waiting {
+                    println!("{name} · {reason}.");
+                    waiting = true;
+                }
+                publish(reason);
+                return Ok(());
             }
-            return Ok(());
         };
         waiting = false;
+        publish(WifiState::Starting);
         let role = if fixed { Role::Fixed } else { Role::Supplement };
         let plan = if wake {
             Plan::with_wake(name, session_mode, automatic)
@@ -292,12 +323,21 @@ pub(crate) fn command(args: &[String]) -> io::Result<()> {
             .and_then(interface::Admission::from_error);
         match plan.and_then(|mut plan| {
             plan.preference = preference.clone();
-            run(plan, name, &port, start, pause, &stop, role)
+            run(
+                plan,
+                name,
+                (&port, watcher.as_ref()),
+                start,
+                pause,
+                &stop,
+                role,
+            )
         }) {
             // Handle a confirmed stall before a concurrent carrier change
             // can hide it. Exit without a systemd restart or a second roam.
             Err(e) if reception_stalled(&e) => return Err(e),
             Err(e) if mode == Mode::Share && is_station_change(&e) => {
+                publish(WifiState::Recovering);
                 println!("{e}.");
             }
             // A dongle can arrive after the last scan and reserve this
@@ -319,16 +359,10 @@ pub(crate) fn command(args: &[String]) -> io::Result<()> {
                     if !automatic {
                         return Err(e);
                     }
-                    if admission.is_some() {
-                        eprintln!(
-                            "Cannot use {name}: {e}. Waiting for a channel or interface change."
-                        );
-                    } else {
-                        eprintln!(
-                            "Cannot use {name}: {e}. Waiting for a Wi-Fi link change. To retry, turn Xax Wi-Fi off and on."
-                        );
-                    }
-                    sharing.failed(&station, attempted, admission);
+                    let state = sharing.failed(&station, attempted, admission, &e);
+                    eprintln!("Cannot use {name}: {state}");
+                    publish(state);
+                    waiting = true;
                     return Ok(());
                 }
             }
@@ -360,6 +394,7 @@ pub(crate) fn command(args: &[String]) -> io::Result<()> {
     // Systemd already starts one service per dongle, including models
     // explicitly configured for direct USB. Without the installation the
     // foreground watcher serves the dongle itself using the stock driver.
+    let standby = || publish(WifiState::Standby);
     let target = if fixed {
         crate::watch::Target::Card(&mut card)
     } else {
@@ -374,6 +409,7 @@ pub(crate) fn command(args: &[String]) -> io::Result<()> {
             name,
             managed,
             card: &mut card,
+            standby: &standby,
         }
     };
     crate::watch::run(target, &stop, |adapter| {

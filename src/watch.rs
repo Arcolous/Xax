@@ -16,6 +16,7 @@ pub enum Target<'a> {
         name: &'a str,
         managed: bool,
         card: &'a mut dyn FnMut() -> io::Result<()>,
+        standby: &'a dyn Fn(),
     },
 }
 
@@ -102,6 +103,7 @@ fn supervise(
             name,
             managed,
             card,
+            standby,
         } = &mut target
         {
             if !dongle_present(&adapters) {
@@ -111,6 +113,7 @@ fn supervise(
                 continue;
             }
             if !using_dongle {
+                standby();
                 println!("Xbox receiver preferred. {name} will resume after unplug.");
                 using_dongle = true;
             }
@@ -231,6 +234,7 @@ mod tests {
             Target::Supplement {
                 name: "wlan0",
                 managed: false,
+                standby: &|| {},
                 card: &mut || Err(io::ErrorKind::PermissionDenied.into()),
             },
             &AtomicBool::new(false),
@@ -269,6 +273,7 @@ mod tests {
                 Target::Supplement {
                     name: "wlan0",
                     managed,
+                    standby: &|| {},
                     card: &mut card,
                 },
                 &stop,
@@ -303,6 +308,7 @@ mod tests {
                 Target::Supplement {
                     name: "wlan0",
                     managed,
+                    standby: &|| {},
                     card: &mut || panic!("unexpected wireless fallback"),
                 },
                 &stop,

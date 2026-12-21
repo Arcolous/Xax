@@ -322,6 +322,14 @@ impl Nl80211 {
         })
     }
 
+    pub fn independent(&self) -> io::Result<Self> {
+        Ok(Self {
+            socket: Socket::new(SockProtocol::NetlinkGeneric)?,
+            family: self.family,
+            mlme: self.mlme,
+        })
+    }
+
     pub fn query(&self, cmd: u8, attrs: &Attributes) -> io::Result<Vec<u8>> {
         self.socket
             .request(self.family, &[cmd, 1, 0, 0], attrs, Reply::Query)
