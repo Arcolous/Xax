@@ -142,7 +142,7 @@ pub(in crate::session::wifi) fn enrollment(
     drop(log);
     replay(&path, false)?;
     let body = fs::read_to_string(&path)?;
-    for secret in [
+    for forbidden_pattern in [
         "7e0203040506",
         "126,2,3,4,5,6",
         "7e0605040302",
@@ -156,7 +156,7 @@ pub(in crate::session::wifi) fn enrollment(
         "0x62",
         "xax-wifi-",
     ] {
-        assert!(!body.contains(secret), "{secret}");
+        assert!(!body.contains(forbidden_pattern), "{forbidden_pattern}");
     }
     assert_eq!(body.contains(r#""event":"resync""#), resync);
     if resync {
