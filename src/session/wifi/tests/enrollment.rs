@@ -154,6 +154,7 @@ enum Miss {
     Station,
     PowerOn,
     PollStall,
+    GenericPollStall,
     Encryption,
 }
 
@@ -183,6 +184,7 @@ fn enrollment(
     openssl::rand::rand_bytes(&mut salt)?;
     let dir = std::env::temp_dir().join(format!("xax-wifi-{}", crate::hex(&salt)));
     let intel = matches!(miss, Miss::IntelFirstReply | Miss::PollStall);
+    let poll_stall = matches!(miss, Miss::PollStall | Miss::GenericPollStall);
     // A second controller can be new to an already populated profile.
     let saved = Bonds::fixture([SECOND]).credential(SECOND).unwrap();
     if miss == Miss::IntelFirstReply {
@@ -211,10 +213,19 @@ fn enrollment(
         // both on enrollment and after a restart with the saved profile.
         let tx = TxCapabilities {
             basic_rates: [true; 2],
-            new_station: intel || matches!(miss, Miss::Station | Miss::PowerOn),
+            new_station: intel || poll_stall || matches!(miss, Miss::Station | Miss::PowerOn),
             ap_uapsd: intel || miss == Miss::PowerOn,
         };
-        if intel {
+        if miss == Miss::GenericPollStall {
+            radio.io.policy = hardware::Device::default().card_policy(tx);
+            radio.adaptive = Some(adaptive::Adaptive::new(
+                Mode::Dedicated(None),
+                tx,
+                false,
+                false,
+                None,
+            ));
+        } else if intel {
             radio.io.policy = intel_43f0().card_policy(tx);
         } else if tx.ap_uapsd {
             radio.io.policy = intel_card().card_policy(tx);
@@ -253,10 +264,11 @@ fn enrollment(
                     | Miss::AllPairing
                     | Miss::Station
                     | Miss::PollStall
+                    | Miss::GenericPollStall
             ) {
                 s.wifi_packet(&mut pairing_status(FIRST, 14, false), Instant::now())?;
                 assert_eq!(s.r.io.monitor_retries.get(), 1);
-                if miss == Miss::PollStall {
+                if poll_stall {
                     s.wifi_packet(&mut pairing_status(FIRST, 15, false), Instant::now())?;
                     assert!(s.pair.restart_seconds(Instant::now()).is_some());
                     assert_eq!(s.r.stations.hint, Some(FIRST));
@@ -273,11 +285,11 @@ fn enrollment(
                 }
                 assert!(s.bonds.paired().is_empty());
                 assert!(s.clients.0.is_empty());
-                assert_eq!(s.pair.retry_beacon.is_some(), miss == Miss::PollStall);
+                assert_eq!(s.pair.retry_beacon.is_some(), poll_stall);
             }
         }
         s.wifi_packet(&mut packet(FIRST, 0, &[0; 14]), Instant::now())?;
-        if miss == Miss::PollStall && !reconnect {
+        if poll_stall && !reconnect {
             let association = s.clients.0[&1].last_association;
             for i in 1..=252 {
                 s.wifi_packet(
@@ -556,4 +568,23 @@ fn guided_pairing_keeps_the_existing_first_use_approval_requirement() -> io::Res
             Miss::Diagnostic,
         )
     })
+}
+
+#[test]
+fn generic_poll_recovery_enrolls_and_reconnects_every_gamepad() -> io::Result<()> {
+    let original = (
+        0x02d1,
+        1,
+        1,
+        14,
+        metadata::gamepad_example((1, 1), 14, false),
+    );
+    for case in std::iter::once(original).chain(v2_gamepads()) {
+        enrollment(
+            crate::trust::Issuer::Microsoft,
+            case,
+            Miss::GenericPollStall,
+        )?;
+    }
+    Ok(())
 }

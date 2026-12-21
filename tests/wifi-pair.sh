@@ -33,7 +33,8 @@ print(paths[0])')
             intel_first_ intel_unconfirmed_ intel_early_ original_pad_completes_first_pairing \
             encryption_feedback feedback::tests:: timing::tests:: padded_identify generic_ht_vht \
             monitor_rejections rejected_data_does interface::report:: report_applies_each netlink::extack:: \
-            session::wifi::hardware:: session::wifi::tests::uapsd:: intel_controller_delivery intel_report
+            session::wifi::hardware:: session::wifi::tests::uapsd:: intel_controller_delivery intel_report \
+            session::wifi::tests::adaptation:: session::wifi::adaptive:: generic_poll_recovery
     fi
 fi
 if [[ ! -d /sys/class/net/$wifi/phy80211 || -e /run/xax-sleep ]]; then

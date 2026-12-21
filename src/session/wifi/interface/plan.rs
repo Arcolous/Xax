@@ -9,7 +9,7 @@ pub(in crate::session::wifi) struct Plan {
     pub history: Option<passive::History>,
     pub phy: u32,
     pub pairing_support: [pairing::Support; 2],
-    pub(super) parent: u32,
+    pub(in crate::session::wifi) parent: u32,
     pub(super) roam: Option<roam::Target>,
     pub preference: roam::Preference,
     preferred: Vec<roam::Channel>,
@@ -21,6 +21,49 @@ pub(in crate::session::wifi) struct Plan {
     handoff: nm::Handoff,
     pub policy: RadioPolicy,
     pub tx: TxCapabilities,
+}
+
+// Only retry a definite rejection while creating a private interface or
+// starting its beacon. Preserve station changes and ambiguous I/O failures.
+#[derive(Debug)]
+struct Refused {
+    message: String,
+    channel: Option<u8>,
+}
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for Refused {}
+
+pub(super) fn setup_error(context: &str, channel: Option<u8>, e: io::Error) -> io::Error {
+    use nix::libc::{EBUSY, EINVAL, ENOSPC, EOPNOTSUPP};
+    let message = format!("{context}: {e}");
+    if matches!(e.raw_os_error(), Some(EBUSY | EINVAL | ENOSPC | EOPNOTSUPP)) {
+        io::Error::other(Refused { message, channel })
+    } else {
+        io::Error::other(message)
+    }
+}
+
+fn rejection(e: &io::Error) -> Option<&Refused> {
+    e.get_ref()?.downcast_ref()
+}
+
+// With no alternate role, a rejected beacon can still be specific to
+// the primary frequency. Never retune a shared or user-pinned channel.
+fn alternate_channel(mode: Mode, scan: &[u8], error: &io::Error) -> Option<u8> {
+    let failed = rejection(error)?.channel?;
+    if mode != Mode::Dedicated(None) {
+        return None;
+    }
+    scan.iter()
+        .copied()
+        .filter(|&ch| ch != failed)
+        .min_by_key(|&ch| pairing::band(ch) == pairing::band(failed))
 }
 
 impl Survey {
@@ -99,7 +142,7 @@ impl Survey {
             Vec::new()
         };
         if ap_role == P2P_GO {
-            session_info!("Sharing with a Wi-Fi Direct group owner.");
+            session_info!("Using a Wi-Fi Direct group owner.");
         }
         let scan = match &roam {
             Some(target) => vec![target.channel],
@@ -264,7 +307,7 @@ impl Plan {
     }
 
     pub(in crate::session::wifi) fn alternate_role(&mut self) -> io::Result<()> {
-        if self.mode != Mode::Share {
+        if matches!(self.mode, Mode::Receiver { .. }) || self.wake.is_some() {
             return Err(invalid());
         }
         let next = if self.is_go() { AP } else { P2P_GO };
@@ -273,18 +316,31 @@ impl Plan {
         }
         let phy = hardware(&self.nl, self.phy)?;
         let station = query(&self.nl, self.parent)?;
-        check_station(&station, Some(frequency(self.scan[0])))?;
+        check_station(
+            &station,
+            (self.mode == Mode::Share).then(|| frequency(self.scan[0])),
+        )?;
+        let channels = permitted_channels(&phy);
         let radio = Radio {
             data: &phy,
             station: &station,
-            channels: &self.scan,
+            channels: &channels,
         };
         let support = capabilities::ModeSupport::for_role(radio, self.mode, next);
         support.check()?;
-        support
-            .combination
-            .check(&station, || health::station_interval(&self.nl, self.parent))?;
-        self.handoff = radio.handoff(next, self.policy.shared_role);
+        let allowed = radio.available(self.mode, next);
+        if !allowed.contains(&self.scan[0]) {
+            return Err(io::ErrorKind::Unsupported.into());
+        }
+        if self.mode == Mode::Share {
+            support
+                .combination
+                .check(&station, || health::station_interval(&self.nl, self.parent))?;
+        }
+        if self.mode.is_shared() {
+            self.handoff = radio.handoff(next, self.policy.shared_role);
+        }
+        self.scan.retain(|ch| allowed.contains(ch));
         self.ap_role = next;
         Ok(())
     }
@@ -408,6 +464,87 @@ impl Plan {
         Ok(idx)
     }
 
+    // A new owner socket is essential. The failed start must relinquish
+    // both interfaces before another role can reserve either name.
+    pub fn start_card(
+        self,
+        native: Mac,
+        cancelled: impl Fn() -> io::Result<bool>,
+    ) -> io::Result<(Interfaces, Vec<u8>, bool)> {
+        let (name, mode, phy, parent, mac) = (
+            self.name.clone(),
+            self.mode,
+            self.phy,
+            self.parent,
+            self.mac,
+        );
+        let (policy, tx, go) = (self.policy, self.tx, self.is_go());
+        let preference = self.preference.clone();
+        let path = Path::new("/sys/class/net").join(&name);
+        let link_before = connection(&path).ok();
+        let scan = self.scan.clone();
+        let first = match self.start() {
+            Ok(io) => return Ok((io, scan, go)),
+            Err(e) if rejection(&e).is_some() => e,
+            Err(e) => return Err(e),
+        };
+        roam::wait_for_removal(phy)?;
+        if cancelled()? {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+        let Some(link_before) = link_before else {
+            return Err(first);
+        };
+        if link_before != connection(&path)? {
+            return Err(station_changed());
+        }
+        // Inspect the live station again without requesting another roam.
+        let mut retry = Self::inspect(&name, mode, true)?;
+        if retry.phy != phy
+            || retry.parent != parent
+            || retry.mac != native
+            || retry.policy != policy
+            || retry.tx != tx
+            || retry.roam.is_some()
+            || !retry.scan.contains(&scan[0])
+        {
+            return Err(station_changed());
+        }
+        if mode == Mode::Share
+            && health::stalled_before_start(&retry.nl, parent, frequency(scan[0]))
+        {
+            return Err(io::Error::other(ReceptionStalled));
+        }
+        retry.use_saved(mac)?;
+        retry.preference = preference;
+        prefer_channel(&mut retry.scan, scan[0]);
+        if retry.is_go() == go
+            && let Err(e) = retry.alternate_role()
+        {
+            if super::super::is_station_change(&e) {
+                return Err(e);
+            }
+            let Some(channel) = alternate_channel(mode, &retry.scan, &first)
+                .filter(|_| e.kind() == io::ErrorKind::Unsupported)
+            else {
+                return Err(first);
+            };
+            retry.scan.retain(|&ch| ch != scan[0]);
+            prefer_channel(&mut retry.scan, channel);
+        }
+        if cancelled()? {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+        if link_before != connection(&path)? {
+            return Err(station_changed());
+        }
+        let go = retry.is_go();
+        let role = if go { "P2P-GO" } else { "AP" };
+        let scan = retry.scan.clone();
+        eprintln!("{first}. Retrying once with {role} on channel {}.", scan[0]);
+        Ok((retry.start()?, scan, go))
+    }
+
     pub fn start(mut self) -> io::Result<Interfaces> {
         let channel = self.scan[0];
         let monitor_name = format!("xax{}rx", self.phy);
@@ -437,11 +574,11 @@ impl Plan {
         step(Step::CreateAp);
         let ap = self
             .create(self.ap_role, &format!("xax{}ap", self.phy), Some(&self.mac))
-            .map_err(|e| io::Error::other(format!("cannot add temporary Xbox AP: {e}")))?;
+            .map_err(|e| setup_error("cannot add temporary Xbox AP", None, e))?;
         step(Step::CreateMonitor);
         let monitor = self
             .create(MONITOR, &monitor_name, None)
-            .map_err(|e| io::Error::other(format!("cannot add companion monitor: {e}")))?;
+            .map_err(|e| setup_error("cannot add companion monitor", None, e))?;
         let station = if self.mode.is_shared() {
             Station::shared(self.name, Some(monitor), watch)
         } else {
@@ -495,5 +632,60 @@ impl Plan {
             );
         }
         Ok(interfaces)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nix::libc::{EBUSY, EINVAL, ENOBUFS, ENODEV, ENOSPC, EOPNOTSUPP, EPERM, ETIMEDOUT};
+
+    #[test]
+    fn only_definite_interface_or_beacon_rejections_allow_startup_fallback() {
+        for errno in [
+            EBUSY, EINVAL, ENOSPC, EOPNOTSUPP, ENOBUFS, ENODEV, EPERM, ETIMEDOUT,
+        ] {
+            let error = io::Error::from_raw_os_error(errno);
+            assert!(rejection(&error).is_none());
+            assert_eq!(
+                rejection(&setup_error("AP", None, error)).is_some(),
+                matches!(errno, EBUSY | EINVAL | ENOSPC | EOPNOTSUPP)
+            );
+        }
+        for error in [
+            station_changed(),
+            io::Error::other(ReceptionStalled),
+            io::ErrorKind::Interrupted.into(),
+        ] {
+            assert!(rejection(&error).is_none());
+        }
+    }
+
+    #[test]
+    fn only_automatic_dedicated_beacons_can_try_another_permitted_channel() {
+        let reject = |ch| setup_error("test", ch, io::Error::from_raw_os_error(EINVAL));
+        let mode = Mode::Dedicated(None);
+        let channels = [36, 40, 1, 6];
+        assert_eq!(
+            alternate_channel(mode, &channels, &reject(Some(36))),
+            Some(1)
+        );
+        assert_eq!(
+            alternate_channel(mode, &[36, 40], &reject(Some(36))),
+            Some(40)
+        );
+        assert_eq!(alternate_channel(mode, &[36], &reject(Some(36))), None);
+        assert_eq!(alternate_channel(mode, &channels, &reject(None)), None);
+        for mode in [
+            Mode::Share,
+            Mode::Independent,
+            Mode::Dedicated(Some(36)),
+            Mode::Receiver {
+                ifindex: 3,
+                resume: None,
+            },
+        ] {
+            assert_eq!(alternate_channel(mode, &channels, &reject(Some(36))), None);
+        }
     }
 }

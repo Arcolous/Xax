@@ -2,6 +2,7 @@
 //! whole run. Every comparison gets fresh temporary interfaces and session.
 use super::*;
 use interface::{Link, fixture::Selection};
+use nm::Lowered;
 use std::os::unix::process::CommandExt;
 
 struct Service(Option<String>);
@@ -51,62 +52,6 @@ impl Drop for Service {
     fn drop(&mut self) {
         if let Err(e) = self.restore() {
             eprintln!("{e}");
-        }
-    }
-}
-
-// Never lower a connected or managed interface. Don't touch a replacement
-// card, even if it has the same name after an unplug.
-struct Lowered<'a> {
-    name: &'a str,
-    parent: u32,
-    pending: bool,
-}
-impl<'a> Lowered<'a> {
-    fn start(name: &'a str, parent: u32) -> io::Result<Self> {
-        let mut g = Self {
-            name,
-            parent,
-            pending: false,
-        };
-        if !g.idle()? || !interface::interface_up(&g.path())? {
-            return Err(io::ErrorKind::Unsupported.into());
-        }
-        g.pending = true;
-        netlink::set_link(parent, false, None)?;
-        if !g.idle()? || interface::interface_up(&g.path())? {
-            return Err(station_changed());
-        }
-        Ok(g)
-    }
-    fn path(&self) -> PathBuf {
-        Path::new("/sys/class/net").join(self.name)
-    }
-    fn idle(&self) -> io::Result<bool> {
-        let path = self.path();
-        Ok(nm::device_state(self.name)? == 10
-            && interface::link(&path)? == Link::Disconnected
-            && interface::index(&path)? == self.parent)
-    }
-    fn restore(&mut self) -> io::Result<()> {
-        if std::mem::take(&mut self.pending) {
-            if !self.idle()? {
-                return Err(station_changed());
-            }
-            if !interface::interface_up(&self.path())? {
-                netlink::set_link(self.parent, true, None)?;
-            }
-            if !interface::interface_up(&self.path())? {
-                return Err(io::Error::other("could not restore the station up flag"));
-            }
-        }
-        Ok(())
-    }
-}
-impl Drop for Lowered<'_> {
-    fn drop(&mut self) {
-        if let Err(e) = self.restore() {
-            eprintln!("Station restoration failed. {e}");
         }
     }
 }
@@ -284,7 +229,7 @@ impl<'a> Suite<'a> {
         let mut paused = log.checked(
             Step::NetworkManager,
             pause
-                .then(|| nm::Pause::start(self.name, self.parent))
+                .then(|| nm::Pause::start(self.name, self.parent, plan.phy))
                 .transpose(),
         )?;
         let mut shared = log.checked(Step::Prepare, plan.prepare_share(self.name))?;
@@ -375,7 +320,10 @@ impl<'a> Suite<'a> {
                     if self.mode == Mode::Share {
                         return Ok(End::Ineligible);
                     }
-                    lowered = Some(Lowered::start(self.name, self.parent)?);
+                    lowered = Some(
+                        Lowered::start(self.name, self.parent, run.phy)?
+                            .ok_or(io::ErrorKind::Unsupported)?,
+                    );
                 }
                 let plan = match first.take() {
                     Some(p) => p,

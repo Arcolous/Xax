@@ -51,6 +51,22 @@ pub(super) struct ModeSupport {
 }
 
 impl ModeSupport {
+    // A dedicated card may support the Xbox management types only
+    // through a group owner. Receivers always require a conventional AP.
+    pub(super) fn for_policy(radio: Radio<'_>, mode: Mode, policy: RadioPolicy) -> Self {
+        let primary = ModeSupport::read(radio, mode, policy.shared_role);
+        if matches!(mode, Mode::Dedicated(_))
+            && super::super::adaptive::eligible(mode, policy)
+            && primary.unavailable().is_some()
+        {
+            let go = ModeSupport::for_role(radio, mode, P2P_GO);
+            if go.unavailable().is_none() {
+                return go;
+            }
+        }
+        primary
+    }
+
     pub(super) fn read(radio: Radio<'_>, mode: Mode, sharing: SharedRole) -> Self {
         // A required GO must pass every check before we can share.
         if mode.is_shared() && matches!(sharing, SharedRole::RequireGroupOwner(_)) {
@@ -265,7 +281,7 @@ impl Survey {
     }
 
     pub(super) fn support(&self, mode: Mode) -> ModeSupport {
-        ModeSupport::read(self.radio(), mode, self.policy.shared_role)
+        ModeSupport::for_policy(self.radio(), mode, self.policy)
     }
 
     fn wake(&self, mode: Mode) -> Wake {
@@ -375,6 +391,13 @@ impl Survey {
                 println!("  Controller TX     U-APSD on the Xbox AP · driver-selected rates");
             } else if self.policy.driver_rate {
                 println!("  Controller TX     Host replies · driver-selected rates");
+            } else if super::super::adaptive::eligible(mode, self.policy) {
+                let fallback = if self.tx.new_station && self.tx.ap_uapsd {
+                    " · U-APSD eligible on reconnect"
+                } else {
+                    ""
+                };
+                println!("  Controller TX     Host replies · adaptive setup rates{fallback}");
             }
         }
         let wake = self.wake(mode);
@@ -847,8 +870,22 @@ pub(super) mod tests {
         ModeSupport::read(profile(go_only.bytes()), Mode::Share, SharedRole::Automatic)
             .check()
             .unwrap();
+        for mode in [DEDICATED, Mode::Dedicated(Some(36))] {
+            let go = ModeSupport::for_policy(profile(go_only.bytes()), mode, RadioPolicy::CARD);
+            go.check().unwrap();
+            assert_eq!(go.role, P2P_GO);
+            assert!(
+                ModeSupport::for_policy(profile(go_only.bytes()), mode, RadioPolicy::REFERENCE)
+                    .check()
+                    .is_err()
+            );
+        }
+        let receiver = Mode::Receiver {
+            ifindex: 4,
+            resume: None,
+        };
         assert!(
-            ModeSupport::read(profile(go_only.bytes()), DEDICATED, SharedRole::Automatic)
+            ModeSupport::for_policy(profile(go_only.bytes()), receiver, RadioPolicy::CARD)
                 .check()
                 .is_err()
         );

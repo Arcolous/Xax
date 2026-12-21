@@ -1,6 +1,21 @@
 use super::*;
 
 #[test]
+fn scan_timing_retries_each_transition_once_and_handles_cancellation() {
+    let mut timing = ScanTiming::default();
+    let mut attempts = Vec::new();
+    for active in [false, true, true, true, false, false, false, true, false] {
+        timing.update(active, |requested| {
+            attempts.push(requested);
+            Err(io::ErrorKind::TimedOut.into())
+        });
+    }
+    assert_eq!(attempts, [true, true, false, false, true, false]);
+    timing.update(false, |_| Ok(()));
+    timing.update(false, |_| panic!("restoration already succeeded"));
+}
+
+#[test]
 #[ignore = "requires the private NetworkManager bus and station in tests/wifi-toggle.sh"]
 fn live_ap_yields_to_activation() -> io::Result<()> {
     assert_eq!(std::env::var("XAX_TEST_PRIVATE_NM").as_deref(), Ok("1"));

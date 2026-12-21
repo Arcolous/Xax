@@ -107,6 +107,7 @@ pub(super) fn build(radio: Radio<'_>, device: &Path) -> Value {
     let kernel = fs::read_to_string("/proc/sys/kernel/osrelease").ok();
     let firmware = fs::read_to_string(device.join("firmware_version")).ok();
     let [low, high] = tx.basic_rates;
+    let adaptive = super::super::adaptive::eligible(Mode::Dedicated(None), policy);
     // Evaluate the station slot and radio mask across permitted channels
     // without recording the active frequency or asking to roam.
     json!({
@@ -124,9 +125,11 @@ pub(super) fn build(radio: Radio<'_>, device: &Path) -> Value {
         "controller_uapsd": policy.delivery == ControllerDelivery::DriverUapsd,
         "driver_selected_rates": policy.driver_rate,
         "prepare_first_pairing": policy.prepare_first_pairing,
-        "retry_missed_pairing": policy.retry_missed_pairing,
+        "retry_missed_pairing": policy.retry_missed_pairing || adaptive,
+        "adaptive_setup": adaptive,
         "basic_6mbps": {"2.4GHz":low,"5GHz":high},
         "dedicated_ap": role(radio, Mode::Dedicated(None), AP, policy.shared_role),
+        "dedicated_go": role(radio, Mode::Dedicated(None), P2P_GO, policy.shared_role),
         "shared_ap": role(radio, Mode::Independent, AP, policy.shared_role),
         "shared_go": role(radio, Mode::Independent, P2P_GO, policy.shared_role),
     })

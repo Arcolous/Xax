@@ -1,7 +1,7 @@
 //! Nonblocking descriptors for controller traffic and optional TX status. The receive
 //! filter runs before queuing, including when sharing a busy Wi-Fi channel.
 use super::{
-    Air, feedback,
+    Air, ControllerDelivery, feedback,
     hardware::{MonitorLayout, RadioPolicy},
     interface::Interfaces,
     timing::Timing,
@@ -379,8 +379,13 @@ impl Air for Socket {
         self.interfaces.tune(channel, pairing)
     }
 
-    fn station(&self, peer: Mac, aid: Option<u16>) -> io::Result<()> {
-        self.interfaces.station(peer, aid)
+    fn station_with(
+        &self,
+        peer: Mac,
+        aid: Option<u16>,
+        delivery: ControllerDelivery,
+    ) -> io::Result<()> {
+        self.interfaces.station_with(peer, aid, delivery)
     }
 
     fn retry_pairing(&self, frame: &[u8]) -> io::Result<()> {
@@ -397,8 +402,8 @@ impl Air for Socket {
         result
     }
 
-    fn transmit(&self, frame: &[u8], setup: bool) -> io::Result<()> {
-        let result = self.inject(radiotap(setup, self.policy().driver_rate), frame, setup);
+    fn transmit(&self, frame: &[u8], setup: bool, driver_rate: bool) -> io::Result<()> {
+        let result = self.inject(radiotap(setup, driver_rate), frame, setup);
         if setup
             && frame.first() == Some(&0x88)
             && frame.get(26..28) == Some(&[4, crate::gip::SYSTEM])

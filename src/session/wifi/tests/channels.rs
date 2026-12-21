@@ -377,7 +377,7 @@ fn failed_dedicated_retune_never_reports_or_saves_a_switch() -> io::Result<()> {
 }
 
 #[test]
-fn shared_scan_timing_tracks_ready_controllers_only() -> io::Result<()> {
+fn shared_scan_timing_covers_pairing_setup_and_play_but_excludes_read_only() -> io::Result<()> {
     let mut radio = Wifi::new(AP, vec![161], Recording::default());
     radio.shared = true;
     let mut s = Session::new(
@@ -394,8 +394,12 @@ fn shared_scan_timing_tracks_ready_controllers_only() -> io::Result<()> {
         guard.playing.load(Ordering::Relaxed)
     };
     assert!(!playing(&mut s));
-    begin_protected_discovery(&mut s, 1, FIRST, 1)?;
+    s.start_pairing(Instant::now())?;
+    assert!(playing(&mut s));
+    s.end_pairing(status::PairingFeedback::Cancelled)?;
     assert!(!playing(&mut s));
+    begin_protected_discovery(&mut s, 1, FIRST, 1)?;
+    assert!(playing(&mut s));
     s.remove(1, "incomplete setup")?;
     connect(&mut s, 1, FIRST, 2)?;
     s.read_only = true;

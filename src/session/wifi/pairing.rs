@@ -78,6 +78,8 @@ pub(super) struct Delivery {
     last_request: Option<(u16, Instant)>,
     submitted: Option<Instant>,
     monitor_tried: bool,
+    routes: [adaptive::Reply; ATTEMPTS as usize],
+    pub(super) confirmed: Option<(Mac, u8, adaptive::Reply)>,
 }
 
 impl Delivery {
@@ -100,14 +102,12 @@ impl Delivery {
             .map_or(0, |at| now.saturating_duration_since(at).as_millis())
     }
 
-    fn take_cookie(&mut self, cookie: u64, acked: bool) -> bool {
-        let Some(i) = self.cookies.iter().position(|&id| id == Some(cookie)) else {
-            return false;
-        };
+    fn take_cookie(&mut self, cookie: u64, acked: bool) -> Option<adaptive::Reply> {
+        let i = self.cookies.iter().position(|&id| id == Some(cookie))?;
         self.cookies[i] = None;
         // A previous monitor miss might describe any submission up to
         // that point. A cookie for a later submission is unambiguous.
-        acked || i >= usize::from(self.monitor_through)
+        (acked || i >= usize::from(self.monitor_through)).then_some(self.routes[i])
     }
 
     fn miss(&mut self, sequence: u16, from_cookie: bool, now: Instant) -> bool {
@@ -147,6 +147,43 @@ impl<T: Air> Wifi<T> {
         self.pairing_support[band(self.channel())]
     }
 
+    pub(super) fn retry_missed(&self) -> bool {
+        self.io.policy().retry_missed_pairing || self.adaptive.is_some()
+    }
+
+    fn preferred_reply(&self, peer: Mac) -> adaptive::Reply {
+        self.adaptive
+            .as_ref()
+            .map_or(adaptive::Reply::Ap, |a| a.reply(peer, self.channel()))
+    }
+
+    fn via_monitor(&mut self, peer: Mac) -> io::Result<bool> {
+        let frame = wire::frame(0x70, self.mac, peer, &wire::PAIR_RESPONSE);
+        let result = self.io.retry_pairing(&frame);
+        if let Err(e) = &result {
+            diagnose::send_error(diagnose::Route::Monitor, 0x70, e);
+        }
+        mark(Evidence::Submitted {
+            route: diagnose::Route::Monitor,
+            accepted: result.is_ok(),
+        });
+        match result {
+            Ok(()) => {
+                self.delivery.monitor_tried = true;
+                self.delivery.routes[usize::from(self.delivery.sent)] = adaptive::Reply::Monitor;
+                self.delivery.sent += 1;
+                if self.delivery.sent == 1 {
+                    self.delivery.submitted = Some(Instant::now());
+                } else {
+                    session_info!("Wi-Fi pairing retry submitted via monitor at requested 6 Mb/s.");
+                }
+                Ok(true)
+            }
+            Err(e) if tx_rejected(&e) || e.kind() == io::ErrorKind::TimedOut => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
     pub(super) fn submit_pairing(&mut self, peer: Mac) -> io::Result<bool> {
         if self.delivery.sent >= ATTEMPTS || self.delivery.finished() {
             return Ok(false);
@@ -156,45 +193,22 @@ impl<T: Air> Wifi<T> {
             self.stations.hint = Some(peer);
         }
         let monitor = match self.pairing_support() {
-            Support::MonitorRetry | Support::Station => self.delivery.missed != 0,
+            Support::MonitorRetry | Support::Station => {
+                self.delivery.missed != 0
+                    || (self.delivery.sent == 0
+                        && self.preferred_reply(peer) == adaptive::Reply::Monitor)
+            }
             Support::MonitorFirst => self.delivery.sent == 0,
             _ => false,
         };
         let mut deferred_refusal = None;
         let report_refusal =
             |e| eprintln!("Monitor pairing retry unavailable ({e}). Using AP replies.");
-        if monitor && !self.delivery.monitor_tried {
-            let frame = wire::frame(0x70, self.mac, peer, &wire::PAIR_RESPONSE);
-            let result = self.io.retry_pairing(&frame);
-            if let Err(e) = &result {
-                diagnose::send_error(diagnose::Route::Monitor, 0x70, e);
-            }
-            mark(Evidence::Submitted {
-                route: diagnose::Route::Monitor,
-                accepted: result.is_ok(),
-            });
-            match result {
-                Ok(()) => {
-                    self.delivery.monitor_tried = true;
-                    self.delivery.sent += 1;
-                    if self.delivery.sent == 1 {
-                        self.delivery.submitted = Some(Instant::now());
-                    } else {
-                        session_info!(
-                            "Wi-Fi pairing retry submitted via monitor at requested 6 Mb/s."
-                        );
-                    }
-                    return Ok(true);
-                }
-                Err(e) if tx_rejected(&e) || e.kind() == io::ErrorKind::TimedOut => {
-                    return Ok(false);
-                }
-                Err(e)
-                    if matches!(
-                        e.kind(),
-                        io::ErrorKind::Unsupported | io::ErrorKind::InvalidInput
-                    ) =>
-                {
+        let tried_monitor = monitor && !self.delivery.monitor_tried;
+        if tried_monitor {
+            match self.via_monitor(peer) {
+                Ok(sent) => return Ok(sent),
+                Err(e) if unsupported(&e) => {
                     // A monitor refusal says nothing about NEW_STATION on
                     // the AP. Still allow that path after two missed replies.
                     self.delivery.monitor_tried = true;
@@ -222,11 +236,40 @@ impl<T: Air> Wifi<T> {
         if let Some(e) = deferred_refusal {
             report_refusal(e);
         }
+        // An explicit refusal did not transmit anything. A busy socket,
+        // missing cookie or timeout is never a reason to duplicate a reply.
+        let other_players = self.adaptive.is_some() && !self.peers.is_empty();
+        if self.adaptive.is_some()
+            && !tried_monitor
+            && matches!(
+                self.pairing_support(),
+                Support::MonitorRetry | Support::Station
+            )
+            && sent.as_ref().is_err_and(unsupported)
+        {
+            let result = self.via_monitor(peer);
+            if !matches!(result, Ok(true)) && self.delivery.sent == 0 {
+                self.release_pairing_peer()?;
+            }
+            if other_players && result.as_ref().is_err_and(unsupported) {
+                // Both routes were definitely refused. Keep the original
+                // invitation and other controllers alive for a fresh sync.
+                return Ok(false);
+            }
+            return result;
+        }
         if !matches!(sent, Ok(Some(_))) && self.delivery.sent == 0 {
             self.release_pairing_peer()?;
         }
+        if other_players && sent.as_ref().is_err_and(unsupported) {
+            return Ok(false);
+        }
         if let Some(cookie) = sent? {
-            self.delivery.cookies[usize::from(self.delivery.sent)] = Some(cookie);
+            let index = usize::from(self.delivery.sent);
+            self.delivery.cookies[index] = Some(cookie);
+            if self.stations.hint == Some(peer) {
+                self.delivery.routes[index] = adaptive::Reply::Prepared;
+            }
             self.delivery.sent += 1;
             if self.delivery.sent == 1 {
                 self.delivery.submitted = Some(Instant::now());
@@ -252,7 +295,7 @@ impl<T: Air> Session<'_, Wifi<T>> {
     ) -> Option<u8> {
         let delivery = &self.r.delivery;
         let now = received.max(Instant::now());
-        if !self.r.io.policy().retry_missed_pairing
+        if !self.r.retry_missed()
             || !delivery.associated
             || delivery.resync
             || !delivery.missed_both()
@@ -306,9 +349,9 @@ impl<T: Air> Session<'_, Wifi<T>> {
         invited: bool,
     ) -> io::Result<()> {
         let current = now.max(Instant::now());
-        if self.r.io.policy().retry_missed_pairing
+        if self.r.retry_missed()
             && self.pair.candidate == Some(peer)
-            && self.r.delivery.missed_both()
+            && (self.r.adaptive.is_some() || self.r.delivery.missed_both())
             && self.r.delivery.window.is_none_or(|until| current >= until)
         {
             return Ok(());
@@ -365,7 +408,9 @@ impl<T: Air> Session<'_, Wifi<T>> {
             // Some pads give no power-on hint. On the selected Intel card
             // try NEW_STATION once, before the first AP reply. A prior
             // power-on attempt or unconfirmed TX already used that chance.
-            if self.r.io.policy().prepare_first_pairing
+            if (self.r.io.policy().prepare_first_pairing
+                || (self.clients.0.is_empty()
+                    && self.r.preferred_reply(peer) == adaptive::Reply::Prepared))
                 && self.r.delivery.window != Some(self.pair.until)
                 && self.r.stations.hint.is_none()
             {
@@ -403,12 +448,10 @@ impl<T: Air> Session<'_, Wifi<T>> {
             }
             let signal = signal.map(|v| format!(" · {v} dBm")).unwrap_or_default();
             let request = if retry { "retry" } else { "request" };
-            let route = if self.r.stations.hint.is_some() {
-                "AP with temporary station"
-            } else if self.r.delivery.monitor_tried {
-                "Monitor"
-            } else {
-                "AP"
+            let route = match self.r.delivery.routes[0] {
+                adaptive::Reply::Prepared => "AP with temporary station",
+                adaptive::Reply::Monitor => "Monitor",
+                adaptive::Reply::Ap => "AP",
             };
             let result = match self.r.delivery.submitted {
                 Some(at) => format!(
@@ -436,18 +479,29 @@ impl<T: Air> Session<'_, Wifi<T>> {
         // A late positive report during the provisional association
         // cancels recovery too. Do not count late negative duplicates.
         if self.r.delivery.finished()
-            && !(acked && self.r.io.policy().retry_missed_pairing && self.r.delivery.missed_both())
+            && !(acked && self.r.retry_missed() && self.r.delivery.missed_both())
         {
             return Ok(());
         }
-        if let Some(cookie) = cookie
-            && !self.r.delivery.take_cookie(cookie, acked)
-        {
-            return Ok(());
-        }
+        // A positive monitor report can be ambiguous after a retry.
+        // An AP cookie identifies the corresponding submission exactly.
+        let delivery = &mut self.r.delivery;
+        let route = match cookie {
+            Some(id) => match delivery.take_cookie(id, acked) {
+                Some(route) => Some(route),
+                None => return Ok(()),
+            },
+            None if delivery.sent == 1 => Some(delivery.routes[0]),
+            None => None,
+        };
         let elapsed = self.r.delivery.elapsed_ms(now);
         if acked {
             diagnose::status(ReplyKind::Pairing, true, cookie.is_some(), Some(tx));
+            if self.r.adaptive.is_some() {
+                // The invitation still has to finish and deliver input.
+                // Cancellation or a new window must discard this evidence.
+                self.r.delivery.confirmed = route.map(|r| (peer, self.r.channel(), r));
+            }
             self.r.delivery.acknowledged = true;
             self.r.delivery.failed_at = None;
             self.close_retry_beacon()?;
@@ -455,7 +509,14 @@ impl<T: Air> Session<'_, Wifi<T>> {
             session_info!("Pairing ACK · {tx} · {elapsed} ms after first submission.");
         } else if self.r.delivery.miss(tx.sequence, cookie.is_some(), now) {
             diagnose::status(ReplyKind::Pairing, false, cookie.is_some(), Some(tx));
-            if self.r.delivery.sent == 1 {
+            if self.r.delivery.sent == 1
+                && !(self.r.adaptive.is_some()
+                    && self
+                        .r
+                        .delivery
+                        .window
+                        .is_none_or(|until| now.max(Instant::now()) >= until))
+            {
                 self.r.pair(peer)?;
             }
             session_info!("Pairing reply without ACK · {tx} · {elapsed} ms after first submission");
@@ -523,7 +584,7 @@ impl<T: Air> Session<'_, Wifi<T>> {
         };
         // A temporary station is optional for resync. Its refusal must
         // not leave the controller waiting without a beacon or a prompt.
-        if !self.prepare_station(peer, now, window)? && !self.r.io.policy().retry_missed_pairing {
+        if !self.prepare_station(peer, now, window)? && !self.r.retry_missed() {
             return Ok(());
         }
         if now.max(Instant::now()) >= window {

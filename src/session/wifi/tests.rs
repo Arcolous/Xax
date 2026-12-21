@@ -1,4 +1,5 @@
 //! Shared session fixtures and the mac80211_hwsim integration entry point.
+mod adaptation;
 mod channels;
 mod discovery;
 mod enrollment;
@@ -32,11 +33,14 @@ struct Recording {
     rejections: RefCell<Vec<Rejection>>,
     cookie: Cell<u64>,
     last_setup: Cell<bool>,
+    rates: RefCell<Vec<bool>>,
+    deliveries: RefCell<Vec<ControllerDelivery>>,
     beacons: RefCell<Vec<bool>>,
     changes: RefCell<Vec<(u8, bool)>>,
     tune_error: Cell<Option<i32>>,
     frames: RefCell<Vec<Vec<u8>>>,
     monitor_retries: Cell<u8>,
+    monitor_error: Cell<Option<i32>>,
     stations: RefCell<Vec<(Mac, bool)>>,
     station_error: Cell<Option<i32>>,
     error: Cell<Option<i32>>,
@@ -48,11 +52,14 @@ impl Default for Recording {
             rejections: RefCell::default(),
             cookie: Cell::default(),
             last_setup: Cell::default(),
+            rates: RefCell::default(),
+            deliveries: RefCell::default(),
             beacons: RefCell::default(),
             changes: RefCell::default(),
             tune_error: Cell::default(),
             frames: RefCell::default(),
             monitor_retries: Cell::default(),
+            monitor_error: Cell::default(),
             stations: RefCell::default(),
             station_error: Cell::default(),
             error: Cell::default(),
@@ -84,7 +91,13 @@ impl Air for Recording {
         Ok(())
     }
 
-    fn station(&self, peer: Mac, aid: Option<u16>) -> io::Result<()> {
+    fn station_with(
+        &self,
+        peer: Mac,
+        aid: Option<u16>,
+        delivery: ControllerDelivery,
+    ) -> io::Result<()> {
+        self.deliveries.borrow_mut().push(delivery);
         self.stations.borrow_mut().push((peer, aid.is_some()));
         if let Some(errno) = self.station_error.take() {
             return Err(io::Error::from_raw_os_error(errno));
@@ -94,16 +107,20 @@ impl Air for Recording {
 
     fn retry_pairing(&self, frame: &[u8]) -> io::Result<()> {
         self.monitor_retries.set(self.monitor_retries.get() + 1);
-        self.transmit(frame, true)
+        if let Some(errno) = self.monitor_error.take() {
+            return Err(io::Error::from_raw_os_error(errno));
+        }
+        self.transmit(frame, true, false)
     }
 
     fn management(&self, frame: &[u8]) -> io::Result<u64> {
-        self.transmit(frame, false)?;
+        self.transmit(frame, false, false)?;
         self.cookie.set(self.cookie.get() + 1);
         Ok(self.cookie.get())
     }
 
-    fn transmit(&self, frame: &[u8], setup: bool) -> io::Result<()> {
+    fn transmit(&self, frame: &[u8], setup: bool, driver_rate: bool) -> io::Result<()> {
+        self.rates.borrow_mut().push(driver_rate);
         self.last_setup.set(setup);
         if let Some(errno) = self.error.take() {
             return Err(io::Error::from_raw_os_error(errno));

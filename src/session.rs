@@ -2537,6 +2537,9 @@ impl<'a, R: Wireless> Session<'a, R> {
         // A saved pad can keep polling a dead association after failed
         // discovery or authentication. A real power-off needs no reply.
         let client = &self.clients.0[&id];
+        if reason == Retirement::Metadata && matches!(client.link, Link::Open { .. }) {
+            self.r.identify_timeout(id);
+        }
         if matches!(
             reason,
             Retirement::Metadata | Retirement::SecurityTimeout | Retirement::SecurityFailed

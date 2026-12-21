@@ -189,7 +189,8 @@ pub(crate) fn command(args: &[String]) -> io::Result<()> {
             "Experimental Wi-Fi wake. Unrelated traffic may wake the PC. Use the installed Xax sleep hook and keep a manual wake method available."
         );
     }
-    if wake || pause || supplement || mode == Mode::Share {
+    // Even a manual dedicated run can temporarily lower an idle station.
+    if running || testing || mode == Mode::Share {
         signal_hook::flag::register(signal_hook::consts::SIGHUP, stop.clone())?;
     }
     if testing {

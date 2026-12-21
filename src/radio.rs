@@ -193,6 +193,8 @@ pub trait Wireless {
         self.gip(id, peer, true, packet)?;
         self.disassociate(peer)
     }
+    // Optional transport feedback before an unprotected discovery timeout.
+    fn identify_timeout(&mut self, _id: u8) {}
     fn remove(&mut self, id: u8) -> io::Result<()>;
     // Native USB radio firmware monitors link activity itself.
     fn received(&mut self, _id: u8, _at: std::time::Instant, _data: &[u8]) -> io::Result<()> {

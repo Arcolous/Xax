@@ -1,0 +1,605 @@
+use super::*;
+use adaptive::{Adaptive, Profile, Reply, Tx};
+use nix::libc::{EAGAIN, EBUSY, EEXIST, EINVAL, ENOBUFS, EOPNOTSUPP, EPERM, ETIMEDOUT};
+
+fn card(caps: TxCapabilities, preferred: Option<Profile>) -> Wifi<Recording> {
+    let io = Recording {
+        policy: hardware::Device::default().card_policy(caps),
+        ..Recording::default()
+    };
+    let mode = Mode::Dedicated(None);
+    let mut radio = Wifi::new(AP, vec![36, 40, 1], io);
+    radio.pairing_support = pairing::Support::select(mode, caps);
+    radio.adaptive = Some(Adaptive::new(
+        mode,
+        caps,
+        false,
+        true,
+        preferred.map(|p| (FIRST, p)),
+    ));
+    radio
+}
+
+fn preference(tx: Tx, reply: Reply) -> Profile {
+    Profile {
+        go: false,
+        down: true,
+        channel: 36,
+        tx,
+        reply,
+    }
+}
+
+fn panda() -> hardware::Device {
+    hardware::Device {
+        driver: Some("mt76x0u".into()),
+        bus: Some(hardware::Bus::Usb),
+        vendor: Some("0e8d".into()),
+        product: Some("7610".into()),
+    }
+}
+
+#[test]
+fn successful_first_identify_keeps_measured_card_and_receiver_rates() -> io::Result<()> {
+    let receiver = Mode::Receiver {
+        ifindex: 42,
+        resume: None,
+    };
+    let mt7922 = hardware::tests::mt7922_card().card_policy(FULL_TX);
+    let intel = intel_43f0().card_policy(FULL_TX);
+    let panda = panda().card_policy(FULL_TX);
+    for (mode, channel, policy, driver_rate) in [
+        (receiver, 11, RadioPolicy::REFERENCE, false),
+        (Mode::Share, 44, mt7922, false),
+        (Mode::Dedicated(None), 36, mt7922, false),
+        (Mode::Share, 161, intel, true),
+        (Mode::Dedicated(None), 36, panda, false),
+        (Mode::Dedicated(None), 1, panda, false),
+    ] {
+        let io = Recording {
+            policy,
+            ..Recording::default()
+        };
+        let mut r = Wifi::new(AP, vec![channel], io);
+        r.pairing_support = pairing::Support::select(mode, FULL_TX);
+        if adaptive::eligible(mode, policy) {
+            r.adaptive = Some(Adaptive::new(mode, FULL_TX, false, true, None));
+        }
+        let now = Instant::now();
+        let mut s = Session::new(&mut r, false, now, Bonds::fixture([FIRST]));
+        s.wifi_packet(&mut packet(FIRST, 0, &[0; 14]), now)?;
+        let hello = hello(0, 0x045e, 0x02d1, [1, 1, 279, 2]);
+        s.wifi_packet(&mut packet(FIRST, 0x1188, &hello), now)?;
+        poll(&mut s, FIRST)?;
+        let identify = s.r.io.frames.borrow().last().unwrap().clone();
+        assert_eq!(&identify[24..], [6, 0, 4, SYSTEM, 1, 0]);
+        let seq = u16::from_le_bytes([identify[22], identify[23]]);
+        s.r.peers.get_mut(&1).unwrap().acknowledge_identify(seq, 1);
+        poll(&mut s, FIRST)?;
+        assert_eq!(s.r.io.frames.borrow().last().unwrap()[0], 0xc8);
+        assert_eq!(s.r.peers[&1].delivery, ControllerDelivery::HostManaged);
+        assert!(
+            s.r.io.rates.borrow()[1..]
+                .iter()
+                .all(|&driver| driver == driver_rate)
+        );
+        assert!(s.r.io.stations.borrow().is_empty());
+        assert!(s.r.io.changes.borrow().is_empty());
+    }
+    Ok(())
+}
+
+#[test]
+fn only_ordinary_card_defaults_are_adaptive() {
+    let receiver = Mode::Receiver {
+        ifindex: 42,
+        resume: None,
+    };
+    assert!(!adaptive::eligible(receiver, RadioPolicy::CARD));
+    for mode in [Mode::Dedicated(None), Mode::Share, Mode::Independent] {
+        for policy in [
+            RadioPolicy::REFERENCE,
+            hardware::tests::mt7922_card().card_policy(FULL_TX),
+            intel_43f0().card_policy(FULL_TX),
+            intel_card().card_policy(FULL_TX),
+        ] {
+            assert!(!adaptive::eligible(mode, policy));
+        }
+        assert!(adaptive::eligible(mode, panda().card_policy(FULL_TX)));
+        assert!(adaptive::eligible(mode, RadioPolicy::CARD));
+    }
+}
+
+#[test]
+fn explicit_pairing_refusal_can_use_one_monitor_reply_without_a_cookie() -> io::Result<()> {
+    for errno in [EOPNOTSUPP, EINVAL, EBUSY, EAGAIN, ENOBUFS, ETIMEDOUT] {
+        let now = Instant::now();
+        let mut radio = card(FULL_TX, None);
+        let mut s = Session::new(&mut radio, false, now, Bonds::fixture([]));
+        s.start_pairing(now)?;
+        s.r.io.error.set(Some(errno));
+        s.wifi_packet(&mut packet(FIRST, 0x70, &[0x70, 1]), now)?;
+        let accepted = matches!(errno, EOPNOTSUPP | EINVAL);
+        assert_eq!(s.r.io.monitor_retries.get(), u8::from(accepted));
+        assert_eq!(s.r.delivery.sent, u8::from(accepted));
+        assert_eq!(s.r.io.cookie.get(), 0);
+        assert_eq!(s.bonds.invited(FIRST, now), accepted);
+        s.expire_wifi(now + Duration::from_secs(8))?;
+        assert_eq!(s.r.delivery.missed, 0);
+        assert_eq!(s.r.io.frames.borrow().len(), usize::from(accepted));
+        assert!(s.r.io.stations.borrow().is_empty());
+    }
+    for (errno, caps) in [(EPERM, FULL_TX), (EOPNOTSUPP, TxCapabilities::default())] {
+        let mut radio = card(caps, None);
+        radio.io.error.set(Some(errno));
+        assert_eq!(radio.pair(FIRST).unwrap_err().raw_os_error(), Some(errno));
+        assert_eq!(radio.io.monitor_retries.get(), 0);
+    }
+    Ok(())
+}
+
+#[test]
+fn remembered_pairing_route_stays_on_the_confirmed_band_and_channel() -> io::Result<()> {
+    for route in [Reply::Monitor, Reply::Prepared, Reply::Ap] {
+        for channel in [36, 40, 1] {
+            let mut radio = card(FULL_TX, Some(preference(Tx::Fixed, route)));
+            radio.tune(channel, false)?;
+            let now = Instant::now();
+            let mut s = Session::new(&mut radio, false, now, Bonds::fixture([]));
+            s.start_pairing(now)?;
+            // Pairing restarts on the preferred channel. Model the next scan stop.
+            s.r.tune(channel, true)?;
+            s.wifi_packet(&mut packet(FIRST, 0x70, &[0x70, 1]), now)?;
+            assert_eq!(
+                s.r.io.monitor_retries.get(),
+                u8::from(channel == 36 && route == Reply::Monitor)
+            );
+            assert_eq!(
+                s.r.stations.hint.is_some(),
+                channel == 36 && route == Reply::Prepared
+            );
+            assert_eq!(s.r.delivery.sent, 1);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn identify_retry_changes_only_this_peer_after_a_matching_ack() -> io::Result<()> {
+    for err in [None, Some(ENOBUFS), Some(EOPNOTSUPP)] {
+        let mut radio = card(FULL_TX, None);
+        let mut s = Session::new(
+            &mut radio,
+            false,
+            Instant::now(),
+            Bonds::fixture([FIRST, SECOND]),
+        );
+        for mac in [FIRST, SECOND] {
+            s.wifi_packet(&mut packet(mac, 0, &[0; 14]), Instant::now())?;
+        }
+        s.r.io.frames.borrow_mut().clear();
+        s.r.io.rates.borrow_mut().clear();
+        let cmd = gip::packet(4, SYSTEM, 1, &[]);
+        s.r.gip(1, FIRST, false, &cmd)?;
+        poll(&mut s, FIRST)?;
+        s.r.io.error.set(err);
+        poll(&mut s, FIRST)?;
+        if err == Some(ENOBUFS) {
+            assert_eq!(s.r.peers[&1].tx, Some(Tx::Fixed));
+            assert_eq!(s.r.peers[&1].sequence.get(), 16);
+            poll(&mut s, FIRST)?;
+        }
+        let station = s.r.peers.get_mut(&1).unwrap();
+        station.acknowledge_identify(0, 2);
+        station.acknowledge_identify(16, 2);
+        assert_eq!(station.tx, Some(Tx::Fixed));
+        station.acknowledge_identify(16, 1);
+        let expected = if err == Some(EOPNOTSUPP) {
+            Tx::Fixed
+        } else {
+            Tx::DriverRate
+        };
+        assert_eq!(station.tx, Some(expected));
+        assert_eq!(s.r.peers[&2].tx, Some(Tx::Fixed));
+        assert_eq!(s.r.io.rates.borrow()[..2], [false, true]);
+        let sent = s.r.io.frames.borrow();
+        assert_eq!(sent.len(), 2);
+        assert_eq!(&sent[0][26..], cmd);
+        assert_eq!(&sent[1][26..], cmd);
+        assert_eq!(&sent[1][22..24], [16, 0]);
+    }
+    Ok(())
+}
+
+#[test]
+fn a_delayed_first_ack_keeps_the_panda_rate_even_when_both_copies_arrive() -> io::Result<()> {
+    let mut r = card(FULL_TX, None);
+    r.io.policy = panda().card_policy(FULL_TX);
+    let mut s = Session::new(&mut r, false, Instant::now(), Bonds::fixture([FIRST]));
+    s.wifi_packet(&mut packet(FIRST, 0, &[0; 14]), Instant::now())?;
+    s.r.peers[&1].sequence.set(0xfff0);
+    s.r.gip(1, FIRST, false, &gip::packet(4, SYSTEM, 7, &[]))?;
+    poll(&mut s, FIRST)?;
+    poll(&mut s, FIRST)?;
+    let station = s.r.peers.get_mut(&1).unwrap();
+    station.acknowledge_identify(0xfff0, 7);
+    station.acknowledge_identify(0, 7);
+    assert_eq!(station.tx, Some(Tx::Fixed));
+    poll(&mut s, FIRST)?;
+    assert_eq!(s.r.io.rates.borrow().last(), Some(&false));
+    Ok(())
+}
+
+fn expire_identify(s: &mut Session<Wifi<Recording>>, slot: u8, mac: Mac) -> io::Result<()> {
+    let hello = hello(0, 0x045e, 0x02d1, [1, 1, 279, 2]);
+    s.wifi_packet(&mut packet(mac, 0x1188, &hello), Instant::now())?;
+    drain(s, slot)?;
+    let ep = s
+        .clients
+        .0
+        .get_mut(&slot)
+        .unwrap()
+        .endpoints
+        .get_mut(&0)
+        .unwrap();
+    ep.request = Some(expired_request());
+    s.tick()?;
+    assert!(!s.r.peers.contains_key(&slot));
+    Ok(())
+}
+
+#[test]
+fn only_repeated_plain_identify_timeouts_enable_uapsd_on_a_fresh_association() -> io::Result<()> {
+    for caps in [
+        FULL_TX,
+        TxCapabilities {
+            new_station: false,
+            ..FULL_TX
+        },
+        TxCapabilities {
+            ap_uapsd: false,
+            ..FULL_TX
+        },
+    ] {
+        let mut radio = card(caps, None);
+        let mut s = Session::new(
+            &mut radio,
+            false,
+            Instant::now(),
+            Bonds::fixture([FIRST, SECOND]),
+        );
+        connect(&mut s, 1, FIRST, 9)?;
+        let other = s.r.peers[&1].tx;
+        let last = if caps.ap_uapsd && caps.new_station {
+            Tx::Uapsd
+        } else {
+            Tx::Fixed
+        };
+        for tx in [Tx::Fixed, Tx::DriverRate, last] {
+            s.wifi_packet(&mut packet(SECOND, 0, &[0; 14]), Instant::now())?;
+            assert_eq!(s.r.peers[&2].tx, Some(tx));
+            assert_eq!(s.r.peers[&2].delivery, tx.delivery());
+            assert_eq!(s.r.stations.owned.contains_key(&SECOND), tx == Tx::Uapsd);
+            if tx == Tx::Uapsd {
+                assert_eq!(
+                    s.r.io.deliveries.borrow().last(),
+                    Some(&ControllerDelivery::DriverUapsd)
+                );
+            }
+            expire_identify(&mut s, 2, SECOND)?;
+            assert!(s.r.stations.owned.is_empty());
+            assert!(s.clients.0[&1].input_ready());
+            assert_eq!(s.r.peers[&1].tx, other);
+            assert!(s.r.io.changes.borrow().is_empty());
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn unsupported_uapsd_falls_back_but_uncertain_or_existing_stations_never_do() -> io::Result<()> {
+    for errno in [EOPNOTSUPP, EEXIST, EBUSY, ETIMEDOUT] {
+        let mut r = card(FULL_TX, Some(preference(Tx::Uapsd, Reply::Ap)));
+        r.io.station_error.set(Some(errno));
+        let result = r.associate(1, FIRST);
+        if errno == ETIMEDOUT {
+            assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
+        } else {
+            assert_eq!(result?, errno == EOPNOTSUPP);
+        }
+        assert_eq!(r.io.frames.borrow().len(), usize::from(errno == EOPNOTSUPP));
+        assert!(r.stations.owned.is_empty());
+        if errno == EOPNOTSUPP {
+            assert_eq!(r.peers[&1].tx, Some(Tx::DriverRate));
+            assert_eq!(r.peers[&1].delivery, ControllerDelivery::HostManaged);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn learned_uapsd_replaces_a_plain_temporary_entry_before_association() -> io::Result<()> {
+    let mut r = card(FULL_TX, Some(preference(Tx::Uapsd, Reply::Prepared)));
+    r.stations
+        .prepare_hint(&r.io, FIRST, Instant::now() + Duration::from_secs(5))?;
+    assert!(r.associate(1, FIRST)?);
+    assert_eq!(
+        *r.io.stations.borrow(),
+        [(FIRST, true), (FIRST, false), (FIRST, true)]
+    );
+    assert_eq!(r.io.deliveries.borrow()[2], ControllerDelivery::DriverUapsd);
+    assert_eq!(r.stations.hint, None);
+    assert!(r.peers[&1].skip_empty);
+    Ok(())
+}
+
+#[test]
+fn working_observations_require_encrypted_input_once_per_association() -> io::Result<()> {
+    let mut r = card(FULL_TX, None);
+    let mut s = Session::new(&mut r, false, Instant::now(), Bonds::fixture([FIRST]));
+    let guard = interface::Guard::default();
+    identify(&mut s, 1, FIRST, 1)?;
+    s.confirm_channel(&guard);
+    assert!(guard.observations.lock().unwrap().is_empty());
+    let input = gip::packet(0x20, 0, 1, &[0; 14]);
+    s.wifi_packet(&mut encrypted(FIRST, 1, 2, &input), Instant::now())?;
+    for _ in 0..5 {
+        s.confirm_channel(&guard);
+    }
+    assert_eq!(guard.observations.lock().unwrap().len(), 1);
+    s.remove(1, "test")?;
+    connect(&mut s, 1, FIRST, 2)?;
+    s.confirm_channel(&guard);
+    let observations = guard.observations.lock().unwrap();
+    assert_eq!(observations.len(), 2);
+    assert_eq!(observations[0].profile, observations[1].profile);
+    Ok(())
+}
+
+#[test]
+fn acknowledgement_cancels_the_alternate_rate_and_protected_failure_cannot_advance_it()
+-> io::Result<()> {
+    let mut r = card(FULL_TX, None);
+    let mut s = Session::new(&mut r, false, Instant::now(), Bonds::fixture([FIRST]));
+    s.wifi_packet(&mut packet(FIRST, 0, &[0; 14]), Instant::now())?;
+    s.r.gip(1, FIRST, false, &gip::packet(4, SYSTEM, 1, &[]))?;
+    poll(&mut s, FIRST)?;
+    s.r.peers.get_mut(&1).unwrap().acknowledge_identify(0, 1);
+    poll(&mut s, FIRST)?;
+    assert_eq!(s.r.peers[&1].tx, Some(Tx::Fixed));
+    assert_eq!(s.r.io.frames.borrow().last().unwrap()[0], 0xc8);
+    s.remove(1, "test")?;
+    begin_protected_discovery(&mut s, 1, FIRST, 1)?;
+    s.clients
+        .0
+        .get_mut(&1)
+        .unwrap()
+        .endpoints
+        .get_mut(&0)
+        .unwrap()
+        .request = Some(expired_request());
+    s.tick()?;
+    assert!(s.r.peers.is_empty());
+    s.wifi_packet(&mut packet(FIRST, 0, &[0; 14]), Instant::now())?;
+    assert_eq!(s.r.peers[&1].tx, Some(Tx::Fixed));
+    Ok(())
+}
+
+#[test]
+fn exhausted_settings_prioritize_another_band_only_on_the_next_idle_scan() -> io::Result<()> {
+    let mut r = card(FULL_TX, None);
+    let mut s = Session::new(&mut r, false, Instant::now(), Bonds::fixture([FIRST]));
+    let deadline = s.pair.until;
+    for _ in 0..3 {
+        s.wifi_packet(&mut packet(FIRST, 0, &[0; 14]), Instant::now())?;
+        expire_identify(&mut s, 1, FIRST)?;
+    }
+    assert!(s.r.io.changes.borrow().is_empty());
+    assert_eq!(s.r.channel(), 36);
+    assert_eq!(s.pair.until, deadline);
+    s.pair.next_scan = Some(Instant::now());
+    s.tick()?;
+    assert_eq!(s.r.channel(), 1);
+    assert_eq!(s.r.scan, [36, 1, 40]);
+    s.wifi_packet(&mut packet(FIRST, 0, &[0; 14]), Instant::now())?;
+    assert_eq!(s.r.peers[&1].tx, Some(Tx::Fixed));
+    Ok(())
+}
+
+#[test]
+fn a_rejected_ap_never_consumes_an_attempt_or_exceeds_the_invitation_budget() -> io::Result<()> {
+    let now = Instant::now();
+    let mut r = card(FULL_TX, None);
+    let mut s = Session::new(&mut r, false, now, Bonds::fixture([]));
+    s.start_pairing(now)?;
+    let sync = || packet(FIRST, 0x70, &[0x70, 1]);
+    s.r.io.error.set(Some(EOPNOTSUPP));
+    s.wifi_packet(&mut sync(), now)?;
+    s.r.io.error.set(Some(EOPNOTSUPP));
+    s.wifi_packet(&mut pairing_status(FIRST, 1, false), now)?;
+    s.wifi_packet(&mut pairing_status(FIRST, 2, false), now)?;
+    assert_eq!(s.r.stations.hint, Some(FIRST));
+    s.r.io.error.set(Some(EOPNOTSUPP));
+    s.wifi_packet(&mut sync(), now)?;
+    s.wifi_packet(&mut sync(), now)?;
+    assert_eq!(s.r.delivery.sent, 3);
+    assert_eq!(s.r.io.frames.borrow().len(), 3);
+    assert_eq!(s.r.io.monitor_retries.get(), 3);
+    assert_eq!(s.r.io.cookie.get(), 0);
+    assert!(!s.bonds.admits(SECOND, now));
+    Ok(())
+}
+
+#[test]
+fn only_completed_pairing_can_supply_the_reply_route_for_a_saved_controller() -> io::Result<()> {
+    for cancel in [true, false] {
+        let now = Instant::now();
+        let mut r = card(FULL_TX, None);
+        let mut s = Session::new(&mut r, false, now, Bonds::fixture([FIRST]));
+        s.start_pairing(now)?;
+        s.r.io.error.set(Some(EOPNOTSUPP));
+        s.wifi_packet(&mut packet(FIRST, 0x70, &[0x70, 1]), now)?;
+        s.wifi_packet(&mut pairing_status(FIRST, 1, true), now)?;
+        assert!(s.r.delivery.acknowledged);
+        if cancel {
+            s.end_pairing(status::PairingFeedback::Cancelled)?;
+        }
+        connect(&mut s, 1, FIRST, 1)?;
+        let guard = interface::Guard::default();
+        s.confirm_channel(&guard);
+        let observation = guard.observations.lock().unwrap()[0];
+        assert_eq!(observation.reply_confirmed, !cancel);
+        assert_eq!(
+            observation.profile.reply,
+            if cancel { Reply::Ap } else { Reply::Monitor }
+        );
+        assert_eq!(observation.profile.tx, Tx::Fixed);
+    }
+    Ok(())
+}
+
+#[test]
+fn authentication_grace_does_not_renew_an_expired_pairing_window() -> io::Result<()> {
+    let now = Instant::now();
+    let mut r = card(FULL_TX, None);
+    let mut s = Session::new(&mut r, false, now, Bonds::fixture([]));
+    s.start_pairing(now)?;
+    let end = now + Duration::from_secs(1);
+    s.pair.until = end;
+    let sync = || packet(FIRST, 0x70, &[0x70, 1]);
+    s.wifi_packet(&mut sync(), now)?;
+    assert!(s.bonds.invited(FIRST, end));
+    s.wifi_packet(&mut pairing_status(FIRST, 1, false), end)?;
+    s.wifi_packet(&mut sync(), end)?;
+    assert_eq!(s.r.delivery.sent, 1);
+    assert_eq!(s.r.io.frames.borrow().len(), 1);
+    assert!(s.pair.retry_beacon.is_none());
+    assert!(s.r.stations.hint.is_none());
+    Ok(())
+}
+
+#[test]
+fn cached_controller_delivery_cannot_change_another_player_or_trap_a_silent_pad() -> io::Result<()>
+{
+    let now = Instant::now();
+    let mut r = card(FULL_TX, Some(preference(Tx::Uapsd, Reply::Monitor)));
+    let mut s = Session::new(&mut r, false, now, Bonds::fixture([FIRST, SECOND]));
+    s.wifi_packet(&mut packet(FIRST, 0, &[0; 14]), now)?;
+    assert_eq!(s.r.peers[&1].tx, Some(Tx::Uapsd));
+    assert_eq!(s.r.adaptive.as_ref().unwrap().reply(SECOND, 36), Reply::Ap);
+    s.wifi_packet(&mut packet(SECOND, 0, &[0; 14]), now)?;
+    assert_eq!(s.r.peers[&2].tx, Some(Tx::Fixed));
+    s.expire_wifi(now + Duration::from_secs(5))?;
+    assert!(s.r.stations.owned.is_empty());
+    s.wifi_packet(&mut packet(FIRST, 0, &[0; 14]), Instant::now())?;
+    assert_eq!(s.r.peers[&1].tx, Some(Tx::Fixed));
+    Ok(())
+}
+
+#[test]
+fn refused_uapsd_after_both_host_rates_does_not_stick_or_retune_a_live_link() -> io::Result<()> {
+    let mut r = card(FULL_TX, None);
+    let mut s = Session::new(&mut r, false, Instant::now(), Bonds::fixture([FIRST]));
+    for tx in [Tx::Fixed, Tx::DriverRate, Tx::Uapsd] {
+        assert_eq!(s.r.adaptive.as_ref().unwrap().select(FIRST, 36), tx);
+        if tx == Tx::Uapsd {
+            s.r.io.station_error.set(Some(EINVAL));
+        }
+        s.wifi_packet(&mut packet(FIRST, 0, &[0; 14]), Instant::now())?;
+        assert_eq!(s.r.peers[&1].delivery, ControllerDelivery::HostManaged);
+        expire_identify(&mut s, 1, FIRST)?;
+    }
+    assert!(s.r.io.changes.borrow().is_empty());
+    assert_eq!(s.r.scan, [36, 1, 40]);
+    assert_eq!(s.r.adaptive.as_ref().unwrap().select(FIRST, 36), Tx::Fixed);
+    Ok(())
+}
+
+#[test]
+fn returning_to_the_starting_mode_cannot_confirm_a_handoff_as_a_new_start() -> io::Result<()> {
+    let mut r = card(FULL_TX, None);
+    r.adaptive = Some(Adaptive::new(
+        Mode::Independent,
+        FULL_TX,
+        false,
+        false,
+        None,
+    ));
+    let mut s = Session::new(&mut r, false, Instant::now(), Bonds::fixture([FIRST]));
+    let guard = interface::Guard::default();
+    guard.transition(interface::Transition::Shared);
+    s.confirm_channel(&guard);
+    connect(&mut s, 1, FIRST, 1)?;
+    s.confirm_channel(&guard);
+    guard.transition(interface::Transition::Independent(vec![36, 1]));
+    s.confirm_channel(&guard);
+    assert!(!guard.playing.load(Ordering::Relaxed));
+    assert!(guard.observations.lock().unwrap().is_empty());
+    assert!(s.clients.0[&1].input_ready());
+    Ok(())
+}
+
+#[test]
+fn pairing_route_refusals_never_disconnect_an_existing_player() -> io::Result<()> {
+    for caps in [FULL_TX, TxCapabilities::default()] {
+        let mut r = card(caps, None);
+        let mut s = Session::new(&mut r, false, Instant::now(), Bonds::fixture([FIRST]));
+        connect(&mut s, 1, FIRST, 1)?;
+        let now = Instant::now();
+        s.start_pairing(now)?;
+        let until = s.pair.until;
+        s.r.io.error.set(Some(EOPNOTSUPP));
+        s.r.io.monitor_error.set(Some(EINVAL));
+        let sync = || packet(SECOND, 0x70, &[0x70, 1]);
+        s.wifi_packet(&mut sync(), now)?;
+        assert_eq!(s.r.delivery.sent, 0);
+        assert!(s.pair.accepts(now));
+        assert_eq!(s.pair.until, until);
+        assert!(!s.bonds.admits(SECOND, now));
+        assert!(s.clients.0[&1].input_ready());
+        s.wifi_packet(&mut sync(), now)?;
+        assert!(s.bonds.invited(SECOND, now));
+        assert!(s.clients.0[&1].input_ready());
+        assert!(s.r.io.changes.borrow().is_empty());
+    }
+    Ok(())
+}
+
+#[test]
+fn a_rejected_second_rate_cannot_loop_on_the_first_one() -> io::Result<()> {
+    let mut r = card(FULL_TX, None);
+    let mut s = Session::new(&mut r, false, Instant::now(), Bonds::fixture([FIRST]));
+    for tx in [Tx::Fixed, Tx::DriverRate] {
+        s.wifi_packet(&mut packet(FIRST, 0, &[0; 14]), Instant::now())?;
+        assert_eq!(s.r.peers[&1].tx, Some(tx));
+        if tx == Tx::DriverRate {
+            s.r.io.error.set(Some(EOPNOTSUPP));
+        }
+        expire_identify(&mut s, 1, FIRST)?;
+    }
+    assert_eq!(s.r.adaptive.as_ref().unwrap().select(FIRST, 36), Tx::Uapsd);
+    Ok(())
+}
+
+#[test]
+fn exhausted_delivery_can_prioritize_the_other_band_across_scan_wrap() -> io::Result<()> {
+    for (scan, channel, expected) in [
+        (vec![36, 1, 6, 11], 1, 36),
+        (vec![36, 1, 40, 44], 40, 1),
+        (vec![36, 1, 40, 44], 44, 1),
+        (vec![36, 40, 44], 40, 44),
+    ] {
+        let mut r = card(FULL_TX, None);
+        r.scan = scan;
+        r.tune(channel, false)?;
+        r.io.changes.borrow_mut().clear();
+        r.prioritize_other_band();
+        assert!(r.io.changes.borrow().is_empty());
+        assert_eq!(r.channel(), channel);
+        r.next_channel(false)?;
+        assert_eq!(r.channel(), expected);
+        r.restore_preferred_channel()?;
+        assert_eq!(r.channel(), 36);
+    }
+    Ok(())
+}

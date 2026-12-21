@@ -301,7 +301,7 @@ impl Fixture {
                 }
             })
             .map(|r| r == P2P_GO);
-        let dedicated = ModeSupport::read(radio, Mode::Dedicated(None), policy.shared_role)
+        let dedicated = ModeSupport::for_policy(radio, Mode::Dedicated(None), policy)
             .check()
             .is_ok();
         let support = pairing::Support::select(mode, self.tx);

@@ -1,6 +1,7 @@
 //! Reserve the radio identity, run a session and release resources in
 //! order, including on a receiver handoff or suspend.
 use super::*;
+use crate::session::ReconnectChannel;
 
 pub(crate) fn receiver(
     adapter: &crate::usb::Adapter,
@@ -62,6 +63,53 @@ impl Drop for InterfaceCleanup {
     }
 }
 
+// A per-mode hint can be older than the radio's last input, including
+// when a read-only session borrowed the dongle's confirmed channel.
+fn startup_hint(
+    mode: Mode,
+    scan: &mut [u8],
+    reconnect: &mut Option<ReconnectChannel>,
+    hint: Option<adaptive::Profile>,
+) -> Option<adaptive::Profile> {
+    let profile = hint?;
+    if mode == Mode::Dedicated(None) && *reconnect != Some(ReconnectChannel::Confirmed) {
+        let first = mode.prefer_saved(scan, Some(profile.channel));
+        if reconnect.is_some() {
+            *reconnect = Some(first);
+        }
+    }
+    (profile.channel == scan[0]).then_some(profile)
+}
+
+#[test]
+fn confirmed_saved_channels_override_older_settings_even_without_a_writer() {
+    use adaptive::{Profile, Reply, Tx};
+    let hint = Profile {
+        channel: 1,
+        go: true,
+        down: false,
+        tx: Tx::Fixed,
+        reply: Reply::Ap,
+    };
+    let mut scan = [36, 40, 1];
+    let mut first = Some(ReconnectChannel::Confirmed);
+    let mode = Mode::Dedicated(None);
+    assert_eq!(startup_hint(mode, &mut scan, &mut first, Some(hint)), None);
+    assert_eq!(scan, [36, 40, 1]);
+    first = Some(ReconnectChannel::Candidate);
+    assert_eq!(
+        startup_hint(Mode::Independent, &mut scan, &mut first, Some(hint)),
+        None
+    );
+    assert_eq!(scan, [36, 40, 1]);
+    assert_eq!(
+        startup_hint(mode, &mut scan, &mut first, Some(hint)),
+        Some(hint)
+    );
+    assert_eq!(scan[0], 1);
+    assert_eq!(first, Some(ReconnectChannel::Confirmed));
+}
+
 pub(super) fn run(
     mut plan: Plan,
     name: &str,
@@ -87,6 +135,7 @@ pub(super) fn run(
     // restoration of the shared or paused station, including on errors.
     let mut active = None;
     let mut paused;
+    let mut lowered;
     let mut shared;
     let mut cleanup;
     let _reservation = control_socket::reserve(plan.mac)?;
@@ -111,7 +160,7 @@ pub(super) fn run(
         ));
     }
     let mac = plan.mac;
-    let (saved, reconnect) =
+    let (saved, mut reconnect) =
         saved::Channel::prepare(plan.mode, start, &mut plan.scan, &bonds, native, mac);
     let mut status = status::Server::bind(port)?;
     let shared_radio = plan.mode == Mode::Share;
@@ -120,32 +169,99 @@ pub(super) fn run(
     if cancelled() {
         return Ok(None);
     }
+    let mode = plan.mode;
+    let tx = plan.tx;
+    let adapt = adaptive::eligible(mode, plan.policy)
+        && !matches!(start, Start::TestWake | Start::Triggers);
+    let cache = adapt
+        .then(|| adaptive::Cache::open(&plan, native, &bonds))
+        .flatten();
+    let hint = |scan: &[u8]| cache.as_ref().and_then(|c| c.preferred(scan, tx));
+    let profile = hint(&plan.scan);
+    let first = startup_hint(mode, &mut plan.scan, &mut reconnect, profile);
+    // Release an idle desktop station before AP creation. Declare the
+    // guards above the owner so teardown runs in the inverse order.
+    let dedicated = matches!(mode, Mode::Dedicated(_));
+    paused = (dedicated && pause)
+        .then(|| nm::Pause::start(name, plan.parent, plan.phy))
+        .transpose()?;
+    lowered = if dedicated && adapt && plan.wake.is_none() && first.is_none_or(|p| p.down) {
+        nm::Lowered::start(name, plan.parent, plan.phy)?
+    } else {
+        None
+    };
+    let down =
+        dedicated && adapt && !interface::interface_up(&Path::new("/sys/class/net").join(name))?;
+    if cancelled() {
+        return Ok(None);
+    }
     shared = plan.prepare_share(name)?;
     if cancelled() {
         return Ok(None);
     }
-    // A best-effort 5 GHz move can change the initial channel. Publish
-    // only the verified final plan and keep history available for selection.
-    let channel = plan.scan[0];
-    let scan = plan.scan.clone();
-    let saved = match plan.mode {
+    // A roam may have changed the channel. Only use a matching, currently
+    // legal hint. Explicit channels and the station's primary always win.
+    let preferred = hint(&plan.scan).filter(|p| p.down == down);
+    if let Some(profile) = preferred
+        && plan.wake.is_none()
+        && profile.channel == plan.scan[0]
+        && profile.go != plan.is_go()
+        && let Err(e) = plan.alternate_role()
+    {
+        if is_station_change(&e) {
+            return Err(e);
+        }
+        eprintln!("Saved Wi-Fi role unavailable ({e}). Using the current plan.");
+    }
+    let preferred = preferred.and_then(|p| Some((cache.as_ref()?.controller(&bonds)?, p)));
+    let channel = match mode {
         Mode::Share if !start.read_only() => Some(saved::Channel::load(&bonds, native)),
         _ => saved,
-    }
-    .map(|channel| saved::Writer {
-        channel,
-        radio: native,
-        history: plan.history.take(),
-    });
+    };
+    let saved =
+        (!start.read_only() && (channel.is_some() || cache.is_some())).then(|| saved::Writer {
+            channel,
+            cache,
+            radio: native,
+            history: plan.history.take(),
+        });
     let pairing_support = plan.pairing_support;
     let trigger = plan.wake;
     let phy = plan.phy;
     cleanup = (shared.is_none() && !matches!(role, Role::Receiver(..))).then(|| InterfaceCleanup {
         phy,
-        wait: shared_mode,
+        wait: shared_mode || paused.is_some() || lowered.is_some(),
     });
-    let io = socket::Socket::bind(plan.start()?, mac)?;
-    paused = pause.then(|| io.interfaces.pause_nm(name)).transpose()?;
+    let planned_channel = plan.scan[0];
+    let supplement = matches!(role, Role::Supplement);
+    let yield_card = || -> io::Result<bool> {
+        Ok(cancelled() || (supplement && crate::watch::dongle_present(&usb::adapters()?)))
+    };
+    let (interfaces, scan, go) = if adapt && trigger.is_none() {
+        if yield_card()? {
+            return Ok(None);
+        }
+        let started = plan.start_card(native, yield_card).inspect_err(|e| {
+            if (reception_stalled(e) || is_station_change(e))
+                && let Some(guard) = &mut shared
+            {
+                guard.suppress_return();
+            }
+        });
+        match started {
+            Err(e) if e.kind() == io::ErrorKind::Interrupted && yield_card()? => return Ok(None),
+            other => other?,
+        }
+    } else {
+        let scan = plan.scan.clone();
+        let go = plan.is_go();
+        (plan.start()?, scan, go)
+    };
+    let channel = scan[0];
+    if channel != planned_channel && reconnect.is_some() {
+        reconnect = Some(ReconnectChannel::Candidate);
+    }
+    let io = socket::Socket::bind(interfaces, mac)?;
     // The status socket already reserves this port. Only accept commands
     // once the session can process them without waiting for a roam.
     let mut control = control_socket::Server::new(control_socket::adapter(port)?)?;
@@ -153,6 +269,9 @@ pub(super) fn run(
     let mut radio = Wifi::new(mac, scan, io);
     if radio.io.policy().diagnostics && std::env::var("XAX_WIFI_TIMING").as_deref() == Ok("1") {
         radio.io.enable_timing(mac);
+    }
+    if adapt {
+        radio.adaptive = Some(adaptive::Adaptive::new(mode, tx, go, down, preferred));
     }
     radio.shared = shared_radio;
     radio.pairing_support = pairing_support;
@@ -193,7 +312,6 @@ pub(super) fn run(
     if trial.is_none() {
         session.resume_gamepads(mac);
     }
-    let supplement = matches!(role, Role::Supplement);
     let result =
         channels.guard(role, saved, &mut shared, |guard| {
             let result = session.listen(stop, guard, Some(&mut control), &mut status, |s, now| {
@@ -288,6 +406,9 @@ pub(super) fn run(
                 guard.wait = false;
             }
             roam::wait_for_removal(phy)?;
+            if let Some(guard) = &mut lowered {
+                guard.restore()?;
+            }
             if let Some(guard) = &mut paused {
                 guard.restore()?;
             }

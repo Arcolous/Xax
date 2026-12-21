@@ -677,24 +677,47 @@ pub(super) fn restore_service(name: &str) -> io::Result<()> {
         .ok_or_else(|| io::Error::other("missing Wi-Fi service directory"))?;
     // A failed release must not prevent cleanup of the other mode.
     let shared = super::roam::restore_service(name);
+    let lowered = Lowered::recover(name);
+    let shared = shared.and(lowered);
     let saved = match fs::read_to_string(&file) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return shared,
         result => result?,
     };
-    restore(
-        name,
-        saved.trim().parse().map_err(io::Error::other)?,
-        Some(&file),
-    )?;
+    // Older releases recorded only the interface index.
+    let mut fields = saved.split_whitespace();
+    let index = fields
+        .next()
+        .ok_or(io::ErrorKind::InvalidData)?
+        .parse()
+        .map_err(io::Error::other)?;
+    let phy = fields
+        .next()
+        .map(str::parse)
+        .transpose()
+        .map_err(io::Error::other)?;
+    if fields.next().is_some() {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    restore(name, index, phy, Some(&file))?;
     shared
 }
 
-fn restore(name: &str, index: u32, file: Option<&Path>) -> io::Result<()> {
+fn same_station(path: &Path, index: u32, phy: Option<u32>) -> io::Result<bool> {
+    if !path.join("phy80211").try_exists()? || interface::index(path)? != index {
+        return Ok(false);
+    }
+    match phy {
+        Some(phy) => Ok(fs::read_to_string(path.join("phy80211/index"))?
+            .trim()
+            .parse::<u32>()
+            == Ok(phy)),
+        None => Ok(true),
+    }
+}
+
+fn restore(name: &str, index: u32, phy: Option<u32>, file: Option<&Path>) -> io::Result<()> {
     let path = Path::new("/sys/class/net").join(name);
-    if path.join("phy80211").try_exists()?
-        && interface::index(&path)? == index
-        && state(name)? == 10
-    {
+    if same_station(&path, index, phy)? && state(name)? == 10 && same_station(&path, index, phy)? {
         nmcli(&["device", "set", name, "managed", "reset"])?;
         println!("NetworkManager runtime override removed from {name}.");
     }
@@ -704,18 +727,122 @@ fn restore(name: &str, index: u32, file: Option<&Path>) -> io::Result<()> {
     Ok(())
 }
 
+// Only a disconnected, unmanaged station may release its radio slot.
+// Remember the exact link we changed. A replacement, a connected link
+// or an interface already down at startup must never be raised on exit.
+pub(super) struct Lowered<'a> {
+    name: &'a str,
+    parent: u32,
+    phy: u32,
+    pending: bool,
+}
+
+impl<'a> Lowered<'a> {
+    pub fn start(name: &'a str, parent: u32, phy: u32) -> io::Result<Option<Self>> {
+        let mut guard = Self {
+            name,
+            parent,
+            phy,
+            pending: false,
+        };
+        if !interface::interface_up(&guard.path())? {
+            return Ok(None);
+        }
+        match guard.idle() {
+            // Leave the link up when NetworkManager is restarting.
+            Err(e) if e.kind() == io::ErrorKind::NotConnected => return Ok(None),
+            Err(e) => return Err(e),
+            Ok(false) => return Ok(None),
+            Ok(true) => (),
+        }
+        interface::check_idle_station(parent, phy)?;
+        if let Some(file) = marker(name, "lowered") {
+            write!(fs::File::create_new(file)?, "{parent} {phy}")?;
+        }
+        guard.pending = true;
+        netlink::set_link(parent, false, None)?;
+        if !guard.idle()? || interface::interface_up(&guard.path())? {
+            return Err(super::station_changed());
+        }
+        Ok(Some(guard))
+    }
+
+    fn path(&self) -> PathBuf {
+        Path::new("/sys/class/net").join(self.name)
+    }
+
+    fn idle(&self) -> io::Result<bool> {
+        let path = self.path();
+        Ok((!network_manager_present() || state(self.name)? == 10)
+            && interface::link(&path)? == Link::Disconnected
+            && same_station(&path, self.parent, Some(self.phy))?)
+    }
+
+    fn recover(name: &str) -> io::Result<()> {
+        let Some(file) = marker(name, "lowered") else {
+            return Ok(());
+        };
+        let saved = match fs::read_to_string(file) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            result => result?,
+        };
+        let (parent, phy) = saved
+            .trim()
+            .split_once(' ')
+            .ok_or(io::ErrorKind::InvalidData)?;
+        let phy = phy.parse().map_err(io::Error::other)?;
+        super::roam::wait_for_removal(phy)?;
+        let mut guard = Lowered {
+            name,
+            parent: parent.parse().map_err(io::Error::other)?,
+            phy,
+            pending: true,
+        };
+        guard.restore()
+    }
+
+    pub fn restore(&mut self) -> io::Result<()> {
+        if !std::mem::take(&mut self.pending) {
+            return Ok(());
+        }
+        if !self.idle()? {
+            return Err(super::station_changed());
+        }
+        if !interface::interface_up(&self.path())? {
+            interface::check_idle_station(self.parent, self.phy)?;
+            netlink::set_link(self.parent, true, None)?;
+        }
+        if !interface::interface_up(&self.path())? {
+            return Err(io::Error::other("could not restore the station up flag"));
+        }
+        if let Some(file) = marker(self.name, "lowered") {
+            fs::remove_file(file)?;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Lowered<'_> {
+    fn drop(&mut self) {
+        if let Err(e) = self.restore() {
+            eprintln!("Station restoration failed. {e}");
+        }
+    }
+}
+
 pub(super) struct Pause<'a> {
     name: &'a str,
     index: u32,
+    phy: u32,
     marker: Option<PathBuf>,
     pending: bool,
 }
 
 impl<'a> Pause<'a> {
-    pub fn start(name: &'a str, index: u32) -> io::Result<Self> {
+    pub fn start(name: &'a str, index: u32, phy: u32) -> io::Result<Self> {
         let path = Path::new("/sys/class/net").join(name);
         if state(name)? != 30
-            || interface::index(&path)? != index
+            || !same_station(&path, index, Some(phy))?
             || interface::link(&path)? != Link::Disconnected
         {
             return Err(io::Error::new(
@@ -726,16 +853,17 @@ impl<'a> Pause<'a> {
         // Arm cleanup before the operation in case its D-Bus reply is lost.
         let marker = marker(name, "paused");
         if let Some(path) = &marker {
-            write!(fs::File::create_new(path)?, "{index}")?;
+            write!(fs::File::create_new(path)?, "{index} {phy}")?;
         }
         let guard = Self {
             name,
             index,
+            phy,
             marker,
             pending: true,
         };
         nmcli(&["device", "set", name, "managed", "no"])?;
-        if state(name)? != 10 || interface::index(&path)? != index {
+        if state(name)? != 10 || !same_station(&path, index, Some(phy))? {
             return Err(io::Error::other(
                 "NetworkManager did not release the idle station",
             ));
@@ -746,7 +874,12 @@ impl<'a> Pause<'a> {
 
     pub fn restore(&mut self) -> io::Result<()> {
         if std::mem::take(&mut self.pending) {
-            restore(self.name, self.index, self.marker.as_deref())?;
+            restore(
+                self.name,
+                self.index,
+                Some(self.phy),
+                self.marker.as_deref(),
+            )?;
         }
         Ok(())
     }

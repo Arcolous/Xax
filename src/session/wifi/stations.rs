@@ -25,7 +25,14 @@ fn station_add_uncertain(error: &io::Error) -> bool {
 // so its next poll can release the queued frame. Never submit it twice.
 pub(super) struct PowerOff {
     frame: Option<Vec<u8>>,
+    driver_rate: bool,
     until: Instant,
+}
+
+pub(super) enum Admission {
+    Ready,
+    Unsupported,
+    Deferred,
 }
 
 #[derive(Default)]
@@ -37,11 +44,20 @@ pub(super) struct Stations {
 
 impl Stations {
     pub(super) fn add(&mut self, io: &impl Air, peer: Mac) -> io::Result<()> {
+        self.add_with(io, peer, io.policy().delivery)
+    }
+
+    fn add_with(
+        &mut self,
+        io: &impl Air,
+        peer: Mac,
+        delivery: ControllerDelivery,
+    ) -> io::Result<()> {
         // A slot can be reassigned while its old owner's power-off is pending.
         let aid = (1..=2007)
             .find(|id| !self.owned.values().any(|used| used == id))
             .ok_or_else(|| io::Error::other("no free Xbox AP association ID"))?;
-        io.station(peer, Some(aid))?;
+        io.station_with(peer, Some(aid), delivery)?;
         self.owned.insert(peer, aid);
         Ok(())
     }
@@ -104,26 +120,40 @@ impl Stations {
         Ok(())
     }
 
-    pub(super) fn admit(&mut self, io: &impl Air, id: u8, peer: Mac) -> io::Result<bool> {
-        if io.policy().delivery == ControllerDelivery::DriverUapsd {
+    pub(super) fn admit(
+        &mut self,
+        io: &impl Air,
+        id: u8,
+        peer: Mac,
+        delivery: ControllerDelivery,
+    ) -> io::Result<Admission> {
+        if delivery == ControllerDelivery::DriverUapsd {
+            // A plain temporary entry lacks the U-APSD queue attributes.
+            if self.hint == Some(peer) && io.policy().delivery != delivery {
+                self.release_hint(io)?;
+            }
             // The session has admitted this address. Transfer a matching
             // pairing entry, or install one even on a saved reconnect.
             if self.hint == Some(peer) {
                 self.hint = None;
             }
             if !self.owned.contains_key(&peer)
-                && let Err(e) = self.add(io, peer)
+                && let Err(e) = self.add_with(io, peer, delivery)
             {
                 if station_add_uncertain(&e) {
                     return Err(e);
                 }
-                eprintln!("Slot {id} · Could not add Xbox AP station ({e}). Association deferred.");
-                return Ok(false);
+                eprintln!("Slot {id} · Could not add Xbox AP station ({e}).");
+                return Ok(if super::unsupported(&e) {
+                    Admission::Unsupported
+                } else {
+                    Admission::Deferred
+                });
             }
         } else if self.hint == Some(peer) {
             self.release_hint(io)?;
         }
-        Ok(true)
+        Ok(Admission::Ready)
     }
 
     pub(super) fn release_peer(&mut self, io: &impl Air, peer: Mac) -> io::Result<()> {
@@ -150,11 +180,12 @@ impl Stations {
         Ok(())
     }
 
-    pub(super) fn queue_power_off(&mut self, peer: Mac, frame: Vec<u8>) {
+    pub(super) fn queue_power_off(&mut self, peer: Mac, frame: Vec<u8>, driver_rate: bool) {
         self.power_offs.insert(
             peer,
             PowerOff {
                 frame: Some(frame),
+                driver_rate,
                 until: Instant::now() + Duration::from_millis(250),
             },
         );
@@ -179,7 +210,7 @@ impl Stations {
                     let Some(frame) = &off.frame else {
                         return Ok(true);
                     };
-                    match io.transmit(frame, false) {
+                    match io.transmit(frame, false, off.driver_rate) {
                         Ok(()) => {
                             if self.owned.contains_key(&peer) {
                                 off.frame = None;

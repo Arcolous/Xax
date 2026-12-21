@@ -5,6 +5,7 @@
 //! The hardware module resolves device rules. The interface module plans
 //! and owns Linux interfaces. The socket module handles packet I/O.
 //! Stations tracks kernel AP entries independently of each peer's queue.
+mod adaptive;
 mod ccmp;
 mod command;
 pub(super) mod diagnose;
@@ -129,9 +130,24 @@ trait Air {
     fn beacon(&self, pairing: bool) -> io::Result<()>;
     fn tune(&self, channel: u8, pairing: bool) -> io::Result<()>;
     fn retry_pairing(&self, frame: &[u8]) -> io::Result<()>;
-    fn station(&self, peer: Mac, aid: Option<u16>) -> io::Result<()>;
+    fn station_with(
+        &self,
+        peer: Mac,
+        aid: Option<u16>,
+        delivery: ControllerDelivery,
+    ) -> io::Result<()>;
+    fn station(&self, peer: Mac, aid: Option<u16>) -> io::Result<()> {
+        self.station_with(peer, aid, self.policy().delivery)
+    }
     fn management(&self, frame: &[u8]) -> io::Result<u64>;
-    fn transmit(&self, frame: &[u8], setup: bool) -> io::Result<()>;
+    fn transmit(&self, frame: &[u8], setup: bool, driver_rate: bool) -> io::Result<()>;
+}
+
+fn unsupported(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::Unsupported | io::ErrorKind::InvalidInput
+    )
 }
 
 fn tx_rejected(error: &io::Error) -> bool {
@@ -152,6 +168,7 @@ struct Wifi<T> {
     stations: stations::Stations,
     pairing_support: [pairing::Support; 2],
     delivery: pairing::Delivery,
+    adaptive: Option<adaptive::Adaptive>,
     #[cfg(test)]
     trial_peers: Option<Vec<Mac>>,
     #[cfg(test)]
@@ -165,6 +182,25 @@ struct Wifi<T> {
 }
 
 impl<T: Air> Wifi<T> {
+    // Keep the return channel at index zero and the current channel
+    // selected, including when the scan must wrap to reach the other band.
+    fn prioritize_other_band(&mut self) {
+        let current = self.channel();
+        let different = |&ch: &u8| pairing::band(ch) != pairing::band(current);
+        let next = self.selected + 1;
+        if let Some(i) = self.scan[next..].iter().position(different) {
+            self.scan[next..=next + i].rotate_right(1);
+        } else if let Some(i) = self.scan[..self.selected].iter().position(different) {
+            if i == 0 {
+                self.scan[self.selected..].rotate_left(1);
+                self.selected = self.scan.len() - 1;
+            } else {
+                self.scan[i..=self.selected].rotate_left(1);
+                self.selected -= 1;
+            }
+        }
+    }
+
     fn new(mac: Mac, scan: Vec<u8>, io: T) -> Self {
         Self {
             mac,
@@ -176,6 +212,7 @@ impl<T: Air> Wifi<T> {
             stations: stations::Stations::default(),
             pairing_support: [pairing::Support::ApOnly; 2],
             delivery: pairing::Delivery::default(),
+            adaptive: None,
             #[cfg(test)]
             trial_peers: None,
             #[cfg(test)]
@@ -218,8 +255,51 @@ impl<T: Air> Wifi<T> {
 }
 
 impl<T: Air> Session<'_, Wifi<T>> {
+    fn confirm_settings(&mut self, guard: &interface::Guard) {
+        if self.r.stopping {
+            return;
+        }
+        let channel = self.r.channel();
+        let Some(adaptive) = &mut self.r.adaptive else {
+            return;
+        };
+        for (&id, peer) in &mut self.r.peers {
+            if !peer.reported
+                && let Some(tx) = peer.tx
+                && self.clients.0.get(&id).is_some_and(|client| {
+                    client.mac == peer.mac && client.input_ready() && client.retirement().is_none()
+                })
+            {
+                let reply = if self.pair.last_paired == Some(peer.mac) {
+                    self.r
+                        .delivery
+                        .confirmed
+                        .take()
+                        .filter(|&(mac, ch, _)| mac == peer.mac && ch == channel)
+                        .map(|(_, _, route)| route)
+                } else {
+                    None
+                };
+                let observation = adaptive.success(peer.mac, channel, tx, reply);
+                peer.reported = true;
+                if !self.read_only && adaptive.cacheable {
+                    let mut observations = guard.observations.lock().unwrap();
+                    if observations.len() < usize::from(super::MAX_SLOTS) {
+                        observations.push(observation);
+                    }
+                }
+            }
+        }
+    }
+
     fn confirm_channel(&mut self, guard: &interface::Guard) {
         if let Some(next) = guard.take_transition() {
+            // The station context changed. Never attribute live handoff
+            // results to the previous mode's startup settings.
+            if let Some(adaptive) = &mut self.r.adaptive {
+                adaptive.handoff();
+                self.r.delivery.confirmed = None;
+            }
             // The AP stayed up. Keep the peers, keys and sequence numbers.
             // Only offline operation may select a different channel later.
             let channel = self.r.channel();
@@ -228,6 +308,7 @@ impl<T: Air> Session<'_, Wifi<T>> {
                 interface::Transition::Independent(scan) => {
                     debug_assert_eq!(scan.first(), Some(&channel));
                     self.r.shared = false;
+                    guard.playing.store(false, Ordering::Relaxed);
                     self.optimizer = (scan.len() > 1).then(super::channels::Optimizer::default);
                     self.r.scan = scan;
                     self.passive = None;
@@ -240,6 +321,7 @@ impl<T: Air> Session<'_, Wifi<T>> {
                 }
             }
         }
+        self.confirm_settings(guard);
         if let Some(watch) = &guard.watch {
             let live = (!self.r.shared || self.passive.is_some())
                 && self.clients.0.values().any(super::Client::connected);
@@ -247,7 +329,11 @@ impl<T: Air> Session<'_, Wifi<T>> {
         }
         if let Some(passive) = &self.passive {
             guard.playing.store(
-                !self.read_only && self.clients.0.values().any(super::Client::input_ready),
+                !self.read_only
+                    && !self.r.stopping
+                    && (((self.pair.opened_at.is_some() || self.pair.candidate.is_some())
+                        && Instant::now() < self.pair.until)
+                        || self.clients.0.values().any(|c| c.retirement().is_none())),
                 Ordering::Relaxed,
             );
             if let Some(quality) = passive.stats.quality {
@@ -484,8 +570,26 @@ impl<T: Air> Wireless for Wifi<T> {
     }
     fn associate(&mut self, id: u8, peer: Mac) -> io::Result<bool> {
         step(Step::Association);
-        if !self.stations.admit(&self.io, id, peer)? {
-            return Ok(false);
+        let channel = self.channel();
+        let mut tx = self.adaptive.as_ref().map(|a| a.select(peer, channel));
+        // A repeat request must leave the existing station and its queues
+        // intact if the response is refused.
+        if let Some(current) = self.peers.get(&id) {
+            tx = current.tx;
+        }
+        let mut delivery = tx.map_or(self.io.policy().delivery, adaptive::Tx::delivery);
+        match self.stations.admit(&self.io, id, peer, delivery)? {
+            stations::Admission::Ready => (),
+            stations::Admission::Unsupported
+                if tx == Some(adaptive::Tx::Uapsd) && !self.peers.contains_key(&id) =>
+            {
+                let Some(adaptive) = &mut self.adaptive else {
+                    return Ok(false);
+                };
+                tx = Some(adaptive.station_refused(peer, channel));
+                delivery = ControllerDelivery::HostManaged;
+            }
+            _ => return Ok(false),
         }
         let sent = self.send(peer, 0x10, &wire::ASSOC_RESPONSE);
         if !matches!(sent, Ok(true)) {
@@ -496,8 +600,9 @@ impl<T: Air> Wireless for Wifi<T> {
             return sent;
         }
         diagnose::milestone(diagnose::Milestone::AssociationReply);
-        self.peers
-            .insert(id, Peer::new(self.mac, peer, self.io.policy().delivery));
+        let mut station = Peer::new(self.mac, peer, delivery);
+        station.tx = tx;
+        self.peers.insert(id, station);
         Ok(true)
     }
     fn disassociate(&self, peer: Mac) -> io::Result<()> {
@@ -512,8 +617,23 @@ impl<T: Air> Wireless for Wifi<T> {
             .ok_or_else(|| io::Error::other("unknown Wi-Fi controller"))?;
         let mut frame = station.encode(self.mac, true, packet)?;
         frame[22..24].copy_from_slice(&station.sequence.get().to_le_bytes());
-        self.stations.queue_power_off(peer, frame);
+        self.stations
+            .queue_power_off(peer, frame, station.driver_rate(&self.io));
         Ok(())
+    }
+    fn identify_timeout(&mut self, id: u8) {
+        let current = self.channel();
+        if let Some(adaptive) = &mut self.adaptive
+            && let Some(peer) = self.peers.get(&id)
+            && peer.key.is_none()
+            && let Some(tx) = peer.identify_sent
+            && adaptive.timeout(peer.mac, current, tx)
+            && self.peers.len() == 1
+        {
+            // Only reorder a future idle scan. Never move a live link,
+            // shorten the dwell or displace the preferred return channel.
+            self.prioritize_other_band();
+        }
     }
     fn remove(&mut self, id: u8) -> io::Result<()> {
         let Some(peer) = self.peers.remove(&id) else {
@@ -689,7 +809,7 @@ impl<T: Air> Session<'_, Wifi<T>> {
         let invited = candidate && self.clients.existing_slot(peer).is_none();
         let event = match frame.kind {
             Kind::Sent(Reply::Pairing(tx), acked)
-                if invited || (acked && candidate && self.r.io.policy().retry_missed_pairing) =>
+                if invited || (acked && candidate && self.r.retry_missed()) =>
             {
                 return self.pairing_status(peer, tx, acked, cookie, now);
             }
@@ -836,6 +956,15 @@ impl<T: Air> Session<'_, Wifi<T>> {
                 // Before Hello there is no metadata or handshake timer.
                 // A silent association would block discovery for a minute.
                 let mac = peer.mac;
+                if peer.tx == Some(adaptive::Tx::Uapsd)
+                    && peer.polls == 0
+                    && peer.last_setup_seq.iter().all(Option::is_none)
+                {
+                    let channel = self.r.channel();
+                    if let Some(adaptive) = &mut self.r.adaptive {
+                        adaptive.silent_uapsd(mac, channel);
+                    }
+                }
                 self.r.disassociate(mac)?;
                 let resync = self
                     .start_resync(mac, now, pairing::ResyncTrigger::LinkLost)

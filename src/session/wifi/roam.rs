@@ -882,19 +882,30 @@ impl SharedConnection {
         }
     }
 
-    // Called on the watcher thread, only when the first controller becomes
-    // ready or the last one leaves. Never change a saved network profile.
+    // Runs on the watcher thread during pairing, setup and play.
+    // A pending crash marker isn't proof that the D-Bus call succeeded.
     pub fn set_playing(&mut self, playing: bool) -> io::Result<()> {
-        if playing == self.changes.bgscan.is_some() || !self.changes.same_station(&self.name)? {
+        if (!playing && self.changes.bgscan.is_none()) || !self.changes.same_station(&self.name)? {
             return Ok(());
         }
         if !playing {
             self.changes.restore_scans()?;
-            self.changes.bgscan = None;
-            return self.changes.record(&self.name);
+            let original = self.changes.bgscan.take();
+            if let Err(e) = self.changes.record(&self.name) {
+                self.changes.bgscan = original;
+                return Err(e);
+            }
+            return Ok(());
         }
 
-        let network = match &self.changes.network {
+        // Retry only on the original network, and only if its setting
+        // is still the normal one. A timed-out write may have landed.
+        let network = match self
+            .changes
+            .bgscan
+            .as_ref()
+            .or(self.changes.network.as_ref())
+        {
             Some(pinned) => pinned.clone(),
             None => Network::active(&self.name)?,
         };
@@ -906,17 +917,21 @@ impl SharedConnection {
         }
         // Arm crash recovery before the write. Even a timed-out D-Bus
         // request can have reached the supplicant.
-        self.changes.bgscan = Some(network);
-        if let Err(e) = self.changes.record(&self.name) {
-            self.changes.bgscan = None;
-            return Err(e);
+        if self.changes.bgscan.is_none() {
+            self.changes.bgscan = Some(network);
+            if let Err(e) = self.changes.record(&self.name) {
+                self.changes.bgscan = None;
+                return Err(e);
+            }
         }
         self.changes
             .bgscan
             .as_ref()
             .unwrap()
             .set("bgscan", PLAY_SCAN)?;
-        println!("Deferred periodic Wi-Fi scans during play. Weak-signal roaming remains enabled.");
+        println!(
+            "Deferred periodic Wi-Fi scans during controller setup and play. Weak-signal roaming remains enabled."
+        );
         Ok(())
     }
 
@@ -966,6 +981,10 @@ impl SharedConnection {
             io::ErrorKind::TimedOut,
             "Wi-Fi did not complete the requested roam",
         ))
+    }
+
+    pub fn suppress_return(&mut self) {
+        self.restore_on_exit = false;
     }
 
     pub fn session_ended(&mut self, result: &io::Result<()>, suppress_return: bool) {
@@ -1121,10 +1140,18 @@ mod tests {
         assert!(shared.first);
         let network = Network::active(name)?;
         assert!(network.has_scan(NORMAL_SCAN)?);
+        fs::write("/tmp/reject-scan", "")?;
+        assert!(shared.set_playing(true).is_err());
+        assert!(network.has_scan(NORMAL_SCAN)?);
+        fs::remove_file("/tmp/reject-scan")?;
         shared.set_playing(true)?;
         assert!(network.has_scan(PLAY_SCAN)?);
         let state: Changes = serde_json::from_slice(&fs::read(&file)?)?;
         assert!(state.bgscan.is_some() && state.network.is_none());
+        fs::write("/tmp/reject-scan", "")?;
+        assert!(shared.set_playing(false).is_err());
+        assert!(network.has_scan(PLAY_SCAN)?);
+        fs::remove_file("/tmp/reject-scan")?;
         shared.set_playing(false)?;
         assert!(network.has_scan(NORMAL_SCAN)?);
         shared.set_playing(true)?;

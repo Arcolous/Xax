@@ -10,7 +10,8 @@ use std::{
 
 pub(super) struct Writer {
     pub radio: Mac,
-    pub channel: Channel,
+    pub channel: Option<Channel>,
+    pub cache: Option<super::adaptive::Cache>,
     pub history: Option<passive::History>,
 }
 

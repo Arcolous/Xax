@@ -298,7 +298,7 @@ case "$*" in
         [[ -e /tmp/bgscan ]] || exit 1
         printf '{"type":"a{sv}","data":{"bgscan":{"type":"s","data":"\\"%s\\""}}}\n' "$(< /tmp/bgscan)" ;;
     "set-property :1.8 $interface/Networks/1 fi.w1.wpa_supplicant1.Network Properties a{sv} 1 bgscan s simple:30:-65:86400")
-        [[ $(< /tmp/bgscan) == simple:30:-65:300 ]] || exit 1
+        [[ ! -e /tmp/reject-scan && $(< /tmp/bgscan) == simple:30:-65:300 ]] || exit 1
         grep -q '"bgscan":{' "$RUNTIME_DIRECTORY/shared" || exit 1
         echo simple:30:-65:86400 > /tmp/bgscan ;;
     "set-property :1.8 $interface/Networks/1 fi.w1.wpa_supplicant1.Network Properties a{sv} 1 bgscan s simple:30:-65:300")
@@ -443,16 +443,43 @@ current=/ shared_restore
 [[ $(wc -l < unpinned) == 2 ]]
 echo '10 (unmanaged)' > nm-state
 xax wifi restore wl-card
+# An interrupted dedicated run may have released an idle station slot.
+# Refuse to touch a connected, managed or replacement station. A matching
+# station that is already up only needs the cleanup marker removed.
+station_path=/sys/class/net/wl-card
+echo 0 > "$station_path/phy80211/rfkill0/soft"
+echo 0 > "$station_path/phy80211/rfkill0/hard"
+echo 0x1 > "$station_path/flags"
+mkdir -p /run/NetworkManager/devices
+lowered="$RUNTIME_DIRECTORY/lowered"
+echo -n '23 5' > "$lowered"
+if xax wifi restore wl-card; then exit 1; fi
+echo 0 > "$station_path/carrier"
+echo '30 (disconnected)' > nm-state
+if xax wifi restore wl-card; then exit 1; fi
+echo '10 (unmanaged)' > nm-state
+for stale in '22 5' '23 4'; do
+    echo -n "$stale" > "$lowered"
+    if xax wifi restore wl-card; then exit 1; fi
+done
+echo -n '23 5' > "$lowered"
+xax wifi restore wl-card
+test ! -e "$lowered"
+rmdir /run/NetworkManager/devices /run/NetworkManager
 restore() {
     echo "$1" > "$RUNTIME_DIRECTORY/paused"
     xax wifi restore wl-card
     test ! -e "$RUNTIME_DIRECTORY/paused"
 }
 restore 22  # name reused by a different device
+restore '23 4'  # same interface index, different radio
 echo '30 (disconnected)' > nm-state
 restore 23
 test ! -e nm-changes
 echo '10 (unmanaged)' > nm-state
+restore '23 5'
+[[ $(< nm-changes) == reset ]]
+rm nm-changes
 restore 23
 [[ $(< nm-changes) == reset ]]
 mv /sys/class/net/wl-card/phy80211 /tmp/old-radio

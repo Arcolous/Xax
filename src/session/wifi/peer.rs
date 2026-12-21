@@ -1,5 +1,5 @@
 //! Per-controller command queue, sequencing and delivery on wake windows.
-use super::{Air, ControllerDelivery, Mac, ccmp, tx_rejected, wire};
+use super::{Air, ControllerDelivery, Mac, adaptive::Tx, ccmp, tx_rejected, wire};
 use crate::gip::SYSTEM;
 use std::{
     cell::{Cell, RefCell},
@@ -20,6 +20,10 @@ pub(super) struct Peer {
     pub(super) setup: bool,
     pub(super) next_empty: Option<Instant>,
     pub(super) delivery: ControllerDelivery,
+    pub(super) tx: Option<Tx>,
+    pub(super) identify_sent: Option<Tx>,
+    identify_probe: Option<(u16, u8)>,
+    pub(super) reported: bool,
     pub(super) skip_empty: bool,
     awaiting_trigger: bool,
     pub(super) null: [u8; 26],
@@ -117,6 +121,10 @@ impl Peer {
             setup: true,
             next_empty: None,
             delivery,
+            tx: None,
+            identify_sent: None,
+            identify_probe: None,
+            reported: false,
             // U-APSD already sends a QoS null when its queue is empty.
             skip_empty: delivery == ControllerDelivery::DriverUapsd,
             awaiting_trigger: false,
@@ -188,6 +196,7 @@ impl Peer {
             }
             if frame.command == 4 && frame.starts_message() && !frame.payload.is_empty() {
                 Command::retire_discovery(pending);
+                self.identify_probe = None;
             }
             if (frame.command == 4 || (frame.command == 6 && self.key.is_none()))
                 && frame.may_need_ack()
@@ -217,20 +226,40 @@ impl Peer {
     // A delayed completion for another request must not cancel the next
     // command. Only plain Identify has a recognizable TX status here.
     pub(super) fn acknowledge_identify(&mut self, sequence: u16, request: u8) {
+        // Both copies can reach the controller before either status
+        // arrives. If the original worked, keep its rate.
+        if self.identify_probe == Some((sequence.wrapping_add(0x10), request)) {
+            self.identify_probe = None;
+            return;
+        }
         if self.sequence.get() == sequence.wrapping_add(0x10) {
+            if self.identify_probe == Some((sequence, request)) && self.key.is_none() {
+                self.tx = Some(Tx::DriverRate);
+                self.identify_probe = None;
+                return;
+            }
             self.pending.get_mut().pop_front_if(|cmd| {
                 cmd.kind == CommandKind::IdentifyRetry(request) && cmd.frame[1] & 0x40 == 0
             });
         }
     }
 
+    pub(super) fn driver_rate(&self, io: &impl Air) -> bool {
+        self.tx
+            .map_or(io.policy().driver_rate, |tx| tx != Tx::Fixed)
+    }
+
     // Empty replies and data use a single sequence space on the Xbox
     // adapter. Assign at delivery, after the queue order is known. CCMP
     // masks these twelve sequence bits out of the authenticated header.
     pub(super) fn transmit(&self, io: &impl Air, frame: &mut [u8]) -> io::Result<()> {
+        self.transmit_at(io, frame, self.driver_rate(io))
+    }
+
+    fn transmit_at(&self, io: &impl Air, frame: &mut [u8], driver_rate: bool) -> io::Result<()> {
         let seq = self.sequence.get();
         frame[22..24].copy_from_slice(&seq.to_le_bytes());
-        io.transmit(frame, self.setup)?;
+        io.transmit(frame, self.setup, driver_rate)?;
         self.sequence.set(seq.wrapping_add(0x10));
         Ok(())
     }
@@ -258,13 +287,59 @@ impl Peer {
         if command.is_none() && (self.skip_empty || self.next_empty.is_some_and(|due| now < due)) {
             return Ok(());
         }
+        // Reuse the second wake window already reserved for Identify.
+        // An ACK or response cancels it before a rate change is needed.
+        let identify = self.tx.is_some()
+            && self.key.is_none()
+            && command.as_ref().is_some_and(|cmd| {
+                cmd.frame[1] & 0x40 == 0
+                    && matches!(
+                        cmd.kind,
+                        CommandKind::Discovery | CommandKind::IdentifyRetry(_)
+                    )
+            });
+        let mut rate = self.tx;
+        let probe = match command.as_ref().map(|c| &c.kind) {
+            Some(CommandKind::IdentifyRetry(request)) if identify && rate == Some(Tx::Fixed) => {
+                Some((self.sequence.get(), *request))
+            }
+            _ => None,
+        };
+        if probe.is_some() {
+            rate = Some(Tx::DriverRate);
+        }
         let mut null = self.null;
         let frame = match &mut command {
             Some(cmd) => cmd.frame.as_mut_slice(),
             None => &mut null,
         };
-        match self.transmit(io, frame) {
+        let mut result = self.transmit_at(
+            io,
+            frame,
+            rate.map_or(io.policy().driver_rate, |t| t != Tx::Fixed),
+        );
+        // Only a definite rate refusal is safe to retry in this window.
+        // A busy socket leaves both the queue and last working rate intact.
+        if matches!(rate, Some(Tx::Fixed | Tx::DriverRate))
+            && self.key.is_none()
+            && result.as_ref().is_err_and(super::unsupported)
+        {
+            let driver = rate == Some(Tx::Fixed);
+            rate = Some(if driver { Tx::DriverRate } else { Tx::Fixed });
+            result = self.transmit_at(io, frame, driver);
+        }
+        match result {
             Ok(()) => {
+                // A queued second copy can race a delayed response to the
+                // first. Change the live rate only on its own matching ACK,
+                // or when the driver explicitly rejected the original rate.
+                self.identify_probe = probe.filter(|_| rate == Some(Tx::DriverRate));
+                if self.identify_probe.is_none() {
+                    self.tx = rate;
+                }
+                if identify && self.identify_sent.is_none() {
+                    self.identify_sent = self.tx;
+                }
                 // A successful U-APSD submission still needs the next
                 // controller trigger before the AP can be torn down.
                 self.awaiting_trigger = self.delivery == ControllerDelivery::DriverUapsd;

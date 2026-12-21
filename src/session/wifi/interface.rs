@@ -635,6 +635,43 @@ pub(super) struct Channels {
     channel: Arc<Mutex<u8>>,
 }
 
+#[derive(Default)]
+struct ScanTiming {
+    requested: bool,
+    attempts_left: u8,
+}
+
+impl ScanTiming {
+    fn update(&mut self, active: bool, apply: impl FnOnce(bool) -> io::Result<()>) {
+        if active != self.requested {
+            self.requested = active;
+            self.attempts_left = 2;
+        }
+        if self.attempts_left == 0 {
+            return;
+        }
+        // A setup-time D-Bus request can race activation. Retry once on
+        // the next health check, without blocking input or looping forever.
+        match apply(active) {
+            Ok(()) => self.attempts_left = 0,
+            Err(e) => {
+                self.attempts_left -= 1;
+                eprintln!("Cannot update Wi-Fi background scan timing: {e}");
+            }
+        }
+    }
+}
+
+// The carrier can remain down while the interface changes type or
+// begins associating. Check again just before changing IFF_UP.
+pub(super) fn check_idle_station(parent: u32, phy: u32) -> io::Result<()> {
+    let station = query(&Nl80211::open()?, parent)?;
+    if number(&station, WIPHY) != Some(phy) {
+        return Err(super::station_changed());
+    }
+    check_station(&station, None)
+}
+
 fn check_station(parent: &[u8], expected: Option<u32>) -> io::Result<()> {
     if number(parent, IFTYPE) != Some(STATION) {
         return Err(io::Error::other("Wi-Fi station interface changed"));
@@ -774,7 +811,7 @@ impl Channels {
         guard: &Guard,
         health: &mut Option<health::Watch>,
         shared: &mut Option<roam::SharedConnection>,
-        playing: &mut bool,
+        playing: &mut ScanTiming,
     ) -> io::Result<Vec<u8>> {
         let station = match self.check(nl) {
             Err(change)
@@ -855,7 +892,7 @@ impl Channels {
             let station = self.check(nl)?;
             *health = Some(self.reception_watch()?);
             watch.resume()?;
-            *playing = false;
+            *playing = ScanTiming::default();
             guard.controller_timeout.store(false, Ordering::Relaxed);
             guard.transition(Transition::Shared);
             let wifi = watch.station_channel(channel);
@@ -884,14 +921,10 @@ impl Channels {
             // Wi-Fi's own channel. Never start a new split-channel AP.
             return Err(super::station_changed());
         }
-        let active = guard.playing.load(Ordering::Relaxed);
-        if active != *playing {
-            *playing = active;
-            if let Some(connection) = shared
-                && let Err(e) = connection.set_playing(active)
-            {
-                eprintln!("Cannot update Wi-Fi background scan timing: {e}");
-            }
+        if let Some(connection) = shared {
+            playing.update(guard.playing.load(Ordering::Relaxed), |active| {
+                connection.set_playing(active)
+            });
         }
         Ok(station)
     }
@@ -916,7 +949,7 @@ impl Channels {
             let (done, rx) = mpsc::channel::<()>();
             let guard = &guard;
             let watcher = scope.spawn(move || {
-                let mut playing = false;
+                let mut playing = ScanTiming::default();
                 let result = self
                     .watch(&mut role, &rx, guard, saved, || {
                         self.check_reception(&nl, guard, &mut health, shared, &mut playing)
@@ -955,12 +988,16 @@ impl Channels {
                 Role::Receiver(None, _) | Role::Fixed => Duration::from_secs(1),
             };
             let event = rx.recv_timeout(interval);
-            if !self.station.sharing()
-                && let Some(writer) = &mut saved
-            {
-                writer
-                    .channel
-                    .remember(guard.confirmed_channel.load(Ordering::Relaxed));
+            if let Some(writer) = &mut saved {
+                if !self.station.sharing()
+                    && let Some(channel) = &mut writer.channel
+                {
+                    channel.remember(guard.confirmed_channel.load(Ordering::Relaxed));
+                }
+                if let Some(cache) = &mut writer.cache {
+                    let observations = std::mem::take(&mut *guard.observations.lock().unwrap());
+                    cache.remember(observations);
+                }
             }
             if !matches!(event, Err(mpsc::RecvTimeoutError::Timeout)) {
                 return Ok(());
@@ -1033,6 +1070,7 @@ pub(super) struct Guard {
     pub button: AtomicBool,
     pub controller_timeout: AtomicBool,
     pub playing: AtomicBool,
+    pub observations: Mutex<Vec<super::adaptive::Observation>>,
     pub confirmed_channel: AtomicU8,
     pub quality: AtomicU8,
 }
@@ -1074,26 +1112,37 @@ impl Guard {
 }
 
 impl Interfaces {
+    #[cfg(test)]
     pub fn pause_nm<'a>(&self, name: &'a str) -> io::Result<super::nm::Pause<'a>> {
         if !matches!(self.channels.station, Station::Exclusive) {
             return Err(io::Error::other("Cannot pause a shared station"));
         }
         self.check()?;
-        super::nm::Pause::start(name, self.channels.parent)
+        super::nm::Pause::start(name, self.channels.parent, self.channels.phy)
     }
 
     pub fn check(&self) -> io::Result<()> {
         self.channels.check(&self.nl).map(drop)
     }
 
+    #[cfg(test)]
     pub(super) fn station(&self, target: Mac, aid: Option<u16>) -> io::Result<()> {
+        self.station_with(target, aid, self.policy.delivery)
+    }
+
+    pub(super) fn station_with(
+        &self,
+        target: Mac,
+        aid: Option<u16>,
+        delivery: ControllerDelivery,
+    ) -> io::Result<()> {
         self.nl.apply(
             if aid.is_some() {
                 NEW_STATION
             } else {
                 DEL_STATION
             },
-            &station_attrs(self.channels.ap, target, aid, self.policy.delivery),
+            &station_attrs(self.channels.ap, target, aid, delivery),
         )
     }
 
@@ -1133,16 +1182,18 @@ impl Channels {
     fn start_ap(&self, nl: &Nl80211, channel: u8, pairing: bool) -> io::Result<()> {
         self.check_watch()?;
         self.beacon(nl, channel, pairing, true).map_err(|e| {
-            io::Error::other(format!(
-                "radio rejected Xbox beacon on channel {channel}: {e}"
-            ))
+            plan::setup_error(
+                &format!("radio rejected Xbox beacon on channel {channel}"),
+                Some(channel),
+                e,
+            )
         })?;
         // The receiver uses 6 Mb/s as the basic rate on both bands.
         let mut rates = Attributes::default();
         rates.number(IFINDEX, self.ap);
         rates.put(BASIC_RATES, &[12]);
         nl.apply(SET_BSS, &rates)
-            .map_err(|e| io::Error::other(format!("setting Xbox basic rate: {e}")))
+            .map_err(|e| plan::setup_error("setting Xbox basic rate", Some(channel), e))
     }
 
     fn beacon(&self, nl: &Nl80211, channel: u8, pairing: bool, start: bool) -> io::Result<()> {
