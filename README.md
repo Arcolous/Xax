@@ -176,7 +176,12 @@ For USB, plug in the adapter. Xax starts a service for each supported adapter an
 2. Turn on the controller and hold its pairing button until the Xbox light flashes rapidly. Check for an [approval request](#uncertified-devices) if the device has an unfamiliar issuer. Repeat both steps for each new controller.
 3. To reconnect a paired controller, press the Xbox button.
 
-**For computer Wi-Fi, start with `xax pair --wait` and the pad off.** Power it on normally, then hold sync until the light flashes rapidly. If the pad remembers this receiver, Xax may print `Prepared a directed reply` before you press sync. A new receiver may still need a second attempt. If Xax says `Controller address learned`, turn the same controller off and back on immediately, then hold sync again until the light flashes rapidly. Leave the command running. See [pairing on a Wi-Fi card](WIFI.md#pair-and-check-input).
+**For computer Wi-Fi, start with `xax pair --wait` and the pad off.** Power it on normally, then hold sync until the light flashes rapidly. You can press sync whether or not Xax prints `Prepared a directed reply`. Leave the command running and follow the latest instruction in the terminal or tray.
+
+- **Controller address learned** or **Restart the same controller** means turn it off and back on immediately, then hold sync until the light flashes rapidly.
+- **Hold sync again on the same controller** means leave it on, or turn it on if needed, then hold sync until the light flashes rapidly. Finish before the countdown ends.
+
+See [pairing on a Wi-Fi card](WIFI.md#pair-and-check-input).
 
 Use `xax pair --wait` to keep the command open until the controller connects. It prints the device name and slot once setup is complete. For gamepads, Xax waits for the first valid main input report to reach Linux. A resting report counts, so you can leave the controls untouched. It exits with an error if pairing times out, fails or is cancelled. Only one command can wait per adapter. A second waiter replaces the first.
 
@@ -303,6 +308,20 @@ Environment=XAX_AUDIO_UID=1000
 ```
 
 Remove any previous `XAX_AUDIO_UID` setting to resume automatic discovery. After editing, run `sudo systemctl restart 'xax@*.service'`. This briefly disconnects controllers.
+
+## Test a Wi-Fi card and report a problem
+
+Open the Xax tray icon and choose **Wi-Fi → Run diagnostics…**. This works with Wi-Fi mode off and no paired controllers. The terminal shows the report’s location in your home folder and waits for Enter before closing.
+
+You can also start the same tests as your regular user in a terminal. The report goes in the current folder.
+
+```sh
+xax wifi diagnose
+```
+
+Unplug any Xbox receivers, finish playing and keep one controller ready. Pick a card if prompted. **Choose 2 for first pairing**, even if no controller has ever connected. Choose 1 for a saved controller or 3 for a radio-only test. Follow the prompts and attach the **single `xax-diagnostic-*.jsonl` file** printed at the end to your issue. Xax keeps it local. You can also [review the results offline](TEST.md#guided-wi-fi-diagnostics).
+
+**Active testing can interrupt Wi-Fi.** Keep another way to reach the computer. Pairing can replace the controller’s previous association. For a read-only report without sudo or changes to your Wi-Fi connection, use `xax wifi diagnose --report-only`.
 
 ## Running the tests
 

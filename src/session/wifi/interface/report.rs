@@ -5,6 +5,15 @@ use capabilities::ModeSupport;
 use serde_json::{Value, json};
 
 pub(in crate::session::wifi) fn report(name: &str) -> io::Result<()> {
+    let result = inspect(name, |radio, device, _, _| build(radio, device))?;
+    println!("{result}");
+    Ok(())
+}
+
+pub(super) fn inspect<T>(
+    name: &str,
+    project: impl FnOnce(Radio<'_>, &Path, &Nl80211, u32) -> T,
+) -> io::Result<T> {
     // No station changes, scan requests, profile access or admission checks.
     // A card that cannot start is precisely when this report is useful.
     computer(name, Mode::Dedicated(None))?;
@@ -23,14 +32,13 @@ pub(in crate::session::wifi) fn report(name: &str) -> io::Result<()> {
         channels: &permitted_channels(&data),
     };
     let device = path.join("phy80211/device").canonicalize()?;
-    let capabilities = build(radio, &device);
+    let capabilities = project(radio, &device, &nl, parent);
     if index(&path)? != parent
         || fs::read_to_string(path.join("phy80211/index"))?.trim() != phy.to_string()
     {
         return Err(super::super::station_changed());
     }
-    println!("{capabilities}");
-    Ok(())
+    Ok(capabilities)
 }
 
 fn hex_id(id: Option<&str>) -> Option<String> {
@@ -114,6 +122,9 @@ pub(super) fn build(radio: Radio<'_>, device: &Path) -> Value {
         "software_monitor": values(radio.data, SOFTWARE).any(|s| get(s, MONITOR as u16).is_some()),
         "new_station": tx.new_station,
         "controller_uapsd": policy.delivery == ControllerDelivery::DriverUapsd,
+        "driver_selected_rates": policy.driver_rate,
+        "prepare_first_pairing": policy.prepare_first_pairing,
+        "retry_missed_pairing": policy.retry_missed_pairing,
         "basic_6mbps": {"2.4GHz":low,"5GHz":high},
         "dedicated_ap": role(radio, Mode::Dedicated(None), AP, policy.shared_role),
         "shared_ap": role(radio, Mode::Independent, AP, policy.shared_role),

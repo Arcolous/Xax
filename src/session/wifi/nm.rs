@@ -269,7 +269,7 @@ fn reset_available() -> io::Result<bool> {
             .is_some_and(supports_reset))
 }
 
-fn device_state(name: &str) -> io::Result<u32> {
+pub(super) fn device_state(name: &str) -> io::Result<u32> {
     if network_manager_present() {
         match state(name) {
             Err(e) if e.kind() == io::ErrorKind::NotConnected => Ok(10),

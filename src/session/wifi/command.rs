@@ -8,6 +8,8 @@ Usage: xax wifi [status]
        xax wifi mode [shared | dedicated]
        xax wifi probe INTERFACE [--share | --dedicated [--channel N]]
        xax wifi report INTERFACE
+       xax wifi diagnose [INTERFACE] [--report-only] [--output FILE]
+       xax wifi replay FILE [--verbose]
        xax wifi test-radio INTERFACE [--share | --dedicated [--channel N]]
        xax wifi test-wake INTERFACE [--share | --dedicated [--channel N] [--pause-nm]]
        xax wifi run INTERFACE --auto [--share | --dedicated] [--wake]
@@ -31,6 +33,9 @@ Automatic switching
 Manual sessions
   probe        Check the card’s capabilities without changing its settings
   report       Print a shareable JSON capability report without scanning
+  diagnose     Guide a compatibility test and save one private JSONL file
+               --report-only skips all radio changes and controller tests
+  replay       Re-evaluate a diagnostic file offline without using a radio
   test-radio   Briefly start the radio with pairing closed
   test-wake    Test one manual suspend and reconnect with a paired controller
                Uses the automatic profile read-only. Stop the card service first.
@@ -83,6 +88,13 @@ pub(crate) fn command(args: &[String]) -> io::Result<()> {
     let invalid = || io::Error::new(io::ErrorKind::InvalidInput, HELP);
     match args {
         [] => return toggle::overview(),
+        [cmd, rest @ ..] if cmd == "diagnose" => return diagnose::command(rest),
+        [cmd, file] if cmd == "replay" && !file.starts_with('-') => {
+            return diagnose::replay(Path::new(file), false);
+        }
+        [cmd, file, flag] if cmd == "replay" && !file.starts_with('-') && flag == "--verbose" => {
+            return diagnose::replay(Path::new(file), true);
+        }
         [cmd] if cmd == "status" => return toggle::status(),
         [cmd] if cmd == "off" => return toggle::off(),
         [cmd] if cmd == "mode" => {

@@ -115,8 +115,10 @@ impl Adapter {
                 )?;
             }
         }
-        if let Some(seconds) = snapshot.pairing_restart_seconds {
-            writeln!(out, "  {}", super::restart_prompt(seconds))?;
+        if let Some(seconds) = snapshot.pairing_resync_seconds {
+            writeln!(out, "  {}", super::RetryAction::Resync.prompt(seconds))?;
+        } else if let Some(seconds) = snapshot.pairing_restart_seconds {
+            writeln!(out, "  {}", super::RetryAction::Restart.prompt(seconds))?;
         } else if let Some(feedback) = &snapshot.pairing_feedback {
             writeln!(out, "  {feedback}")?;
         }

@@ -1,5 +1,59 @@
 # Testing Xax
 
+## Guided Wi-Fi diagnostics
+
+Choose **Wi-Fi → Run diagnostics…** in the Xax tray. The terminal starts as your desktop user, saves one file in your home folder and waits for Enter at the end. Wi-Fi mode can stay off.
+
+To save the file in the current folder, run `xax wifi diagnose` in a terminal as your normal user. From a local build, use `./target/release/xax wifi diagnose`. If several Wi-Fi cards are present, choose one by number or supply its interface name. Xax asks before using sudo. Without a terminal it collects a read-only report. You can also request that explicitly with `--report-only`. Use `--output FILE` to choose a new file. Existing files are never overwritten.
+
+1. Unplug Xbox receivers and leave other controllers off. Finish any current game or pairing attempt. **Keep independent access to the machine.** Shared testing can interrupt Wi-Fi even after exit. Xax can temporarily move the station to 5 GHz. A disconnected card runs in dedicated mode and automatic connections may pause temporarily.
+2. **On a fresh installation choose 2 to pair your first controller.** You can start with an empty profile, without a dongle or earlier pairing. If a controller is already saved, choose **1** to test it. Choose **3** for radio setup alone. Pairing may replace the controller’s previous association. Use a controller that has never paired with this receiver when testing first pairing. An empty profile alone cannot establish this.
+3. Follow the **`>>>` prompts**. Xax repeats pending instructions every 15 seconds during long waits. When pairing, power on normally and hold sync until rapid flashing. Follow a restart prompt immediately. If the terminal asks for sync again, hold sync on the same controller until the light flashes rapidly. Once connected, move both sticks and tap buttons for 12 seconds. If enabled, the left grip, right grip, left trigger and right trigger should pulse in order. The reconnect test starts a fresh session with pairing closed. Turn the same controller back on if needed.
+4. Answer the feedback questions if asked. Attach the single `xax-diagnostic-*.jsonl` file to your issue, including when the test failed. The command prints its location. Ctrl-C stops active tests and allows cleanup. The file is local and private to the invoking user. It contains hardware IDs and versions, radio capabilities, channel information, timings and results. It excludes names of networks and interfaces, addresses, controller identifiers, credentials, raw packets and system logs. Share the file only, since terminal messages can contain private details.
+
+Xax can temporarily stop the selected card’s idle Xax service. It leaves a busy service alone. It attempts to restore the original service and station settings after testing. A reception stall or failed cleanup prevents automatic service restart. Check Wi-Fi before starting the service again. The test never unpairs controllers, clears radio blocks, or changes saved network profiles. Only the pairing option adds a controller to the selected Xax profile.
+
+### When the first controller will not pair
+
+Choose **2** even if previous pairing attempts have all failed. Wait for the prompt before pressing sync. If Xax tries another setting, repeat the requested steps with the same pad. When an approval prompt appears, use the normal desktop notification or the approval command shown in the terminal. Only approve a device you recognize.
+
+To test an unpaired second controller, leave the first controller saved and switched off. Start with both controllers off. Choose **2**, then turn on only the second controller when prompted. Look for **This controller had no saved entry before sync** in the result. A controller removed from Xax may still remember the receiver address.
+
+The log records whether the profile started empty and whether the controller that sent the sync request was already saved. An existing pairing alone cannot change a failed pairing trial into a saved-controller test. Xax keeps testing pairing until the credential is accepted or comparisons end. Each pairing trial reports the first stage that did not complete. It distinguishes no discovery traffic, discovery without a sync request, a failed reply submission, an unknown delivery result, a negative TX report, and a positive acknowledgment without association. Later checks cover polls and Hello, identification, authentication, saving, approval, encryption and usable input. If the pairing was saved before a later failure, the suite can continue with a saved-controller test. A first-use failure is useful evidence even when no controller ever connects. Submit the same single file.
+
+### What the suite compares
+
+The suite uses the driver’s channel, role, authentication and input paths. A shared preflight checks the station alone, the AP or group owner alone, the monitor alone, and both temporary interfaces together when a private Wi-Fi gateway answers. It stops after three unanswered probes. These short checks can miss delayed failures. For a longer test see [receive stall isolation](#isolate-a-shared-wi-fi-receive-stall).
+
+| Evidence | Possible comparison |
+| --- | --- |
+| Radio setup failed | Another eligible shared role, or another permitted band on a dedicated card |
+| Association without Hello | An idle, unmanaged dedicated station temporarily down |
+| No sync request | Another eligible shared role or permitted dedicated band |
+| Intel `8086:43f0` tried to create a temporary station at sync and the pairing replies failed to establish the link | Skip setup at sync while retaining the previous power-on and recovery paths |
+| Pairing request without association, or two missed replies followed by a stall before Hello on Intel `8086:43f0` | Monitor first, AP only, monitor retry without temporary station preparation, or another eligible role or band |
+| Setup stalled before key installation | Host delivery with fixed or driver-selected rates, then driver-managed U-APSD where supported |
+| Lost input or wake gaps of at least 250 ms during activity | Another permitted dedicated band or an eligible shared role |
+
+Trials have deadlines and stop after a working configuration or six attempts per test stage. Reconnection uses a fresh socket and requires newly authenticated input from the same controller. The trial records the chosen configuration, each failure and the checks that could run. Each comparison lists checks that started or stopped passing relative to the first trial for the same goal and the change in time to input when measured. Without a TX report or subsequent controller response, delivery stays unknown. Results describe this session and cannot establish the exact over-the-air behavior or prove a firmware defect.
+
+### Replay a submission
+
+```sh
+xax wifi replay FILE
+xax wifi replay FILE --verbose
+```
+
+Replace `FILE` with the submitted file. The default view separates pairing, saved connection and reconnect results. Add `--verbose` for the timed protocol steps, policy choices, checks and differences between trials. Replay runs without sudo or hardware. It reconstructs the relevant Linux capability fields, runs the current driver and role selectors, and processes timestamped protocol milestones to recompute checks and comparison choices. Compare the recorded settings with the current choices for passing and failing trials. Captures with an interrupted last write can still be read through the last complete line.
+
+Each JSON line carries a sequence number, monotonic microseconds from the start, a trial number and a typed event. Inspect `plan`, `kernel`, `resync`, `enrollment`, `request`, `submitted`, `send_error`, `status`, `sample`, `transport` and `end` events for the exact settings, numeric kernel errors, ACKs, timing distributions, receive rejections and outcomes.
+
+On Intel `8086:43f0`, `prepare_first_pairing` in the plan means the trial can create a temporary station at sync. Check whether `station_prepared` came before the request or between the request and first submission. A refused attempt records `station_unavailable` and the kernel error number when available. The `submitted` event records the actual route. Compare `first_reply_us` with the delivery reports and time to association.
+
+The `resync` event records the poll count and what triggered recovery (a fresh sync request, sustained polling or link loss). The prompts have separate `restart_requested` and `resync_requested` markers. Look for the next `request`, `submitted` and `status` events. Replay also recognizes `host_fallback` in older files. That event records a switch to host replies during an existing association.
+
+Replay uses sanitized observations. It cannot reconstruct packet bodies, independently authenticate a controller or confirm a patch on the original radio. Add regression coverage for a matching card and a nearby unaffected model, then verify on hardware.
+
 ## Hardware test specification
 
 Use one wireless adapter and two physical controllers. Label the controllers A and B so you can follow each one across reconnects. The [hardware compatibility matrix](README.md#hardware-compatibility) tracks coverage by model.
@@ -83,7 +137,7 @@ cargo fmt --check
 | --- | --- | --- |
 | Virtual gamepad names, handoff, input isolation and Elite Series 2 split input | `cargo test --locked --bin xax -- --ignored linux_two_gamepads linux_gamepad_reader_survives_handoff linux_elite_series_2_split_input` | Access to `/dev/uinput` and input event devices |
 | Installer, removal and SteamOS migration | `bash tests/installation.sh` | Bubblewrap with user namespaces and rsync |
-| Tray icon sizes, live theme changes, pairing, controller actions, Wi-Fi settings and visibility | `bash tests/tray.sh` | Bubblewrap with user and network namespaces, dbus-run-session, Python 3 with D-Bus and GLib bindings. Uses a private session with simulated adapters, a settings portal and a stand-in for pkexec. |
+| Tray icon sizes, live theme changes, pairing, controller actions, Wi-Fi settings, diagnostics launcher and visibility | `bash tests/tray.sh` | Bubblewrap with user and network namespaces, dbus-run-session, Python 3 with D-Bus and GLib bindings. Uses a private session with simulated adapters, a settings portal, a pseudo-terminal and a stand-in for pkexec. |
 | Fresh Wi-Fi pairing, lost replies, late association and encrypted reconnect | `cargo test --locked --bin xax -- pairing_retry pairing_station pairing_monitor duplicate_pairing_status explicit_delivery_failures missed_pairing_` | Simulated card and controllers with v1 and v2 authentication. Add `cargo test --locked --bin xax -- --ignored linux_wifi_filter` to check the packet filter on Linux. |
 | Missed Wi-Fi encryption replies during pairing and reconnect, plus shared reception stalls | `cargo test --locked --bin xax -- encryption_reply encryption_retry duplicate_confirmations late_encryption_failures interface::health::tests` | Simulated devices and counters, no radio required |
 | Wi-Fi CLI, pairing and unpairing on an isolated profile | `cargo test --locked linux_status_wifi -- --ignored` | Linux abstract Unix sockets, no physical radio needed |
@@ -97,7 +151,7 @@ cargo fmt --check
 
 When adding a card-specific rule, register it in [hardware.rs](src/session/wifi/hardware.rs) and keep the driver and device matches in the corresponding [vendor module](src/session/wifi/hardware/). Test the matching device, a similar device that must stay unaffected and missing capabilities. Run `bash tests/wifi-hwsim.sh --check` to check the result through role selection, reporting and simulated controller sessions.
 
-The Intel simulations select `iwlwifi` through the same rules as startup. They check that both station creation and AP-side U-APSD are required for queued delivery. They cover pairing, saved reconnect, unpairing, channel changes and station removal before suspend.
+The Intel simulations select `iwlwifi` through the same rules as startup. For PCI `8086:43f0` they check host replies and driver-selected rates from the first poll through reconnect. One pairs a second controller on its first reply and checks that the other record survives. Another reproduces two missed replies, an association without Hello, a fresh sync, encrypted input and a reconnect. They also cover a busy AP, refused station setup, an unaffected second player, late ACKs, cancellation and the original time limit. A nearby device still uses driver delivery when station creation and AP-side U-APSD are available.
 
 The offline `--check` suite covers split capability reports, per-radio frequency ranges and interface limits, station radio masks, AP and group owner selection, and beacon interval restrictions. It also replays protected input behind a 512-byte radiotap header and checks that a duplicate frame cannot deliver input twice. The separate Linux filter tests exercise the kernel's address checks at the 255-byte boundary and reject truncated frames and false address matches inside the radiotap header.
 
@@ -245,6 +299,12 @@ After installation the service reconnected both saved controllers with pairing c
 The [`Unhandled alg` warnings](WIFI.md#intel-unhandled-alg-warnings) carried two [Intel receive status values](https://codebrowser.dev/linux/linux/drivers/net/wireless/intel/iwlwifi/fw/api/rx.h.html#228). Both `0x3000707` and `0x4000707` have `SEC_UNKNOWN` and `SRC_STA_FOUND` set with `KEY_VALID` clear. The high bits identify firmware stations 3 and 4 in this run. After slot 2 reported itself inactive, only `0x3000707` appeared in the next minute.
 
 With the AP active, [mac80211](https://codebrowser.dev/linux/linux/net/mac80211/iface.c.html#1435) can run the passive monitor without adding a monitor interface to the driver. The [Intel driver](https://codebrowser.dev/linux/linux/drivers/net/wireless/intel/iwlwifi/mvm/rxmq.c.html#507) still issues the warning and rate-limits messages. Warning counts cannot measure packet loss.
+
+Two later guided pairing runs on channel 161 both reported two missed replies, then association and thousands of polls without Hello. In the second run, switching to host replies at 253 polls still resulted in a timeout. A fresh trial with host replies and driver-selected rates got a first-reply ACK, Hello about 0.52 seconds after association, 1,010 encrypted input reports and a successful reconnect. The controller was already saved. This run does not establish why the first replies were missed or verify first use with a new controller.
+
+A third run launched from the tray started with host replies and driver-selected rates. The first request arrived without a preceding power-on hint. Both replies missed. The pad associated and sent 243 polls without Hello in about two seconds. Xax requested another sync. The reply through a temporary station received an ACK, association followed after 2.56 seconds and encrypted input arrived 5.74 seconds after the new request. Xax received 1,064 reports and the reconnect passed. This saved controller needed a second sync. The run did not test preparing a station at the first request.
+
+To test earlier preparation, choose **2** and look for **First reply submitted via AP with temporary station** in the trial result. Follow the latest restart or sync instruction before the countdown ends. Submit the whole file even if the first attempt succeeds.
 
 ### Killer AX1650s dedicated mode
 
@@ -551,5 +611,7 @@ Set the variable for the recording to its uncompressed PCAPNG path. Run `cargo t
 | Slim adapter and Elite Series 2 (WernerAUT) | `XAX_TEST_GIP_V2_CAPTURE` | `production_v2_attestation_capture` |
 
 ## Recording a result
+
+For computer Wi-Fi, attach the file from [guided diagnostics](#guided-wi-fi-diagnostics). Include the behavior you expected and anything you observed that the test could not measure.
 
 Include the Xax version or commit, kernel version, adapter model, controller models and firmware versions if available. Note how many controllers were connected, what you did, what you expected and what happened. For intermittent failures, include how often they occurred and the matching lines from `journalctl -b -u 'xax@*.service'`.

@@ -105,36 +105,59 @@ pub(super) fn automatic(dir: &Path, native: Mac) -> io::Result<Mac> {
     profile(dir, native, true)
 }
 
-fn profile(dir: &Path, native: Mac, automatic: bool) -> io::Result<Mac> {
+// The guided menu can distinguish a fresh installation before it stops a
+// service or creates a bond directory. Reservation rechecks the profile.
+pub(super) fn has_saved(dir: &Path) -> io::Result<bool> {
+    Ok(profiles(dir, None, true)?.populated.is_some())
+}
+
+#[derive(Default)]
+struct Profiles {
+    populated: Option<Mac>,
+    empty: Option<Mac>,
+    multiple_empty: bool,
+}
+
+fn profiles(dir: &Path, native: Option<Mac>, automatic: bool) -> io::Result<Profiles> {
+    let mut found = Profiles::default();
     let entries = match fs::read_dir(dir) {
-        Err(e) if automatic && e.kind() == io::ErrorKind::NotFound => return Ok(native),
+        Err(e) if automatic && e.kind() == io::ErrorKind::NotFound => return Ok(found),
         result => result?,
     };
-    let mut populated = None;
-    let mut empty = None;
-    let mut multiple_empty = false;
     for entry in entries {
         let name = entry?.file_name();
         let Some(DeviceTarget::Device(mac)) = name.to_str().and_then(DeviceTarget::parse) else {
             continue;
         };
         // Manual --saved explicitly excludes the card's own identity.
-        if mac[0] != 0x62 || (!automatic && mac == native) || name != crate::hex(&mac).as_str() {
+        if mac[0] != 0x62
+            || (!automatic && native == Some(mac))
+            || name != crate::hex(&mac).as_str()
+        {
             continue;
         }
         let bonds = Bonds::load(dir, mac)?;
         if bonds.paired().is_empty() {
             // Unpairing the last controller leaves a valid empty profile.
             // Keep that receiver's identity for the next enrollment.
-            if automatic && mac != native && empty.replace(mac).is_some() {
-                multiple_empty = true;
+            if Some(mac) != native && found.empty.replace(mac).is_some() {
+                found.multiple_empty = true;
             }
-        } else if populated.replace(mac).is_some() {
+        } else if found.populated.replace(mac).is_some() {
             return Err(io::Error::other(
                 "multiple saved Xax profiles, cannot choose one safely",
             ));
         }
     }
+    Ok(found)
+}
+
+fn profile(dir: &Path, native: Mac, automatic: bool) -> io::Result<Mac> {
+    let Profiles {
+        populated,
+        empty,
+        multiple_empty,
+    } = profiles(dir, Some(native), automatic)?;
     match populated {
         Some(mac) => Ok(mac),
         None if !automatic => Err(io::Error::other(

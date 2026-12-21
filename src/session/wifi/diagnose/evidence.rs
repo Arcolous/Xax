@@ -1,0 +1,960 @@
+//! Live tests and offline replay use the same evidence and scoring rules.
+//! No wall clock, paths, untrusted text or device addresses in events.
+use super::*;
+use interface::fixture::{Fixture, Selection};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::cell::RefCell;
+
+pub(super) const SCHEMA: u8 = 1;
+
+macro_rules! labels {
+    ($name:ident { $($item:ident),+ $(,)? }) => {
+        #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+        #[serde(rename_all="snake_case")]
+        pub(in crate::session::wifi) enum $name { $($item),+ }
+    }
+}
+
+labels!(Goal {
+    Radio,
+    Pair,
+    Saved,
+    Reconnect
+});
+labels!(Variant {
+    Baseline,
+    OtherRole,
+    StationDown,
+    DriverRate,
+    DriverUapsd,
+    HostDelivery,
+    FixedRate,
+    DeferredStation,
+    MonitorFirst,
+    ApOnly,
+    NoStation,
+    OtherBand
+});
+labels!(Grade {
+    Pass,
+    Fail,
+    Skipped,
+    Inconclusive
+});
+labels!(Step {
+    Discovery,
+    Capabilities,
+    Consent,
+    Service,
+    Station,
+    NetworkManager,
+    Reservation,
+    Profile,
+    Inputs,
+    Isolation,
+    Planning,
+    Prepare,
+    CreateAp,
+    CreateMonitor,
+    StartAp,
+    Bind,
+    Beacon,
+    Pairing,
+    Transmission,
+    Association,
+    Hello,
+    Identify,
+    Metadata,
+    Authentication,
+    Encryption,
+    Confirmed,
+    ProtectedMetadata,
+    Input,
+    Motion,
+    Rumble,
+    Triggers,
+    Reconnect,
+    Coexistence,
+    Cleanup,
+    RestoreService,
+    Comparison
+});
+labels!(Reason {
+    Complete,
+    ReadOnly,
+    Declined,
+    NoCard,
+    Blocked,
+    Busy,
+    Dongle,
+    Reset,
+    Inactive,
+    AuthenticationFailed,
+    NoActiveStatus,
+    NoInput,
+    Configuration,
+    MetadataTimeout,
+    MetadataRejected,
+    LinuxInput,
+    PermissionDenied,
+    Unsupported,
+    Invalid,
+    Missing,
+    Conflict,
+    NoProfile,
+    Ineligible,
+    Error,
+    Timeout,
+    NoSignal,
+    Interrupted,
+    StationChanged,
+    Stalled,
+    MissingEvidence,
+    Unavailable,
+    Unstable,
+    Approval,
+    Reported
+});
+labels!(ReplyKind {
+    Pairing,
+    Association,
+    Identify,
+    Encryption
+});
+labels!(Route {
+    Ap,
+    Monitor,
+    TemporaryStation
+});
+labels!(End {
+    Done,
+    Timeout,
+    Interrupted,
+    Error,
+    Ineligible,
+    Stalled,
+    Changed,
+    Disconnected,
+    Approval
+});
+
+#[derive(Debug, Clone, Copy, Eq, PartialEq, Serialize, Deserialize)]
+pub(in crate::session::wifi) struct Config {
+    pub shared: bool,
+    pub go: bool,
+    pub channel: u8,
+    pub up: bool,
+    pub driver_rate: bool,
+    pub driver_uapsd: bool,
+    pub monitor_first: bool,
+    pub monitor_retry: bool,
+    pub temporary_station: bool,
+    #[serde(default)]
+    pub prepare_first_pairing: bool,
+}
+
+impl Config {
+    // Radio admission (including the mandatory GO guard) is rechecked on
+    // the live station. These are the remaining deterministic TX choices.
+    pub fn select(
+        caps: Selection,
+        goal: Goal,
+        variant: Variant,
+        shared: bool,
+        go: bool,
+        channel: u8,
+        up: bool,
+    ) -> Option<Self> {
+        use Variant::*;
+        let band = pairing::band(channel);
+        if shared && caps.require_go && !go || !shared && go {
+            return None;
+        }
+        let mut c = Self {
+            shared,
+            go,
+            channel,
+            up,
+            driver_rate: caps.driver_rate,
+            driver_uapsd: caps.driver_uapsd,
+            monitor_first: false,
+            monitor_retry: caps.monitor_retry[band],
+            temporary_station: caps.temporary_station[band],
+            prepare_first_pairing: false,
+        };
+        match variant {
+            DriverUapsd if caps.can_test_uapsd => {
+                c.driver_uapsd = true;
+                c.driver_rate = true;
+            }
+            DriverUapsd => return None,
+            HostDelivery | FixedRate => {
+                c.driver_uapsd = false;
+                c.driver_rate = variant == HostDelivery;
+            }
+            DriverRate => c.driver_rate = true,
+            DeferredStation if !caps.prepare_first_pairing || !c.temporary_station => return None,
+            MonitorFirst if c.monitor_retry => {
+                c.monitor_first = true;
+                c.temporary_station = false;
+            }
+            NoStation if c.temporary_station => c.temporary_station = false,
+            ApOnly => {
+                c.temporary_station = false;
+                c.monitor_retry = false;
+            }
+            MonitorFirst | NoStation => return None,
+            _ => (),
+        }
+        c.prepare_first_pairing = goal == Goal::Pair
+            && caps.prepare_first_pairing
+            && c.temporary_station
+            && variant != DeferredStation;
+        Some(c)
+    }
+
+    pub fn pairing(self) -> pairing::Support {
+        if self.monitor_first {
+            pairing::Support::MonitorFirst
+        } else if self.temporary_station {
+            pairing::Support::Station
+        } else if self.monitor_retry {
+            pairing::Support::MonitorRetry
+        } else {
+            pairing::Support::ApOnly
+        }
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", tag = "event")]
+pub(in crate::session::wifi) enum Evidence {
+    Header {
+        schema: u8,
+        xax: String,
+        release: bool,
+    },
+    Card {
+        fixture: Box<Fixture>,
+        selected: Selection,
+    },
+    Check {
+        step: Step,
+        grade: Grade,
+        reason: Reason,
+        errno: Option<i32>,
+    },
+    Requested {
+        goal: Goal,
+        shared: bool,
+    },
+    Profile {
+        empty: bool,
+    },
+    Enrollment {
+        state: Milestone,
+        errno: Option<i32>,
+    },
+    Begin {
+        goal: Goal,
+        variant: Variant,
+    },
+    Plan {
+        config: Config,
+    },
+    Step {
+        step: Step,
+    },
+    Kernel {
+        command: u8,
+        errno: i32,
+        attribute: Option<u16>,
+        offset: Option<u32>,
+        missing: Option<u32>,
+    },
+    Failure {
+        reason: Reason,
+    },
+    Request {
+        dbm: Option<i8>,
+        retry: bool,
+    },
+    SendError {
+        route: Route,
+        subtype: u16,
+        errno: Option<i32>,
+        timed_out: bool,
+    },
+    Submitted {
+        route: Route,
+        accepted: bool,
+    },
+    Status {
+        reply: ReplyKind,
+        ack: bool,
+        netlink: bool,
+        rate_500kbps: Option<u8>,
+        retries: Option<u8>,
+    },
+    Controller {
+        vendor: u16,
+        product: u16,
+        firmware: [u16; 4],
+    },
+    Transfer {
+        security: bool,
+        sending: bool,
+        done: usize,
+        total: usize,
+    },
+    Polls {
+        count: u32,
+    },
+    // Older logs switched from U-APSD on a live association.
+    HostFallback {
+        polls: u32,
+    },
+    Resync {
+        polls: u32,
+        trigger: pairing::ResyncTrigger,
+    },
+    Removed {
+        polls: u32,
+    },
+    Sample {
+        reports: u64,
+        active: bool,
+        signal_dbm: Option<i8>,
+        max_gap_us: Option<u64>,
+        timing: Value,
+    },
+    Link {
+        station_rx: u64,
+        carrier_changes: u64,
+    },
+    Isolation {
+        phase: interface::isolation::Phase,
+        station_rx: u64,
+        monitor_rx: u64,
+        misses: u8,
+    },
+    Transport {
+        counters: Value,
+    },
+    Overflow {
+        lost: u64,
+    },
+    End {
+        cause: End,
+        result: ResultSummary,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        comparison: Option<Comparison>,
+    },
+    Finished {
+        interrupted: bool,
+    },
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Record {
+    pub seq: u64,
+    pub us: u64,
+    pub attempt: u16,
+    pub data: Evidence,
+}
+
+#[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub(in crate::session::wifi) struct ResultSummary {
+    pub grade: Grade,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pairing: Option<enrollment::Report>,
+    pub step: Step,
+    pub elapsed_ms: u64,
+    pub first_input_ms: Option<u64>,
+    pub association_to_input_ms: Option<u64>,
+    pub pairing_to_association_ms: Option<u64>,
+    pub last_failure: Option<Reason>,
+    pub checks: Vec<(Step, Grade)>,
+    pub reports: u64,
+    pub polls: u32,
+    pub associations: u32,
+    pub ack_reports: u32,
+    pub negative_reports: u32,
+    pub active: bool,
+}
+
+#[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub(in crate::session::wifi) struct Comparison {
+    pub reference: u16,
+    pub reference_variant: Variant,
+    pub reference_grade: Grade,
+    pub newly_passing: Vec<Step>,
+    pub no_longer_passing: Vec<Step>,
+    pub association_to_input_delta_ms: Option<i64>,
+}
+
+// Compare like-for-like only. The first reconnect can use the setting
+// that got through setup, so it has its own reference trial.
+struct Reference {
+    goal: Goal,
+    attempt: u16,
+    variant: Variant,
+    grade: Grade,
+    passed: Vec<Step>,
+    association_to_input_ms: Option<u64>,
+}
+
+#[derive(Default)]
+pub(super) struct Comparisons {
+    reference: Option<Reference>,
+}
+
+impl Comparisons {
+    pub fn compare(
+        &mut self,
+        attempt: u16,
+        a: &Assessment,
+        r: &ResultSummary,
+    ) -> Option<Comparison> {
+        if r.grade == Grade::Skipped {
+            return None;
+        }
+        let passed: Vec<_> = r
+            .checks
+            .iter()
+            .filter_map(|(step, grade)| (*grade == Grade::Pass).then_some(*step))
+            .collect();
+        if let Some(first) = &self.reference
+            && first.goal == a.goal
+        {
+            let added = |now: &[Step], then: &[Step]| {
+                now.iter().filter(|s| !then.contains(s)).copied().collect()
+            };
+            return Some(Comparison {
+                reference: first.attempt,
+                reference_variant: first.variant,
+                reference_grade: first.grade,
+                newly_passing: added(&passed, &first.passed),
+                no_longer_passing: added(&first.passed, &passed),
+                association_to_input_delta_ms: r
+                    .association_to_input_ms
+                    .zip(first.association_to_input_ms)
+                    .map(|(new, old)| new as i64 - old as i64),
+            });
+        }
+        self.reference = Some(Reference {
+            goal: a.goal,
+            attempt,
+            variant: a.variant,
+            grade: r.grade,
+            passed,
+            association_to_input_ms: r.association_to_input_ms,
+        });
+        None
+    }
+}
+
+// Keep file writes off the packet dispatch path. Only the diagnostic thread
+// records these markers. A flood cannot grow memory without bound.
+struct Queue {
+    pending: Vec<(Instant, Evidence)>,
+    lost: u64,
+    probe: bool,
+    power_on: bool,
+}
+thread_local! {static EVENTS:RefCell<Option<Queue>> = const { RefCell::new(None) };}
+
+pub(in crate::session) fn guiding() -> bool {
+    EVENTS.with_borrow(Option::is_some)
+}
+
+pub(super) struct Capture;
+impl Capture {
+    pub fn start() -> Self {
+        EVENTS.with_borrow_mut(|slot| {
+            *slot = Some(Queue {
+                pending: Vec::with_capacity(128),
+                lost: 0,
+                probe: false,
+                power_on: false,
+            })
+        });
+        Self
+    }
+    pub fn drain(mut save: impl FnMut(Instant, Evidence) -> io::Result<()>) -> io::Result<()> {
+        EVENTS.with_borrow_mut(|slot| {
+            if let Some(queue) = slot {
+                for (at, point) in queue.pending.drain(..) {
+                    save(at, point)?;
+                }
+                if queue.lost != 0 {
+                    save(
+                        Instant::now(),
+                        Evidence::Overflow {
+                            lost: std::mem::take(&mut queue.lost),
+                        },
+                    )?;
+                }
+            }
+            Ok(())
+        })
+    }
+}
+impl Drop for Capture {
+    fn drop(&mut self) {
+        EVENTS.with_borrow_mut(|slot| *slot = None);
+    }
+}
+
+pub(in crate::session::wifi) fn mark(event: Evidence) {
+    EVENTS.with_borrow_mut(|slot| {
+        if let Some(q) = slot {
+            // Discovery traffic can repeat rapidly while the user holds sync.
+            if let Evidence::Enrollment { state, .. } = &event {
+                match state {
+                    Milestone::Probe if std::mem::replace(&mut q.probe, true) => return,
+                    Milestone::PowerOn if std::mem::replace(&mut q.power_on, true) => return,
+                    _ => (),
+                }
+            }
+            if q.pending.len() < 128 {
+                q.pending.push((Instant::now(), event));
+            } else {
+                q.lost += 1;
+            }
+        }
+    });
+}
+
+pub(in crate::session::wifi) fn step(step: Step) {
+    mark(Evidence::Step { step });
+}
+
+pub(super) struct Assessment {
+    pub goal: Goal,
+    pub variant: Variant,
+    pub config: Option<Config>,
+    pub start: u64,
+    pub stage: Step,
+    pub radio: bool,
+    pub request: bool,
+    pub hello: bool,
+    pub installed: bool,
+    pub first: Option<u64>,
+    pub reports: u64,
+    pub active: bool,
+    pub polls: u32,
+    pub associations: u32,
+    pub ack: u32,
+    pub negative: u32,
+    pub lost: bool,
+    pub unstable: bool,
+    pub poll_stall: Option<u32>,
+    pub host_fallback: bool,
+    pub seen: Vec<Step>,
+    last_failure: Option<Reason>,
+    requested: Option<u64>,
+    associated: Option<u64>,
+    paired_ms: Option<u64>,
+    verified: bool,
+    station_rx: Option<u64>,
+    changed: bool,
+    submitted: bool,
+    pub enrollment: enrollment::Trace,
+}
+
+impl Assessment {
+    pub fn new(goal: Goal, variant: Variant, start: u64) -> Self {
+        Self {
+            goal,
+            variant,
+            config: None,
+            start,
+            stage: Step::Planning,
+            radio: false,
+            request: false,
+            hello: false,
+            installed: false,
+            first: None,
+            reports: 0,
+            active: false,
+            polls: 0,
+            associations: 0,
+            ack: 0,
+            negative: 0,
+            lost: false,
+            unstable: false,
+            poll_stall: None,
+            host_fallback: false,
+            seen: Vec::new(),
+            last_failure: None,
+            requested: None,
+            associated: None,
+            paired_ms: None,
+            verified: false,
+            station_rx: None,
+            changed: false,
+            submitted: false,
+            enrollment: enrollment::Trace::default(),
+        }
+    }
+    pub fn observe(&mut self, us: u64, e: &Evidence) {
+        if self.goal == Goal::Pair {
+            self.enrollment.observe(us, e);
+        }
+        match e {
+            Evidence::Plan { config } => self.config = Some(*config),
+            Evidence::Step { step } => {
+                if !self.seen.contains(step) {
+                    self.seen.push(*step);
+                }
+                self.stage = *step;
+                match step {
+                    Step::Beacon => self.radio = true,
+                    Step::Association => {
+                        self.associations += 1;
+                        self.associated = Some(us);
+                        self.hello = false;
+                        self.installed = false;
+                        self.verified = false;
+                        self.first = None;
+                        self.reports = 0;
+                        self.active = false;
+                        self.polls = 0;
+                        self.seen.retain(|s| {
+                            !matches!(
+                                s,
+                                Step::Hello
+                                    | Step::Identify
+                                    | Step::Metadata
+                                    | Step::Authentication
+                                    | Step::Encryption
+                                    | Step::Confirmed
+                                    | Step::ProtectedMetadata
+                                    | Step::Input
+                            )
+                        });
+                        if let Some(at) = self.requested {
+                            self.paired_ms.get_or_insert(us.saturating_sub(at) / 1000);
+                        }
+                    }
+                    Step::Hello => self.hello = true,
+                    Step::Encryption => self.installed = true,
+                    Step::Confirmed => self.verified = self.installed,
+                    Step::Input
+                        if self.verified
+                            && self.associated.is_some()
+                            && self.seen.contains(&Step::ProtectedMetadata) =>
+                    {
+                        self.first.get_or_insert(us);
+                    }
+                    _ => (),
+                }
+            }
+            Evidence::Request { .. } => {
+                self.request = true;
+                self.requested.get_or_insert(us);
+            }
+            Evidence::Failure { reason } => self.last_failure = Some(*reason),
+            Evidence::Submitted { accepted, .. } => self.submitted |= *accepted,
+            Evidence::Link {
+                station_rx,
+                carrier_changes,
+            } => {
+                self.station_rx = Some(*station_rx);
+                self.changed |= *carrier_changes != 0;
+            }
+            Evidence::Status { ack, .. } => {
+                if *ack {
+                    self.ack += 1
+                } else {
+                    self.negative += 1
+                }
+            }
+            Evidence::HostFallback { polls } => {
+                self.polls = self.polls.max(*polls);
+                self.host_fallback = true;
+            }
+            Evidence::Resync { .. } => {
+                self.poll_stall = None;
+                self.requested = None;
+                self.paired_ms = None;
+            }
+            Evidence::Polls { count } | Evidence::Removed { polls: count } => {
+                self.polls = self.polls.max(*count);
+                if matches!(e, Evidence::Polls { .. })
+                    && !self.hello
+                    && !self.installed
+                    && self.enrollment.could_resync(us)
+                    && let Some(at) = self.associated
+                    && peer::poll_stall(Duration::from_micros(us.saturating_sub(at)), *count)
+                {
+                    self.poll_stall.get_or_insert(*count);
+                }
+            }
+            Evidence::Sample {
+                reports,
+                active,
+                timing,
+                ..
+            } => {
+                self.reports = self.reports.max(*reports);
+                self.active |= *active;
+                // A large wake gap while moving is worth investigating.
+                // A resting controller can legitimately send very few reports.
+                if *active
+                    && timing["polling"]["max_us"]
+                        .as_u64()
+                        .is_some_and(|n| n >= 250_000)
+                {
+                    self.unstable = true;
+                }
+            }
+            Evidence::Overflow { .. } => self.lost = true,
+            _ => (),
+        }
+    }
+
+    pub fn resync_threshold(&self, caps: Selection) -> Option<u32> {
+        self.poll_stall.filter(|_| {
+            caps.retry_missed_pairing && !self.hello && self.enrollment.missed_both() && !self.lost
+        })
+    }
+
+    pub fn grade(&self, cause: End) -> Grade {
+        let input = self.first.is_some() && self.reports > 0 && self.verified;
+        let complete = match self.goal {
+            Goal::Radio => self.radio,
+            Goal::Pair => self.request && self.submitted && self.enrollment.verified() && input,
+            _ => input,
+        };
+        match cause {
+            End::Ineligible => Grade::Skipped,
+            End::Interrupted | End::Changed | End::Approval => Grade::Inconclusive,
+            End::Done if self.lost || !complete => Grade::Inconclusive,
+            End::Done if !self.unstable && !self.changed => Grade::Pass,
+            End::Timeout if self.associations == 0 && !self.request => Grade::Inconclusive,
+            _ => Grade::Fail,
+        }
+    }
+
+    fn checks(&self, cause: End) -> Vec<(Step, Grade)> {
+        use Grade::*;
+        let mut checks = Vec::new();
+        let missing = if matches!(
+            cause,
+            End::Interrupted | End::Ineligible | End::Changed | End::Approval
+        ) || self.lost
+        {
+            Inconclusive
+        } else {
+            Fail
+        };
+        checks.push((
+            Step::Beacon,
+            if self.radio {
+                Pass
+            } else if cause == End::Ineligible {
+                Skipped
+            } else {
+                missing
+            },
+        ));
+        checks.push((
+            Step::Pairing,
+            if self.goal != Goal::Pair || !self.radio {
+                Skipped
+            } else if !self.request {
+                Inconclusive
+            } else if self.submitted && self.enrollment.verified() && self.first.is_some() {
+                Pass
+            } else {
+                missing
+            },
+        ));
+        // Queue acceptance is not delivery. Some drivers never return
+        // TX status, but later protocol traffic can still prove delivery.
+        checks.push((
+            Step::Transmission,
+            if !self.radio || self.goal == Goal::Radio || !self.request && self.associations == 0 {
+                Skipped
+            } else if self.ack > 0 || self.hello || self.first.is_some() {
+                Pass
+            } else if self.negative > 0 {
+                missing
+            } else {
+                Inconclusive
+            },
+        ));
+        let mut reached = self.radio && self.goal != Goal::Radio;
+        for (step, ok) in [
+            (
+                Step::Association,
+                self.associations > 0 && (self.polls > 0 || self.hello),
+            ),
+            (Step::Hello, self.hello),
+            (Step::Metadata, self.seen.contains(&Step::Metadata)),
+            (Step::Authentication, self.installed),
+            (Step::Encryption, self.verified),
+            (
+                Step::ProtectedMetadata,
+                self.seen.contains(&Step::ProtectedMetadata),
+            ),
+            (Step::Input, self.first.is_some() && self.reports > 0),
+        ] {
+            checks.push((
+                step,
+                if !reached {
+                    Skipped
+                } else if ok {
+                    Pass
+                } else if step == Step::Association && self.associations == 0 && !self.request {
+                    Inconclusive
+                } else {
+                    missing
+                },
+            ));
+            reached &= ok;
+        }
+        checks.push((
+            Step::Coexistence,
+            if !self.config.is_some_and(|c| c.shared) {
+                Skipped
+            } else if cause == End::Stalled || self.changed {
+                Fail
+            } else if self.station_rx.is_some_and(|n| n > 0) && cause == End::Done {
+                Pass
+            } else {
+                Inconclusive
+            },
+        ));
+        checks
+    }
+
+    pub fn result(&self, now: u64, cause: End) -> ResultSummary {
+        let elapsed_ms = now.saturating_sub(self.start) / 1000;
+        ResultSummary {
+            grade: self.grade(cause),
+            pairing: (self.goal == Goal::Pair && self.radio)
+                .then(|| self.enrollment.report(self, cause)),
+            checks: self.checks(cause),
+            association_to_input_ms: self
+                .first
+                .zip(self.associated)
+                .map(|(first, associated)| first.saturating_sub(associated) / 1000),
+            pairing_to_association_ms: self.paired_ms,
+            last_failure: self.last_failure,
+            step: self.stage,
+            elapsed_ms,
+            first_input_ms: self.first.map(|t| t.saturating_sub(self.start) / 1000),
+            reports: self.reports,
+            polls: self.polls,
+            associations: self.associations,
+            ack_reports: self.ack,
+            negative_reports: self.negative,
+            active: self.active,
+        }
+    }
+
+    pub fn last_failure_is_terminal(&self) -> bool {
+        self.lost
+            || self.enrollment.terminal()
+            || self.changed
+            || matches!(
+                self.last_failure,
+                Some(Reason::AuthenticationFailed | Reason::LinuxInput | Reason::MetadataRejected)
+            )
+    }
+
+    // Ordered, bounded comparisons. Do not start another radio after a
+    // reception stall, lost station, cancellation or unresolved approval.
+    pub fn comparisons(&self, cause: End, caps: Selection) -> Vec<Variant> {
+        use Variant::*;
+        if !matches!(
+            cause,
+            End::Timeout | End::Disconnected | End::Done | End::Error
+        ) || (cause == End::Done && !self.unstable)
+            || self.last_failure_is_terminal()
+        {
+            return vec![];
+        }
+        let Some(plan) = self.config else {
+            return vec![];
+        };
+        let mut tests = Vec::new();
+        if !self.radio {
+            if plan.shared
+                && !caps.require_go
+                && matches!(
+                    self.stage,
+                    Step::CreateAp
+                        | Step::CreateMonitor
+                        | Step::StartAp
+                        | Step::Bind
+                        | Step::Beacon
+                )
+            {
+                tests.push(OtherRole);
+            }
+        } else if self.goal == Goal::Pair
+            && (self.associations == 0
+                || (caps.retry_missed_pairing && !self.hello && self.enrollment.missed_both()))
+        {
+            // Compare the new synchronous setup with the previous timing
+            // while keeping the monitor retry and late station available.
+            if plan.prepare_first_pairing && self.enrollment.station_attempted_at_sync {
+                tests.push(DeferredStation);
+            }
+            if self.request && plan.monitor_retry {
+                tests.push(MonitorFirst);
+                tests.push(ApOnly);
+            }
+            if self.request && plan.temporary_station {
+                tests.push(NoStation);
+            }
+            if plan.shared && !caps.require_go {
+                tests.push(OtherRole);
+            }
+        } else if self.unstable || cause == End::Disconnected && self.first.is_some() {
+            if plan.shared && !caps.require_go {
+                tests.push(OtherRole);
+            }
+        } else if self.associations != 0 && !self.installed {
+            if plan.driver_uapsd {
+                tests.extend([HostDelivery, FixedRate]);
+            } else {
+                tests.push(if plan.driver_rate {
+                    FixedRate
+                } else {
+                    DriverRate
+                });
+                if caps.can_test_uapsd {
+                    tests.push(DriverUapsd);
+                }
+            }
+        }
+        if !plan.shared
+            && plan.up
+            && !self.hello
+            && !self.installed
+            && (!self.radio || self.associations != 0)
+        {
+            tests.insert(0, StationDown);
+        }
+        if !plan.shared {
+            tests.push(OtherBand);
+        }
+        // A comparison can itself fail. Do not schedule a different
+        // variant that would recreate the original rate and delivery.
+        tests.retain(|v| match v {
+            HostDelivery => caps.driver_uapsd || !caps.driver_rate,
+            DriverRate => !caps.driver_rate,
+            FixedRate => caps.driver_rate,
+            DriverUapsd => !caps.driver_uapsd,
+            _ => true,
+        });
+        tests
+    }
+}

@@ -4,6 +4,7 @@ mod notification;
 #[cfg(test)]
 mod tests;
 
+use super::wifi::diagnose::{Milestone, milestone, save_failed};
 use super::{
     Bond, Endpoint, Link, Mac, PairingFeedback, RequestTimer, Route, SYSTEM, Session, Wireless,
 };
@@ -124,6 +125,7 @@ impl<R: Wireless> Session<'_, R> {
         );
         client.approval = Some(prompt);
         if kind == Permission::Device {
+            milestone(Milestone::ApprovalRequired);
             self.pair.feedback = Some(PairingFeedback::AwaitingApproval);
             self.report_approval();
         }
@@ -217,9 +219,11 @@ impl<R: Wireless> Session<'_, R> {
         // Commit before exposing anything to Linux. A replacement controller
         // must never inherit a previous player's input handle or preferences.
         if let Err(e) = self.bonds.approve(mac, bond, now) {
+            save_failed(&e);
             self.end_pairing(PairingFeedback::Failed)?;
             return Err(e);
         }
+        milestone(Milestone::Saved);
         self.reconnects.take(mac);
         client.history = Default::default();
         client.enrolling = None;

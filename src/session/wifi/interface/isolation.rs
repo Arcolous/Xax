@@ -1,7 +1,12 @@
 //! Opt-in hardware test. Exercise concurrent roles without a packet socket,
 //! controller identity, pairing window, or changes to saved connections.
 use super::*;
-use crate::session::wifi::{automatic_port, hardware::queues, nm::nmcli};
+#[cfg(test)]
+use crate::session::wifi::{automatic_port, hardware::queues};
+use crate::session::wifi::{
+    diagnose::{Evidence, mark},
+    nm::nmcli,
+};
 use std::{
     net::Ipv4Addr,
     process::{Command, Stdio},
@@ -42,8 +47,9 @@ fn received(name: &str) -> io::Result<u64> {
         .map_err(|_| invalid())
 }
 
-#[derive(Clone, Copy, Debug)]
-enum Phase {
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(in crate::session::wifi) enum Phase {
     Station,
     Ap,
     Monitor,
@@ -55,6 +61,7 @@ struct Trial<'a> {
     ip: Ipv4Addr,
     link: (u32, u64),
     phy: u32,
+    profile: Mac,
     channel: u8,
     stop: &'a AtomicBool,
 }
@@ -65,21 +72,22 @@ impl Trial<'_> {
             return Err(io::ErrorKind::Interrupted.into());
         }
         if connection(&Path::new("/sys/class/net").join(self.name))? != self.link {
-            return Err(io::Error::other("station changed during test"));
+            return Err(super::super::station_changed());
         }
         Ok(())
     }
 
     fn phase(&self, phase: Phase, duration: Duration) -> io::Result<()> {
         self.check()?;
-        let plan = Plan::inspect(self.name, Mode::Share, true)?;
+        let mut plan = Plan::inspect(self.name, Mode::Share, true)?;
+        plan.use_saved(self.profile)?;
         if plan.parent != self.link.0
             || plan.phy != self.phy
             || plan.roam.is_some()
             || plan.scan[0] != self.channel
             || gateway(self.name)? != self.ip
         {
-            return Err(io::Error::other("shared connection changed"));
+            return Err(super::super::station_changed());
         }
         let monitor = format!("xax{}rx", plan.phy);
         let ap = matches!(phase, Phase::Ap | Phase::Both)
@@ -135,6 +143,13 @@ impl Trial<'_> {
                 }
                 let now = received(self.name)?;
                 let seen = monitor_rx()?;
+                mark(Evidence::Isolation {
+                    phase,
+                    station_rx: now.saturating_sub(rx),
+                    monitor_rx: seen.saturating_sub(mon),
+                    misses,
+                });
+                #[cfg(test)]
                 println!(
                     "{phase:?} +{}s · Wi-Fi RX +{}, monitor RX +{}, missed probes {misses}{}",
                     start.elapsed().as_secs(),
@@ -159,9 +174,52 @@ impl Trial<'_> {
                     start.elapsed()
                 };
             }
+            if start.elapsed() > duration + Duration::from_secs(8) {
+                return Err(io::ErrorKind::TimedOut.into());
+            }
             thread::sleep(Duration::from_secs(1));
         }
     }
+}
+
+// A brief preflight on the live shared channel. A confirmed stall must
+// stop the suite, so perform isolation before the controller trial.
+pub(in crate::session::wifi) fn compare(
+    name: &str,
+    plan: &Plan,
+    stop: &AtomicBool,
+    mut flush: impl FnMut() -> io::Result<()>,
+) -> io::Result<bool> {
+    let Ok(ip) = gateway(name) else {
+        return Ok(false);
+    };
+    if !ping(name, ip).unwrap_or(false) {
+        return Ok(false);
+    }
+    let trial = Trial {
+        name,
+        ip,
+        link: connection(&Path::new("/sys/class/net").join(name))?,
+        phy: plan.phy,
+        profile: plan.mac,
+        channel: plan.scan[0],
+        stop,
+    };
+    for (phase, label) in [
+        (Phase::Station, "1/4  Checking the existing connection"),
+        (Phase::Ap, "2/4  Adding the controller network"),
+        (Phase::Monitor, "3/4  Checking the monitor interface"),
+        (Phase::Both, "4/4  Checking both interfaces together"),
+    ] {
+        println!("  {label}");
+        let result = trial.phase(phase, Duration::from_secs(3));
+        let removed = roam::wait_for_removal(plan.phy);
+        let written = flush();
+        result?;
+        removed?;
+        written?;
+    }
+    Ok(true)
 }
 
 #[test]
@@ -193,6 +251,7 @@ fn shared_radio_roles() -> io::Result<()> {
         ip,
         link: connection(&Path::new("/sys/class/net").join(&name))?,
         phy: plan.phy,
+        profile: plan.mac,
         channel: plan.scan[0],
         stop: &stop,
     };

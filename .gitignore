@@ -13,3 +13,6 @@
 
 # Keep nested checkouts out of the repository
 /Xax/
+
+# Local guided Wi-Fi reports
+/xax-diagnostic-*.jsonl

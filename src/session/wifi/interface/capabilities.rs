@@ -3,11 +3,11 @@
 use super::*;
 use crate::power;
 
-const SUPPORTED_COMMANDS: u16 = 50;
+pub(super) const SUPPORTED_COMMANDS: u16 = 50;
 const SUPPORT_AP_UAPSD: u16 = 130;
 
 // Merge command attributes from all parts of a split wiphy dump.
-fn supports_command(data: &[u8], command: u8) -> bool {
+pub(super) fn supports_command(data: &[u8], command: u8) -> bool {
     values(data, SUPPORTED_COMMANDS)
         .flat_map(attributes)
         .any(|(_, entry)| entry == u32::from(command).to_ne_bytes())
@@ -373,6 +373,8 @@ impl Survey {
             println!("  Pairing           {retry} · {station} · needs a live test");
             if self.policy.delivery == ControllerDelivery::DriverUapsd {
                 println!("  Controller TX     U-APSD on the Xbox AP · driver-selected rates");
+            } else if self.policy.driver_rate {
+                println!("  Controller TX     Host replies · driver-selected rates");
             }
         }
         let wake = self.wake(mode);
@@ -519,6 +521,7 @@ pub(super) mod tests {
             policy("iwlwifi", &phy),
             RadioPolicy {
                 delivery: ControllerDelivery::DriverUapsd,
+                driver_rate: true,
                 ..RadioPolicy::CARD
             }
         );

@@ -19,6 +19,7 @@ pub(super) struct Peer {
     pub(super) encryption_reply: Cell<EncryptionReply>,
     pub(super) setup: bool,
     pub(super) next_empty: Option<Instant>,
+    pub(super) delivery: ControllerDelivery,
     pub(super) skip_empty: bool,
     awaiting_trigger: bool,
     pub(super) null: [u8; 26],
@@ -93,6 +94,13 @@ pub(super) const COMMAND_TID: u8 = 6;
 // independent of setup TX rates, command delivery and hardware ACKs.
 pub(super) const EMPTY_INTERVAL: Duration = Duration::from_millis(62);
 
+// A normal Hello in the 43f0 trace arrived after about 0.51 s. Require
+// sustained traffic as well as elapsed time, so neither a burst nor a
+// quiet link triggers recovery. Replay uses the same threshold.
+pub(super) fn poll_stall(age: Duration, polls: u32) -> bool {
+    age >= Duration::from_secs(2) && polls >= 128
+}
+
 impl Peer {
     pub(super) fn new(ap: Mac, peer: Mac, delivery: ControllerDelivery) -> Self {
         let mut null = wire::frame(0x02c8, ap, peer, &[0, 0]);
@@ -108,6 +116,7 @@ impl Peer {
             encryption_reply: Cell::new(EncryptionReply::Unsent),
             setup: true,
             next_empty: None,
+            delivery,
             // U-APSD already sends a QoS null when its queue is empty.
             skip_empty: delivery == ControllerDelivery::DriverUapsd,
             awaiting_trigger: false,
@@ -160,7 +169,7 @@ impl Peer {
     // A single wake can carry several GIP messages. Let reassembly produce
     // the cumulative ACK before choosing a response, including for fragments
     // that implicitly need an ACK at the start or end of a transfer.
-    pub(super) fn setup_window(&mut self, mut data: &[u8], delivery: ControllerDelivery) -> bool {
+    pub(super) fn setup_window(&mut self, mut data: &[u8]) -> bool {
         let pending = self.pending.get_mut();
         let mut defer = false;
         while let Some((frame, rest)) = crate::gip::Frame::decode(data) {
@@ -170,7 +179,7 @@ impl Peer {
             }
             // Queue Identify while processing Hello so the first U-APSD
             // trigger after it can release the command.
-            if delivery == ControllerDelivery::DriverUapsd
+            if self.delivery == ControllerDelivery::DriverUapsd
                 && frame.command == 2
                 && self.key.is_none()
                 && pending.is_empty()
@@ -258,7 +267,7 @@ impl Peer {
             Ok(()) => {
                 // A successful U-APSD submission still needs the next
                 // controller trigger before the AP can be torn down.
-                self.awaiting_trigger = io.policy().delivery == ControllerDelivery::DriverUapsd;
+                self.awaiting_trigger = self.delivery == ControllerDelivery::DriverUapsd;
                 if frame[0] == 0xc8 && self.next_empty.is_some() {
                     self.next_empty = Some(now + EMPTY_INTERVAL);
                 }

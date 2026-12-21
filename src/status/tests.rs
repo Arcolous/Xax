@@ -195,6 +195,44 @@ fn slot_details_and_watch_output_keep_adapter_boundaries() -> io::Result<()> {
 }
 
 #[test]
+fn diagnostics_require_idle_controllers_and_no_pending_pairing() {
+    use PairingFeedback::*;
+    let mut view = snapshot();
+    view.pairing = false;
+    view.pairing_seconds = 0;
+    view.connected = 0;
+    assert!(view.busy_for_diagnostics(), "device still associating");
+    view.devices.clear();
+
+    for feedback in [Verifying, AwaitingApproval] {
+        view.pairing_feedback = Some(feedback);
+        assert!(view.busy_for_diagnostics());
+    }
+    view.pairing_feedback = None;
+    view.pairing_restart_seconds = Some(12);
+    assert!(view.busy_for_diagnostics());
+    view.pairing_restart_seconds = None;
+    view.pairing_resync_seconds = Some(8);
+    assert!(view.busy_for_diagnostics());
+    view.pairing_resync_seconds = None;
+
+    // A completed result can stay visible after the controller leaves.
+    for feedback in [
+        Paired {
+            slot: 1,
+            name: "Gamepad".into(),
+        },
+        Denied,
+        TimedOut,
+        Cancelled,
+        Failed,
+    ] {
+        view.pairing_feedback = Some(feedback);
+        assert!(!view.busy_for_diagnostics());
+    }
+}
+
+#[test]
 fn pairing_station_prompt_keeps_admission_closed_and_explains_the_retry() -> io::Result<()> {
     let mut view = snapshot();
     assert!(
@@ -217,6 +255,20 @@ fn pairing_station_prompt_keeps_admission_closed_and_explains_the_retry() -> io:
     assert!(text.contains("Pairing window closed"));
     assert!(text.contains("hold sync again") && text.contains("27s left"));
     assert!(!text.contains("Verifying device"));
+    assert!(data.get("pairing_resync_seconds").is_none());
+    view.pairing_restart_seconds = None;
+    view.pairing_resync_seconds = Some(13);
+    let data = serde_json::to_value(&view)?;
+    assert!(data.get("pairing_restart_seconds").is_none());
+    assert_eq!(data["pairing_resync_seconds"], 13);
+    let mut out = Vec::new();
+    Options::default().write(&mut out, false, vec![adapter("1-3")], |_| {
+        Ok(serde_json::from_value(data.clone())?)
+    })?;
+    let text = String::from_utf8(out).unwrap();
+    assert!(text.contains("Hold sync again on the same controller"));
+    assert!(text.contains("13s left"));
+    assert!(!text.contains("off and back on") && !text.contains("Verifying device"));
     Ok(())
 }
 

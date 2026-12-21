@@ -40,6 +40,7 @@ pub(super) fn detail(packet: &[u8], request: &[u8], errno: i32) -> Option<String
         request.len().next_multiple_of(4)
     };
     let [message, offset, missing] = fields(packet.get(20 + echo..size)?, [MSG, OFFS, MISS_TYPE])?;
+    let (mut position, mut attribute, mut missing_id) = (None, None, None);
     let mut parts = Vec::new();
     if let Some(bytes) = message {
         let body = bytes.strip_suffix(&[0])?;
@@ -53,7 +54,9 @@ pub(super) fn detail(packet: &[u8], request: &[u8], errno: i32) -> Option<String
     }
     if let Some(bytes) = offset {
         let pos = u32::from_ne_bytes(bytes.try_into().ok()?);
-        if let Some(id) = attribute_at(request, pos) {
+        position = Some(pos);
+        attribute = attribute_at(request, pos);
+        if let Some(id) = attribute {
             parts.push(format!("attribute {id} at byte {pos}"));
         } else if (pos as usize) < request.len() {
             parts.push(format!("byte {pos}"));
@@ -61,9 +64,20 @@ pub(super) fn detail(packet: &[u8], request: &[u8], errno: i32) -> Option<String
     }
     if let Some(bytes) = missing {
         let id = u32::from_ne_bytes(bytes.try_into().ok()?);
+        missing_id = Some(id);
         parts.push(format!("missing attribute {id}"));
     }
-    (!parts.is_empty()).then(|| parts.join(" · "))
+    if parts.is_empty() {
+        return None;
+    }
+    crate::session::wifi::diagnose::kernel(
+        *request.get(16)?,
+        errno,
+        attribute,
+        position,
+        missing_id,
+    );
+    Some(parts.join(" · "))
 }
 
 #[cfg(test)]

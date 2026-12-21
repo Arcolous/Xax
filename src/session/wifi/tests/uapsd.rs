@@ -181,3 +181,25 @@ fn uapsd_suspend_drain_cannot_forget_a_failed_removal() -> io::Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn other_intel_cards_keep_their_uapsd_station_while_waiting_for_hello() -> io::Result<()> {
+    let mut radio = queued_radio();
+    let now = Instant::now();
+    let mut s = Session::new(&mut radio, false, now, Bonds::fixture([]));
+    s.start_pairing(now)?;
+    s.wifi_packet(&mut packet(FIRST, 0x70, &[0x70, 1]), now)?;
+    s.wifi_packet(&mut pairing_status(FIRST, 14, false), now)?;
+    s.wifi_packet(&mut pairing_status(FIRST, 15, false), now)?;
+    s.wifi_packet(&mut power_on_request(FIRST), now)?;
+    let later = now + Duration::from_secs(2);
+    let peer = s.r.peers.get_mut(&1).unwrap();
+    peer.polls = 252;
+    peer.last_seen = later;
+    s.expire_wifi(later)?;
+    s.wifi_packet(&mut packet(FIRST, 0x70, &[0x70, 1]), later)?;
+    assert!(s.r.stations.owned.contains_key(&FIRST));
+    assert_eq!(s.r.peers[&1].delivery, ControllerDelivery::DriverUapsd);
+    assert_eq!(s.r.delivery.sent, 2);
+    Ok(())
+}

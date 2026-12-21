@@ -317,6 +317,39 @@ impl Timing {
         samples.push(now.duration_since(sent));
     }
 
+    // Consume PACKET_STATISTICS only once, after the guided trial stops.
+    pub(super) fn snapshot(&mut self, fd: &OwnedFd, listening: bool) -> serde_json::Value {
+        use serde_json::{Value, json};
+        fn samples(s: &mut Samples) -> Value {
+            let v = s.0.make_contiguous();
+            if v.is_empty() {
+                return Value::Null;
+            }
+            v.sort_unstable();
+            let p = |n: usize| v[(v.len() * n).div_ceil(100) - 1].as_micros();
+            json!({"samples":v.len(),"p50":p(50),"p95":p(95),"p99":p(99),"max":p(100)})
+        }
+        let mut tx = json!({});
+        for (kind, name) in Tx::ALL {
+            let flow = &mut self.flows[kind as usize];
+            tx[name] = json!({"accepted":flow.accepted,"rejected":flow.rejected,"unconfirmed":flow.uncertain,
+                "read_to_send_us":samples(&mut flow.submission),"read_to_error_us":samples(&mut flow.failure)});
+        }
+        let mut rejected = json!({});
+        for (reason, name) in Rejection::ALL {
+            rejected[name] = json!(self.rejections[reason as usize]);
+        }
+        let status = |d: &mut Delivery| {
+            json!({"positive":d.acknowledged,"negative":d.negative,"missing":d.missing(),
+            "ack_us":samples(&mut d.ack),"negative_us":samples(&mut d.no_ack)})
+        };
+        let packets = packet_stats(fd).ok();
+        json!({"packets":packets.as_ref().map(|s|s.tp_packets),"socket_drops":packets.map(|s|s.tp_drops),
+            "reads":self.reads,"rejected":rejected,"truncated":self.truncated,"tx":tx,"read_delay_us":samples(&mut self.queue),
+            "nl80211":{"listening":listening,"pairing":status(&mut self.pairing),"encryption":status(&mut self.encryption),
+            "malformed":self.malformed,"read_errors":self.read_errors,"unmatched":self.unmatched,"evicted":self.evicted}})
+    }
+
     pub fn report(&mut self, fd: &OwnedFd, listening: bool) {
         eprintln!(
             "Wi-Fi RX · {} complete monitor reads · {} classified rejections",

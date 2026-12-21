@@ -3,7 +3,7 @@
 use super::{interface, usb};
 use std::{collections::BTreeSet, fs, io, path::Path, process::Command, sync::Mutex};
 
-const TEMPLATE: &str = "--template=xax-wifi@.service";
+pub(super) const TEMPLATE: &str = "--template=xax-wifi@.service";
 const SYSTEM: &str = "/etc/systemd/system";
 const RUNTIME: &str = "/run/systemd/system";
 const DEDICATED: &str = "/var/lib/xax/wifi-dedicated";
@@ -158,7 +158,7 @@ fn selected_card() -> io::Result<Option<String>> {
     Ok(Some(name))
 }
 
-fn escape(args: &[&str]) -> io::Result<String> {
+pub(super) fn escape(args: &[&str]) -> io::Result<String> {
     let out = Command::new("systemd-escape").args(args).output()?;
     if !out.status.success() {
         return Err(io::Error::other("invalid Xax Wi-Fi service name"));
@@ -210,6 +210,7 @@ needs a temporary move to 5 GHz. Use --dedicated to reserve an idle card.
   sudo xax wifi off            Disable automatic switching
   sudo xax wifi mode dedicated Wait for an idle card and reserve it
   sudo xax wifi mode shared    Use the card with or without Wi-Fi (default)
+  xax wifi diagnose            Run guided tests and save one shareable log
   xax wifi status              Show the current setting and service state
   xax wifi --help              See manual options, including --wifi-only"
     );
@@ -325,7 +326,7 @@ fn temporary(name: &str) -> bool {
         .is_some_and(|n| n.parse::<u32>().is_ok())
 }
 
-fn cards() -> io::Result<Vec<String>> {
+pub(super) fn cards() -> io::Result<Vec<String>> {
     let mut names = Vec::new();
     for entry in fs::read_dir("/sys/class/net")? {
         let entry = entry?;

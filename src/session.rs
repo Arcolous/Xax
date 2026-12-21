@@ -1,4 +1,14 @@
 //! One event loop owns the radio and all wireless client IDs (WCIDs).
+// In the guided Wi-Fi test the structured recorder already captures
+// these milestones. Keep warnings and requests for user action visible.
+macro_rules! session_info {
+    ($($arg:tt)*) => {
+        if !crate::session::wifi::diagnose::guiding() {
+            println!($($arg)*);
+        }
+    };
+}
+
 mod approval;
 mod channels;
 mod check;
@@ -18,7 +28,7 @@ use crate::{
     metadata,
     radio::{Radio, Wireless},
     security::{Exchange, LinkKey, Reply},
-    status::{PairingFeedback, UNCERTIFIED_DEVICE},
+    status::{PairingFeedback, RetryAction, UNCERTIFIED_DEVICE},
     trigger_test::TriggerTest,
     usb::{InputEndpoint, Transfers},
     wire::{self, Event, Mac},
@@ -44,7 +54,8 @@ enum ReconnectChannel {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct RetryBeacon {
     until: Instant,
-    restart: bool,
+    // A short discovery beacon alone needs no action from the user.
+    action: Option<RetryAction>,
 }
 
 struct Pairing {
@@ -121,7 +132,8 @@ impl Pairing {
     }
 
     fn finish(&mut self, result: PairingFeedback) {
-        println!("{result}");
+        wifi::diagnose::pairing_finished(&result);
+        session_info!("{result}");
         if let Some(peer) = self.waiter.take() {
             let reply = match result {
                 PairingFeedback::Paired { .. } => Ok(result.to_string()),
@@ -139,24 +151,29 @@ impl Pairing {
         self.opened_at.is_some_and(|start| start <= now) && now < self.until
     }
 
-    fn restart_seconds(&self, now: Instant) -> Option<u64> {
-        let retry = self.retry_beacon.filter(|b| b.restart && now < b.until)?;
+    fn retry(&self, now: Instant) -> Option<(RetryAction, u64)> {
+        let retry = self.retry_beacon.filter(|b| now < b.until)?;
         let left = retry.until.duration_since(now);
-        Some(left.as_secs() + u64::from(left.subsec_nanos() != 0))
+        Some((
+            retry.action?,
+            left.as_secs() + u64::from(left.subsec_nanos() != 0),
+        ))
+    }
+
+    fn restart_seconds(&self, now: Instant) -> Option<u64> {
+        self.retry(now)
+            .and_then(|(action, seconds)| (action == RetryAction::Restart).then_some(seconds))
+    }
+
+    fn resync_seconds(&self, now: Instant) -> Option<u64> {
+        self.retry(now)
+            .and_then(|(action, seconds)| (action == RetryAction::Resync).then_some(seconds))
     }
 
     fn progress(&mut self, message: &str) {
-        println!("{message}");
+        session_info!("{message}");
         if let Some(peer) = &mut self.waiter {
             let _ = writeln!(peer, "INFO {message}");
-        }
-    }
-
-    fn report_restart(&mut self, now: Instant) {
-        if let Some(seconds) = self.restart_seconds(now)
-            && let Some(waiter) = &mut self.waiter
-        {
-            let _ = writeln!(waiter, "INFO {}", crate::status::restart_prompt(seconds));
         }
     }
 
@@ -725,6 +742,7 @@ impl Endpoint {
         }
         self.reset(route, test);
         if route.index == 0 {
+            wifi::diagnose::failure(reason);
             self.retirement = Some(reason);
         }
     }
@@ -806,11 +824,11 @@ impl Endpoint {
                 match auth.receive(&data) {
                     Ok(Reply::Data(next)) => self.send_security(route, next)?,
                     Ok(Reply::VerifiedDeviceKey(next)) => {
-                        println!("{}: verified v2 signed device key", route.label(&self.name));
+                        session_info!("{}: verified v2 signed device key", route.label(&self.name));
                         self.send_security(route, next)?;
                     }
                     Ok(Reply::VerifiedCertificate(next)) => {
-                        println!(
+                        session_info!(
                             "{}: verified accessory certificate",
                             route.label(&self.name)
                         );
@@ -835,7 +853,7 @@ impl Endpoint {
                         self.auth_deadline = None;
                         self.security_sequence = self.security_sequence.wrapping_add(1).max(1);
                         self.key = Some((key, self.security_sequence, bond));
-                        println!("{}: verified security Finished", route.label(&self.name));
+                        session_info!("{}: verified security Finished", route.label(&self.name));
                     }
                     Ok(Reply::Ignore) => return Ok(()),
                     Err(error) => {
@@ -856,11 +874,14 @@ impl Endpoint {
                     if self.identity != Some(identity) {
                         self.reset(route, test);
                         self.identity = Some(identity);
+                        if index == 0 {
+                            wifi::diagnose::hello(identity);
+                        }
                         self.name =
                             device_name::hello(identity.vendor(), identity.product(), index == 0);
                         self.battery.identify(identity);
                         self.request = Some(RequestTimer::new(now));
-                        println!(
+                        session_info!(
                             "{}: Hello ({:04x}:{:04x}), requesting metadata",
                             route.label(&self.name),
                             identity.vendor(),
@@ -914,6 +935,9 @@ impl Endpoint {
                     );
                     return Ok(());
                 }
+                if index == 0 {
+                    wifi::diagnose::metadata(self.protected);
+                }
                 self.request = None;
                 self.metadata_error = None;
                 self.name = device_name::resolve(
@@ -923,7 +947,7 @@ impl Endpoint {
                     index == 0,
                     parent.map(|p| (p.vendor(), p.product())),
                 );
-                println!(
+                session_info!(
                     "{}: {} {} metadata bytes ({vendor:04x}:{product:04x}, {})",
                     route.label(&self.name),
                     if self.protected {
@@ -1048,10 +1072,13 @@ impl Endpoint {
                         test.select(id, &self.name, &data, pad.profile.big_endian, now);
                     }
                     if !self.input_seen {
+                        if index == 0 && self.protected {
+                            wifi::diagnose::delivered();
+                        }
                         self.input_seen = true;
                         self.start_request = None;
                         self.reserved_until = None;
-                        println!("{}: first input report delivered", route.label(&self.name));
+                        session_info!("{}: first input report delivered", route.label(&self.name));
                     }
                 }
             }
@@ -1423,7 +1450,7 @@ impl Endpoint {
             }
         };
         self.pad = Some(pad);
-        println!(
+        session_info!(
             "{}: input ready ({vendor:04x}:{product:04x}, firmware {major}.{minor}.{build}.{revision}, {})",
             route.label(&self.name),
             device_name::class(profile.layout)
@@ -1472,6 +1499,9 @@ impl Endpoint {
             // discovery through the normal START path.
             if route.index == 0 && self.identity.is_some_and(Identity::original_xbox_one) {
                 self.send(route, 5, SYSTEM, &[1])?;
+            }
+            if route.index == 0 {
+                wifi::diagnose::authenticating();
             }
             self.security = Some(auth);
             self.send_security(route, hello)?;
@@ -1540,6 +1570,7 @@ impl Endpoint {
                 received,
                 total,
             } if self.request.is_some() || self.security.is_some() => {
+                wifi::diagnose::expired(command == 6, false, received, total);
                 let stage = if command == 4 { "metadata" } else { "security" };
                 eprintln!(
                     "{}: {stage} transfer expired after {received}/{total} bytes received",
@@ -1560,6 +1591,7 @@ impl Endpoint {
                     } else if tx.command() == 6 {
                         let (acked, total) = tx.progress();
                         if acked < total {
+                            wifi::diagnose::expired(true, true, acked, total);
                             eprintln!(
                                 "{}: security transfer expired after {acked}/{total} bytes acknowledged",
                                 route.label(&self.name)
@@ -1954,7 +1986,7 @@ impl<'a, R: Wireless> Session<'a, R> {
     fn set_pairing(&mut self, on: bool) -> io::Result<()> {
         self.r.pairing(on)?;
         self.r.led(self.pair.led(self.clients.0.len()))?;
-        println!("Pairing {}", if on { "open" } else { "closed" });
+        session_info!("Pairing {}", if on { "open" } else { "closed" });
         Ok(())
     }
     fn start_pairing(&mut self, now: Instant) -> io::Result<()> {
@@ -1971,6 +2003,7 @@ impl<'a, R: Wireless> Session<'a, R> {
                 self.r.restore_preferred_channel()?;
             }
             self.set_pairing(true)?;
+            wifi::diagnose::milestone(wifi::diagnose::Milestone::Open);
         }
         Ok(())
     }
@@ -2044,7 +2077,11 @@ impl<'a, R: Wireless> Session<'a, R> {
                 )),
             );
         }
-        self.pair.report_restart(now);
+        if let Some((action, seconds)) = self.pair.retry(now)
+            && let Some(waiter) = &mut self.pair.waiter
+        {
+            let _ = writeln!(waiter, "INFO {}", action.prompt(seconds));
+        }
         self.report_approval();
         Ok(())
     }
@@ -2287,7 +2324,8 @@ impl<'a, R: Wireless> Session<'a, R> {
                     return Ok(());
                 }
                 self.pair.verify(mac, self.bonds.invite(mac, now));
-                println!("Pairing reply submitted. Waiting for the controller to associate.");
+                wifi::diagnose::milestone(wifi::diagnose::Milestone::Invited);
+                session_info!("Pairing reply submitted. Waiting for the controller to associate.");
                 self.set_pairing(false)?;
             }
             Some(Event::Associate(mac)) if self.bonds.admits(mac, now) => {
@@ -2316,7 +2354,7 @@ impl<'a, R: Wireless> Session<'a, R> {
                         })
                         .last_association = received;
                     self.r.led(self.pair.led(self.clients.0.len()))?;
-                    println!("Slot {id}.0: wireless device associated");
+                    session_info!("Slot {id}.0: wireless device associated");
                 }
             }
             Some(Event::Gip(id, mac, protected, bytes, signal, pn)) => {
@@ -2388,12 +2426,24 @@ impl<'a, R: Wireless> Session<'a, R> {
                     if self.pair.candidate == Some(mac) && !matches!(authorized, Ok(true)) {
                         self.bonds.cancel_invitation();
                     }
+                    use wifi::diagnose::{Milestone, milestone};
                     match authorized {
+                        Ok(true)
+                            if self.pair.candidate == Some(mac) && client.enrolling.is_none() =>
+                        {
+                            milestone(if previous == Some(bond) {
+                                Milestone::AlreadySaved
+                            } else {
+                                Milestone::Saved
+                            });
+                        }
                         Ok(true) => (),
                         Ok(false) => {
+                            milestone(Milestone::CredentialRejected);
                             return self.remove(id, "untrusted controller credential");
                         }
                         Err(e) => {
+                            wifi::diagnose::save_failed(&e);
                             eprintln!("Slot {id}: could not persist pairing: {e}");
                             return self.remove(id, "pairing failed");
                         }
@@ -2425,6 +2475,7 @@ impl<'a, R: Wireless> Session<'a, R> {
                     let first = matches!(client.link, Link::KeyInstalled { .. });
                     client.link = Link::Encrypted;
                     if first {
+                        wifi::diagnose::confirmed();
                         let returning = if client.enrolling.is_some() {
                             None
                         } else {
@@ -2439,7 +2490,7 @@ impl<'a, R: Wireless> Session<'a, R> {
                                 .filter(|peer| peer.slot == id)
                                 .and_then(|peer| peer.pad)
                         };
-                        println!("{}: enabled wireless encryption", client.label(id));
+                        session_info!("{}: enabled wireless encryption", client.label(id));
                         if let Some(ep) = client.endpoints.get_mut(&0) {
                             let pause = ep.audio.is_none();
                             // Drop every cleartext fragment, pending command and

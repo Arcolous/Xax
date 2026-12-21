@@ -1,7 +1,10 @@
 //! Entries on the private Xbox AP. A pairing hint can precede a slot,
 //! and U-APSD can keep a station briefly after its slot is released.
 //! Only an acknowledged NEW_STATION gives us ownership of an entry.
-use super::{Air, ControllerDelivery, Kind, Mac, Session, Wifi, Wireless, tx_rejected};
+use super::{
+    Air, ControllerDelivery, Evidence, Kind, Mac, Session, Wifi, Wireless, diagnose, mark,
+    tx_rejected,
+};
 use std::{
     collections::BTreeMap,
     io,
@@ -69,7 +72,14 @@ impl Stations {
         if let Some(station) = self.hint {
             return Ok(station == peer);
         }
+        if self.owned.contains_key(&peer) {
+            return Ok(false);
+        }
         if let Err(e) = self.add(io, peer) {
+            mark(Evidence::Enrollment {
+                state: diagnose::Milestone::StationUnavailable,
+                errno: e.raw_os_error(),
+            });
             if station_add_uncertain(&e) {
                 return Err(e);
             }
@@ -82,6 +92,7 @@ impl Stations {
             self.release_hint(io)?;
             return Ok(false);
         }
+        diagnose::milestone(diagnose::Milestone::StationPrepared);
         Ok(true)
     }
 
@@ -124,12 +135,11 @@ impl Stations {
 
     // STOP_AP already dropped the station table. Queued U-APSD commands
     // belong to that AP and cannot follow a pad to another channel.
-    pub(super) fn ap_stopped(&mut self, delivery: ControllerDelivery) {
+    pub(super) fn ap_stopped(&mut self) {
         debug_assert!(self.hint.is_none());
+        self.power_offs
+            .retain(|peer, _| !self.owned.contains_key(peer));
         self.owned.clear();
-        if delivery == ControllerDelivery::DriverUapsd {
-            self.power_offs.clear();
-        }
     }
 
     // The AP survives suspend. Remove every station before handing it off.
@@ -171,7 +181,7 @@ impl Stations {
                     };
                     match io.transmit(frame, false) {
                         Ok(()) => {
-                            if io.policy().delivery == ControllerDelivery::DriverUapsd {
+                            if self.owned.contains_key(&peer) {
                                 off.frame = None;
                             } else {
                                 self.finish_power_off(io, peer)?;

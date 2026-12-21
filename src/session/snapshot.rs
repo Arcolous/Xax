@@ -16,6 +16,8 @@ pub(crate) struct ControllerList {
     pub global_rumble: bool,
     pub pairing_seconds: u64,
     pub restart_seconds: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resync_seconds: Option<u64>,
     pub feedback: Option<status::PairingFeedback>,
     pub controllers: Vec<Controller>,
 }
@@ -199,6 +201,7 @@ impl<R: super::Wireless> Session<'_, R> {
             global_rumble: self.bonds.global_rumble,
             pairing_seconds: self.pair.seconds(now),
             restart_seconds: self.pair.restart_seconds(now),
+            resync_seconds: self.pair.resync_seconds(now),
             feedback: self.pair.feedback.clone(),
             controllers,
         }
@@ -228,6 +231,7 @@ impl<R: super::Wireless> Session<'_, R> {
             pairing: pairing_seconds > 0,
             pairing_seconds,
             pairing_restart_seconds: pair.restart_seconds(now),
+            pairing_resync_seconds: pair.resync_seconds(now),
             pairing_feedback: pair.feedback.clone(),
             devices,
         }

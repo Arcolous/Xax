@@ -17,7 +17,7 @@ pub(super) use mediatek::queues;
 #[cfg(all(test, xax_wake_lab))]
 pub(super) use mediatek::require_mt7922;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub(super) enum Bus {
     Pci,
@@ -34,7 +34,7 @@ pub(super) struct Device {
 
 // These are independent observations. A driver may advertise AP power
 // save without allowing userspace to install a station, or vice versa.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub(super) struct TxCapabilities {
     pub new_station: bool,
     pub ap_uapsd: bool,
@@ -97,6 +97,9 @@ pub(super) struct RadioPolicy {
     pub shared_role: SharedRole,
     pub reception: ReceptionCheck,
     pub delivery: ControllerDelivery,
+    pub driver_rate: bool,
+    pub prepare_first_pairing: bool,
+    pub retry_missed_pairing: bool,
     pub feedback: Feedback,
     pub monitor: MonitorLayout,
     pub diagnostics: bool,
@@ -110,6 +113,9 @@ impl RadioPolicy {
         shared_role: SharedRole::Automatic,
         reception: ReceptionCheck::Standard,
         delivery: ControllerDelivery::HostManaged,
+        driver_rate: false,
+        prepare_first_pairing: false,
+        retry_missed_pairing: false,
         feedback: Feedback::MonitorOnly,
         monitor: MonitorLayout::Reference,
         diagnostics: false,
@@ -121,6 +127,9 @@ impl RadioPolicy {
         shared_role: SharedRole::Automatic,
         reception: ReceptionCheck::Standard,
         delivery: ControllerDelivery::HostManaged,
+        driver_rate: false,
+        prepare_first_pairing: false,
+        retry_missed_pairing: false,
         feedback: Feedback::TryNl80211,
         monitor: MonitorLayout::Extended,
         diagnostics: true,

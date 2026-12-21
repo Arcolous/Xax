@@ -181,9 +181,12 @@ impl Socket {
                 && self.setup_diagnostics
                 && reply != Reply::Frame
                 && let Some(errno) = e.raw_os_error()
-                && let Some(detail) = extack::detail(packet, bytes, errno)
             {
-                eprintln!("Wi-Fi setup · nl80211 command {} · {detail}", header[0]);
+                if let Some(detail) = extack::detail(packet, bytes, errno) {
+                    eprintln!("Wi-Fi setup · nl80211 command {} · {detail}", header[0]);
+                } else {
+                    super::diagnose::kernel(header[0], errno, None, None, None);
+                }
             }
             if parsed? {
                 return Ok(result);

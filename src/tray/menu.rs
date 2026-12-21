@@ -71,8 +71,12 @@ fn checkbox(label: &str, checked: bool, editable: bool, action: Action) -> Item 
     .into()
 }
 
-fn wifi_menu(settings: &wifi::Settings, busy: bool, usb: bool) -> Item {
+fn wifi_menu(settings: Option<&wifi::Settings>, busy: bool, usb: bool, launching: bool) -> Item {
     use wifi::Preference::{Dedicated, Shared};
+    let diagnose = button("Run diagnostics…", Action::Diagnose, !busy && !launching);
+    let Some(settings) = settings else {
+        return submenu("Wi-Fi".into(), vec![diagnose]);
+    };
     let mut rows = Vec::new();
     if let Some(name) = &settings.card {
         rows.push(checkbox(
@@ -140,6 +144,8 @@ fn wifi_menu(settings: &wifi::Settings, busy: bool, usb: bool) -> Item {
         }
         Dedicated => rows.push(info("Uses an idle card and may pause auto-connect")),
     }
+    rows.push(Item::Separator);
+    rows.push(diagnose);
     submenu("Wi-Fi".into(), rows)
 }
 
@@ -244,9 +250,13 @@ fn pairing(port: &str, state: &ControllerList, items: &mut Vec<Item>) {
         Some(PairingFeedback::Verifying | PairingFeedback::AwaitingApproval)
     ) {
         items.push(button("Cancel pairing", control(port, "pair --stop"), true));
-        if let Some(seconds) = state.restart_seconds {
+        if let Some(seconds) = state.resync_seconds {
             items.push(info(format!(
-                "Restart the controller and hold sync again ({seconds}s)"
+                "Hold sync again on the same controller ({seconds}s)"
+            )));
+        } else if let Some(seconds) = state.restart_seconds {
+            items.push(info(format!(
+                "Restart the same controller and hold sync again ({seconds}s)"
             )));
         } else if let Some(feedback) = &state.feedback {
             items.push(info(feedback.to_string()));
@@ -348,14 +358,17 @@ impl ksni::Tray for Tray {
         if let Some((port, enabled)) = global {
             items.push(rumble(port, None, enabled, true));
         }
-        if let Some(settings) = &self.view.wifi {
-            let usb = self
-                .view
-                .adapters
-                .iter()
-                .any(|a| !a.port.starts_with("wifi:"));
-            items.push(wifi_menu(settings, self.view.changing_wifi, usb));
-        }
+        let usb = self
+            .view
+            .adapters
+            .iter()
+            .any(|a| !a.port.starts_with("wifi:"));
+        items.push(wifi_menu(
+            self.view.wifi.as_ref(),
+            self.view.changing_wifi,
+            usb,
+            self.view.launching_diagnostics,
+        ));
         items.push(button("Hide tray icon", Action::Hide, true));
         items
     }

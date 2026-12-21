@@ -138,10 +138,23 @@ pub enum PairingFeedback {
     Failed,
 }
 
-pub(crate) fn restart_prompt(seconds: u64) -> String {
-    format!(
-        "Controller address learned. Turn the same controller off and back on now, then hold sync again until it flashes rapidly ({seconds}s left)."
-    )
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RetryAction {
+    Restart,
+    Resync,
+}
+
+impl RetryAction {
+    pub(crate) fn prompt(self, seconds: u64) -> String {
+        match self {
+            Self::Restart => format!(
+                "Controller address learned. Turn the same controller off and back on now, then hold sync again until the light flashes rapidly ({seconds}s left)."
+            ),
+            Self::Resync => format!(
+                "Hold sync again on the same controller until the light flashes rapidly ({seconds}s left). Turn it on if needed."
+            ),
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq)]
@@ -162,6 +175,8 @@ pub struct Snapshot {
     pub pairing_seconds: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pairing_restart_seconds: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pairing_resync_seconds: Option<u64>,
     pub pairing_feedback: Option<PairingFeedback>,
     pub devices: Vec<Device>,
     pub channel: Option<u8>,
@@ -172,6 +187,23 @@ pub struct Snapshot {
     pub usb: Option<usb::Stats>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub offline: Vec<Offline>,
+}
+
+impl Snapshot {
+    pub(crate) fn busy_for_diagnostics(&self) -> bool {
+        // Pairing closes to new candidates once a reply is sent. The
+        // selected pad may have no slot yet, or lose it during recovery.
+        self.connected > 0
+            || !self.devices.is_empty()
+            || self.pairing
+            || self.pairing_seconds > 0
+            || self.pairing_restart_seconds.is_some_and(|s| s > 0)
+            || self.pairing_resync_seconds.is_some_and(|s| s > 0)
+            || matches!(
+                self.pairing_feedback,
+                Some(PairingFeedback::Verifying | PairingFeedback::AwaitingApproval)
+            )
+    }
 }
 
 // Older drivers always allowed rumble and omitted both settings.

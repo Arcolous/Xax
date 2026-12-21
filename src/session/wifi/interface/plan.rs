@@ -20,6 +20,7 @@ pub(in crate::session::wifi) struct Plan {
     pub(super) ap_role: u32,
     handoff: nm::Handoff,
     pub policy: RadioPolicy,
+    pub tx: TxCapabilities,
 }
 
 impl Survey {
@@ -98,7 +99,7 @@ impl Survey {
             Vec::new()
         };
         if ap_role == P2P_GO {
-            println!("Sharing with a Wi-Fi Direct group owner.");
+            session_info!("Sharing with a Wi-Fi Direct group owner.");
         }
         let scan = match &roam {
             Some(target) => vec![target.channel],
@@ -131,6 +132,7 @@ impl Survey {
             ap_role,
             handoff,
             policy: self.policy,
+            tx: self.tx,
         })
     }
 }
@@ -257,9 +259,34 @@ impl Plan {
         Ok(mac)
     }
 
-    #[cfg(test)]
     pub(in crate::session::wifi) fn is_go(&self) -> bool {
         self.ap_role == P2P_GO
+    }
+
+    pub(in crate::session::wifi) fn alternate_role(&mut self) -> io::Result<()> {
+        if self.mode != Mode::Share {
+            return Err(invalid());
+        }
+        let next = if self.is_go() { AP } else { P2P_GO };
+        if next == AP && matches!(self.policy.shared_role, SharedRole::RequireGroupOwner(_)) {
+            return Err(io::ErrorKind::Unsupported.into());
+        }
+        let phy = hardware(&self.nl, self.phy)?;
+        let station = query(&self.nl, self.parent)?;
+        check_station(&station, Some(frequency(self.scan[0])))?;
+        let radio = Radio {
+            data: &phy,
+            station: &station,
+            channels: &self.scan,
+        };
+        let support = capabilities::ModeSupport::for_role(radio, self.mode, next);
+        support.check()?;
+        support
+            .combination
+            .check(&station, || health::station_interval(&self.nl, self.parent))?;
+        self.handoff = radio.handoff(next, self.policy.shared_role);
+        self.ap_role = next;
+        Ok(())
     }
 
     #[cfg(test)]
@@ -406,9 +433,12 @@ impl Plan {
         if self.policy.diagnostics {
             self.nl.setup_diagnostics(true);
         }
+        use crate::session::wifi::diagnose::{Step, step};
+        step(Step::CreateAp);
         let ap = self
             .create(self.ap_role, &format!("xax{}ap", self.phy), Some(&self.mac))
             .map_err(|e| io::Error::other(format!("cannot add temporary Xbox AP: {e}")))?;
+        step(Step::CreateMonitor);
         let monitor = self
             .create(MONITOR, &monitor_name, None)
             .map_err(|e| io::Error::other(format!("cannot add companion monitor: {e}")))?;
@@ -443,6 +473,7 @@ impl Plan {
             channels,
             monitor,
         };
+        step(Step::StartAp);
         interfaces
             .channels
             .start_ap(&interfaces.nl, channel, false)?;
@@ -459,7 +490,7 @@ impl Plan {
             } else {
                 "monitor only"
             };
-            println!(
+            session_info!(
                 "Channel {channel} · {role} and monitor active · listening for TX status via {status}"
             );
         }

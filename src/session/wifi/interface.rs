@@ -4,12 +4,12 @@
 mod capabilities;
 mod combinations;
 mod evidence;
+pub(super) mod fixture;
 mod health;
-#[cfg(test)]
-mod isolation;
+pub(super) mod isolation;
 mod plan;
 pub(super) mod powersave;
-mod report;
+pub(super) mod report;
 mod survey;
 mod suspend;
 #[cfg(all(test, xax_wake_lab))]
@@ -336,7 +336,7 @@ fn seen_recently(results: &[u8], mac: &Mac, mhz: u32) -> Option<RecentAp> {
     latest.map(|(_, interval)| RecentAp { interval })
 }
 
-fn interface_up(path: &Path) -> io::Result<bool> {
+pub(super) fn interface_up(path: &Path) -> io::Result<bool> {
     let flags = fs::read_to_string(path.join("flags"))?;
     let flags =
         u32::from_str_radix(flags.trim().trim_start_matches("0x"), 16).map_err(|_| invalid())?;

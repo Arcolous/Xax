@@ -59,7 +59,7 @@ impl Survey {
             channels,
         };
         if !receiver || cfg!(xax_wake_lab) {
-            println!("{name} · phy{phy} · {driver}");
+            session_info!("{name} · phy{phy} · {driver}");
             if probe {
                 survey.report(mode);
             }

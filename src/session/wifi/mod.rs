@@ -7,6 +7,7 @@
 //! Stations tracks kernel AP entries independently of each peer's queue.
 mod ccmp;
 mod command;
+pub(super) mod diagnose;
 mod feedback;
 mod frames;
 mod hardware;
@@ -35,6 +36,7 @@ use super::{Bonds, Event, Mac, RetryBeacon, Session, Wireless, control_socket, w
 use crate::gip::SYSTEM;
 use crate::{power, status, usb};
 pub(crate) use command::{command, port};
+use diagnose::{Evidence, ReplyKind, Step, mark, step};
 use frames::{Incoming, Kind, Rejection, Reply};
 #[cfg(test)]
 use hardware::MonitorLayout;
@@ -154,6 +156,9 @@ struct Wifi<T> {
     trial_peers: Option<Vec<Mac>>,
     #[cfg(test)]
     trial_start: Option<Instant>,
+    // A guided diagnostic may admit only its original test controller.
+    diagnostic: bool,
+    target: Option<Mac>,
     response_window: Option<u8>,
     stopping: bool,
     shared: bool,
@@ -175,6 +180,8 @@ impl<T: Air> Wifi<T> {
             trial_peers: None,
             #[cfg(test)]
             trial_start: None,
+            diagnostic: false,
+            target: None,
             response_window: None,
             stopping: false,
             shared: false,
@@ -188,7 +195,16 @@ impl<T: Air> Wifi<T> {
     }
 
     fn submit(&self, peer: Mac, kind: u16, body: &[u8]) -> io::Result<Option<u64>> {
-        match self.io.management(&wire::frame(kind, self.mac, peer, body)) {
+        let sent = self.io.management(&wire::frame(kind, self.mac, peer, body));
+        if let Err(e) = &sent {
+            let route = if self.stations.hint == Some(peer) {
+                diagnose::Route::TemporaryStation
+            } else {
+                diagnose::Route::Ap
+            };
+            diagnose::send_error(route, kind, e);
+        }
+        match sent {
             Ok(cookie) => Ok(Some(cookie)),
             // A missing netlink response leaves submission uncertain. Wait
             // for a fresh request from the pad instead of replaying the frame.
@@ -343,6 +359,7 @@ impl<T: Air> Session<'_, Wifi<T>> {
                 if cookie.is_some_and(|id| id != pending) {
                     return Ok(None);
                 }
+                diagnose::status(ReplyKind::Encryption, acked, cookie.is_some(), None);
                 station.encryption_reply.set(EncryptionReply::Closed);
                 // Even one accepted CCMP packet proves the pad switched.
                 // Retry only the management reply, leaving discovery intact.
@@ -448,7 +465,7 @@ impl<T: Air> Wireless for Wifi<T> {
             // A directed pairing hint belongs to the AP about to be stopped.
             self.release_pairing_peer()?;
             self.io.tune(channel, pairing)?;
-            self.stations.ap_stopped(self.io.policy().delivery);
+            self.stations.ap_stopped();
             self.selected = next;
         }
         Ok(())
@@ -466,6 +483,7 @@ impl<T: Air> Wireless for Wifi<T> {
         self.stations.release_hint(&self.io)
     }
     fn associate(&mut self, id: u8, peer: Mac) -> io::Result<bool> {
+        step(Step::Association);
         if !self.stations.admit(&self.io, id, peer)? {
             return Ok(false);
         }
@@ -477,6 +495,7 @@ impl<T: Air> Wireless for Wifi<T> {
             }
             return sent;
         }
+        diagnose::milestone(diagnose::Milestone::AssociationReply);
         self.peers
             .insert(id, Peer::new(self.mac, peer, self.io.policy().delivery));
         Ok(true)
@@ -500,6 +519,7 @@ impl<T: Air> Wireless for Wifi<T> {
         let Some(peer) = self.peers.remove(&id) else {
             return Ok(());
         };
+        mark(Evidence::Removed { polls: peer.polls });
         self.stations.release_peer(&self.io, peer.mac)?;
         if self.io.policy().diagnostics && peer.setup && !self.stopping {
             eprintln!(
@@ -514,9 +534,7 @@ impl<T: Air> Wireless for Wifi<T> {
     fn received(&mut self, id: u8, at: Instant, data: &[u8]) -> io::Result<()> {
         // Session has already checked the link state and replay counter.
         if let Some(peer) = self.peers.get_mut(&id) {
-            if (peer.setup || data.first() == Some(&4))
-                && peer.setup_window(data, self.io.policy().delivery)
-            {
+            if (peer.setup || data.first() == Some(&4)) && peer.setup_window(data) {
                 self.response_window = Some(id);
             } else {
                 peer.respond(&self.io, at)?;
@@ -533,6 +551,7 @@ impl<T: Air> Wireless for Wifi<T> {
             return Err(io::Error::other("duplicate Wi-Fi link key installation"));
         }
         station.key = Some(ccmp::Key::new(key, pn)?);
+        step(Step::Encryption);
         Ok(())
     }
     fn enable_encryption(&self, id: u8, peer: Mac) -> io::Result<bool> {
@@ -617,6 +636,37 @@ impl<T: Air> Session<'_, Wifi<T>> {
             return Ok(());
         }
         let peer = frame.peer;
+        if self.r.diagnostic {
+            if self.r.target.is_some_and(|mac| mac != peer) {
+                return Ok(());
+            }
+            if self.pair.accepts(now) {
+                // A powered-on saved pad must not claim a first-use trial
+                // before the user actually presses sync.
+                if let Kind::Associate { power_on } = frame.kind
+                    && self.bonds.admits(peer, now)
+                {
+                    if power_on && self.r.io.policy().prepare_first_pairing {
+                        diagnose::milestone(diagnose::Milestone::PowerOn);
+                        return self.prepare_early_reply(peer, now);
+                    }
+                    return Ok(());
+                }
+                match frame.kind {
+                    Kind::Probe => diagnose::milestone(diagnose::Milestone::Probe),
+                    Kind::Associate { power_on: true } => {
+                        diagnose::milestone(diagnose::Milestone::PowerOn)
+                    }
+                    _ => (),
+                }
+            }
+            if self.r.target.is_none()
+                && (matches!(frame.kind, Kind::Pair { .. }) && self.pair.accepts(now)
+                    || matches!(frame.kind, Kind::Associate { .. }) && self.bonds.admits(peer, now))
+            {
+                self.r.target = Some(peer);
+            }
+        }
         // The isolated hardware trial may only answer the owner's pads.
         // Enrollment still starts empty and verifies the full credential.
         #[cfg(test)]
@@ -635,16 +685,18 @@ impl<T: Air> Session<'_, Wifi<T>> {
         {
             return Ok(());
         }
-        let invited = self.pair.candidate == Some(peer)
-            && self.bonds.invited(peer, now)
-            && self.clients.existing_slot(peer).is_none();
+        let candidate = self.pair.candidate == Some(peer) && self.bonds.invited(peer, now);
+        let invited = candidate && self.clients.existing_slot(peer).is_none();
         let event = match frame.kind {
-            Kind::Sent(Reply::Pairing(tx), acked) if invited => {
+            Kind::Sent(Reply::Pairing(tx), acked)
+                if invited || (acked && candidate && self.r.io.policy().retry_missed_pairing) =>
+            {
                 return self.pairing_status(peer, tx, acked, cookie, now);
             }
             Kind::Sent(stage @ (Reply::Association | Reply::Reassociation), acked)
                 if self.clients.existing_slot(peer).is_some() =>
             {
+                diagnose::status(ReplyKind::Association, acked, cookie.is_some(), None);
                 if !acked {
                     eprintln!("Controller did not acknowledge the {stage:?} reply.");
                 }
@@ -654,6 +706,7 @@ impl<T: Air> Session<'_, Wifi<T>> {
                 if let Some(id) = self.clients.existing_slot(peer)
                     && let Some(station) = self.r.peers.get_mut(&id)
                 {
+                    diagnose::status(ReplyKind::Identify, acked, cookie.is_some(), None);
                     if acked {
                         station.acknowledge_identify(sequence, request);
                     } else {
@@ -666,6 +719,11 @@ impl<T: Air> Session<'_, Wifi<T>> {
             }
             Kind::Pair { sequence, retry } => {
                 return self.pairing_request(peer, sequence, retry, frame.signal, now, invited);
+            }
+            // The saved controller can immediately return to the remembered
+            // receiver. Wait for its sync before accepting another link.
+            Kind::Associate { .. } if invited && self.r.delivery.waiting_for_sync(now) => {
+                return Ok(());
             }
             Kind::Associate { power_on: true } if !self.bonds.admits(peer, now) => {
                 // No association response or admission before sync.
@@ -718,9 +776,16 @@ impl<T: Air> Session<'_, Wifi<T>> {
             _ => self.receive_wifi(frame, cookie, now)?,
         };
         if let Some(event) = event {
+            let resync = matches!(event, Event::Disassociate(..))
+                && self
+                    .start_resync(peer, now, pairing::ResyncTrigger::LinkLost)
+                    .is_some();
             self.handle(Some(event), now)?;
-            // Association ends delivery retries even if this link drops.
-            // A pad can remember this address without hearing our reply.
+            if resync && self.pair.candidate == Some(peer) {
+                self.prepare_pairing_retry(peer, now)?;
+            }
+            // Stop advertising on association. Recovery for two missed
+            // replies requires a separate pre-Hello check.
             if invited && self.clients.existing_slot(peer).is_some() {
                 self.pairing_associated(now)?;
             }
@@ -772,7 +837,13 @@ impl<T: Air> Session<'_, Wifi<T>> {
                 // A silent association would block discovery for a minute.
                 let mac = peer.mac;
                 self.r.disassociate(mac)?;
+                let resync = self
+                    .start_resync(mac, now, pairing::ResyncTrigger::LinkLost)
+                    .is_some();
                 self.remove(slot, "Wi-Fi controller silent before Hello")?;
+                if resync && self.pair.candidate == Some(mac) {
+                    self.prepare_pairing_retry(mac, now)?;
+                }
             } else if client.link == super::Link::Encrypted
                 && now.saturating_duration_since(peer.last_seen) >= Duration::from_secs(2)
             {
@@ -800,7 +871,7 @@ impl Session<'_, Wifi<socket::Socket>> {
         guard: &interface::Guard,
         mut control: Option<&mut control_socket::Server>,
         status: &mut status::Server,
-        mut observe: impl FnMut(&Self, Instant) -> io::Result<bool>,
+        mut observe: impl FnMut(&mut Self, Instant) -> io::Result<bool>,
     ) -> io::Result<()> {
         let mut inhibitor = power::Inhibitor::default();
         let mut next_power = Instant::now();

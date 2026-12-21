@@ -10,6 +10,13 @@ pub const FULL_TX: TxCapabilities = TxCapabilities {
 // Feed the production selector in the controller and sharing simulations.
 pub fn intel_card() -> Device {
     Device {
+        product: Some("0x43f1".into()),
+        ..intel_43f0()
+    }
+}
+
+pub fn intel_43f0() -> Device {
+    Device {
         driver: Some("iwlwifi".into()),
         bus: Some(Bus::Pci),
         vendor: Some("0x8086".into()),

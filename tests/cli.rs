@@ -160,6 +160,8 @@ fn wireless_commands_are_available_in_the_standard_build() {
         "--dedicated",
         "wifi test-wake",
         "wifi report",
+        "wifi diagnose",
+        "wifi replay",
         "--wake",
         "Off by default",
         "across",
@@ -183,6 +185,13 @@ fn wireless_commands_are_available_in_the_standard_build() {
         &["wifi", "off", "all"],
         &["wifi", "status", "--now"],
         &["wifi", "probe", "wlan0", "--auto"],
+        &["wifi", "diagnose", "../wlan0"],
+        &["wifi", "diagnose", "wlan0", "wlan1"],
+        &["wifi", "diagnose", "--report-only", "--report-only"],
+        &["wifi", "diagnose", "--output"],
+        &["wifi", "diagnose", "--pair"],
+        &["wifi", "replay"],
+        &["wifi", "replay", "log.jsonl", "extra"],
         &["wifi", "report", "../wlan0"],
         &["wifi", "report", "wlan0", "--share"],
         &["wifi", "report", "wlan0", "--pair"],
@@ -343,4 +352,48 @@ fn linux_status_wifi_cli_routes_controller_commands_to_the_selected_card() -> st
         assert_eq!(output.stdout, b"accepted\n");
     }
     Ok(())
+}
+
+#[test]
+fn wifi_diagnose_keeps_a_single_private_log_on_discovery_failure() -> std::io::Result<()> {
+    use std::{fs, os::unix::fs::PermissionsExt};
+    let dir = nix::unistd::mkdtemp("/tmp/xax-cli-diagnostic-XXXXXX")?;
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_xax"))
+            .current_dir(&dir)
+            .args(args)
+            .output()
+    };
+    let help = run(&["wifi", "diagnose", "--help"])?;
+    assert!(help.status.success());
+    assert!(String::from_utf8_lossy(&help.stdout).contains("wifi replay FILE"));
+    let output = run(&["wifi", "diagnose", "xxnohardware"])?;
+    assert!(!output.status.success());
+    assert_eq!(fs::read_dir(&dir)?.count(), 1);
+    let path = fs::read_dir(&dir)?.next().unwrap()?.path();
+    let name = path.file_name().unwrap().to_str().unwrap();
+    assert!(name.ends_with(".jsonl"));
+    assert!(String::from_utf8_lossy(&output.stdout).contains(name));
+    assert_eq!(path.metadata()?.permissions().mode() & 0o777, 0o600);
+    let log = fs::read_to_string(&path)?;
+    for id in ["xxnohardware", "/sys/", "no Wi-Fi radio", "/tmp/"] {
+        assert!(!log.contains(id));
+    }
+    assert!(log.contains("discovery") && log.contains("finished"));
+    let replay = run(&["wifi", "replay", name])?;
+    assert!(replay.status.success());
+    assert!(String::from_utf8_lossy(&replay.stdout).contains("--verbose"));
+    assert!(!replay.stdout.contains(&0x1b));
+    assert!(!output.stdout.contains(&0x1b));
+    assert!(String::from_utf8_lossy(&output.stdout).contains(">>> Attach this file"));
+    let detail = run(&["wifi", "replay", name, "--verbose"])?;
+    assert!(detail.status.success());
+    assert!(String::from_utf8_lossy(&detail.stdout).contains("Discovery"));
+    assert!(
+        !run(&["wifi", "diagnose", "--report-only", "lo", "--output", name])?
+            .status
+            .success()
+    );
+    assert_eq!(fs::read_to_string(&path)?, log);
+    fs::remove_dir_all(dir)
 }

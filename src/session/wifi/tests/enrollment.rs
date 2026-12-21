@@ -16,8 +16,11 @@ fn saved_profile_reconnect_stays_closed_and_preserves_original_records() -> io::
         assert!(bonds.authorize(FIRST, bond, now)?);
         Ok(())
     };
+    assert!(!saved::has_saved(&dir)?);
+    assert!(!dir.exists());
     assert_eq!(saved::automatic(&dir, native)?, native);
     save(native)?;
+    assert!(saved::has_saved(&dir)?);
     assert_eq!(saved::automatic(&dir, native)?, native);
     assert!(saved::select(&dir, native).is_err());
     save(AP)?;
@@ -143,11 +146,14 @@ fn first_use_requires_consent_and_encryption_then_recognizes_the_same_key() -> i
 
 #[derive(PartialEq)]
 enum Miss {
+    Diagnostic,
+    IntelFirstReply,
     None,
     Pairing,
     AllPairing,
     Station,
     PowerOn,
+    PollStall,
     Encryption,
 }
 
@@ -176,6 +182,15 @@ fn enrollment(
     let mut salt = [0; 8];
     openssl::rand::rand_bytes(&mut salt)?;
     let dir = std::env::temp_dir().join(format!("xax-wifi-{}", crate::hex(&salt)));
+    let intel = matches!(miss, Miss::IntelFirstReply | Miss::PollStall);
+    // A second controller can be new to an already populated profile.
+    let saved = Bonds::fixture([SECOND]).credential(SECOND).unwrap();
+    if miss == Miss::IntelFirstReply {
+        let mut bonds = Bonds::load(&dir, AP)?;
+        let now = Instant::now();
+        bonds.invite(SECOND, now);
+        assert!(bonds.authorize(SECOND, saved, now)?);
+    }
     let identify = gip::packet(4, SYSTEM, 2, &descriptor);
     let mut previous: Option<Vec<u8>> = None;
     let other_card = [0x62, 1, 2, 3, 4, 5];
@@ -185,21 +200,28 @@ fn enrollment(
             assert_eq!(saved::select(&dir, other_card)?, mac);
         }
         // Exercise both bands used in the failed hardware trials.
-        let channel = if miss == Miss::AllPairing { 6 } else { 36 };
+        let channel = match miss {
+            Miss::AllPairing => 6,
+            Miss::IntelFirstReply | Miss::PollStall => 161,
+            _ => 36,
+        };
         let mut radio = Wifi::new(mac, vec![channel], Recording::default());
         // Acknowledging the temporary power-on hint releases it before
         // association. The controller still needs its own U-APSD queue
         // both on enrollment and after a restart with the saved profile.
         let tx = TxCapabilities {
             basic_rates: [true; 2],
-            new_station: matches!(miss, Miss::Station | Miss::PowerOn),
-            ap_uapsd: miss == Miss::PowerOn,
+            new_station: intel || matches!(miss, Miss::Station | Miss::PowerOn),
+            ap_uapsd: intel || miss == Miss::PowerOn,
         };
-        if miss == Miss::PowerOn {
+        if intel {
+            radio.io.policy = intel_43f0().card_policy(tx);
+        } else if tx.ap_uapsd {
             radio.io.policy = intel_card().card_policy(tx);
         }
         radio.pairing_support = pairing::Support::select(Mode::Dedicated(Some(channel)), tx);
         let bonds = Bonds::load(&dir, mac)?;
+        radio.diagnostic = intel || miss == Miss::Diagnostic;
         let mut s = Session::new(&mut radio, false, Instant::now(), bonds);
         if !reconnect {
             let mut reply = Vec::new();
@@ -212,7 +234,7 @@ fn enrollment(
                 assert!(!s.bonds.admits(FIRST, Instant::now()));
             }
             s.wifi_packet(&mut packet(FIRST, 0x70, &[0x70, 1]), Instant::now())?;
-            if miss == Miss::PowerOn {
+            if matches!(miss, Miss::PowerOn | Miss::IntelFirstReply) {
                 assert_eq!(s.r.stations.hint, Some(FIRST));
                 assert_eq!(
                     *s.r.io.frames.borrow(),
@@ -222,12 +244,23 @@ fn enrollment(
                 assert_eq!(*s.r.io.stations.borrow(), [(FIRST, true), (FIRST, false)]);
                 assert_eq!(s.pair.retry_beacon, None);
                 assert_eq!(s.r.delivery.sent, 1);
-                assert!(s.bonds.paired().is_empty());
+                assert!(!s.bonds.paired().contains_key(&FIRST));
             }
-            if matches!(miss, Miss::Pairing | Miss::AllPairing | Miss::Station) {
+            if matches!(
+                miss,
+                Miss::Diagnostic
+                    | Miss::Pairing
+                    | Miss::AllPairing
+                    | Miss::Station
+                    | Miss::PollStall
+            ) {
                 s.wifi_packet(&mut pairing_status(FIRST, 14, false), Instant::now())?;
                 assert_eq!(s.r.io.monitor_retries.get(), 1);
-                if matches!(miss, Miss::AllPairing | Miss::Station) {
+                if miss == Miss::PollStall {
+                    s.wifi_packet(&mut pairing_status(FIRST, 15, false), Instant::now())?;
+                    assert!(s.pair.restart_seconds(Instant::now()).is_some());
+                    assert_eq!(s.r.stations.hint, Some(FIRST));
+                } else if matches!(miss, Miss::AllPairing | Miss::Station) {
                     s.wifi_packet(&mut pairing_status(FIRST, 15, false), Instant::now())?;
                     let prepared = miss == Miss::Station;
                     assert_eq!(s.r.stations.hint, prepared.then_some(FIRST));
@@ -240,10 +273,28 @@ fn enrollment(
                 }
                 assert!(s.bonds.paired().is_empty());
                 assert!(s.clients.0.is_empty());
-                assert!(s.pair.retry_beacon.is_none());
+                assert_eq!(s.pair.retry_beacon.is_some(), miss == Miss::PollStall);
             }
         }
         s.wifi_packet(&mut packet(FIRST, 0, &[0; 14]), Instant::now())?;
+        if miss == Miss::PollStall && !reconnect {
+            let association = s.clients.0[&1].last_association;
+            for i in 1..=252 {
+                s.wifi_packet(
+                    &mut packet(FIRST, 0x11c8, &[1, 0]),
+                    association + Duration::from_millis(8 * i),
+                )?;
+            }
+            assert_eq!(s.r.io.frames.borrow().last().unwrap()[0], 0xc8);
+            s.expire_wifi(association + Duration::from_millis(2070))?;
+            assert!(s.r.peers.is_empty() && s.bonds.paired().is_empty());
+            assert_eq!(s.r.stations.hint, Some(FIRST));
+            s.wifi_packet(&mut packet(FIRST, 0x70, &[0x70, 1]), Instant::now())?;
+            assert_eq!(s.r.delivery.sent, 3);
+            s.wifi_packet(&mut pairing_status(FIRST, 16, true), Instant::now())?;
+            s.wifi_packet(&mut packet(FIRST, 0, &[0; 14]), Instant::now())?;
+            assert!(s.bonds.paired().is_empty());
+        }
         for data in [
             hello(0, 0x045e, product, firmware),
             identify.clone(),
@@ -354,6 +405,10 @@ fn enrollment(
         assert_eq!(s.bonds.paired()[&FIRST].bond.issuer, issuer);
         assert!(s.clients.0[&1].approval.is_none());
         s.wifi_packet(&mut protected(FIRST, &key, 3, &input), Instant::now())?;
+        if s.r.diagnostic {
+            assert_eq!(s.r.target, Some(FIRST));
+            diagnose::tests::sample(&mut s, reconnect);
+        }
         let view = s.snapshot(Instant::now());
         assert_eq!(view.connected, 1);
         assert_eq!(
@@ -370,6 +425,11 @@ fn enrollment(
             s.adapter_command("unpair 1", Instant::now(), &mut reply)?;
             assert_eq!(reply, b"OK Unpaired 7e0203040506");
             assert!(s.r.peers.is_empty());
+            if miss == Miss::IntelFirstReply {
+                assert!(s.bonds.credential(SECOND) == Some(saved));
+                assert!(s.r.io.stations.borrow().is_empty());
+                s.bonds.forget(SECOND)?;
+            }
         }
     }
     // A restart after the last unpair keeps the profile writable and closed.
@@ -386,4 +446,114 @@ fn enrollment(
         assert!(s.bonds.invited(FIRST, Instant::now()));
     }
     fs::remove_dir_all(dir)
+}
+
+#[test]
+fn intel_first_reply_pairs_a_second_controller_and_preserves_the_other_record() -> io::Result<()> {
+    diagnose::tests::enrollment(diagnose::tests::Scenario::IntelFirstReply, || {
+        enrollment(
+            crate::trust::Issuer::Microsoft,
+            (
+                0x02d1,
+                1,
+                1,
+                14,
+                metadata::gamepad_example((1, 1), 14, false),
+            ),
+            Miss::IntelFirstReply,
+        )
+    })
+}
+
+#[test]
+fn original_pad_completes_first_pairing_after_poll_recovery_then_reconnects_normally()
+-> io::Result<()> {
+    diagnose::tests::enrollment(diagnose::tests::Scenario::IntelRecovery, || {
+        enrollment(
+            crate::trust::Issuer::Microsoft,
+            (
+                0x02d1,
+                1,
+                1,
+                14,
+                metadata::gamepad_example((1, 1), 14, false),
+            ),
+            Miss::PollStall,
+        )
+    })
+}
+
+#[test]
+fn guided_pairing_and_reconnect_make_one_replayable_submission() -> io::Result<()> {
+    diagnose::tests::enrollment(diagnose::tests::Scenario::Generic, || {
+        enrollment(
+            crate::trust::Issuer::Microsoft,
+            v2_gamepads().into_iter().next().unwrap(),
+            Miss::Diagnostic,
+        )
+    })
+}
+
+#[test]
+fn guided_first_pairing_distinguishes_failed_stages_without_any_saved_controller() -> io::Result<()>
+{
+    use diagnose::tests::Finding::*;
+    for expected in [
+        NoSyncRequest,
+        DiscoveryOnly,
+        NoReplySubmitted,
+        ReplyNotAcknowledged,
+        DeliveryUnknown,
+        NoAssociationAfterAck,
+        NoPoll,
+        NoHello,
+    ] {
+        diagnose::tests::first_pair_failure(expected, || {
+            let mut radio = Wifi::new(AP, vec![36], Recording::default());
+            radio.diagnostic = true;
+            let mut s = Session::new(&mut radio, false, Instant::now(), Bonds::fixture([]));
+            s.start_pairing(Instant::now())?;
+            if expected == NoSyncRequest {
+                return Ok(());
+            }
+            s.wifi_packet(&mut power_on_request(FIRST), Instant::now())?;
+            assert!(!s.bonds.admits(FIRST, Instant::now()));
+            if expected == DiscoveryOnly {
+                return Ok(());
+            }
+            if expected == NoReplySubmitted {
+                s.r.io.error.set(Some(nix::libc::EBUSY));
+            }
+            s.wifi_packet(&mut packet(FIRST, 0x70, &[0x70, 1]), Instant::now())?;
+            if !matches!(expected, DeliveryUnknown | NoReplySubmitted) {
+                s.wifi_packet(
+                    &mut pairing_status(FIRST, 1, expected != ReplyNotAcknowledged),
+                    Instant::now(),
+                )?;
+            }
+            if matches!(expected, NoPoll | NoHello) {
+                s.wifi_packet(&mut packet(FIRST, 0, &[0; 14]), Instant::now())?;
+                if expected == NoHello {
+                    poll(&mut s, FIRST)?;
+                    diagnose::mark(diagnose::Evidence::Polls {
+                        count: s.r.peers[&1].polls,
+                    });
+                }
+            }
+            assert!(s.bonds.paired().is_empty());
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
+#[test]
+fn guided_pairing_keeps_the_existing_first_use_approval_requirement() -> io::Result<()> {
+    diagnose::tests::enrollment(diagnose::tests::Scenario::Generic, || {
+        enrollment(
+            crate::trust::Issuer::Unknown,
+            v2_gamepads().into_iter().next().unwrap(),
+            Miss::Diagnostic,
+        )
+    })
 }

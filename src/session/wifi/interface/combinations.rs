@@ -1,12 +1,12 @@
 //! Evaluate the roles Xax puts on one channel against nl80211 limits.
 use super::*;
 
-const WIPHY_RADIOS: u16 = 331;
-const WIPHY_INTERFACE_COMBINATIONS: u16 = 332;
-const VIF_RADIO_MASK: u16 = 333;
-const RADIO_INDEX: u16 = 1;
-const RADIO_FREQ_RANGE: u16 = 2;
-const RADIO_INTERFACE_COMBINATION: u16 = 3;
+pub(super) const WIPHY_RADIOS: u16 = 331;
+pub(super) const WIPHY_INTERFACE_COMBINATIONS: u16 = 332;
+pub(super) const VIF_RADIO_MASK: u16 = 333;
+pub(super) const RADIO_INDEX: u16 = 1;
+pub(super) const RADIO_FREQ_RANGE: u16 = 2;
+pub(super) const RADIO_INTERFACE_COMBINATION: u16 = 3;
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub(super) enum Sharing {

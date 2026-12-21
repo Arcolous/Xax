@@ -24,7 +24,7 @@ bwrap --unshare-user --uid 1000 --gid 1000 --unshare-net --unshare-pid --die-wit
     --unsetenv XDG_RUNTIME_DIR --setenv HOME /tmp --setenv XDG_CONFIG_HOME /tmp/config --chdir /tmp \
     -- dbus-run-session -- /usr/bin/python3 - <<'PY'
 import dbus, dbus.service, dbus.mainloop.glib
-import json, os, shutil, socket, subprocess, threading, time
+import json, os, pty, select, shutil, socket, subprocess, threading, time
 from gi.repository import GLib
 from pathlib import Path
 
@@ -84,6 +84,14 @@ case "$1" in
 esac
 """)
 systemctl.chmod(0o755)
+# Record argv in place of a GUI and stay attached until the test releases it.
+terminal = Path("/usr/local/bin/xdg-terminal-exec")
+terminal.write_text("""#!/bin/bash
+set -eu
+printf '%s\\n' "$@" > /tmp/terminal
+while [[ ! -e /tmp/close-terminal ]]; do sleep 0.1; done
+""")
+terminal.chmod(0o755)
 os.environ["PATH"] = "/usr/local/bin:/usr/bin"
 station = Path("/sys/class/net/wl0")
 (station / "phy80211/device").mkdir(parents=True)
@@ -192,6 +200,12 @@ click("Stop pairing  ·  29s left")
 wait_for(lambda: requests[-1] == "pair --stop")
 state.update(pairing_seconds=0, feedback={"state": "verifying"}, restart_seconds=17)
 wait_for(lambda: ("Cancel pairing",) in layout())
+restart = ("Restart the same controller and hold sync again (17s)",)
+resync = ("Hold sync again on the same controller (12s)",)
+assert restart in layout()
+state.update(restart_seconds=None, resync_seconds=12)
+wait_for(lambda: resync in layout())
+assert restart not in layout() and ("Cancel pairing",) in layout()
 assert icon() == empty
 icon_changed.clear()
 click("Cancel pairing")
@@ -201,10 +215,11 @@ pad = dict(id=[2, 3, 4, 5, 6, 7], slot=2, name="Xbox Wireless Controller", nickn
            layout="Gamepad", led=True, rumble=True, checking=False, signal_dbm=-56,
            firmware="5.20.7.0", profile=2, accessories=["Headset"],
            battery=dict(percent=50, charging=True, estimated=True, rechargeable=True, charge_error=False))
-state.update(feedback=None, restart_seconds=None, controllers=[pad])
+state.update(feedback=None, resync_seconds=None, controllers=[pad])
 label = "[2] Blue__Pad  ·  ~50% (charging)"
 wait_for(lambda: icon() != empty and icon_changed.is_set())
 wait_for(lambda: (label,) in layout())
+assert resync not in layout()
 one = icon()
 assert all(one[size] != empty[size] for size in one)
 portal.SettingChanged(appearance, "color-scheme", dbus.UInt32(2))
@@ -301,6 +316,44 @@ def setting(label, checked):
     return row and row[1].get("enabled", True) and row[1]["toggle-state"] == checked
 
 assert setting("Enable Wi-Fi mode", 0)
+click("Wi-Fi", "Run diagnostics…")
+wait_for(lambda: Path("terminal").exists() and Path("terminal").read_text().splitlines() ==
+         ["--", "/tmp/xax", "wifi", "diagnose", "--from-tray"])
+assert not Path("authorized").exists()
+wait_for(lambda: not layout()["Wi-Fi", "Run diagnostics…"][1].get("enabled", True))
+assert setting("Enable Wi-Fi mode", 0)
+# Run the captured command in a real pseudo-terminal with the fixture
+# card. Decline sudo and check that the location survives a setup error.
+home = Path("/tmp/test home")
+home.mkdir()
+master, slave = pty.openpty()
+with subprocess.Popen(Path("terminal").read_text().splitlines()[1:],
+                      env=dict(os.environ, HOME=str(home)), cwd="/",
+                      stdin=slave, stdout=slave, stderr=slave) as child:
+    os.close(slave)
+    try:
+        output = b""
+        def read_until(marker):
+            global output
+            while marker not in output:
+                assert select.select([master], [], [], 4)[0], output
+                output += os.read(master, 4096)
+        read_until(b"Continue to active test options?")
+        os.write(master, b"\n")
+        read_until(b"Press Enter to close this window.")
+        assert child.poll() is None
+        log, = home.glob("xax-diagnostic-*.jsonl")
+        assert str(log).encode() in output and log.stat().st_mode & 0o777 == 0o600
+        assert json.loads(log.read_text().splitlines()[-1])["data"]["event"] == "finished"
+        os.write(master, b"\n")
+        child.wait(timeout=4)
+    finally:
+        os.close(master)
+        if child.poll() is None:
+            child.kill()
+assert not Path("authorized").exists()
+Path("close-terminal").touch()
+wait_for(lambda: layout()["Wi-Fi", "Run diagnostics…"][1].get("enabled", True))
 assert setting("Shared", 1) and setting("Dedicated", 0)
 assert layout()["Wi-Fi", "Dedicated"][1]["toggle-type"] == "radio"
 Path("cancel").touch()

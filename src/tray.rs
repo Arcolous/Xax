@@ -1,4 +1,5 @@
 //! The tray runs as the logged-in user, separately from every radio session.
+mod diagnostics;
 mod icon;
 mod menu;
 
@@ -129,6 +130,7 @@ fn scan() -> io::Result<Vec<Adapter>> {
 enum Action {
     Control { port: String, request: String },
     Wifi(WifiChange),
+    Diagnose,
     Hide,
 }
 
@@ -181,6 +183,7 @@ struct View {
     adapters: Vec<Adapter>,
     wifi: Option<wifi::Settings>,
     changing_wifi: bool,
+    launching_diagnostics: bool,
     error: Option<String>,
 }
 
@@ -277,6 +280,7 @@ fn run(hidden: &Path) -> io::Result<()> {
         .map_err(io::Error::other)?;
     let mut failure: Option<(Instant, String)> = None;
     let mut change: Option<std::thread::JoinHandle<io::Result<()>>> = None;
+    let mut terminal: Option<std::thread::JoinHandle<io::Result<()>>> = None;
     while !stop.load(Ordering::Relaxed) && !hidden.try_exists()? && exe.metadata()?.nlink() != 0 {
         if change.as_ref().is_some_and(|job| job.is_finished()) {
             let result = change.take().unwrap().join().unwrap_or_else(|_| {
@@ -287,6 +291,14 @@ fn run(hidden: &Path) -> io::Result<()> {
             failure = result
                 .err()
                 .map(|e| (Instant::now() + Duration::from_secs(15), e.to_string()));
+        }
+        if terminal.as_ref().is_some_and(|job| job.is_finished())
+            && !matches!(terminal.take().unwrap().join(), Ok(Ok(())))
+        {
+            failure = Some((
+                Instant::now() + Duration::from_secs(15),
+                "Cannot open a terminal. Run xax wifi diagnose manually.".to_owned(),
+            ));
         }
         let mut pairing = false;
         if online.load(Ordering::Relaxed) {
@@ -307,6 +319,7 @@ fn run(hidden: &Path) -> io::Result<()> {
                 adapters: adapters.unwrap_or_default(),
                 wifi: settings.ok(),
                 changing_wifi: change.is_some(),
+                launching_diagnostics: terminal.is_some(),
             };
             let next_light = theme.load(Ordering::Relaxed);
             pairing = next.pairing();
@@ -348,6 +361,14 @@ fn run(hidden: &Path) -> io::Result<()> {
                 // authorization and systemd releases the previous session.
                 if change.is_none() {
                     change = Some(std::thread::spawn(move || request.apply()));
+                }
+                continue;
+            }
+            Ok(Action::Diagnose) => {
+                // A terminal can stay attached until its window closes.
+                // Reap it separately so the tray keeps polling controllers.
+                if terminal.is_none() && change.is_none() {
+                    terminal = Some(std::thread::spawn(diagnostics::launch));
                 }
                 continue;
             }

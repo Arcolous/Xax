@@ -33,7 +33,6 @@ pub(super) enum Support {
     ApOnly,
     MonitorRetry,
     Station,
-    #[cfg(test)]
     MonitorFirst,
     #[cfg(test)]
     Prepared,
@@ -54,12 +53,21 @@ pub(super) fn band(channel: u8) -> usize {
     usize::from(channel > 11)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum ResyncTrigger {
+    PollStall,
+    FreshRequest,
+    LinkLost,
+}
+
 #[derive(Default)]
 pub(super) struct Delivery {
     pub(super) sent: u8,
     pub(super) missed: u8,
     pub(super) acknowledged: bool,
     associated: bool,
+    resync: bool,
     failures: [u16; ATTEMPTS as usize],
     cookies: [Option<u64>; ATTEMPTS as usize],
     monitor_through: u8,
@@ -75,6 +83,14 @@ pub(super) struct Delivery {
 impl Delivery {
     fn finished(&self) -> bool {
         self.acknowledged || self.associated
+    }
+
+    fn missed_both(&self) -> bool {
+        !self.acknowledged && self.sent == ATTEMPTS - 1 && self.missed == self.sent
+    }
+
+    pub(super) fn waiting_for_sync(&self, now: Instant) -> bool {
+        self.resync && self.missed_both() && self.window.is_some_and(|until| now < until)
     }
 
     // Host processing time only. The kernel and firmware can delay both
@@ -141,7 +157,6 @@ impl<T: Air> Wifi<T> {
         }
         let monitor = match self.pairing_support() {
             Support::MonitorRetry | Support::Station => self.delivery.missed != 0,
-            #[cfg(test)]
             Support::MonitorFirst => self.delivery.sent == 0,
             _ => false,
         };
@@ -150,14 +165,24 @@ impl<T: Air> Wifi<T> {
             |e| eprintln!("Monitor pairing retry unavailable ({e}). Using AP replies.");
         if monitor && !self.delivery.monitor_tried {
             let frame = wire::frame(0x70, self.mac, peer, &wire::PAIR_RESPONSE);
-            match self.io.retry_pairing(&frame) {
+            let result = self.io.retry_pairing(&frame);
+            if let Err(e) = &result {
+                diagnose::send_error(diagnose::Route::Monitor, 0x70, e);
+            }
+            mark(Evidence::Submitted {
+                route: diagnose::Route::Monitor,
+                accepted: result.is_ok(),
+            });
+            match result {
                 Ok(()) => {
                     self.delivery.monitor_tried = true;
                     self.delivery.sent += 1;
                     if self.delivery.sent == 1 {
                         self.delivery.submitted = Some(Instant::now());
                     } else {
-                        println!("Wi-Fi pairing retry submitted via monitor at requested 6 Mb/s.");
+                        session_info!(
+                            "Wi-Fi pairing retry submitted via monitor at requested 6 Mb/s."
+                        );
                     }
                     return Ok(true);
                 }
@@ -186,6 +211,14 @@ impl<T: Air> Wifi<T> {
             }
         }
         let sent = self.submit(peer, 0x70, &wire::PAIR_RESPONSE);
+        mark(Evidence::Submitted {
+            route: if self.stations.hint == Some(peer) {
+                diagnose::Route::TemporaryStation
+            } else {
+                diagnose::Route::Ap
+            },
+            accepted: matches!(sent, Ok(Some(_))),
+        });
         if let Some(e) = deferred_refusal {
             report_refusal(e);
         }
@@ -198,7 +231,7 @@ impl<T: Air> Wifi<T> {
             if self.delivery.sent == 1 {
                 self.delivery.submitted = Some(Instant::now());
             } else {
-                println!("Wi-Fi pairing retry submitted via AP.");
+                session_info!("Wi-Fi pairing retry submitted via AP.");
             }
             return Ok(true);
         }
@@ -207,6 +240,62 @@ impl<T: Air> Wifi<T> {
 }
 
 impl<T: Air> Session<'_, Wifi<T>> {
+    // A remembered receiver can get an ordinary association after two
+    // missed replies. Give a late Hello a chance. Only a fresh sync or
+    // sustained polling on a completely unused link can retire that slot.
+    // If the link itself drops first, keep the final reply available too.
+    pub(super) fn start_resync(
+        &mut self,
+        mac: Mac,
+        received: Instant,
+        trigger: ResyncTrigger,
+    ) -> Option<u8> {
+        let delivery = &self.r.delivery;
+        let now = received.max(Instant::now());
+        if !self.r.io.policy().retry_missed_pairing
+            || !delivery.associated
+            || delivery.resync
+            || !delivery.missed_both()
+            || delivery.window.is_none_or(|until| now >= until)
+            || self.r.stopping
+            || self.pair.candidate != Some(mac)
+            || !self.bonds.invited(mac, now)
+        {
+            return None;
+        }
+        let slot = self.clients.existing_slot(mac)?;
+        let peer = self.r.peers.get(&slot)?;
+        let client = &self.clients.0[&slot];
+        if peer.mac != mac
+            || received < client.last_association
+            || !matches!(client.link, crate::session::Link::Open { deadline } if now < deadline)
+            || !client.endpoints.is_empty()
+            || peer.key.is_some()
+            || peer.last_setup_seq.iter().any(Option::is_some)
+            || peer.shutdown_pending()
+        {
+            return None;
+        }
+        if trigger == ResyncTrigger::PollStall
+            && (now.saturating_duration_since(peer.last_seen) >= Duration::from_secs(1)
+                || !peer::poll_stall(
+                    now.saturating_duration_since(client.last_association),
+                    peer.polls,
+                ))
+        {
+            return None;
+        }
+        // Keep the same candidate, original window, TX status history
+        // and final reply. A new request must never renew permission.
+        self.r.delivery.associated = false;
+        self.r.delivery.resync = true;
+        mark(Evidence::Resync {
+            polls: peer.polls,
+            trigger,
+        });
+        Some(slot)
+    }
+
     pub(super) fn pairing_request(
         &mut self,
         peer: Mac,
@@ -216,6 +305,25 @@ impl<T: Air> Session<'_, Wifi<T>> {
         now: Instant,
         invited: bool,
     ) -> io::Result<()> {
+        let current = now.max(Instant::now());
+        if self.r.io.policy().retry_missed_pairing
+            && self.pair.candidate == Some(peer)
+            && self.r.delivery.missed_both()
+            && self.r.delivery.window.is_none_or(|until| current >= until)
+        {
+            return Ok(());
+        }
+        // A fresh sync can arrive while the old link is still polling.
+        // Submit first, before logging the disconnect or touching stations.
+        let stale = if !invited && !retry {
+            self.start_resync(peer, now, ResyncTrigger::FreshRequest)
+        } else {
+            None
+        };
+        let invited = invited || stale.is_some();
+        if invited || self.pair.accepts(now) {
+            mark(Evidence::Request { dbm: signal, retry });
+        }
         if invited {
             let delivery = &self.r.delivery;
             // Reserve the last reply for the next request, not a burst
@@ -229,9 +337,16 @@ impl<T: Air> Session<'_, Wifi<T>> {
             {
                 return Ok(());
             }
-            if self.r.pair(peer)? {
+            let submitted = self.r.pair(peer)?;
+            if let Some(slot) = stale {
+                self.remove(slot, "fresh sync after missed pairing replies")?;
+                if !submitted {
+                    self.prepare_pairing_retry(peer, current)?;
+                }
+            }
+            if submitted {
                 let elapsed = self.r.delivery.elapsed_ms(now);
-                println!(
+                session_info!(
                     "Repeated pairing request · sequence {sequence} · retry {retry} · {elapsed} ms after first submission"
                 );
                 self.r.delivery.last_request = Some((sequence, now));
@@ -240,6 +355,22 @@ impl<T: Air> Session<'_, Wifi<T>> {
                 }
             }
         } else if self.pair.accepts(now) {
+            if self.r.diagnostic {
+                diagnose::milestone(if self.bonds.paired().contains_key(&peer) {
+                    diagnose::Milestone::PreviouslySaved
+                } else {
+                    diagnose::Milestone::NewToProfile
+                });
+            }
+            // Some pads give no power-on hint. On the selected Intel card
+            // try NEW_STATION once, before the first AP reply. A prior
+            // power-on attempt or unconfirmed TX already used that chance.
+            if self.r.io.policy().prepare_first_pairing
+                && self.r.delivery.window != Some(self.pair.until)
+                && self.r.stations.hint.is_none()
+            {
+                self.prepare_station(peer, now, self.pair.until)?;
+            }
             self.r.delivery = Delivery {
                 last_request: Some((sequence, now)),
                 window: Some(self.pair.until),
@@ -252,7 +383,12 @@ impl<T: Air> Session<'_, Wifi<T>> {
             self.handle(Some(Event::Pair(peer)), now)?;
             // The first actual sync request wins. Don't delay that reply
             // waiting for the driver to remove an unrelated hint.
-            if self.r.stations.hint.is_some_and(|address| address != peer) {
+            if self
+                .r
+                .stations
+                .hint
+                .is_some_and(|address| address != peer || self.r.delivery.sent == 0)
+            {
                 self.r.release_pairing_peer()?;
             }
             #[cfg(test)]
@@ -261,7 +397,7 @@ impl<T: Air> Session<'_, Wifi<T>> {
             {
                 let rx = now.saturating_duration_since(start).as_micros();
                 let tx = tx.saturating_duration_since(start).as_micros();
-                println!(
+                session_info!(
                     "Host read request at +{rx} µs · first submission at +{tx} µs on observer clock."
                 );
             }
@@ -281,7 +417,7 @@ impl<T: Air> Session<'_, Wifi<T>> {
                 ),
                 None => "submission unconfirmed".to_owned(),
             };
-            println!(
+            session_info!(
                 "Controller pairing {request}{signal} · sequence {sequence} · channel {} · {result}",
                 self.r.channel()
             );
@@ -297,7 +433,11 @@ impl<T: Air> Session<'_, Wifi<T>> {
         cookie: Option<u64>,
         now: Instant,
     ) -> io::Result<()> {
-        if self.r.delivery.finished() {
+        // A late positive report during the provisional association
+        // cancels recovery too. Do not count late negative duplicates.
+        if self.r.delivery.finished()
+            && !(acked && self.r.io.policy().retry_missed_pairing && self.r.delivery.missed_both())
+        {
             return Ok(());
         }
         if let Some(cookie) = cookie
@@ -307,18 +447,18 @@ impl<T: Air> Session<'_, Wifi<T>> {
         }
         let elapsed = self.r.delivery.elapsed_ms(now);
         if acked {
+            diagnose::status(ReplyKind::Pairing, true, cookie.is_some(), Some(tx));
             self.r.delivery.acknowledged = true;
             self.r.delivery.failed_at = None;
             self.close_retry_beacon()?;
             self.r.release_pairing_peer()?;
-            println!(
-                "Pairing ACK · {tx} · {elapsed} ms after first submission. Waiting for association."
-            );
+            session_info!("Pairing ACK · {tx} · {elapsed} ms after first submission.");
         } else if self.r.delivery.miss(tx.sequence, cookie.is_some(), now) {
+            diagnose::status(ReplyKind::Pairing, false, cookie.is_some(), Some(tx));
             if self.r.delivery.sent == 1 {
                 self.r.pair(peer)?;
             }
-            println!("Pairing reply without ACK · {tx} · {elapsed} ms after first submission");
+            session_info!("Pairing reply without ACK · {tx} · {elapsed} ms after first submission");
             if self.r.delivery.sent < ATTEMPTS
                 && self.pair.retry_beacon.is_none()
                 && let Some(until) = self.r.delivery.retry_until
@@ -329,9 +469,9 @@ impl<T: Air> Session<'_, Wifi<T>> {
                 self.r.io.beacon(true)?;
                 self.pair.retry_beacon = Some(RetryBeacon {
                     until,
-                    restart: false,
+                    action: None,
                 });
-                println!("Advertising a pairing retry for the selected controller.");
+                session_info!("Advertising a pairing retry for the selected controller.");
             }
             if self.r.delivery.failed_at.is_some() {
                 self.r.release_pairing_peer()?;
@@ -377,24 +517,38 @@ impl<T: Air> Session<'_, Wifi<T>> {
         self.r.stations.prepare_hint(&self.r.io, peer, window)
     }
 
-    fn prepare_pairing_retry(&mut self, peer: Mac, now: Instant) -> io::Result<()> {
+    pub(super) fn prepare_pairing_retry(&mut self, peer: Mac, now: Instant) -> io::Result<()> {
         let Some(window) = self.r.delivery.window else {
             return Ok(());
         };
-        if !self.prepare_station(peer, now, window)? {
+        // A temporary station is optional for resync. Its refusal must
+        // not leave the controller waiting without a beacon or a prompt.
+        if !self.prepare_station(peer, now, window)? && !self.r.io.policy().retry_missed_pairing {
+            return Ok(());
+        }
+        if now.max(Instant::now()) >= window {
             return Ok(());
         }
         if self.pair.retry_beacon.is_none() {
             self.r.io.beacon(true)?;
         }
+        use status::RetryAction;
+        let action = if self.r.delivery.resync {
+            RetryAction::Resync
+        } else {
+            RetryAction::Restart
+        };
         self.pair.retry_beacon = Some(RetryBeacon {
             until: window,
-            restart: true,
+            action: Some(action),
         });
         let now = now.max(Instant::now());
-        if let Some(seconds) = self.pair.restart_seconds(now) {
-            println!("{}", status::restart_prompt(seconds));
-            self.pair.report_restart(now);
+        if let Some((action, seconds)) = self.pair.retry(now) {
+            diagnose::milestone(match action {
+                RetryAction::Restart => diagnose::Milestone::RestartRequested,
+                RetryAction::Resync => diagnose::Milestone::ResyncRequested,
+            });
+            self.pair.progress(&action.prompt(seconds));
         }
         Ok(())
     }
@@ -418,15 +572,15 @@ impl<T: Air> Session<'_, Wifi<T>> {
             .last_request
             .map(|(_, at)| now.saturating_duration_since(at).as_millis());
         self.close_retry_beacon()?;
-        println!("Pairing association arrived {elapsed} ms after first submission.");
+        session_info!("Pairing association arrived {elapsed} ms after first submission.");
         if let Some(ms) = since_request
             && self.r.delivery.sent > 1
         {
-            println!("Association arrived {ms} ms after the most recent answered request.");
+            session_info!("Association arrived {ms} ms after the most recent answered request.");
         }
         if let Some(at) = failure {
             let delay = now.saturating_duration_since(at).as_millis();
-            println!(
+            session_info!(
                 "Association followed the last missing ACK by {delay} ms. The controller may have returned to a remembered receiver."
             );
         }
@@ -434,6 +588,13 @@ impl<T: Air> Session<'_, Wifi<T>> {
     }
 
     pub(super) fn expire_pairing_delivery(&mut self, now: Instant) -> io::Result<()> {
+        if let Some(mac) = self.pair.candidate
+            && let Some(slot) = self.start_resync(mac, now, ResyncTrigger::PollStall)
+        {
+            self.r.disassociate(mac)?;
+            self.remove(slot, "pairing replies missed before Hello")?;
+            self.prepare_pairing_retry(mac, now)?;
+        }
         if self.pair.retry_beacon.is_some_and(|b| now >= b.until) {
             self.close_retry_beacon()?;
         }
@@ -443,6 +604,15 @@ impl<T: Air> Session<'_, Wifi<T>> {
             && self.r.delivery.window.is_some_and(|until| now >= until)
         {
             self.r.release_pairing_peer()?;
+        }
+        if self.r.delivery.resync
+            && self.r.delivery.missed_both()
+            && self.r.delivery.window.is_some_and(|until| now >= until)
+            && let Some(mac) = self.pair.candidate
+            && self.clients.existing_slot(mac).is_none()
+        {
+            // Do not leave the user waiting past the resync countdown.
+            return self.end_pairing(status::PairingFeedback::TimedOut);
         }
         if let Some(at) = self.r.delivery.failed_at
             && now.saturating_duration_since(at) >= ASSOCIATION_GRACE

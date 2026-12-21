@@ -1,0 +1,205 @@
+//! Short, scrollback-friendly instructions. Everything important is also
+//! legible on terminals without colour and when replay is piped to a file.
+use super::{evidence::*, *};
+
+const LINE: &str = "----------------------------------------------------";
+
+fn title(text: &str) -> String {
+    if io::stdout().is_terminal()
+        && std::env::var_os("NO_COLOR").is_none()
+        && std::env::var("TERM").is_ok_and(|term| term != "dumb")
+    {
+        format!("\x1b[1;36m{text}\x1b[0m")
+    } else {
+        text.to_owned()
+    }
+}
+
+pub fn section(text: &str) {
+    println!("\n{}\n{LINE}", title(text));
+}
+
+pub fn action(instruction: &str, details: &str) {
+    println!(
+        "\n{LINE}\n{}\n{details}\n{LINE}",
+        title(&format!(">>> {instruction}"))
+    );
+}
+
+pub fn prompt(question: &str) {
+    print!("\n{}\n> ", title(&format!(">>> {question}")));
+}
+
+pub fn goal_name(goal: Goal) -> &'static str {
+    match goal {
+        Goal::Radio => "Radio setup",
+        Goal::Pair => "Pair a controller",
+        Goal::Saved => "Connect a saved controller",
+        Goal::Reconnect => "Reconnect with pairing closed",
+    }
+}
+
+pub fn trial(number: u16, goal: Goal, variant: Variant) {
+    let test = goal_name(goal);
+    let setting = match variant {
+        Variant::Baseline => "Default settings",
+        Variant::OtherRole => "Alternate shared radio role",
+        Variant::StationDown => "Idle station down",
+        Variant::DriverRate => "Driver-selected rate",
+        Variant::DriverUapsd => "Driver-managed replies",
+        Variant::HostDelivery => "Host replies, driver-selected rate",
+        Variant::FixedRate => "Host replies, fixed rate",
+        Variant::DeferredStation => "Skip temporary station setup at sync",
+        Variant::MonitorFirst => "Send the first reply through the monitor",
+        Variant::ApOnly => "Access point replies only",
+        Variant::NoStation => "No temporary station",
+        Variant::OtherBand => "Alternate frequency band",
+    };
+    section(&format!("Trial {number}  |  {test}"));
+    println!("  {setting}");
+}
+
+pub fn settings(config: &Config) {
+    let role = if config.go { "P2P-GO" } else { "AP" };
+    let delivery = if config.driver_uapsd {
+        "Driver"
+    } else {
+        "Host"
+    };
+    let rates = if config.driver_rate {
+        "driver-selected rates"
+    } else {
+        "fixed rates"
+    };
+    println!(
+        "  Channel {}  |  {role}  |  {delivery} replies, {rates}",
+        config.channel
+    );
+}
+
+pub fn check(step: Step, grade: Grade, reason: Reason) {
+    match (step, grade, reason) {
+        (Step::Beacon, _, Reason::Blocked) => println!("  Radio blocked. Check the Wi-Fi switch."),
+        (Step::Beacon, _, Reason::ReadOnly) => println!("  Read-only report. No radio changes."),
+        (Step::Capabilities, Grade::Fail, _) => {
+            println!("  No supported radio configuration found.")
+        }
+        (Step::Isolation, Grade::Pass, _) => println!("  Shared Wi-Fi checks passed."),
+        (Step::Isolation, Grade::Skipped, Reason::Unavailable) => {
+            println!("  Gateway checks unavailable. Continuing with radio setup.")
+        }
+        (Step::Motion, Grade::Inconclusive, _) => {
+            println!("  Input received, but no movement detected.")
+        }
+        (Step::RestoreService, Grade::Pass, _) => println!("  Xax Wi-Fi service restarted."),
+        (Step::Rumble | Step::Triggers, _, _) => println!("  {step:?}  {grade:?}"),
+        (_, Grade::Fail, _) => println!("  {step:?} failed ({reason:?})."),
+        _ => (),
+    }
+}
+
+pub fn first_reply(a: &Assessment, pairing: &enrollment::Report) {
+    if let (Some(route), Some(us)) = (a.enrollment.first_route, pairing.first_reply_us) {
+        let route = match route {
+            Route::Ap => "AP",
+            Route::Monitor => "monitor",
+            Route::TemporaryStation => "AP with temporary station",
+        };
+        println!("  First reply submitted via {route} after {us} µs.");
+    }
+}
+
+pub fn result(a: &Assessment, end: End, r: &ResultSummary) {
+    let verdict = match r.grade {
+        Grade::Pass => "PASS",
+        Grade::Fail => "FAILED",
+        Grade::Inconclusive => "INCONCLUSIVE",
+        Grade::Skipped => "SKIPPED",
+    };
+    println!("  [{verdict}]  {:.1} s", r.elapsed_ms as f64 / 1000.);
+    if let Some(p) = &r.pairing {
+        println!("  {}", p.finding.explain());
+        first_reply(a, p);
+        if p.requests > 0 {
+            println!(
+                "  Sync requests {}  |  Replies {}  |  ACKs {}  |  Misses {}",
+                p.requests, p.submitted, p.acknowledged, p.negative
+            );
+        }
+        if p.saved {
+            println!("  Pairing saved.");
+        }
+    } else if r.grade != Grade::Pass && r.grade != Grade::Skipped {
+        println!("  Last stage {:?} ({end:?})", r.step);
+    }
+    if let Some(ms) = r.first_input_ms {
+        println!(
+            "  Encrypted input after {:.1} s  |  {} reports",
+            ms as f64 / 1000.,
+            r.reports
+        );
+    } else if r.associations > 0 {
+        println!("  Associations {}  |  Polls {}", r.associations, r.polls);
+    }
+    if a.unstable {
+        println!("  Long gaps between controller updates during activity.");
+    }
+    if a.enrollment.previously_saved() {
+        println!("  The controller was already saved before this test.");
+    } else if a.enrollment.new_to_profile() {
+        println!("  This controller had no saved entry before sync.");
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Summary {
+    pair: bool,
+    verified: bool,
+    saved: bool,
+    reconnect: bool,
+    recovered: bool,
+}
+
+impl Summary {
+    pub fn record(&mut self, a: &Assessment, r: &ResultSummary) {
+        self.pair |= a.goal == Goal::Pair;
+        self.verified |=
+            a.goal == Goal::Pair && a.enrollment.verified() && r.first_input_ms.is_some();
+        self.saved |= a.goal == Goal::Saved && r.grade == Grade::Pass;
+        self.reconnect |= a.goal == Goal::Reconnect && r.grade == Grade::Pass;
+        self.recovered |= a.host_fallback && r.grade == Grade::Pass;
+    }
+
+    pub fn print(&self) {
+        if !self.pair && !self.saved && !self.reconnect {
+            return;
+        }
+        section("Controller results");
+        if self.pair {
+            println!(
+                "  Pairing           {}",
+                if self.verified {
+                    "Verified with input"
+                } else {
+                    "Not verified"
+                }
+            );
+        }
+        if self.saved {
+            println!("  Saved connection  Passed");
+        }
+        if self.verified || self.saved || self.reconnect {
+            println!(
+                "  Reconnect         {}",
+                if self.reconnect {
+                    "Passed"
+                } else {
+                    "Not verified"
+                }
+            );
+        }
+        if self.recovered {
+            println!("  Input worked after switching to host replies.");
+        }
+    }
+}
