@@ -577,22 +577,52 @@ case $1 in
             echo MainPID=0
         else
             touch /tmp/inactive
+            case $XAX_TEST_HANDOFF in
+                off|switch)
+                    xax wifi off >&2
+                    if [[ $XAX_TEST_HANDOFF == switch ]]; then
+                        /usr/bin/systemctl --root=/ --runtime enable xax-wifi@wl2.service
+                    fi ;;
+                failed-query) exit 1 ;;
+                unreadable)
+                    wants=/etc/systemd/system/multi-user.target.wants
+                    mv "$wants" "$wants.saved"
+                    touch "$wants" ;;
+            esac
             echo ActiveState=inactive
             echo MainPID=0
         fi ;;
+    disable)
+        [[ $2 == --now && $3 == xax-wifi@wlsim.service ]]
+        if flock -n /run/xax-install.lock true; then exit 1; fi
+        exec /usr/bin/systemctl --root=/ disable "$3" ;;
     start)
         [[ -e /tmp/inactive && ! -e /tmp/restarted ]]
+        if flock -n /run/xax-install.lock true; then exit 1; fi
         touch /tmp/restarted ;;
     *) exit 99 ;;
 esac
 EOF
 trial=session::wifi::diagnose::suite::tests::idle_service_handoff
-XAX_EXPECT_UNIT=xax-wifi@wlsim.service XAX_TEST_PRIVATE_SERVICE=1 ./scan-test --ignored --exact "$trial"
-test -e /tmp/restarted
-rm /tmp/{offered,stopping,inactive,restarted}
-XAX_EXPECT_UNIT=$(systemd-escape --path --template=xax@.service "$usb")
-export XAX_EXPECT_UNIT
-XAX_TEST_PRIVATE_SERVICE=1 XAX_TEST_RECEIVER=1 ./scan-test --ignored --exact "$trial"
-test -e /tmp/restarted
+export XAX_EXPECT_UNIT XAX_TEST_HANDOFF
+wants=/etc/systemd/system/multi-user.target.wants
+for XAX_TEST_HANDOFF in manual receiver enabled failed-query unreadable off switch; do
+    XAX_EXPECT_UNIT=xax-wifi@wlsim.service
+    case $XAX_TEST_HANDOFF in
+        receiver) XAX_EXPECT_UNIT=$(systemd-escape --path --template=xax@.service "$usb") ;;
+        enabled|switch) /usr/bin/systemctl --root=/ enable "$XAX_EXPECT_UNIT" ;;
+    esac
+    XAX_TEST_PRIVATE_SERVICE=1 ./scan-test --ignored --exact "$trial"
+    case $XAX_TEST_HANDOFF in
+        manual|receiver|enabled) test -e /tmp/restarted ;;
+        *) test ! -e /tmp/restarted ;;
+    esac
+    case $XAX_TEST_HANDOFF in
+        unreadable) rm "$wants"; mv "$wants.saved" "$wants" ;;
+        off|switch) test ! -L "$wants/$XAX_EXPECT_UNIT" ;;
+    esac
+    rm -f /tmp/{offered,stopping,inactive,restarted}
+done
+test -L /run/systemd/system/multi-user.target.wants/xax-wifi@wl2.service
 echo 'Wi-Fi toggle passed.'
 TEST

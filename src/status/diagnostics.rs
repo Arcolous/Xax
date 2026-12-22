@@ -57,6 +57,8 @@ pub struct Wireless {
     pub max_report_interval_us: Option<u64>,
     pub driver_delay: Option<DriverDelay>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dropped_audio_periods: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wifi_polling: Option<WifiPolling>,
     #[serde(flatten)]
     pub history: History,

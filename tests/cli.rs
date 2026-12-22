@@ -1,6 +1,31 @@
 use std::process::Command;
 
 #[test]
+fn version_uses_the_built_binary_without_a_checkout_or_services() {
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_xax"))
+            .current_dir("/")
+            .env_clear()
+            .env("PATH", "")
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let version = env!("XAX_VERSION");
+    assert_eq!(
+        version.split_whitespace().next(),
+        Some(env!("CARGO_PKG_VERSION"))
+    );
+    for flag in ["--version", "-V"] {
+        let output = run(&[flag]);
+        assert!(output.status.success());
+        assert!(output.stderr.is_empty());
+        assert_eq!(output.stdout, format!("xax {version}\n").as_bytes());
+        assert_eq!(run(&[flag, "extra"]).status.code(), Some(2));
+    }
+}
+
+#[test]
 fn invalid_argument_bytes_report_a_usage_error() {
     use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
     let output = Command::new(env!("CARGO_BIN_EXE_xax"))
@@ -137,6 +162,7 @@ fn wireless_commands_are_available_in_the_standard_build() {
     let wifi = run(&["wifi", "--help"]);
     assert_eq!(run(&[]).stdout, help.stdout);
     for command in [
+        "xax --version",
         "xax pair --wait",
         "xax status --watch",
         "xax tray show",
@@ -429,6 +455,7 @@ fn wifi_diagnose_keeps_a_single_private_log_on_discovery_failure() -> std::io::R
     assert!(String::from_utf8_lossy(&output.stdout).contains(name));
     assert_eq!(path.metadata()?.permissions().mode() & 0o777, 0o600);
     let log = fs::read_to_string(&path)?;
+    assert!(log.contains(&format!(r#""xax":"{}""#, env!("XAX_VERSION"))));
     for id in ["xxnohardware", "/sys/", "no Wi-Fi radio", "/tmp/"] {
         assert!(!log.contains(id));
     }

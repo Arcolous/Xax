@@ -41,6 +41,17 @@ impl Adapter {
         } else {
             writeln!(out, "{}", self.name)?;
         }
+        if let Some(version) = &self.driver_version {
+            if self.version_mismatch {
+                writeln!(
+                    out,
+                    "  Version mismatch · driver {version} · CLI {}",
+                    crate::VERSION
+                )?;
+            } else if selected.is_some() {
+                writeln!(out, "  Driver {version}")?;
+            }
+        }
         write!(out, "  Port {}  ·  ", self.port)?;
         if let Some(state) = &self.wifi_service {
             return writeln!(out, "{state}");
@@ -392,6 +403,12 @@ impl Wireless {
                 rate.p95_us as f64 / 1000.,
                 rate.max_us as f64 / 1000.,
                 rate.intervals
+            )?;
+        }
+        if let Some(dropped) = self.dropped_audio_periods.filter(|&n| n > 0) {
+            writeln!(
+                out,
+                "      Audio        Dropped playback periods · {dropped}"
             )?;
         }
         if let Some(d) = &self.driver_delay {

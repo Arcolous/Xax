@@ -78,21 +78,31 @@ verify_sessions() {
 }
 
 refresh_devices() {
-    local action=$1 pid paths path wants instance
+    local action=$1 pid paths path wants instance failed=0
     local -A adapters=()
     # Release old USB claims before reprocessing the module-load rule.
     if [[ $action == start ]]; then systemctl stop 'xax@*.service'; fi
     # Also refresh integrated receivers when dropping an earlier direct USB
     # configuration. Only the currently installed rules can request activation.
     for pid in 02e6 02fe 02f9 091e; do
-        paths=$(udevadm trigger --settle --verbose --action=change --subsystem-match=usb \
-            --attr-match=idVendor=045e --attr-match="idProduct=$pid")
+        if ! paths=$(udevadm trigger --settle --verbose --action=change --subsystem-match=usb \
+            --attr-match=idVendor=045e --attr-match="idProduct=$pid"); then
+            [[ $action == start ]] || return 1
+            echo "Could not refresh Xbox receivers for 045e:$pid." >&2
+            failed=1
+            continue
+        fi
         [[ $action == start ]] || continue
         while IFS= read -r path; do
             [[ -d $path ]] || continue
             same_adapter "$path" "$pid" || continue
-            wants=$(udevadm info --query=property "$path" | sed -n 's/^SYSTEMD_WANTS=//p') || continue
-            [[ " $wants " == *' xax@.service '* ]] || continue
+            if ! wants=$(udevadm info --query=property "$path" | sed -n 's/^SYSTEMD_WANTS=//p') ||
+                [[ " $wants " != *' xax@.service '* ]]; then
+                same_adapter "$path" "$pid" || continue
+                echo "Could not verify udev activation for Xbox adapter ${path##*/}. Check SYSTEMD_WANTS for xax@.service in $rules." >&2
+                failed=1
+                continue
+            fi
             adapters[$path]=$pid
         done <<< "$paths"
     done
@@ -100,9 +110,12 @@ refresh_devices() {
     for path in "${!adapters[@]}"; do
         same_adapter "$path" "${adapters[$path]}" || continue
         instance=$(systemd-escape --path --template=xax@.service "$path")
-        systemctl --no-block start "$instance"
+        systemctl --no-block start "$instance" || failed=1
     done
-    verify_sessions adapters
+    verify_sessions adapters || failed=1
+    # Refresh an already running card even if a receiver lacked activation.
+    systemctl try-restart 'xax-wifi@*.service'
+    return "$failed"
 }
 
 remove_installation() {
@@ -227,6 +240,4 @@ systemctl daemon-reload
 udevadm control --reload
 systemctl try-restart xax-gamepads.service
 refresh_devices start
-# The template stays dormant unless the administrator enabled an instance.
-systemctl try-restart 'xax-wifi@*.service'
 echo 'Xax installed. Dongles will start automatically when connected.'

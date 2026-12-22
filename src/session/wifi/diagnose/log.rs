@@ -67,7 +67,7 @@ impl Log {
         };
         log.add(Evidence::Header {
             schema: SCHEMA,
-            xax: env!("CARGO_PKG_VERSION").into(),
+            xax: crate::VERSION.into(),
             release: !cfg!(debug_assertions),
         })?;
         Ok(log)

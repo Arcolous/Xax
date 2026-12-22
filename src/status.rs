@@ -225,6 +225,8 @@ impl std::fmt::Display for WifiState {
 #[derive(Default, Serialize, Deserialize)]
 pub struct Snapshot {
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub driver_version: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub wifi_service: Option<WifiState>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub input_timing: Option<InputTiming>,
@@ -279,6 +281,10 @@ struct Adapter {
     name: &'static str,
     product_id: Option<String>,
     online: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    driver_version: Option<String>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    version_mismatch: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     wifi_service: Option<WifiState>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
@@ -354,6 +360,14 @@ impl Options {
                 snapshot.offline.retain(|d| d.slot == slot);
             }
             let wifi_service = reply.as_mut().ok().and_then(|s| s.wifi_service.take());
+            let driver_version = reply.as_mut().ok().and_then(|s| s.driver_version.take());
+            // Compare revisions only when both builds know their commit.
+            let version_mismatch = driver_version.as_deref().is_some_and(|driver| {
+                driver
+                    .split_whitespace()
+                    .zip(crate::VERSION.split_whitespace())
+                    .any(|(running, cli)| running != cli)
+            });
             let online = reply.is_ok() && wifi_service.is_none();
             report.adapters.push(Adapter {
                 name: adapter.map_or(
@@ -363,6 +377,8 @@ impl Options {
                 port: port.to_owned(),
                 product_id: adapter.map(|a| a.pid.clone()),
                 online,
+                driver_version,
+                version_mismatch,
                 wifi_service,
                 radio_blocked,
                 error: reply.as_ref().err().map(|e| match e.kind() {

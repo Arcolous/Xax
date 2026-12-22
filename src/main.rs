@@ -45,8 +45,11 @@ use std::{
     time::Duration,
 };
 
+const VERSION: &str = env!("XAX_VERSION");
+
 const USAGE: &str = "Xax — Linux Xbox Wireless Adapter driver
 
+  xax --version
   xax probe
   xax paired [--port PORT]
   xax pair [--wait|--stop] [--port PORT]
@@ -654,6 +657,10 @@ fn main() -> ExitCode {
     let result = match args.as_slice() {
         args if args.is_empty() || matches!(args, [s] if matches!(s.as_str(), "-h" | "--help")) => {
             println!("{USAGE}");
+            Ok(())
+        }
+        [flag] if matches!(flag.as_str(), "--version" | "-V") => {
+            println!("xax {VERSION}");
             Ok(())
         }
         [s, id, args @ ..] if s == "control" && !args.is_empty() => control_socket::accessory(id)

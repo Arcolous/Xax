@@ -4,7 +4,53 @@ set -euo pipefail
 repo=$(cd -- "$(dirname -- "$0")/.." && pwd)
 fixture=$(mktemp -d)
 trap 'rm -rf -- "$fixture"' EXIT
+# Make the pinned compiler available without inheriting a global default.
+if [[ $(command -v cargo) -ef $(command -v rustup) ]]; then
+    unset RUSTUP_TOOLCHAIN
+    sysroot=$(cd "$repo" && rustc --print sysroot)
+    export RUSTUP_HOME="$fixture/rustup"
+    mkdir -p "$RUSTUP_HOME/toolchains"
+    ln -s "$sysroot" "$RUSTUP_HOME/toolchains/${sysroot##*/}"
+fi
 cd "$fixture"
+# Exercise the real build script without compiling Xax or fetching dependencies.
+# Rebuild only when the revision changes, including on packed branches.
+check_revision() (
+    mkdir -p "$1/src"
+    cd "$1"
+    unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE CARGO_BUILD_TARGET
+    export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 CARGO_TARGET_DIR="$PWD/target"
+    export GIT_DEFAULT_REF_FORMAT="$1"
+    git init -q -b codex/packed
+    git config user.name Fixture
+    git config user.email fixture@example.invalid
+    cp "$repo"/{build.rs,rust-toolchain.toml} .
+    printf '%s\n' '[package]' 'name="version-test"' 'version="1.2.3"' 'edition="2024"' > Cargo.toml
+    echo 'fn main() { println!("{}", env!("XAX_VERSION")); }' > src/main.rs
+
+    git commit -qm initial --allow-empty
+    if [[ $1 == files ]]; then
+        git pack-refs --all
+        [[ ! -e .git/refs/heads/codex/packed ]]
+    else
+        [[ -f .git/reftable/tables.list ]]
+    fi
+    [[ $(cargo run --offline --quiet) == "1.2.3 ($(git rev-parse --short=12 HEAD))" ]]
+    cargo build --offline --message-format=json | python3 -c '
+import json, sys
+fresh, = (m["fresh"] for m in map(json.loads, sys.stdin) if m.get("executable"))
+assert fresh, "unchanged branch rebuilt the executable"
+'
+    git commit -qm next --allow-empty
+    [[ $(cargo run --offline --quiet) == "1.2.3 ($(git rev-parse --short=12 HEAD))" ]]
+    git switch -q --detach HEAD~1
+    [[ $(cargo run --offline --quiet) == "1.2.3 ($(git rev-parse --short=12 HEAD))" ]]
+)
+check_revision files
+if [[ $(git init -h 2>&1) == *--ref-format* ]]; then
+    check_revision reftable
+fi
+
 mkdir -p bin managed home checkout/packaging
 cp "$repo/Cargo.toml" checkout/
 cp "$repo/packaging/build-release.sh" checkout/packaging/

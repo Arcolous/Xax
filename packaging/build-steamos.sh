@@ -11,9 +11,11 @@ if ! command -v podman >/dev/null; then
 fi
 
 echo "Building Xax with Rust $required in Podman." >&2
+revision=
+if [[ -e .git ]]; then revision=$(git rev-parse --short=12 HEAD 2>/dev/null || true); fi
 find src -type f -name '*.rs' -print0 |
-    tar -cf - Cargo.toml Cargo.lock firmware/wake/mt76x2/ram.{text,constants} packaging/usb.sha256 --null -T - |
-    podman run --rm -i "docker.io/library/rust:$required-bookworm" bash -euc '
+    tar -cf - Cargo.toml Cargo.lock build.rs firmware/wake/mt76x2/ram.{text,constants} packaging/usb.sha256 --null -T - |
+    podman run --rm -i --env "XAX_REVISION=$revision" "docker.io/library/rust:$required-bookworm" bash -euc '
         mkdir /build
         cd /build
         tar -xf -

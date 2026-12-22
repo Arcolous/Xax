@@ -116,6 +116,7 @@ impl Watcher {
                     // once the packet loop can accept a controller.
                     if let Phase::Waiting(current) = &*state.lock().unwrap() {
                         idle.poll(Instant::now(), || status::Snapshot {
+                            driver_version: Some(crate::VERSION.into()),
                             wifi_service: Some(current.clone()),
                             ..Default::default()
                         });

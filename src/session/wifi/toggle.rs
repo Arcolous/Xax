@@ -8,6 +8,18 @@ const SYSTEM: &str = "/etc/systemd/system";
 const RUNTIME: &str = "/run/systemd/system";
 const DEDICATED: &str = "/var/lib/xax/wifi-dedicated";
 
+// Share deploy.sh's lock with diagnostics so a disable or uninstall cannot
+// race the final enablement check and start. Never hold it across a trial.
+pub(super) fn lock_changes() -> io::Result<fs::File> {
+    let lock = fs::File::options()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open("/run/xax-install.lock")?;
+    lock.lock()?;
+    Ok(lock)
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Preference {
     Shared,
@@ -42,6 +54,7 @@ pub(super) fn preference() -> io::Result<Preference> {
 }
 
 pub(super) fn set_mode(mode: Preference) -> io::Result<()> {
+    let _lock = lock_changes()?;
     let old = preference()?;
     if mode != old {
         let units = enabled()?;
@@ -113,7 +126,7 @@ fn configured(roots: &[&str]) -> io::Result<BTreeSet<String>> {
     Ok(units)
 }
 
-fn enabled() -> io::Result<BTreeSet<String>> {
+pub(super) fn enabled() -> io::Result<BTreeSet<String>> {
     configured(&[SYSTEM, RUNTIME])
 }
 
@@ -300,6 +313,7 @@ pub(super) fn status() -> io::Result<()> {
 }
 
 pub(super) fn off() -> io::Result<()> {
+    let _lock = lock_changes()?;
     for root in [SYSTEM, RUNTIME] {
         for unit in configured(&[root])? {
             change("disable", &unit, root == RUNTIME)?;
@@ -350,6 +364,7 @@ pub(super) fn cards() -> io::Result<Vec<String>> {
 }
 
 pub(super) fn on(requested: Option<&str>) -> io::Result<()> {
+    let lock = lock_changes()?;
     let units = enabled()?;
     let name = if let Some(name) = requested {
         name.to_owned()
@@ -384,6 +399,7 @@ pub(super) fn on(requested: Option<&str>) -> io::Result<()> {
          Disable with sudo xax wifi off."
     );
     change("enable", &unit, false)?;
+    drop(lock);
     status()
 }
 

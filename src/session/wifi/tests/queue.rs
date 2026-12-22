@@ -453,6 +453,112 @@ fn pending_rumble_uses_the_latest_levels_and_never_replays_an_expired_pulse() ->
 }
 
 #[test]
+fn stale_headset_audio_never_retires_the_gamepad() -> io::Result<()> {
+    use crate::audio::{Action, Audio, INTERVAL};
+
+    let mut radio = Wifi::new(AP, vec![36], Recording::default());
+    let mut s = Session::new(&mut radio, false, Instant::now(), Bonds::fixture([FIRST]));
+    connect(&mut s, 1, FIRST, 1)?;
+    let now = Instant::now();
+    s.expire_wifi(now)?;
+    s.r.io.frames.borrow_mut().clear();
+    let mut speaker = Audio::new(&[0, 5], (0, 0), now).unwrap();
+    speaker.tick(now)?;
+    speaker.control(&[2, 0, 5], now);
+    speaker.attach_test_pipes(None, None, now);
+    speaker.capture(&254u16.to_le_bytes(), now);
+
+    // Miss enough wake windows to overflow an ordinary command queue.
+    for i in 0..=MAX_PENDING {
+        let t = now + INTERVAL * i as u32;
+        let Some(Action::Render(pcm)) = speaker.tick(t)? else {
+            panic!("missing render period {i}");
+        };
+        s.r.gip(
+            1,
+            FIRST,
+            true,
+            &gip::packet(0x60, SYSTEM | 1, (i + 1) as u8, &pcm),
+        )?;
+    }
+    let resume = Instant::now() + INTERVAL * (MAX_PENDING as u32 + 1);
+    s.expire_wifi(resume)?;
+    assert!(s.clients.0.contains_key(&1));
+    assert_eq!(s.r.peers[&1].pending.borrow().len(), 1);
+    let input = gip::packet(0x20, 0, 2, &[1; 14]);
+    s.wifi_packet(&mut encrypted(FIRST, 1, 3, &input), resume)?;
+    s.expire_wifi(resume)?;
+    let status = s.clients.0[&1].wireless(resume);
+    assert_eq!(status.input_reports, 2);
+    assert_eq!(status.dropped_audio_periods, Some(MAX_PENDING as u64 + 1));
+    assert!(s.r.peers[&1].pending.borrow().is_empty());
+    assert!(s.r.io.frames.borrow().iter().all(|frame| frame[0] == 0xc8));
+    Ok(())
+}
+
+#[test]
+fn audio_can_reach_a_slightly_late_wake_before_the_next_render() -> io::Result<()> {
+    let mut radio = Wifi::new(AP, vec![36], Recording::default());
+    let mut s = Session::new(&mut radio, false, Instant::now(), Bonds::fixture([FIRST]));
+    connect(&mut s, 1, FIRST, 1)?;
+    s.r.io.frames.borrow_mut().clear();
+    let audio = gip::packet(0x60, SYSTEM | 1, 1, &[1; 256]);
+    let start = Instant::now();
+    s.r.gip(1, FIRST, true, &audio)?;
+    // The main loop dispatches input before ticking the renderer.
+    let wake = start + crate::audio::INTERVAL + Duration::from_micros(100);
+    s.wifi_packet(&mut packet(FIRST, 0x11c8, &[1, 0]), wake)?;
+    let frames = s.r.io.frames.borrow();
+    assert_eq!(frames.len(), 1);
+    assert_eq!(frames[0][0], 0x88);
+    assert_eq!(s.r.peers[&1].dropped_audio_periods.get(), 0);
+    Ok(())
+}
+
+#[test]
+fn fresh_audio_replaces_only_its_endpoint_and_yields_to_control() -> io::Result<()> {
+    let mut radio = Wifi::new(AP, vec![36], Recording::default());
+    let mut s = Session::new(&mut radio, false, Instant::now(), Bonds::fixture([FIRST]));
+    connect(&mut s, 1, FIRST, 1)?;
+    s.r.io.frames.borrow_mut().clear();
+    let peer = s.r.peers.get_mut(&1).unwrap();
+    let now = Instant::now();
+    let audio = |endpoint, seq| gip::packet(0x60, SYSTEM | endpoint, seq, &[seq; 256]);
+    peer.queue(AP, true, &audio(1, 1))?;
+    s.r.io.error.set(Some(nix::libc::ENOBUFS));
+    peer.respond(&s.r.io, now, false)?;
+    let other = audio(2, 1);
+    let stop = gip::packet(9, 0, 7, &crate::gamepad::stop_rumble());
+    let latest = audio(1, 2);
+    for data in [&other, &stop, &latest] {
+        peer.queue(AP, true, data)?;
+    }
+    for expected in [&other, &stop, &latest] {
+        peer.respond(&s.r.io, now, false)?;
+        let mut sent = s.r.io.frames.borrow_mut().pop().unwrap();
+        let (header, body) = sent.split_first_chunk_mut::<26>().unwrap();
+        assert_eq!(
+            ccmp::Key::new(&[1; 16], 1)?.open(header, body).unwrap().1,
+            expected
+        );
+    }
+    assert!(peer.pending.borrow().is_empty());
+
+    // Both copies of Identify must fit, even when the queue is full.
+    for seq in 1..=MAX_PENDING - 2 {
+        peer.queue(AP, true, &[5, SYSTEM, seq as u8, 1, 0])?;
+    }
+    peer.queue(AP, true, &other)?;
+    peer.queue(AP, true, &latest)?;
+    peer.queue(AP, true, &[4, SYSTEM, 1, 0])?;
+    peer.queue(AP, true, &latest)?;
+    assert_eq!(peer.pending.borrow().len(), MAX_PENDING);
+    assert!(peer.tx_failure.get().is_none());
+    assert_eq!(peer.dropped_audio_periods.get(), 4);
+    Ok(())
+}
+
+#[test]
 fn temporary_tx_pressure_does_not_block_input_or_drop_the_command() -> io::Result<()> {
     use nix::libc;
     let mut radio = Wifi::new(AP, vec![36], Recording::default());

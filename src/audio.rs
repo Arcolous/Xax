@@ -6,7 +6,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-const INTERVAL: Duration = Duration::from_millis(8);
+pub(crate) const INTERVAL: Duration = Duration::from_millis(8);
 const RETRY: Duration = Duration::from_secs(1);
 #[derive(Clone, Copy)]
 struct Format {
@@ -157,16 +157,8 @@ impl Audio {
                 self.flow = bytes;
             }
         }
-        if !self.started {
-            // Capture can arrive first if the initial volume report was lost.
-            let balance = if render.is_some_and(|f| f.channels == 1) {
-                100
-            } else {
-                50
-            };
-            self.mixer.update(&[3, 0, 50, balance, 100, 0, 0, 0]);
-            self.started = true;
-        }
+        // Capture confirms START even if the volume report hasn't arrived.
+        self.started = true;
     }
 
     pub fn status(&self) -> crate::status::Audio {
@@ -280,6 +272,28 @@ mod tests {
             fallback.control(&[1, 5], now),
             Some(Action::Start)
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn capture_before_volume_leaves_mixer_unknown() -> io::Result<()> {
+        let now = Instant::now();
+        let mut audio = Audio::new(&[5, 5], (0, 0), now).unwrap();
+        audio.tick(now)?;
+        audio.control(&[2, 5, 5], now);
+        audio.attach_test_pipes(None, None, now);
+        audio.capture(&[0; 258], now);
+        assert!(matches!(audio.tick(now)?, Some(Action::Render(_))));
+        let waiting = "waiting for the headset volume report";
+        assert_eq!(audio.mixer.info(), Err(waiting));
+        assert_eq!(audio.mixer_request("speaker", "30", now), Err(waiting));
+        audio.control(&[3, 5, 128 | 64, 100, 80, 0, 0, 0], now);
+        audio.capture(&[0; 258], now);
+        let report = audio.mixer.info().unwrap();
+        assert!(report.contains("speaker=64 (writable)"));
+        assert!(report.contains("microphone-mute=1"));
+        assert!(audio.mixer_request("microphone", "10", now).is_err());
+        assert_eq!(audio.mixer_request("speaker", "30", now).unwrap()[2], 30);
         Ok(())
     }
 

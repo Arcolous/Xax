@@ -1153,7 +1153,9 @@ impl<T: Air> Session<'_, Wifi<T>> {
                 }
                 peer.setup = false;
                 peer.next_empty.get_or_insert(now);
-                client.rx_stats.sample_wifi(now);
+                client
+                    .rx_stats
+                    .sample_wifi(now, peer.dropped_audio_periods.get());
             } else if competing && peer.start_sent {
                 // Leave airtime for simultaneous handshakes after START.
                 // Keep the setup rate and ACK handling through discovery.

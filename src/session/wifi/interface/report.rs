@@ -127,7 +127,7 @@ pub(super) fn build_for(radio: Radio<'_>, device: &Path, mode: Mode) -> Value {
     json!({
         "schema": 1,
         "evidence": "advertised_capabilities",
-        "xax": env!("CARGO_PKG_VERSION"),
+        "xax": crate::VERSION,
         "kernel": kernel.as_deref().and_then(version),
         "driver": driver,
         "hardware": hardware_id(&identity),

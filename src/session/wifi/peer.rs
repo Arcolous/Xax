@@ -31,6 +31,7 @@ pub(super) struct Peer {
     awaiting_trigger: bool,
     pub(super) null: [u8; 26],
     pub(super) pending: RefCell<VecDeque<Command>>,
+    pub(super) dropped_audio_periods: Cell<u64>,
     pub(super) tx_failure: Cell<Option<&'static str>>,
     pub(super) key: Option<ccmp::Key>,
 }
@@ -55,6 +56,10 @@ enum CommandKind {
     },
     Identify,
     IdentifyRetry(u8),
+    Audio {
+        endpoint: u8,
+        expires: Instant,
+    },
     Rumble {
         endpoint: u8,
         expires: Option<Instant>,
@@ -151,6 +156,7 @@ impl Peer {
             awaiting_trigger: false,
             null: null.try_into().unwrap(),
             pending: RefCell::new(VecDeque::with_capacity(MAX_PENDING)),
+            dropped_audio_periods: Cell::new(0),
             tx_failure: Cell::new(None),
             key: None,
         }
@@ -312,17 +318,18 @@ impl Peer {
         self.last_seen = now;
         self.awaiting_trigger = false;
         let pending = self.pending.get_mut();
-        // Short hardware-timed effects may have no explicit stop. Do not
-        // start them after their entire playback interval has elapsed.
-        while pending
-            .pop_front_if(|command| {
-                matches!(
-                    command.kind,
-                    CommandKind::Rumble { expires: Some(end), .. } if now >= end
-                )
-            })
-            .is_some()
-        {}
+        // Never replay an expired pulse or audio period after a missed wake.
+        while let Some(stale) = pending.pop_front_if(|command| {
+            matches!(
+                command.kind,
+                CommandKind::Rumble { expires: Some(end), .. }
+                    | CommandKind::Audio { expires: end, .. } if now >= end
+            )
+        }) {
+            if matches!(stale.kind, CommandKind::Audio { .. }) {
+                self.dropped_audio_periods.update(|n| n + 1);
+            }
+        }
         let mut command = pending.pop_front();
         if command.is_none() && (self.skip_empty || self.next_empty.is_some_and(|due| now < due)) {
             return Ok(());
@@ -454,6 +461,9 @@ impl Peer {
     }
 
     pub(super) fn queue(&self, ap: Mac, secure: bool, data: &[u8]) -> io::Result<()> {
+        if self.tx_failure.get().is_some() {
+            return Ok(());
+        }
         let encode = || self.encode(ap, secure, data);
         let mut pending = self.pending.borrow_mut();
         // GIP's retry clock starts when it submits a fragment. If the pad
@@ -469,6 +479,24 @@ impl Peer {
         }
         let identify = matches!(data, [4, SYSTEM, _, 0]);
         let kind = match *data {
+            // A new render period supersedes the previous one for this
+            // endpoint. Append it in packet-number order, even after a retry.
+            [0x60, flags, _, _, ..] if secure && flags & !7 == SYSTEM => {
+                let endpoint = flags & 7;
+                if let Some(i) = pending.iter().position(|cmd| {
+                    matches!(cmd.kind, CommandKind::Audio { endpoint: other, .. } if other == endpoint)
+                }) {
+                    pending.remove(i);
+                    self.dropped_audio_periods.update(|n| n + 1);
+                }
+                CommandKind::Audio {
+                    endpoint,
+                    // The receive loop can service a wake just before the
+                    // next render tick. Allow one interval of jitter. A new
+                    // render still replaces this period immediately.
+                    expires: Instant::now() + 2 * crate::audio::INTERVAL,
+                }
+            }
             // A full gamepad motor update replaces all earlier levels,
             // including a failed submission still awaiting a wake window.
             // A stop never expires. Other endpoints keep their own output.
@@ -539,25 +567,39 @@ impl Peer {
             }
             _ => CommandKind::Other,
         };
-        if pending.len() + 1 + usize::from(identify) > MAX_PENDING {
-            // A missing peer must never block the others or cause the
-            // whole session to exit. Retire just its link on the next tick.
-            self.tx_failure
-                .set(Some("Wi-Fi controller transmit queue full"));
-            pending.clear();
-        } else if self.tx_failure.get().is_none() {
-            // Only primary Identify gets a second wake window. Seal both
-            // copies in order with distinct packet numbers. A response
-            // cancels the second copy without reclaiming its number.
-            let frame = encode()?;
-            let retry = identify.then(encode).transpose()?;
-            pending.push_back(Command { frame, kind });
-            if let Some(frame) = retry {
-                pending.push_back(Command {
-                    frame,
-                    kind: CommandKind::IdentifyRetry(data[2]),
-                });
+        // Control commands can reclaim every slot, including both copies
+        // of Identify. Never displace a control command to admit audio.
+        let slots = 1 + usize::from(identify);
+        while pending.len() + slots > MAX_PENDING {
+            if matches!(kind, CommandKind::Audio { .. }) {
+                self.dropped_audio_periods.update(|n| n + 1);
+                return Ok(());
             }
+            let Some(i) = pending
+                .iter()
+                .position(|c| matches!(c.kind, CommandKind::Audio { .. }))
+            else {
+                // Only a backlog of control commands retires the link.
+                self.tx_failure
+                    .set(Some("Wi-Fi controller transmit queue full"));
+                pending.clear();
+                return Ok(());
+            };
+            pending.remove(i);
+            self.dropped_audio_periods.update(|n| n + 1);
+        }
+
+        // Only primary Identify gets a second wake window. Seal both
+        // copies in order with distinct packet numbers. A response
+        // cancels the second copy without reclaiming its number.
+        let frame = encode()?;
+        let retry = identify.then(encode).transpose()?;
+        pending.push_back(Command { frame, kind });
+        if let Some(frame) = retry {
+            pending.push_back(Command {
+                frame,
+                kind: CommandKind::IdentifyRetry(data[2]),
+            });
         }
         Ok(())
     }

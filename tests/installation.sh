@@ -9,7 +9,7 @@ bwrap --unshare-user --uid 0 --gid 0 --unshare-pid --die-with-parent \
     --ro-bind "$repo" /tmp/src --chdir /tmp -- bash -euo pipefail <<'TEST'
 mkdir -p checkout/bin /sys/devices/hub/{2-1,2-2} /usr/local/bin
 cd checkout
-cp /tmp/src/{install.sh,uninstall.sh,Cargo.toml,LICENSE} .
+cp /tmp/src/{install.sh,uninstall.sh,Cargo.toml,build.rs,LICENSE} .
 cp -r /tmp/src/packaging .
 echo ID=fedora > /etc/os-release
 trust=/usr/local/share/xax/xax-trust.pem
@@ -44,6 +44,7 @@ cat > bin/systemctl <<'EOF'
 #!/bin/sh
 echo "$*" >> /tmp/systemctl-log
 if [ "$1" = is-active ] && [ -f /tmp/inactive ]; then exit 3; fi
+if [ "$1" = --no-block ] && [ "$3" = "${XAX_FAIL_INSTANCE:-}" ]; then exit 1; fi
 EOF
 cat > bin/rmmod <<'EOF'
 #!/bin/sh
@@ -57,9 +58,19 @@ if [ "$1" = trigger ] && [ -f /tmp/plugged ]; then
     [[ " $* " == *" --subsystem-match=usb --attr-match=idVendor=045e "* ]] || exit 1
     case "${!#}" in
         --attr-match=idProduct=02e6) echo /sys/devices/hub/2-1 ;;
-        --attr-match=idProduct=02fe) echo /sys/devices/hub/2-2 ;;
+        --attr-match=idProduct=02fe)
+            [[ ! -e /tmp/trigger-failure ]] || exit 1
+            echo /sys/devices/hub/2-2 ;;
     esac
 elif [ "$1" = info ]; then
+    if [[ ${!#} == /sys/devices/hub/2-2 ]]; then
+        if [[ -e /tmp/unplug ]]; then
+            rm "${!#}/idProduct"
+            exit 1
+        fi
+        [[ ! -e /tmp/unreadable-properties ]] || exit 1
+        if [[ -e /tmp/missing-wants ]]; then echo 'SYSTEMD_WANTS=other.service'; exit 0; fi
+    fi
     echo 'OTHER_PROPERTY=1'
     echo 'SYSTEMD_WANTS=other.service xax@.service'
 fi
@@ -300,12 +311,45 @@ touch "$driver/unbind"
 printf '#!/bin/sh\ntest "$1" = 0.1\n' > bin/sleep
 chmod +x bin/sleep
 
+# A present, supported adapter cannot silently disappear from verification.
+for fault in missing-wants unreadable-properties trigger-failure unplug; do
+    touch "/tmp/$fault"
+    : > /tmp/systemctl-log
+    : > /tmp/status-ports
+    if [[ $fault == unplug ]]; then
+        ./install.sh >/tmp/install-log 2>/tmp/start-log
+        echo 02fe > "${slim%/*}/idProduct"
+    else
+        if ./install.sh >/tmp/install-log 2>/tmp/start-log; then exit 1; fi
+        if [[ $fault == trigger-failure ]]; then
+            grep -Fq 'Could not refresh Xbox receivers for 045e:02fe' /tmp/start-log
+        else
+            grep -Fq 'Could not verify udev activation for Xbox adapter 2-2' /tmp/start-log
+        fi
+        if grep -q 'Xax installed' /tmp/install-log; then exit 1; fi
+    fi
+    instance=$(systemd-escape --path --template=xax@.service "${original%/*}")
+    [[ $(grep '^--no-block start ' /tmp/systemctl-log) == "--no-block start $instance" ]]
+    [[ $(cat /tmp/status-ports) == 2-1 ]]
+    [[ $(grep -Fxc 'try-restart xax-wifi@*.service' /tmp/systemctl-log) == 1 ]]
+    rm "/tmp/$fault"
+done
+
+# A rejected start must not strand the other receiver or the running card.
+: > /tmp/systemctl-log
+instance=$(systemd-escape --path --template=xax@.service "${slim%/*}")
+if XAX_FAIL_INSTANCE="$instance" ./install.sh >/tmp/install-log 2>/tmp/start-log; then exit 1; fi
+[[ $(grep -c '^--no-block start ' /tmp/systemctl-log) == 2 ]]
+[[ $(grep -Fxc 'try-restart xax-wifi@*.service' /tmp/systemctl-log) == 1 ]]
+
 # A bound module alone is insufficient. Both sessions must be reachable.
+: > /tmp/systemctl-log
 touch /tmp/offline
 if ./install.sh >/tmp/install-log 2>/tmp/start-log; then exit 1; fi
 grep -q 'Xbox adapter 2-2 did not come online' /tmp/start-log
 grep -q 'Xbox adapter 2-1 did not come online' /tmp/start-log
 grep -Fq 'Check /usr/local/bin/xax probe' /tmp/start-log
+[[ $(grep -Fxc 'try-restart xax-wifi@*.service' /tmp/systemctl-log) == 1 ]]
 if grep -q 'Xax installed' /tmp/install-log; then exit 1; fi
 rm /tmp/offline
 
@@ -389,6 +433,13 @@ mkdir -p /{etc,run}/systemd/system/multi-user.target.wants
 touch "$state/wifi-dedicated"
 ln -s "$supplement" /etc/systemd/system/multi-user.target.wants/xax-wifi@wlan7.service
 ln -s "$supplement" /run/systemd/system/multi-user.target.wants/xax-wifi@wlan8.service
+# An unsuccessful removal must leave the receipt available for a retry.
+touch /tmp/trigger-failure
+: > /tmp/systemctl-log
+if ./uninstall.sh >/tmp/uninstall-log 2>&1; then exit 1; fi
+[[ -f $state/installed-files && -x /usr/local/bin/xax ]]
+if grep -qE '^(try-restart|--no-block start) ' /tmp/systemctl-log; then exit 1; fi
+rm /tmp/trigger-failure
 ./uninstall.sh
 grep -Fxq 'disable xax-wifi@wlan7.service' /tmp/systemctl-log
 grep -Fxq 'disable --runtime xax-wifi@wlan8.service' /tmp/systemctl-log
@@ -417,9 +468,10 @@ touch Cargo.lock
 cat > bin/podman <<'EOF'
 #!/bin/bash
 set -eu
-[[ $* == 'run --rm -i docker.io/library/rust:'*'-bookworm bash '* ]]
+[[ $* == 'run --rm -i --env XAX_REVISION= docker.io/library/rust:'*'-bookworm bash '* ]]
 tar -tf - > /tmp/build-inputs
 grep -qx Cargo.lock /tmp/build-inputs
+grep -qx build.rs /tmp/build-inputs
 cat build-input
 EOF
 chmod +x bin/podman

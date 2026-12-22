@@ -195,6 +195,41 @@ fn slot_details_and_watch_output_keep_adapter_boundaries() -> io::Result<()> {
 }
 
 #[test]
+fn status_reports_the_running_build_and_only_known_mismatches() -> io::Result<()> {
+    let other_commit = format!("{} (abcdef012345)", env!("CARGO_PKG_VERSION"));
+    for (version, mismatch) in [
+        (None, false),
+        (Some(crate::VERSION), false),
+        (Some(env!("CARGO_PKG_VERSION")), false),
+        (Some("0.0.1"), true),
+        (Some(other_commit.as_str()), crate::VERSION.contains(' ')),
+    ] {
+        let read = |_: &str| {
+            Ok(Snapshot {
+                driver_version: version.map(str::to_owned),
+                ..Default::default()
+            })
+        };
+        let mut out = Vec::new();
+        let mut options = parse("1").unwrap();
+        options.write(&mut out, false, vec![adapter("1-1")], read)?;
+        let text = String::from_utf8(out).unwrap();
+        assert_eq!(text.contains("Version mismatch"), mismatch);
+        if let Some(version) = version {
+            assert!(text.contains(version));
+        }
+        let mut out = Vec::new();
+        options.json = true;
+        options.write(&mut out, false, vec![adapter("1-1")], read)?;
+        let report: Value = serde_json::from_slice(&out)?;
+        let adapter = &report["adapters"][0];
+        assert_eq!(adapter["driver_version"].as_str(), version);
+        assert_eq!(adapter["version_mismatch"] == true, mismatch);
+    }
+    Ok(())
+}
+
+#[test]
 fn diagnostics_require_idle_controllers_and_no_pending_pairing() {
     use PairingFeedback::*;
     let mut view = snapshot();
@@ -396,6 +431,7 @@ fn diagnostic_snapshot() -> Snapshot {
         last_report_ms_ago: Some(10),
         report_interval_us: Some(8125),
         max_report_interval_us: Some(20450),
+        dropped_audio_periods: None,
         wifi_polling: None,
         driver_delay: Some(DriverDelay {
             samples: 80,
@@ -541,6 +577,7 @@ fn older_snapshots_do_not_invent_measurements() -> io::Result<()> {
 
 fn full_radio() -> Snapshot {
     let mut view = serde_json::to_value(diagnostic_snapshot()).unwrap();
+    view["driver_version"] = json!(crate::VERSION);
     view["offline"] = json!([]);
     view["transport"] = json!("wifi");
     view["usb"] = Value::Null;
@@ -560,6 +597,7 @@ fn full_radio() -> Snapshot {
     let wireless = &mut device["wireless"];
     wireless["packets"] = json!(12_345_678);
     wireless["input_reports"] = json!(7_654_321);
+    wireless["dropped_audio_periods"] = json!(12_345_678);
     let sample = wireless["signal_history"][0].take();
     let mut loss = wireless["recent_disconnects"][0].take();
     loss["reason"] = json!("Wi-Fi controller stopped responding");
@@ -665,6 +703,7 @@ fn native_wifi_is_explicit_and_keeps_usb_status_separate() -> io::Result<()> {
                 link_losses: 2,
             });
             let wireless = view.devices[1].wireless.as_mut().unwrap();
+            wireless.dropped_audio_periods = Some(17);
             wireless.history.health_history[0].wake_hz = Some(121.5);
             wireless.history.health_history[0].max_wake_interval_us = Some(56000);
             wireless.wifi_polling = Some(WifiPolling {
@@ -694,6 +733,10 @@ fn native_wifi_is_explicit_and_keeps_usb_status_separate() -> io::Result<()> {
             assert_eq!(adapters[0]["passive_channel"]["stalled_windows"], 3);
             assert_eq!(adapters[0]["devices"][0]["slot"], 2);
             let rate = &adapters[0]["devices"][0]["wireless"]["wifi_polling"];
+            assert_eq!(
+                adapters[0]["devices"][0]["wireless"]["dropped_audio_periods"],
+                17
+            );
             assert_eq!(rate["wake_hz"], 124.8);
             assert_eq!(rate["report_hz"], 123.);
             let previous = &adapters[0]["devices"][0]["wireless"]["recent_disconnects"][0];
@@ -701,6 +744,7 @@ fn native_wifi_is_explicit_and_keeps_usb_status_separate() -> io::Result<()> {
         } else {
             let text = String::from_utf8(out).unwrap();
             assert!(text.contains("Xbox Wireless over Wi-Fi"));
+            assert!(text.contains("Dropped playback periods · 17"));
             assert!(
                 text.contains("Wake Hz") && text.contains("121.5   56.00"),
                 "{text}"
@@ -731,6 +775,7 @@ fn wifi_waiting_state_is_not_an_online_empty_radio() -> io::Result<()> {
         let mut out = Vec::new();
         options.write(&mut out, false, vec![], |_| {
             Ok(Snapshot {
+                driver_version: Some(crate::VERSION.to_owned()),
                 wifi_service: Some(state.clone()),
                 ..Default::default()
             })
@@ -739,6 +784,7 @@ fn wifi_waiting_state_is_not_an_online_empty_radio() -> io::Result<()> {
             let report: serde_json::Value = serde_json::from_slice(&out)?;
             let radio = &report["adapters"][0];
             assert_eq!(radio["online"], false);
+            assert_eq!(radio["driver_version"], crate::VERSION);
             assert_eq!(radio["wifi_service"]["retry"], "channel_change");
             assert_eq!(radio["wifi_service"]["reason"], "Unsupported Wi-Fi channel");
             assert!(radio.get("devices").is_none());

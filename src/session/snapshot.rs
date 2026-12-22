@@ -213,6 +213,7 @@ impl<R: super::Wireless> Session<'_, R> {
         let devices = self.clients.devices(&self.bonds, now);
         let usb = self.r.usb_stats();
         Snapshot {
+            driver_version: Some(crate::VERSION.into()),
             wifi_service: None,
             input_timing: self.input_timing,
             transport: Some(if usb.is_some() {

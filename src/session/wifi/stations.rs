@@ -317,6 +317,12 @@ impl Stations {
                             println!("Sent power-off to the unpaired controller");
                         }
                         Err(e) if tx_rejected(&e) => (),
+                        Err(e) if super::unsupported(&e) => {
+                            self.finish_power_off(io, peer)?;
+                            eprintln!(
+                                "Power-off refused ({e}). Turn off the unpaired controller manually."
+                            );
+                        }
                         Err(e) => return Err(e),
                     }
                     return Ok(true);

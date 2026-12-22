@@ -89,6 +89,56 @@ fn unpair_powers_off_only_the_selected_gamepad_on_its_next_wake() -> io::Result<
 }
 
 #[test]
+fn unpaired_power_off_refusal_spares_other_players() -> io::Result<()> {
+    use nix::libc::{EINVAL, ENODEV, EOPNOTSUPP};
+
+    for policy in [RadioPolicy::REFERENCE, intel_card().card_policy(FULL_TX)] {
+        let owns_station = policy.delivery == ControllerDelivery::DriverUapsd;
+        for errno in [ENODEV, EINVAL, EOPNOTSUPP] {
+            let mut radio = Wifi::new(
+                AP,
+                vec![36],
+                Recording {
+                    policy,
+                    ..Recording::default()
+                },
+            );
+            let mut s = Session::new(
+                &mut radio,
+                false,
+                Instant::now(),
+                Bonds::fixture([FIRST, SECOND]),
+            );
+            connect(&mut s, 1, FIRST, 1)?;
+            connect(&mut s, 2, SECOND, 2)?;
+            s.expire_wifi(Instant::now())?;
+
+            // Model the state immediately after forgetting the first controller.
+            s.bonds = Bonds::fixture([SECOND]);
+            s.disconnect_unpaired(FIRST, "unpaired")?;
+            assert!(s.r.stations.power_offs.contains_key(&FIRST));
+            assert_eq!(s.r.stations.owned.contains_key(&FIRST), owns_station);
+            s.r.io.error.set(Some(errno));
+            let result = poll(&mut s, FIRST);
+            assert!(s.r.io.error.get().is_none());
+            if errno == ENODEV {
+                assert_eq!(result.unwrap_err().raw_os_error(), Some(ENODEV));
+                continue;
+            }
+            result?;
+            s.expire_wifi(Instant::now())?;
+            assert!(!s.r.stations.power_offs.contains_key(&FIRST));
+            assert!(!s.r.stations.owned.contains_key(&FIRST));
+            assert_eq!(s.r.stations.owned.contains_key(&SECOND), owns_station);
+            let input = gip::packet(0x20, 0, 2, &[1; 14]);
+            s.wifi_packet(&mut encrypted(SECOND, 2, 3, &input), Instant::now())?;
+            assert_eq!(s.clients.0[&2].wireless(Instant::now()).input_reports, 2);
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn unpair_never_powers_off_a_wheel_or_a_later_session() -> io::Result<()> {
     for case in ["wheel", "timeout", "new pairing"] {
         let mut radio = Wifi::new(AP, vec![36], Recording::default());

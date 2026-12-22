@@ -4,7 +4,7 @@ use super::*;
 use evidence::Assessment;
 use interface::{Link, fixture::Selection};
 use nm::Lowered;
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 use std::os::unix::process::CommandExt;
 
 // Check again after the service handoff. The active plan can be narrower
@@ -249,7 +249,14 @@ impl Unit {
     }
 }
 
-struct Service(Option<String>);
+struct Paused {
+    unit: String,
+    // USB receivers are independent of the selected computer Wi-Fi card.
+    // A manually started card can have an empty selection.
+    selection: Option<BTreeSet<String>>,
+}
+
+struct Service(Option<Paused>);
 impl Service {
     fn pause(name: &str, port: &str, receiver: Option<&usb::Adapter>) -> io::Result<Self> {
         if !Path::new("/run/systemd/system").is_dir() {
@@ -259,19 +266,22 @@ impl Service {
             Some(adapter) => receiver::unit(adapter)?,
             None => toggle::escape(&[toggle::TEMPLATE, name])?,
         };
+        let lock = toggle::lock_changes()?;
         let pid = match Unit::read(&unit)? {
             Unit::Inactive | Unit::Failed => return Ok(Self(None)),
             Unit::Active(pid) => pid,
             Unit::Stopping => return Err(io::ErrorKind::ResourceBusy.into()),
         };
+        let selection = receiver.is_none().then(toggle::enabled).transpose()?;
         watcher::request_pause(port, pid)?;
+        drop(lock);
         println!("Pausing the idle Xax Wi-Fi service.");
         // Wait for ExecStopPost to finish restoring the network. Never issue
         // a stop by unit name, which could affect a replacement process.
         let deadline = Instant::now() + Duration::from_secs(15);
         loop {
             match Unit::read(&unit)? {
-                Unit::Inactive => return Ok(Self(Some(unit))),
+                Unit::Inactive => return Ok(Self(Some(Paused { unit, selection }))),
                 Unit::Active(current) if current == pid => (),
                 Unit::Stopping => (),
                 _ => return Err(io::Error::other(format!("{unit} did not stop cleanly"))),
@@ -285,17 +295,26 @@ impl Service {
             std::thread::sleep(Duration::from_millis(100));
         }
     }
-    fn restore(&mut self) -> io::Result<()> {
-        if let Some(unit) = self.0.take()
-            && !Command::new("systemctl")
-                .args(["start", &unit])
-                .process_group(0)
-                .status()?
-                .success()
+    fn restore(&mut self) -> io::Result<bool> {
+        let Some(Paused { unit, selection }) = self.0.take() else {
+            return Ok(false);
+        };
+        let _lock = toggle::lock_changes()?;
+        if let Some(previous) = selection
+            && toggle::enabled()? != previous
+        {
+            println!("Wi-Fi selection changed. Leaving {unit} stopped.");
+            return Ok(false);
+        }
+        if !Command::new("systemctl")
+            .args(["start", &unit])
+            .process_group(0)
+            .status()?
+            .success()
         {
             return Err(io::Error::other(format!("could not start {unit}")));
         }
-        Ok(())
+        Ok(true)
     }
 }
 impl Drop for Service {
@@ -416,8 +435,11 @@ impl<'a> Suite<'a> {
             eprintln!("Xax Wi-Fi remains stopped. Check Wi-Fi before restarting the service.");
             log.check(Step::RestoreService, Grade::Skipped, Reason::Stalled)?;
         } else if restore {
-            log.checked(Step::RestoreService, service.restore())?;
-            log.check(Step::RestoreService, Grade::Pass, Reason::Complete)?;
+            if log.checked(Step::RestoreService, service.restore())? {
+                log.check(Step::RestoreService, Grade::Pass, Reason::Complete)?;
+            } else {
+                log.check(Step::RestoreService, Grade::Skipped, Reason::StationChanged)?;
+            }
         }
         if let Err(e) = &result {
             log.error(Step::Planning, e)?;
@@ -997,13 +1019,14 @@ mod tests {
             std::env::var("XAX_TEST_PRIVATE_SERVICE").as_deref(),
             Ok("1")
         );
-        let adapter = std::env::var_os("XAX_TEST_RECEIVER")
-            .map(|_| crate::find("1-2"))
+        let case = std::env::var("XAX_TEST_HANDOFF").unwrap();
+        let adapter = (case == "receiver")
+            .then(|| crate::find("1-2"))
             .transpose()?;
         let port = adapter.as_ref().map_or("wifi:wlsim", |a| a.port.as_str());
         let watcher = watcher::Watcher::bind(port)?;
         let stop = AtomicBool::new(false);
-        let mut service = thread::scope(|scope| {
+        let paused = thread::scope(|scope| {
             let request = scope.spawn(|| Service::pause("wlsim", port, adapter.as_ref()));
             while !request.is_finished() {
                 if watcher.pause(&stop, || false) {
@@ -1013,12 +1036,22 @@ mod tests {
             }
             drop(watcher);
             request.join().unwrap()
-        })?;
+        });
         assert!(stop.load(Ordering::Relaxed));
         assert!(Path::new("/tmp/inactive").exists());
+        if case == "failed-query" {
+            assert!(paused.is_err());
+            return Ok(());
+        }
+        let mut service = paused?;
         drop(status::Server::bind(port)?);
-        service.restore()?;
-        assert!(Path::new("/tmp/restarted").exists());
+        match case.as_str() {
+            "switch" => drop(service), // early return during a trial
+            "off" => assert!(!service.restore()?),
+            "unreadable" => assert!(service.restore().is_err()),
+            "enabled" | "manual" | "receiver" => assert!(service.restore()?),
+            _ => panic!("unexpected service test case"),
+        }
         Ok(())
     }
 

@@ -48,7 +48,7 @@ body:
     id: system
     attributes:
       label: Xax and Linux versions
-      description: Include your distribution, kernel (`uname -r`) and Xax release or commit. If you installed from Git, run `git rev-parse --short HEAD` in the checkout you installed from. Share what you know.
+      description: Include your distribution, kernel (`uname -r`) and the output of `xax --version` (`/var/lib/xax/xax --version` on SteamOS). Mention any version mismatch shown by `xax status`.
       placeholder: Fedora 45, kernel 7.3.8, Xax 0.6.0 via ./install.sh
     validations:
       required: true
