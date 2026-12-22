@@ -2,7 +2,7 @@
   <img src="assets/xax.svg" alt="Xax" width="312">
 </h1>
 
-`Xax` is a Linux userspace driver for Xbox Wireless Controllers and compatible accessories. The driver runs entirely in userspace. By default, the original and slim Xbox Wireless Adapters use your distribution’s MediaTek `mt76x2u` firmware. You can also connect controllers through a compatible Wi-Fi card (experimental).
+`Xax` is a Linux userspace driver for Xbox Wireless Controllers and compatible accessories. By default, the original and slim Xbox Wireless Adapters use your distribution’s MediaTek `mt76x2u` firmware. You can also connect controllers through a compatible Wi-Fi card (experimental).
 
 ## Features
 
