@@ -1,0 +1,72 @@
+name: Bug report
+description: Report a problem installing Xax, connecting a device, or using it on Linux.
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Give the issue a title that names the symptom and the hardware, such as **Second controller loses input after resume on the slim adapter**.
+
+  - type: textarea
+    id: symptom
+    attributes:
+      label: What happened?
+      description: What did you expect? What happened instead? Include any short error message and the last working version if you know it.
+      placeholder: Both controllers reconnect after waking the PC. Only the first responds in evtest. I expected input from both.
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: How can we reproduce it?
+      description: Include commands or tray actions and how often it happens. For connection problems, say whether you were pairing for the first time or reconnecting a saved controller.
+      placeholder: |
+        1. Connect two previously paired controllers and check that both respond.
+        2. Suspend the PC, then wake it with the keyboard.
+        3. Turn both controllers back on and test each one.
+        This happened on 3 of 4 attempts.
+    validations:
+      required: true
+
+  - type: dropdown
+    id: connection
+    attributes:
+      label: Which connection were you using?
+      options:
+        - Original Xbox Wireless Adapter (045e:02e6)
+        - Slim Xbox Wireless Adapter (045e:02fe)
+        - Integrated Xbox receiver
+        - Computer Wi-Fi card in shared mode
+        - Computer Wi-Fi card in dedicated mode
+        - Other or unsure
+        - Not applicable
+    validations:
+      required: true
+
+  - type: input
+    id: system
+    attributes:
+      label: Xax and Linux versions
+      description: Include your distribution, kernel (`uname -r`) and Xax release or commit. If you installed from Git, run `git rev-parse --short HEAD` in the checkout you installed from. Share what you know.
+      placeholder: Fedora 45, kernel 7.3.8, Xax 0.6.0 via ./install.sh
+    validations:
+      required: true
+
+  - type: input
+    id: hardware
+    attributes:
+      label: Controllers, accessories and Wi-Fi card
+      description: Include device counts, model names and firmware versions if known. Mention direct USB if you installed with `--usb-firmware`. Omit serial numbers and device addresses.
+      placeholder: Two original Xbox One controllers (045e:02d1), firmware 1.1.279.2
+
+  - type: textarea
+    id: diagnostics
+    attributes:
+      label: Diagnostic report (optional)
+      description: |
+        For receiver or Wi-Fi problems, run `xax wifi diagnose --report-only` for a read-only check. On SteamOS use `/var/lib/xax/xax wifi diagnose --report-only`.
+
+        If you already ran [guided diagnostics](https://github.com/Arcolous/Xax/blob/master/TEST.md#guided-wi-fi-diagnostics), the report is useful even if the test failed.
+
+        Review the `xax-diagnostic-*.jsonl` file, zip it and attach the ZIP here. Please keep firmware, raw logs, terminal transcripts and unfiltered packet captures out of public issues.

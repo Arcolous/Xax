@@ -1,0 +1,39 @@
+name: Feature request
+description: Suggest a new capability or an improvement to Xax.
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Name the change you want in the title, such as **Show a low battery notification for each controller**.
+
+  - type: textarea
+    id: need
+    attributes:
+      label: What are you trying to do?
+      description: Describe when this comes up and what gets in the way.
+      placeholder: During local multiplayer, I want to know which controller needs fresh batteries before it disconnects.
+    validations:
+      required: true
+
+  - type: textarea
+    id: behavior
+    attributes:
+      label: How should Xax handle it?
+      description: Describe what you would see or do. An example of a tray action or command is welcome.
+      placeholder: Show one desktop notification when a controller reaches its lowest battery level. Use its saved name so we know which player needs batteries.
+    validations:
+      required: true
+
+  - type: input
+    id: setup
+    attributes:
+      label: Relevant hardware or software (optional)
+      description: Include only the devices, desktop or applications that matter for this request.
+      placeholder: Two Xbox One controllers on KDE Plasma
+
+  - type: textarea
+    id: workaround
+    attributes:
+      label: How do you handle this today? (optional)
+      placeholder: I pause the game and check each controller in the tray.

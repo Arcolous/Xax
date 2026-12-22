@@ -1,0 +1,73 @@
+name: Hardware compatibility report
+description: Share what worked and what failed when you tested Xax on physical hardware.
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Name the hardware and the result in your title. Reports of **successful and partial tests** both help us update the [compatibility table](https://github.com/Arcolous/Xax#hardware-compatibility).
+
+  - type: input
+    id: devices
+    attributes:
+      label: What did you test?
+      description: Include the controller or accessory model, count and firmware if known. For computer Wi-Fi, include the card model and driver. Omit serial numbers and device addresses.
+      placeholder: Two original Xbox One controllers (045e:02d1), firmware 1.1.279.2
+    validations:
+      required: true
+
+  - type: dropdown
+    id: connection
+    attributes:
+      label: Which connection did you test?
+      description: Mention direct USB in your results if you installed with `--usb-firmware`.
+      options:
+        - Original Xbox Wireless Adapter (045e:02e6)
+        - Slim Xbox Wireless Adapter (045e:02fe)
+        - Integrated Xbox receiver
+        - Computer Wi-Fi card in shared mode
+        - Computer Wi-Fi card in dedicated mode
+        - Other or unsure
+    validations:
+      required: true
+
+  - type: input
+    id: system
+    attributes:
+      label: Xax and Linux versions
+      description: Include the Xax release or commit, distribution and kernel (`uname -r`).
+      placeholder: Xax 0.6.0, Fedora 45, kernel 7.3.8
+    validations:
+      required: true
+
+  - type: dropdown
+    id: result
+    attributes:
+      label: Overall result
+      options:
+        - Everything I tested worked
+        - Some things worked
+        - Nothing I tested worked
+        - Inconclusive
+    validations:
+      required: true
+
+  - type: textarea
+    id: tests
+    attributes:
+      label: What worked and what failed?
+      description: List only the features you tried. Distinguish pairing from reconnecting and say how you verified input or feedback.
+      placeholder: |
+        Both controllers paired and reconnected after a power cycle.
+        I checked each controller in evtest. Both sent input at the same time.
+        Rumble worked on each controller separately.
+    validations:
+      required: true
+
+  - type: textarea
+    id: diagnostics
+    attributes:
+      label: Diagnostic report (optional)
+      description: |
+        For an Xbox receiver or Wi-Fi card, run `xax wifi diagnose --report-only` for a read-only check. On SteamOS use `/var/lib/xax/xax wifi diagnose --report-only`.
+
+        Review the `xax-diagnostic-*.jsonl` file, zip it and attach the ZIP here. Keep firmware, raw logs, terminal transcripts and unfiltered captures private.
