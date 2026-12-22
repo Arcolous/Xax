@@ -5,18 +5,21 @@ use capabilities::ModeSupport;
 use serde_json::{Value, json};
 
 pub(in crate::session::wifi) fn report(name: &str) -> io::Result<()> {
-    let result = inspect(name, |radio, device, _, _| build(radio, device))?;
+    let result = inspect(name, None, |radio, device, _, _| build(radio, device))?;
     println!("{result}");
     Ok(())
 }
 
 pub(super) fn inspect<T>(
     name: &str,
+    receiver: Option<u32>,
     project: impl FnOnce(Radio<'_>, &Path, &Nl80211, u32) -> T,
 ) -> io::Result<T> {
     // No station changes, scan requests, profile access or admission checks.
     // A card that cannot start is precisely when this report is useful.
-    computer(name, Mode::Dedicated(None))?;
+    if receiver.is_none() {
+        computer(name, Mode::Dedicated(None))?;
+    }
     let path = Path::new("/sys/class/net").join(name);
     let parent = index(&path)?;
     let nl = Nl80211::open()?;
@@ -32,6 +35,9 @@ pub(super) fn inspect<T>(
         channels: &permitted_channels(&data),
     };
     let device = path.join("phy80211/device").canonicalize()?;
+    if let Some(expected) = receiver {
+        Device::read(&device).receiver_policy(parent, expected)?;
+    }
     let capabilities = project(radio, &device, &nl, parent);
     if index(&path)? != parent
         || fs::read_to_string(path.join("phy80211/index"))?.trim() != phy.to_string()
@@ -96,9 +102,17 @@ fn role(radio: Radio<'_>, mode: Mode, role: u32, sharing: SharedRole) -> Value {
 }
 
 pub(super) fn build(radio: Radio<'_>, device: &Path) -> Value {
+    build_for(radio, device, Mode::Dedicated(None))
+}
+
+pub(super) fn build_for(radio: Radio<'_>, device: &Path, mode: Mode) -> Value {
     let identity = Device::read(device);
     let tx = capabilities::tx_capabilities(radio.data);
-    let policy = identity.card_policy(tx);
+    let policy = if matches!(mode, Mode::Receiver { .. }) {
+        RadioPolicy::REFERENCE
+    } else {
+        identity.card_policy(tx)
+    };
     let driver = identity.driver.as_deref().filter(|s| {
         s.len() <= 48
             && s.bytes()
@@ -107,7 +121,7 @@ pub(super) fn build(radio: Radio<'_>, device: &Path) -> Value {
     let kernel = fs::read_to_string("/proc/sys/kernel/osrelease").ok();
     let firmware = fs::read_to_string(device.join("firmware_version")).ok();
     let [low, high] = tx.basic_rates;
-    let setup = plan::Setup::resolve(Mode::Dedicated(None), policy, tx);
+    let setup = plan::Setup::resolve(mode, policy, tx);
     // Evaluate the station slot and radio mask across permitted channels
     // without recording the active frequency or asking to roam.
     json!({
@@ -128,7 +142,7 @@ pub(super) fn build(radio: Radio<'_>, device: &Path) -> Value {
         "retry_missed_pairing": policy.retry_missed(setup.adaptive),
         "adaptive_setup": setup.adaptive,
         "basic_6mbps": {"2.4GHz":low,"5GHz":high},
-        "dedicated_ap": role(radio, Mode::Dedicated(None), AP, policy.shared_role),
+        "dedicated_ap": role(radio, mode, AP, policy.shared_role),
         "dedicated_go": role(radio, Mode::Dedicated(None), P2P_GO, policy.shared_role),
         "shared_ap": role(radio, Mode::Independent, AP, policy.shared_role),
         "shared_go": role(radio, Mode::Independent, P2P_GO, policy.shared_role),

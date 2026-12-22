@@ -3,6 +3,85 @@ use super::{evidence::*, *};
 use interface::fixture::simulated;
 use std::fs;
 
+pub(in crate::session::wifi) fn setup_events(
+    run: impl FnOnce() -> io::Result<()>,
+) -> io::Result<Vec<(bool, timing::ProtectedSetup)>> {
+    Ok(events(run)?
+        .into_iter()
+        .filter_map(|event| match event {
+            Evidence::ProtectedSetup {
+                connected,
+                counters,
+            } => Some((connected, counters)),
+            _ => None,
+        })
+        .collect())
+}
+
+pub(in crate::session::wifi) fn events(
+    run: impl FnOnce() -> io::Result<()>,
+) -> io::Result<Vec<Evidence>> {
+    let _capture = Capture::start();
+    run()?;
+    let mut events = vec![];
+    Capture::drain(|_, event| {
+        events.push(event);
+        Ok(())
+    })?;
+    Ok(events)
+}
+
+#[test]
+fn a_submitted_reply_does_not_prove_protected_reception_or_survive_reassociation() {
+    let mut a = Assessment::new(Goal::Saved, Variant::Baseline, 0);
+    for step in [
+        Step::Beacon,
+        Step::Association,
+        Step::Hello,
+        Step::Metadata,
+        Step::Authentication,
+        Step::Encryption,
+        Step::Confirmed,
+    ] {
+        a.observe(1, &Evidence::Step { step });
+    }
+    for (fresh, expected) in [(0, Grade::Inconclusive), (1, Grade::Pass)] {
+        a.observe(
+            2,
+            &Evidence::ProtectedSetup {
+                connected: false,
+                counters: timing::ProtectedSetup {
+                    first_ack: Some(true),
+                    fresh,
+                    authenticated: fresh,
+                    ..Default::default()
+                },
+            },
+        );
+        let result = a.result(3, End::Timeout);
+        assert!(result.checks.contains(&(Step::Encryption, expected)));
+        assert!(
+            result
+                .checks
+                .contains(&(Step::ProtectedMetadata, Grade::Fail))
+        );
+    }
+    a.observe(
+        4,
+        &Evidence::Failure {
+            reason: Reason::MetadataTimeout,
+        },
+    );
+    a.observe(
+        5,
+        &Evidence::Step {
+            step: Step::Association,
+        },
+    );
+    assert!(a.protected.is_none());
+    assert_eq!(a.result(6, End::Timeout).last_failure, None);
+}
+
 fn config() -> Config {
     Config {
         shared: false,
@@ -20,6 +99,39 @@ fn config() -> Config {
 
 fn submission(path: &Path) -> io::Result<Log> {
     submission_for(path, simulated())
+}
+
+#[test]
+fn unavailable_monitor_cannot_suspend_a_controller_trial_or_listen_on_all_interfaces()
+-> io::Result<()> {
+    let dir = nix::unistd::mkdtemp("/tmp/xax-capture-failure-XXXXXX")?;
+    let path = dir.join("report");
+    let mut log = submission(&path)?;
+    log.enable_capture()?;
+    let mut calls = 0;
+    let mut run = |_: &mut Log, worker: Option<&air::Worker>| {
+        assert!(worker.is_none());
+        calls += 1;
+        Ok(End::Timeout)
+    };
+    let mac = [0x62, 1, 2, 3, 4, 5];
+    assert_eq!(
+        log.monitor(0, mac, 1, true, &AtomicBool::new(false), &mut run)
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::InvalidInput
+    );
+    log.begin(Goal::Saved, Variant::Baseline)?;
+    assert_eq!(
+        log.monitor(0, mac, 1, false, &AtomicBool::new(false), &mut run)?,
+        End::Timeout
+    );
+    assert_eq!(calls, 1);
+    log.end(End::Timeout)?;
+    log.finish(false)?;
+    replay(&path, true)?;
+    assert_eq!(fs::metadata(path.with_added_extension("pcap"))?.len(), 24);
+    fs::remove_dir_all(dir)
 }
 
 fn submission_for(path: &Path, fixture: interface::fixture::Fixture) -> io::Result<Log> {
@@ -818,4 +930,261 @@ fn dedicated_go_can_start_guided_trials() {
         );
         assert!(Config::select(ordinary, goal, Variant::Baseline, false, true, 36, true).is_none());
     }
+}
+
+#[test]
+fn receivers_preserve_delivery_and_pairing_policy_and_replay_protected_failure() -> io::Result<()> {
+    let dir = nix::unistd::mkdtemp("/tmp/xax-receiver-XXXXXX")?;
+    for pid in ["02fe", "02e6", "02f9", "091e"] {
+        let path = dir.join(pid);
+        let mut log = Log::create(&path)?;
+        let adapter = usb::Adapter {
+            pid: pid.into(),
+            port: "private-port".into(),
+            node: "/private-node".into(),
+            driver: Some("mt76x2u".into()),
+        };
+        let info = receiver::Receiver::inspect(&adapter, &Ok(("private-name".into(), 15)), None);
+        log.add(Evidence::Receiver { info })?;
+        let mut card = simulated();
+        card.receiver = true;
+        card.report["driver"] = "mt76x2u".into();
+        card.mhz = None;
+        let selected = card.selection();
+        assert_eq!(card.policy(), RadioPolicy::REFERENCE);
+        assert!(selected.receiver && selected.dedicated);
+        assert!(!selected.try_nl80211 && !selected.adaptive_setup && !selected.extended_monitor);
+        assert!(selected.shared_go.is_none());
+        assert_eq!(selected.monitor_retry, [false; 2]);
+        assert_eq!(selected.temporary_station, [false; 2]);
+        for variant in [
+            Variant::StationDown,
+            Variant::DriverRate,
+            Variant::MonitorFirst,
+            Variant::DriverUapsd,
+        ] {
+            assert!(Config::select(selected, Goal::Pair, variant, false, false, 1, true).is_none());
+        }
+        let config = Config::select(
+            selected,
+            Goal::Saved,
+            Variant::Baseline,
+            false,
+            false,
+            1,
+            false,
+        )
+        .unwrap();
+        log.add(Evidence::Card {
+            selected,
+            fixture: Box::new(card),
+        })?;
+        log.begin(Goal::Saved, Variant::Baseline)?;
+        log.add(Evidence::Plan { config })?;
+        for step in [
+            Step::Beacon,
+            Step::Association,
+            Step::Hello,
+            Step::Metadata,
+            Step::Authentication,
+            Step::IdentityVerified,
+            Step::SecurityFinished,
+            Step::Encryption,
+            Step::Confirmed,
+        ] {
+            log.add(Evidence::Step { step })?;
+        }
+        log.add(Evidence::EncryptionReply {
+            attempt: Confirmation::Initial,
+            submitted: true,
+        })?;
+        let rejection = Some(ccmp::OpenError::ZeroPacketNumber);
+        log.add(Evidence::ProtectedFrame {
+            sequence: 44,
+            tid: 1,
+            retry: false,
+            signal_dbm: Some(-74),
+            body_bytes: 80,
+            rejection,
+        })?;
+        log.add(Evidence::FirstRx {
+            kind: SetupRx::InvalidProtected,
+            signal_dbm: Some(-74),
+        })?;
+        log.add(Evidence::Failure {
+            reason: Reason::MetadataTimeout,
+        })?;
+        log.add(Evidence::ProtectedSetup {
+            connected: false,
+            counters: timing::ProtectedSetup {
+                queued: 3,
+                invalid: 1,
+                zero_packet_numbers: 1,
+                first_rejection: rejection,
+                polls_before: 54321,
+                ..Default::default()
+            },
+        })?;
+        log.add(Evidence::WirelessCapture {
+            summary: air::Summary {
+                channel: 1,
+                ..Default::default()
+            },
+        })?;
+        let a = log.end(End::Timeout)?;
+        assert_eq!(a.grade(End::Timeout), Grade::Fail);
+        assert_eq!(
+            a.result(100, End::Timeout).last_failure,
+            Some(Reason::MetadataTimeout)
+        );
+        assert_eq!(a.comparisons(End::Timeout, selected), [Variant::OtherBand]);
+        assert_eq!(a.protected.unwrap().1.queued, 3);
+        assert_eq!(a.protected.unwrap().1.first_rejection, rejection);
+        log.finish(false)?;
+        replay(&path, false)?;
+        replay(&path, true)?;
+        let text = fs::read_to_string(&path)?;
+        for forbidden in ["private-", "polls_before", "54321", "secret-network"] {
+            assert!(!text.contains(forbidden));
+        }
+    }
+    fs::remove_dir_all(dir)
+}
+
+#[test]
+fn receiver_report_survives_missing_station_and_never_serializes_live_user_data() -> io::Result<()>
+{
+    let dir = nix::unistd::mkdtemp("/tmp/xax-usb-report-XXXXXX")?;
+    for (i, driver) in [
+        None,
+        Some("xone-dongle"),
+        Some("mt76x2u"),
+        Some("private-driver"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let path = dir.join(i.to_string());
+        let mut log = Log::create(&path)?;
+        let adapter = usb::Adapter {
+            pid: "02fe".into(),
+            port: "private-port".into(),
+            node: "/private-node".into(),
+            driver: driver.map(str::to_owned),
+        };
+        let live = status::Snapshot {
+            transport: Some(status::Transport::DirectUsb),
+            channel: Some(36),
+            connected: 1,
+            wifi_service: Some(status::WifiState::Failed {
+                reason: "private-error".into(),
+                retry: status::Retry::NextCheck,
+            }),
+            usb: Some(usb::Stats {
+                resets: 3,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let info = receiver::Receiver::inspect(
+            &adapter,
+            &Err(io::ErrorKind::NetworkDown.into()),
+            Some(&live),
+        );
+        log.add(Evidence::Receiver { info })?;
+        log.add(Evidence::WirelessCapture {
+            summary: air::Summary {
+                independent: true,
+                channel: 36,
+                ..Default::default()
+            },
+        })?;
+        log.finish(true)?;
+        replay(&path, false)?;
+        let text = fs::read_to_string(path)?;
+        assert!(
+            text.contains("\"resets\":3")
+                && text.contains("\"blocked\":true")
+                && text.contains("\"direct_usb\":true")
+        );
+        assert!(!text.contains("private-"));
+    }
+    fs::remove_dir_all(dir)
+}
+
+#[test]
+fn replay_understands_dual_traces_and_session_only_usb_without_packet_files() -> io::Result<()> {
+    let dir = nix::unistd::mkdtemp("/tmp/xax-compare-replay-XXXXXX")?;
+    let wifi = dir.join("wifi.jsonl");
+    let usb = dir.join("direct.jsonl");
+    let mut log = submission(&wifi)?;
+    log.begin(Goal::Saved, Variant::Baseline)?;
+    log.add(Evidence::Plan { config: config() })?;
+    for step in [
+        Step::Beacon,
+        Step::Association,
+        Step::Encryption,
+        Step::Confirmed,
+    ] {
+        log.add(Evidence::Step { step })?;
+    }
+    log.add(Evidence::Host {
+        at_us: 0,
+        event: host::Event::McuResponse,
+    })?;
+    let mut t = correlate::Trial::default();
+    t.observe(
+        1,
+        &Evidence::EncryptionReply {
+            attempt: Confirmation::Initial,
+            submitted: true,
+        },
+    );
+    t.observe(
+        2,
+        &Evidence::ProtectedSetup {
+            connected: false,
+            counters: Default::default(),
+        },
+    );
+    for details in t.compare(None, None, 3, true) {
+        log.add(Evidence::Delivery {
+            details: Box::new(details),
+        })?;
+    }
+    for independent in [false, true] {
+        log.add(Evidence::WirelessCapture {
+            summary: air::Summary {
+                channel: 36,
+                independent,
+                ..Default::default()
+            },
+        })?;
+    }
+    log.end(End::Timeout)?;
+    log.finish(false)?;
+
+    let mut log = submission(&usb)?;
+    let mac = [0x62, 55, 66, 77, 88, 99];
+    let snapshot = || status::Snapshot {
+        usb: Some(Default::default()),
+        channel: Some(36),
+        ..Default::default()
+    };
+    let boot = Some(crate::radio::UsbBoot::ColdUpload);
+    let _ = telemetry(mac, snapshot(), boot, None)?;
+    associated();
+    installed();
+    confirmed();
+    metadata(true, 286, true);
+    delivered();
+    let (_, sample): (Mac, live::Sample) =
+        serde_json::from_str(&telemetry(mac, snapshot(), boot, None)?)?;
+    log.sample(sample)?;
+    log.finish(false)?;
+    assert!(!fs::read_to_string(&usb)?.contains("55,66,77,88,99"));
+    assert_eq!(fs::read_dir(&dir)?.count(), 2);
+    replay(&wifi, true)?;
+    compare(&wifi, &usb)?;
+    fs::remove_dir_all(dir)
 }

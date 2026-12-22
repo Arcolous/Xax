@@ -16,3 +16,5 @@
 
 # Local guided Wi-Fi reports
 /xax-diagnostic-*.jsonl
+/xax-diagnostic-*.jsonl.pcap
+/xax-diagnostic-*.jsonl.pcapng

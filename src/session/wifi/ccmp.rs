@@ -11,6 +11,28 @@ pub(super) struct Key {
 
 const LIMIT: u64 = 1 << 48;
 
+// A diagnostic can report which check stopped the existing receive path.
+// Never return a failed payload or log packet numbers or provider errors.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum OpenError {
+    ShortHeader,
+    ReservedByte,
+    KeyControl,
+    ShortTag,
+    ZeroPacketNumber,
+    EmptyPayload,
+    ProviderSetup,
+    VerificationFailed,
+    UnexpectedLength,
+}
+
+impl From<openssl::error::ErrorStack> for OpenError {
+    fn from(_: openssl::error::ErrorStack) -> Self {
+        Self::ProviderSetup
+    }
+}
+
 fn parameters(header: &[u8; 26], pn: u64) -> ([u8; 13], [u8; 24]) {
     // 802.11 CCMP masks retry, power management, more data, order, subtype
     // bits 4-6 and the sequence number. The OpenSSL API encodes AAD length.
@@ -68,28 +90,42 @@ impl Key {
         &self,
         header: &[u8; 26],
         body: &'a mut [u8],
-    ) -> Option<(PacketNumber, &'a [u8])> {
-        let (&mut [a, b, 0, 0x20, c, d, e, f], sealed) = body.split_first_chunk_mut::<8>()? else {
-            return None;
-        };
+    ) -> Result<(PacketNumber, &'a [u8]), OpenError> {
+        let (&mut [a, b, reserved, control, c, d, e, f], sealed) = body
+            .split_first_chunk_mut::<8>()
+            .ok_or(OpenError::ShortHeader)?;
+        if reserved != 0 {
+            return Err(OpenError::ReservedByte);
+        }
+        if control != 0x20 {
+            return Err(OpenError::KeyControl);
+        }
         let value = u64::from_le_bytes([a, b, c, d, e, f, 0, 0]);
-        let (payload, tag) = sealed.split_last_chunk_mut::<8>()?;
-        if value == 0 || payload.is_empty() {
-            return None;
+        let (payload, tag) = sealed
+            .split_last_chunk_mut::<8>()
+            .ok_or(OpenError::ShortTag)?;
+        if value == 0 {
+            return Err(OpenError::ZeroPacketNumber);
+        }
+        if payload.is_empty() {
+            return Err(OpenError::EmptyPayload);
         }
         let (nonce, aad) = parameters(header, value);
-        let mut ctx = CipherCtx::new().ok()?;
-        ctx.decrypt_init(Some(Cipher::aes_128_ccm()), None, None)
-            .ok()?;
-        ctx.set_iv_length(nonce.len()).ok()?;
-        ctx.set_tag(tag).ok()?;
-        ctx.decrypt_init(None, Some(self.key.as_ref()), Some(&nonce))
-            .ok()?;
-        ctx.set_data_len(payload.len()).ok()?;
-        ctx.cipher_update(&aad, None).ok()?;
+        let mut ctx = CipherCtx::new()?;
+        ctx.decrypt_init(Some(Cipher::aes_128_ccm()), None, None)?;
+        ctx.set_iv_length(nonce.len())?;
+        ctx.set_tag(tag)?;
+        ctx.decrypt_init(None, Some(self.key.as_ref()), Some(&nonce))?;
+        ctx.set_data_len(payload.len())?;
+        ctx.cipher_update(&aad, None)?;
         // CCM verifies the tag during update, unlike GCM.
-        let n = ctx.cipher_update_inplace(payload, payload.len()).ok()?;
-        (n == payload.len()).then_some((
+        let n = ctx
+            .cipher_update_inplace(payload, payload.len())
+            .map_err(|_| OpenError::VerificationFailed)?;
+        if n != payload.len() {
+            return Err(OpenError::UnexpectedLength);
+        }
+        Ok((
             PacketNumber {
                 tid: nonce[0],
                 value,
@@ -127,11 +163,11 @@ mod tests {
         for i in 0..BODY.len() {
             let mut corrupt = BODY;
             corrupt[i] ^= 1;
-            assert!(key.open(&HEADER, &mut corrupt).is_none());
+            assert!(key.open(&HEADER, &mut corrupt).is_err());
         }
         for i in 0..BODY.len() {
             let mut short = BODY;
-            assert!(key.open(&HEADER, &mut short[..i]).is_none());
+            assert!(key.open(&HEADER, &mut short[..i]).is_err());
         }
         let mut outbound = HEADER;
         outbound[1] = 0x42;
@@ -144,6 +180,35 @@ mod tests {
             "01020020030405063acd10632e7cda8859bc73581cc87d7ad505f8da7b10b14ec944"
         );
         Ok(())
+    }
+
+    #[test]
+    fn rejection_stage_never_returns_an_unauthenticated_payload() {
+        let key = Key::new(&std::array::from_fn(|i| i as u8), 1).unwrap();
+        for (len, expected) in [
+            (7, OpenError::ShortHeader),
+            (15, OpenError::ShortTag),
+            (16, OpenError::EmptyPayload),
+        ] {
+            let mut body = BODY;
+            assert_eq!(key.open(&HEADER, &mut body[..len]).err(), Some(expected));
+        }
+        for (index, expected) in [
+            (2, OpenError::ReservedByte),
+            (3, OpenError::KeyControl),
+            (BODY.len() - 1, OpenError::VerificationFailed),
+        ] {
+            let mut body = BODY;
+            body[index] ^= 1;
+            assert_eq!(key.open(&HEADER, &mut body).err(), Some(expected));
+        }
+        let mut body = BODY;
+        body[..8].fill(0);
+        body[3] = 0x20;
+        assert_eq!(
+            key.open(&HEADER, &mut body).err(),
+            Some(OpenError::ZeroPacketNumber)
+        );
     }
 
     #[test]

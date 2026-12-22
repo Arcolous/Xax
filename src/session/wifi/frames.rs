@@ -86,9 +86,7 @@ pub(super) enum Kind<'a> {
     Data(&'a [u8; 26], &'a mut [u8]),
 }
 
-// Only the independent test receiver measures PHY rates. Missing optional
-// metadata must never affect whether a captured frame matches a submission.
-#[cfg(test)]
+// PHY metadata is optional and never affects protocol acceptance.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum CaptureRate {
     Basic(u8), // 500 kb/s units
@@ -100,7 +98,6 @@ pub(super) enum CaptureRate {
     Unknown,
 }
 
-#[cfg(test)]
 fn capture_rate<'a>(
     bits: u32,
     rate: Option<u8>,
@@ -146,17 +143,23 @@ pub(super) struct Radiotap {
     pub mhz: Option<u16>,
     #[cfg(test)]
     pub tsft: Option<u64>,
-    #[cfg(test)]
     pub capture_rate: CaptureRate,
     pub rate: Option<u8>,
     pub tx: Option<(bool, Option<u8>)>,
 }
 
 pub(super) fn radiotap(rt: &[u8]) -> Result<Radiotap, Rejection> {
+    parse_radio::<{ cfg!(test) }>(rt)
+}
+
+pub(super) fn capture_metadata(rt: &[u8]) -> Result<Radiotap, Rejection> {
+    parse_radio::<true>(rt)
+}
+
+fn parse_radio<const RATES: bool>(rt: &[u8]) -> Result<Radiotap, Rejection> {
     let bits = u32::from_le_bytes(rt.get(4..8).ok_or(Rejection::Radiotap)?.try_into().unwrap());
     let mut end = 8usize;
     let mut extended_fields = false;
-    #[cfg(test)]
     let mut extra_rate = false;
     while rt[end - 1] & 128 != 0 {
         let word = u32::from_le_bytes(
@@ -166,8 +169,7 @@ pub(super) fn radiotap(rt: &[u8]) -> Result<Radiotap, Rejection> {
                 .unwrap(),
         );
         extended_fields |= word & 0x7fff_ffff != 0;
-        #[cfg(test)]
-        {
+        if RATES {
             // Per-antenna signal/antenna fields in later namespaces are
             // common. Do not guess if they also supply another rate.
             extra_rate |= word & ((1 << 2) | (1 << 19) | (1 << 21) | (1 << 23)) != 0;
@@ -250,8 +252,7 @@ pub(super) fn radiotap(rt: &[u8]) -> Result<Radiotap, Rejection> {
         mhz,
         #[cfg(test)]
         tsft,
-        #[cfg(test)]
-        capture_rate: if extra_rate {
+        capture_rate: if !RATES || extra_rate {
             CaptureRate::Unknown
         } else {
             capture_rate(bits, rate, take)
@@ -310,6 +311,11 @@ pub(super) fn tx_reply(mpdu: &[u8], mac: Mac, data_pad: bool) -> Option<(Mac, Re
     Some((peer, reply))
 }
 
+// Call only after radiotap() has validated the presence words.
+pub(super) fn accepts_tx_layout(rt: &[u8], layout: MonitorLayout) -> bool {
+    layout != MonitorLayout::Reference || (rt[4] & !4 == 0 && rt[5] == 0x80 && rt[7] & 0x80 == 0)
+}
+
 pub(super) fn parse(
     data: &mut [u8],
     mac: Mac,
@@ -339,9 +345,7 @@ pub(super) fn parse(
     // Never dispatch a monitor status copy as controller input. Keep the
     // measured MT7922 and receiver status layouts (optional RATE only).
     if let Some((acked, retries)) = tx {
-        if layout == MonitorLayout::Reference
-            && (rt[4] & !4 != 0 || rt[5] != 0x80 || rt[7] & 0x80 != 0)
-        {
+        if !accepts_tx_layout(rt, layout) {
             return Err(Rejection::TxCopy);
         }
         let (peer, mut stage) = tx_reply(mpdu, mac, flags & 0x20 != 0).ok_or(Rejection::TxCopy)?;

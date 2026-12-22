@@ -8,8 +8,9 @@ Usage: xax wifi [status]
        xax wifi mode [shared | dedicated]
        xax wifi probe INTERFACE [--share | --dedicated [--channel N]]
        xax wifi report INTERFACE
-       xax wifi diagnose [INTERFACE] [--report-only] [--output FILE]
-       xax wifi replay FILE [--verbose]
+       xax wifi diagnose [INTERFACE | --port PORT [--channel N]] [--output FILE]
+                         [--report-only | --capture | --observer INTERFACE]
+       xax wifi replay FILE [--verbose | --compare OTHER]
        xax wifi test-radio INTERFACE [--share | --dedicated [--channel N]]
        xax wifi test-wake INTERFACE [--share | --dedicated [--channel N] [--pause-nm]]
        xax wifi run INTERFACE --auto [--share | --dedicated] [--wake]
@@ -33,9 +34,11 @@ Automatic switching
 Manual sessions
   probe        Check the card’s capabilities without changing its settings
   report       Print a shareable JSON capability report without scanning
-  diagnose     Guide a compatibility test and save one private JSONL file
+  diagnose     Test a computer card or Xbox receiver and save a private log
+               --capture adds a scrubbed wireless capture. See diagnose --help
                --report-only skips all radio changes and controller tests
   replay       Re-evaluate a diagnostic file offline without using a radio
+               --compare OTHER compares Wi-Fi and direct USB on common channels
   test-radio   Briefly start the radio with pairing closed
   test-wake    Test one manual suspend and reconnect with a paired controller
                Uses the automatic profile read-only. Stop the card service first.
@@ -94,6 +97,14 @@ pub(crate) fn command(args: &[String]) -> io::Result<()> {
         }
         [cmd, file, flag] if cmd == "replay" && !file.starts_with('-') && flag == "--verbose" => {
             return diagnose::replay(Path::new(file), true);
+        }
+        [cmd, file, flag, other]
+            if cmd == "replay"
+                && !file.starts_with('-')
+                && flag == "--compare"
+                && !other.starts_with('-') =>
+        {
+            return diagnose::compare(Path::new(file), Path::new(other));
         }
         [cmd] if cmd == "status" => return toggle::status(),
         [cmd] if cmd == "off" => return toggle::off(),

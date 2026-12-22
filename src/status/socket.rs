@@ -34,9 +34,16 @@ pub struct Server {
 }
 
 impl Server {
-    pub fn bind(port: &str) -> io::Result<Self> {
+    // A passive observer needs exclusive use of the card without
+    // advertising a session or accepting status clients.
+    pub(crate) fn reserve(port: &str) -> io::Result<OwnedFd> {
         let (listener, address) = open(port)?;
         socket::bind(listener.as_raw_fd(), &address)?;
+        Ok(listener)
+    }
+
+    pub fn bind(port: &str) -> io::Result<Self> {
+        let listener = Self::reserve(port)?;
         socket::listen(&listener, Backlog::new(16)?)?;
         Ok(Self {
             listener,

@@ -1,6 +1,347 @@
 use super::*;
 
 #[test]
+fn diagnostic_setup_correlates_management_retries_and_command_writes_with_capture() -> io::Result<()>
+{
+    use diagnose::SetupCommand;
+    let mut radio = Wifi::new(AP, vec![1], Recording::default());
+    radio.diagnostic = true;
+    let mut s = Session::new(&mut radio, false, Instant::now(), Bonds::fixture([FIRST]));
+    let events = diagnose::tests::events(|| {
+        begin_protected_discovery(&mut s, 1, FIRST, 3)?;
+        miss_then_ack(&mut s, FIRST)?;
+        s.r.io.error.set(Some(nix::libc::ENOBUFS));
+        poll(&mut s, FIRST)?;
+        poll(&mut s, FIRST)?;
+        poll(&mut s, FIRST)?;
+        s.wifi_packet(
+            &mut packet(FIRST, 0x70, &wire::ENCRYPT_CONFIRM),
+            Instant::now(),
+        )?;
+        Ok(())
+    })?;
+    let mut attempts = vec![];
+    let mut commands = vec![];
+    for event in events {
+        match event {
+            Evidence::EncryptionReply {
+                attempt,
+                submitted: true,
+            } => attempts.push(attempt),
+            Evidence::SetupTx {
+                command,
+                submitted,
+                sequence,
+                errno,
+            } => commands.push((command, submitted, sequence, errno)),
+            _ => (),
+        }
+    }
+    assert_eq!(
+        attempts,
+        [
+            Confirmation::Initial,
+            Confirmation::NegativeAckRetry,
+            Confirmation::RepeatedRequest
+        ]
+    );
+    let frames = s.r.io.frames.borrow();
+    let sequence = |i: usize| u16::from_le_bytes(frames[i][22..24].try_into().unwrap()) >> 4;
+    assert_eq!(
+        commands,
+        [
+            (
+                SetupCommand::Pause,
+                false,
+                sequence(1),
+                Some(nix::libc::ENOBUFS)
+            ),
+            (SetupCommand::Pause, true, sequence(1), None),
+            (SetupCommand::Identify, true, sequence(2), None),
+        ]
+    );
+    Ok(())
+}
+
+#[test]
+fn diagnostic_setup_keeps_unmatched_reports_out_of_the_retry_path() -> io::Result<()> {
+    for ack in [true, false] {
+        let mut radio = Wifi::new(AP, vec![36], Recording::default());
+        radio.diagnostic = true;
+        let mut s = Session::new(&mut radio, false, Instant::now(), Bonds::fixture([FIRST]));
+        begin_protected_discovery(&mut s, 1, FIRST, 9)?;
+        let sent = s.r.io.frames.borrow().len();
+        let mut copy = encryption_status(FIRST, ack);
+        copy.extend([0; 4]);
+        let events = diagnose::tests::events(|| s.wifi_packet(&mut copy, Instant::now()))?;
+        assert!(matches!(events.as_slice(), [Evidence::UnmatchedTx { .. }]));
+        let peer = &s.r.peers[&1];
+        let trace = peer.protected_setup.get().unwrap();
+        assert_eq!(trace.first_ack, None);
+        assert!(matches!(
+            peer.encryption_reply.get(),
+            EncryptionReply::AwaitingAck(_)
+        ));
+        assert_eq!(peer.pending.borrow().len(), 3);
+        assert_eq!(s.r.io.frames.borrow().len(), sent);
+        s.wifi_packet(&mut encryption_status(FIRST, true), Instant::now())?;
+        assert_eq!(
+            s.r.peers[&1].protected_setup.get().unwrap().first_ack,
+            Some(true)
+        );
+        assert_eq!(s.r.io.frames.borrow().len(), sent);
+    }
+    Ok(())
+}
+
+#[test]
+fn diagnostic_setup_counts_zero_packet_numbers_without_advancing_the_link() -> io::Result<()> {
+    let mut radio = Wifi::new(AP, vec![36], Recording::default());
+    radio.diagnostic = true;
+    let mut s = Session::new(&mut radio, false, Instant::now(), Bonds::fixture([FIRST]));
+    begin_protected_discovery(&mut s, 1, FIRST, 9)?;
+    let status = gip::packet(3, SYSTEM, 4, &[0x80, 0, 0, 0]);
+    let good = encrypted(FIRST, 9, 1, &status);
+    let mut zero = good.clone();
+    zero[8 + 26] = 0;
+    let events = diagnose::tests::events(|| {
+        for _ in 0..6 {
+            s.wifi_packet(&mut zero, Instant::now())?;
+        }
+        assert!(s.clients.0[&1].counters.is_none());
+        assert_eq!(s.r.peers[&1].pending.borrow().len(), 3);
+        s.wifi_packet(&mut encrypted(FIRST, 8, 1, &status), Instant::now())?;
+        s.wifi_packet(&mut good.clone(), Instant::now())?;
+        s.wifi_packet(&mut good.clone(), Instant::now())?;
+        Ok(())
+    })?;
+    let trace = s.r.peers[&1].protected_setup.get().unwrap();
+    assert_eq!(
+        trace.first_rejection,
+        Some(ccmp::OpenError::ZeroPacketNumber)
+    );
+    assert_eq!(
+        (
+            trace.invalid,
+            trace.zero_packet_numbers,
+            trace.verification_failures
+        ),
+        (7, 6, 1)
+    );
+    assert_eq!((trace.authenticated, trace.fresh), (2, 1));
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| matches!(
+                event,
+                Evidence::ProtectedFrame {
+                    rejection: Some(_),
+                    ..
+                }
+            ))
+            .count(),
+        4
+    );
+    Ok(())
+}
+
+#[test]
+fn diagnostic_setup_preserves_elite_protected_discovery_and_input() -> io::Result<()> {
+    let hello = hello(0, 0x045e, 0x02e3, [2, 3, 2388, 0]);
+    // Synthetic descriptor matching the reported length, not a hardware capture.
+    let blob = metadata::example(
+        "Windows.Xbox.Input.Gamepad",
+        &[0; 149],
+        &[],
+        &[(0x20, 29, 0x10), (9, 9, 8)],
+        (2, 3),
+        &[],
+    );
+    assert_eq!(blob.len(), 286);
+    let exercise = |timing| -> io::Result<_> {
+        let mut radio = Wifi::new(AP, vec![1, 36], Recording::default());
+        radio.diagnostic = timing;
+        let mut s = Session::new(&mut radio, false, Instant::now(), Bonds::fixture([FIRST]));
+        let identify = gip::packet(4, SYSTEM, 2, &blob);
+        begin_discovery_for(&mut s, 1, FIRST, 9, &hello, &identify)?;
+        let before = s.r.peers[&1].polls;
+        s.wifi_packet(&mut encryption_status(FIRST, true), Instant::now())?;
+        s.r.io.error.set(Some(nix::libc::ENOBUFS));
+        poll(&mut s, FIRST)?; // Busy, leave Pause queued.
+        poll(&mut s, FIRST)?;
+        poll(&mut s, FIRST)?;
+
+        // The five protected fragments must each get their ACK in the
+        // same wake. The first replaces the queued second Identify.
+        let key = ccmp::Key::new(&[9; 16], 1)?;
+        let mut tx = gip::Reliable::start(4, SYSTEM, 5, blob.clone(), Instant::now())?;
+        for pn in 1..=5 {
+            s.wifi_packet(&mut encrypted(FIRST, 9, pn, tx.packet()), Instant::now())?;
+            let mut sent = s.r.io.frames.borrow().last().unwrap().clone();
+            let (header, body) = sent.split_first_chunk_mut::<26>().unwrap();
+            let (_, data) = key.open(header, body).unwrap();
+            let ack = tx.acknowledge(data[2], &data[4..], Instant::now());
+            assert_eq!(
+                ack,
+                if pn == 5 {
+                    gip::TxAck::CompleteFragment
+                } else {
+                    gip::TxAck::Send
+                }
+            );
+        }
+        let peer = &s.r.peers[&1];
+        assert_eq!(peer.protected_setup.get().is_some(), timing);
+        if let Some(trace) = peer.protected_setup.get() {
+            assert_eq!(trace.first_ack, Some(true));
+            assert_eq!(trace.polls_before, before);
+            assert_eq!(peer.polls - before, 3);
+            assert_eq!(
+                (trace.submitted, trace.identify, trace.metadata_acks),
+                (7, 1, 5)
+            );
+            assert_eq!((trace.authenticated, trace.fresh), (5, 5));
+        }
+        s.wifi_packet(&mut encrypted(FIRST, 9, 6, tx.packet()), Instant::now())?;
+        drain(&mut s, 1)?;
+        let input = gip::packet(0x20, 0, 1, &[0; 29]);
+        s.wifi_packet(&mut encrypted(FIRST, 9, 7, &input), Instant::now())?;
+        assert!(s.clients.0[&1].input_ready());
+        let setups = diagnose::tests::setup_events(|| {
+            assert!(!s.expire_wifi(Instant::now())?);
+            assert!(!s.expire_wifi(Instant::now())?);
+            Ok(())
+        })?;
+        assert_eq!(setups.len(), usize::from(timing));
+        if timing {
+            let (connected, stats) = setups[0];
+            assert!(connected);
+            assert_eq!(stats.metadata_acks, 5);
+            assert!(stats.fresh >= 5);
+        }
+        assert!(s.r.peers[&1].protected_setup.get().is_none());
+        assert!(s.r.io.changes.borrow().is_empty());
+        Ok((s.r.io.frames.take(), s.r.io.rates.take()))
+    };
+    assert_eq!(exercise(false)?, exercise(true)?);
+    Ok(())
+}
+
+#[test]
+fn diagnostic_setup_separates_silence_rejections_and_replays_per_association() -> io::Result<()> {
+    let mut radio = Wifi::new(AP, vec![1, 36], Recording::default());
+    let mut s = Session::new(
+        &mut radio,
+        false,
+        Instant::now(),
+        Bonds::fixture([FIRST, SECOND]),
+    );
+    connect(&mut s, 1, FIRST, 1)?;
+    s.r.diagnostic = true;
+    begin_protected_discovery(&mut s, 2, SECOND, 2)?;
+    let peer = &s.r.peers[&2];
+    let trace = peer.protected_setup.get().unwrap();
+    assert_eq!(trace.polls_before, peer.polls);
+    assert_eq!(trace.first_ack, None);
+    assert_eq!(
+        (
+            trace.submitted,
+            trace.authenticated,
+            trace.invalid,
+            trace.clear
+        ),
+        (0, 0, 0, 0)
+    );
+    assert_eq!(peer.pending.borrow().len(), 3);
+    s.clients
+        .0
+        .get_mut(&2)
+        .unwrap()
+        .endpoints
+        .get_mut(&0)
+        .unwrap()
+        .request = Some(expired_request());
+    let setups = diagnose::tests::setup_events(|| s.tick())?;
+    let [(false, counters)] = setups.as_slice() else {
+        panic!("missing setup failure")
+    };
+    assert_eq!((counters.polls, counters.fresh, counters.queued), (0, 0, 3));
+    assert!(!s.r.peers.contains_key(&2));
+    assert!(s.clients.0[&1].input_ready());
+
+    begin_protected_discovery(&mut s, 2, SECOND, 3)?;
+    miss_then_ack(&mut s, SECOND)?;
+    let status = gip::packet(3, SYSTEM, 4, &[0x80, 0, 0, 0]);
+    // Reproduce the visible header shape of the first original receiver
+    // frame. A synthetic wrong key exercises a known rejection stage.
+    let mut previous = packet(SECOND, 0x5188, &[]);
+    previous[30..32].copy_from_slice(&(44u16 << 4).to_le_bytes());
+    previous[32] = 1;
+    let header = previous[8..].try_into().unwrap();
+    ccmp::Key::new(&[2; 16], 1)?.seal(&header, &[0; 64], &mut previous)?;
+    let events = diagnose::tests::events(|| {
+        for mut frame in [
+            previous,
+            packet(SECOND, 0x1188, &status),
+            encrypted(SECOND, 3, 1, &status),
+            encrypted(SECOND, 3, 1, &status), // replay
+            packet(SECOND, 0x70, &wire::ENCRYPT_CONFIRM),
+        ] {
+            s.wifi_packet(&mut frame, Instant::now())?;
+        }
+        Ok(())
+    })?;
+    let mut rx = events
+        .iter()
+        .filter(|e| matches!(e, Evidence::ProtectedFrame { .. }));
+    assert!(matches!(
+        rx.next(),
+        Some(Evidence::ProtectedFrame {
+            sequence: 44,
+            tid: 1,
+            retry: false,
+            body_bytes: 80,
+            rejection: Some(ccmp::OpenError::VerificationFailed),
+            ..
+        })
+    ));
+    assert_eq!(
+        rx.filter(|e| matches!(
+            e,
+            Evidence::ProtectedFrame {
+                rejection: None,
+                ..
+            }
+        ))
+        .count(),
+        2
+    );
+    let trace = s.r.peers[&2].protected_setup.get().unwrap();
+    assert_eq!(
+        trace.first_rejection,
+        Some(ccmp::OpenError::VerificationFailed)
+    );
+    assert_eq!(trace.first_ack, Some(false));
+    assert_eq!(
+        (trace.authenticated, trace.fresh, trace.invalid, trace.clear),
+        (2, 1, 1, 1)
+    );
+    assert_eq!((trace.submitted, trace.identify), (1, 0));
+    assert_eq!(s.r.peers[&2].pending.borrow().len(), 2);
+    // Polls alone can release both Identify copies without establishing
+    // that either reached the controller.
+    drain(&mut s, 2)?;
+    let peer = &s.r.peers[&2];
+    let trace = peer.protected_setup.get().unwrap();
+    assert_eq!(peer.polls - trace.polls_before, 2);
+    assert_eq!((trace.submitted, trace.identify, trace.fresh), (3, 2, 1));
+    assert!(!s.clients.0[&2].input_ready());
+    assert!(s.clients.0[&1].input_ready());
+    assert!(s.r.io.changes.borrow().is_empty());
+    Ok(())
+}
+
+#[test]
 fn protected_status_preserves_identify_and_metadata_uses_the_same_wake() -> io::Result<()> {
     let mut radio = Wifi::new(AP, vec![36], Recording::default());
     let mut s = Session::new(&mut radio, false, Instant::now(), Bonds::fixture([FIRST]));

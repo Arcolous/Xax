@@ -235,7 +235,7 @@ fn control(
 
 // One claim can span a recovery reset. Only failed transfers, resets and
 // status requests touch the lock. Successful packet traffic never takes it.
-#[derive(Clone, Copy, Default, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Copy, Default, serde::Serialize, serde::Deserialize)]
 pub struct Stats {
     pub wlan_read_errors: u64,
     pub command_read_errors: u64,

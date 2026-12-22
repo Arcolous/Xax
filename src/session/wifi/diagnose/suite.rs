@@ -7,6 +7,53 @@ use nm::Lowered;
 use std::collections::VecDeque;
 use std::os::unix::process::CommandExt;
 
+// Check again after the service handoff. The active plan can be narrower
+// than the initial survey. A requested channel must never silently fall back.
+fn first_channel(scan: &[u8], requested: Option<u8>) -> io::Result<u8> {
+    requested
+        .or_else(|| scan.first().copied())
+        .filter(|ch| scan.contains(ch))
+        .ok_or_else(|| io::Error::new(io::ErrorKind::Unsupported, "diagnostic channel unavailable"))
+}
+
+// Captured Xbox receivers have a fixed delivery policy. Keep it constant
+// across bands. A successful trial already gets a reconnect. Allow just
+// one retry after an associated failure, never a new pairing after saving.
+struct ReceiverTrials {
+    next_band: Option<u8>,
+    repeated: bool,
+}
+impl ReceiverTrials {
+    fn new(scan: &[u8], first: u8) -> Self {
+        let preferred = if first <= 14 { 36 } else { 1 };
+        let next_band = scan
+            .iter()
+            .copied()
+            .filter(|&ch| pairing::band(ch) != pairing::band(first))
+            .min_by_key(|ch| *ch != preferred);
+        Self {
+            next_band,
+            repeated: false,
+        }
+    }
+
+    fn next(&mut self, goal: Goal, pass: bool, associated: bool) -> Option<(Goal, Option<u8>)> {
+        if !self.repeated && (pass || associated && goal == Goal::Saved) {
+            self.repeated = true;
+            return Some((if pass { Goal::Reconnect } else { goal }, None));
+        }
+        self.repeated = false;
+        Some((
+            if goal == Goal::Reconnect {
+                Goal::Saved
+            } else {
+                goal
+            },
+            Some(self.next_band.take()?),
+        ))
+    }
+}
+
 // Track effective plans rather than variant names. A rate comparison on
 // a GO is distinct from the same comparison on a conventional AP.
 struct Attempts {
@@ -204,11 +251,14 @@ impl Unit {
 
 struct Service(Option<String>);
 impl Service {
-    fn pause(name: &str, port: &str) -> io::Result<Self> {
+    fn pause(name: &str, port: &str, receiver: Option<&usb::Adapter>) -> io::Result<Self> {
         if !Path::new("/run/systemd/system").is_dir() {
             return Ok(Self(None));
         }
-        let unit = toggle::escape(&[toggle::TEMPLATE, name])?;
+        let unit = match receiver {
+            Some(adapter) => receiver::unit(adapter)?,
+            None => toggle::escape(&[toggle::TEMPLATE, name])?,
+        };
         let pid = match Unit::read(&unit)? {
             Unit::Inactive | Unit::Failed => return Ok(Self(None)),
             Unit::Active(pid) => pid,
@@ -258,6 +308,7 @@ impl Drop for Service {
 
 pub(super) struct Suite<'a> {
     name: &'a str,
+    adapter: Option<&'a usb::Adapter>,
     path: PathBuf,
     parent: u32,
     mode: Mode,
@@ -272,6 +323,7 @@ pub(super) struct Suite<'a> {
 
 struct Run<'a> {
     profile: Mac,
+    port: &'a str,
     observations: &'a mut Vec<adaptive::Observation>,
     phy: u32,
     link: (u32, u64),
@@ -284,6 +336,7 @@ impl<'a> Suite<'a> {
     pub fn new(
         name: &'a str,
         mode: Mode,
+        adapter: Option<&'a usb::Adapter>,
         stop: &'a AtomicBool,
         policy: RadioPolicy,
         tx: hardware::TxCapabilities,
@@ -292,7 +345,11 @@ impl<'a> Suite<'a> {
         let path = Path::new("/sys/class/net").join(name);
         Ok(Self {
             name,
-            parent: interface::index(&path)?,
+            adapter,
+            parent: match mode {
+                Mode::Receiver { ifindex, .. } => ifindex,
+                _ => interface::index(&path)?,
+            },
             path,
             mode,
             stop,
@@ -307,36 +364,55 @@ impl<'a> Suite<'a> {
     fn validate(&self) -> io::Result<()> {
         if self.stop.load(Ordering::Relaxed)
             || Path::new(power::SLEEP).try_exists()?
-            || crate::watch::dongle_present(&usb::adapters()?)
+            || (self.adapter.is_none() && crate::watch::dongle_present(&usb::adapters()?))
         {
             return Err(io::ErrorKind::Interrupted.into());
+        }
+        if let Some(adapter) = self.adapter {
+            receiver::validate(adapter, self.name, self.parent)?;
         }
         let link = interface::link(&self.path)?;
         if interface::index(&self.path)? != self.parent
             || !matches!(
                 (self.mode, link),
-                (Mode::Share, Link::Connected) | (Mode::Dedicated(_), Link::Disconnected)
+                (Mode::Share, Link::Connected)
+                    | (
+                        Mode::Dedicated(_) | Mode::Receiver { .. },
+                        Link::Disconnected
+                    )
             )
         {
             return Err(station_changed());
         }
         Ok(())
     }
-    pub fn run(&mut self, log: &mut Log, goal: Goal) -> io::Result<()> {
+    pub fn run(&mut self, log: &mut Log, goal: Goal, channel: Option<u8>) -> io::Result<()> {
         log.checked(Step::Station, self.validate())?;
-        let port = format!("wifi:{}", self.name);
-        let mut service = log.checked(Step::Service, Service::pause(self.name, &port))?;
+        let port = self
+            .adapter
+            .map_or_else(|| format!("wifi:{}", self.name), |a| a.port.clone());
+        let mut service = log.checked(
+            Step::Service,
+            Service::pause(self.name, &port, self.adapter),
+        )?;
         let restore = service.0.is_some();
         log.check(
             Step::Service,
             if restore { Grade::Pass } else { Grade::Skipped },
             Reason::Complete,
         )?;
-        let result = self.active(log, &port, goal);
+        let result = self.active(log, &port, goal, channel);
+        let observer_cleanup = log.release_observer();
         if result.as_ref().is_err_and(reception_stalled) {
             self.unsafe_restart = true;
         }
-        if self.unsafe_restart && service.0.take().is_some() {
+        if let Some(adapter) = self.adapter
+            && restore
+            && receiver::validate(adapter, self.name, self.parent).is_err()
+        {
+            service.0.take();
+            log.check(Step::RestoreService, Grade::Skipped, Reason::StationChanged)?;
+        } else if self.unsafe_restart && service.0.take().is_some() {
             eprintln!("Xax Wi-Fi remains stopped. Check Wi-Fi before restarting the service.");
             log.check(Step::RestoreService, Grade::Skipped, Reason::Stalled)?;
         } else if restore {
@@ -364,13 +440,21 @@ impl<'a> Suite<'a> {
                 log.check(step, grade, Reason::Reported)?;
             }
         }
-        result
+        result.and(observer_cleanup)
     }
 
-    fn active(&mut self, log: &mut Log, port: &str, mut goal: Goal) -> io::Result<()> {
+    fn active(
+        &mut self,
+        log: &mut Log,
+        port: &str,
+        mut goal: Goal,
+        channel: Option<u8>,
+    ) -> io::Result<()> {
         self.validate()?;
         let mut server = log.checked(Step::Reservation, status::Server::bind(port))?;
-        let pause = if self.mode == Mode::Share {
+        let pause = if self.adapter.is_some() {
+            false
+        } else if self.mode == Mode::Share {
             if log.checked(
                 Step::NetworkManager,
                 nm::Sharing::default().next(&self.path, self.name),
@@ -396,13 +480,18 @@ impl<'a> Suite<'a> {
         let phy = plan.phy;
         let native = plan.mac;
         let dir = Bonds::state_dir()?;
-        let profile = log.checked(Step::Profile, saved::automatic(&dir, plan.mac))?;
+        let profile = if self.adapter.is_some() {
+            native
+        } else {
+            log.checked(Step::Profile, saved::automatic(&dir, plan.mac))?
+        };
         let _identity = log.checked(Step::Reservation, control_socket::reserve(profile))?;
         let bonds = log.checked(Step::Profile, Bonds::open(profile))?;
         log.add(Evidence::Profile {
             empty: bonds.paired().is_empty(),
         })?;
-        let active = power::try_active_lock(&dir, Path::new(power::SLEEP))?
+        let device = self.adapter.map_or(dir, usb::Adapter::sysfs);
+        let active = power::try_active_lock(&device, Path::new(power::SLEEP))?
             .ok_or_else(|| io::Error::from(io::ErrorKind::Interrupted))?;
         if goal == Goal::Saved && bonds.paired().is_empty() {
             println!(
@@ -418,7 +507,9 @@ impl<'a> Suite<'a> {
             println!("Controller setup is unavailable. Running radio checks only.");
             goal = Goal::Radio;
         }
-        plan.use_saved(profile)?;
+        if self.adapter.is_none() {
+            plan.use_saved(profile)?;
+        }
         plan.prepare_channels(Start::Saved, &bonds, native);
         self.validate()?;
         let mut paused = log.checked(
@@ -468,9 +559,17 @@ impl<'a> Suite<'a> {
             }
             let mut run = Run {
                 profile,
+                port,
                 observations: &mut observations,
                 phy,
-                baseline: plan.scan[0],
+                baseline: first_channel(
+                    &plan.scan,
+                    channel.or_else(|| {
+                        (self.adapter.is_some() && log.trace.is_some() && goal != Goal::Radio)
+                            .then(|| [1, 36].into_iter().find(|ch| plan.scan.contains(ch)))
+                            .flatten()
+                    }),
+                )?,
                 link,
                 server: &mut server,
                 shared: &mut shared,
@@ -486,6 +585,8 @@ impl<'a> Suite<'a> {
             return Err(e);
         }
         log.check(Step::Cleanup, Grade::Pass, Reason::Complete)?;
+        // Do not hold an observer through settings or feedback prompts.
+        log.release_observer()?;
         result?;
         drop(active);
         if let Some(mut cache) = cache
@@ -540,6 +641,21 @@ impl<'a> Suite<'a> {
             .find(|&ch| pairing::band(ch) != pairing::band(run.baseline));
         let mut attempts =
             Attempts::new(baseline, other_band, shared && self.selected.adaptive_setup);
+        let mut comparison = (self.adapter.is_some() && log.trace.is_some() && goal != Goal::Radio)
+            .then(|| ReceiverTrials::new(&plan.scan, baseline.channel));
+        if let Some(c) = &comparison {
+            if let Some(other) = c.next_band {
+                println!(
+                    "  Comparing channels {} and {other} with up to two connections on each.",
+                    baseline.channel
+                );
+            } else {
+                println!(
+                    "  Only one band is available. Checking repeatability on channel {}.",
+                    baseline.channel
+                );
+            }
+        }
         let mut first = Some(plan);
         let mut verified = false;
         while let Some((variant, config)) = attempts.next() {
@@ -549,6 +665,9 @@ impl<'a> Suite<'a> {
             }
             if attempts.tried.len() > 1 {
                 println!("  Trying another setting. Stay with the same controller.");
+            }
+            if !log.prepare_observer(config.channel, false, self.stop)? {
+                return Ok(());
             }
             log.begin(goal, variant)?;
             let _capture = Capture::start();
@@ -574,7 +693,11 @@ impl<'a> Suite<'a> {
                         {
                             return Err(station_changed());
                         }
-                        p.use_saved(run.profile)?;
+                        if self.adapter.is_none() {
+                            p.use_saved(run.profile)?;
+                        } else if p.mac != run.profile {
+                            return Err(station_changed());
+                        }
                         p
                     }
                 };
@@ -650,7 +773,7 @@ impl<'a> Suite<'a> {
                         Reason::MissingEvidence
                     },
                 )?;
-                if pass {
+                if pass && comparison.is_none() {
                     break;
                 }
             }
@@ -668,6 +791,38 @@ impl<'a> Suite<'a> {
                         Reason::NoSignal
                     },
                 )?;
+            }
+            if let Some(c) = &mut comparison {
+                if a.last_failure_is_terminal() || !a.radio || cause == End::Error {
+                    return outcome.map(drop);
+                }
+                verified |= pass;
+                let saved = goal == Goal::Pair
+                    && a.enrollment.authorized()
+                    && self.target.is_some_and(|m| {
+                        Bonds::open(run.profile).is_ok_and(|b| b.paired().contains_key(&m))
+                    });
+                if saved {
+                    goal = Goal::Saved
+                }
+                let Some((next_goal, channel)) = c.next(goal, pass, a.associations > 0) else {
+                    break;
+                };
+                goal = next_goal;
+                let mut next = config;
+                if let Some(channel) = channel {
+                    next.channel = channel;
+                    println!("  Checking channel {channel} with the same controller.");
+                }
+                attempts.reconnect(
+                    if channel.is_some() {
+                        Variant::OtherBand
+                    } else {
+                        variant
+                    },
+                    next,
+                );
+                continue;
             }
             if pass {
                 if goal != Goal::Radio && goal != Goal::Reconnect {
@@ -722,16 +877,18 @@ impl<'a> Suite<'a> {
             }
             return Err(error);
         }
-        plan.setup.policy.delivery = if config.driver_uapsd {
-            ControllerDelivery::DriverUapsd
-        } else {
-            ControllerDelivery::HostManaged
-        };
-        plan.setup.policy.driver_rate = config.driver_rate;
-        plan.setup.policy.retry_missed_pairing = self.selected.retry_missed_pairing;
-        plan.setup.policy.prepare_first_pairing = config.prepare_first_pairing;
         let mut pairing_support = plan.setup.pairing;
-        pairing_support[pairing::band(channel)] = config.pairing();
+        if self.adapter.is_none() {
+            plan.setup.policy.delivery = if config.driver_uapsd {
+                ControllerDelivery::DriverUapsd
+            } else {
+                ControllerDelivery::HostManaged
+            };
+            plan.setup.policy.driver_rate = config.driver_rate;
+            plan.setup.policy.retry_missed_pairing = self.selected.retry_missed_pairing;
+            plan.setup.policy.prepare_first_pairing = config.prepare_first_pairing;
+            pairing_support[pairing::band(channel)] = config.pairing();
+        }
         ui::settings(&config);
         log.add(Evidence::Plan { config })?;
         self.validate()?;
@@ -747,17 +904,27 @@ impl<'a> Suite<'a> {
         let mut radio = Wifi::new(run.profile, vec![channel], socket);
         radio.shared = self.mode == Mode::Share;
         radio.pairing_support = pairing_support;
-        trial::Trial {
-            goal,
-            target: &mut self.target,
-            motors: &mut self.motors,
-            stop: self.stop,
-            log,
-            server: run.server,
-            shared: run.shared,
-            name: self.name,
-        }
-        .run(radio, bonds)
+        log.monitor(
+            radio.io.interfaces.monitor,
+            run.profile,
+            channel,
+            false,
+            self.stop,
+            |log, _| {
+                trial::Trial {
+                    goal,
+                    target: &mut self.target,
+                    motors: &mut self.motors,
+                    stop: self.stop,
+                    log,
+                    server: run.server,
+                    shared: run.shared,
+                    name: self.name,
+                    port: run.port,
+                }
+                .run(&mut radio, bonds)
+            },
+        )
     }
 }
 
@@ -768,6 +935,61 @@ mod tests {
     use interface::fixture::simulated;
 
     #[test]
+    fn capture_compares_even_successful_connections_and_bounds_failures() {
+        let mut t = ReceiverTrials::new(&[1, 40, 36], 1);
+        assert_eq!(
+            t.next(Goal::Pair, true, true),
+            Some((Goal::Reconnect, None))
+        );
+        assert_eq!(
+            t.next(Goal::Reconnect, true, true),
+            Some((Goal::Saved, Some(36)))
+        );
+        assert_eq!(t.next(Goal::Saved, false, true), Some((Goal::Saved, None)));
+        assert_eq!(t.next(Goal::Saved, false, true), None);
+        let mut t = ReceiverTrials::new(&[36, 11, 1], 36);
+        assert_eq!(
+            t.next(Goal::Saved, false, false),
+            Some((Goal::Saved, Some(1)))
+        );
+        assert_eq!(
+            t.next(Goal::Saved, true, true),
+            Some((Goal::Reconnect, None))
+        );
+        assert_eq!(t.next(Goal::Reconnect, false, true), None);
+        assert_eq!(
+            ReceiverTrials::new(&[1, 6], 1).next(Goal::Pair, false, true),
+            None
+        );
+    }
+
+    #[test]
+    fn receiver_first_channel_honors_the_request_and_keeps_the_other_band() -> io::Result<()> {
+        let scan = [36, 1, 40, 6];
+        assert_eq!(first_channel(&scan, None)?, 36);
+        assert!(first_channel(&[], None).is_err());
+        assert!(first_channel(&scan, Some(11)).is_err());
+        let first = first_channel(&scan, Some(1))?;
+        assert_eq!(first, 1);
+        let mut caps = simulated().selection();
+        caps.receiver = true;
+        let config =
+            Config::select(caps, Goal::Saved, Baseline, false, false, first, false).unwrap();
+        let mut trials = Attempts::new(config, Some(36), false);
+        let mut a = Assessment::new(Goal::Saved, Baseline, 0);
+        a.observe(1, &Evidence::Plan { config });
+        a.observe(2, &Evidence::Step { step: Step::Beacon });
+        assert_eq!(trials.next(), Some((Baseline, config)));
+        trials.compare(&a, End::Timeout, caps);
+        assert_eq!(
+            trials.next().map(|(v, c)| (v, c.channel)),
+            Some((OtherBand, 36))
+        );
+        assert!(trials.next().is_none());
+        Ok(())
+    }
+
+    #[test]
     #[ignore = "uses the private service manager in tests/wifi-toggle.sh"]
     fn idle_service_handoff() -> io::Result<()> {
         use std::thread;
@@ -775,11 +997,14 @@ mod tests {
             std::env::var("XAX_TEST_PRIVATE_SERVICE").as_deref(),
             Ok("1")
         );
-        let port = "wifi:wlsim";
+        let adapter = std::env::var_os("XAX_TEST_RECEIVER")
+            .map(|_| crate::find("1-2"))
+            .transpose()?;
+        let port = adapter.as_ref().map_or("wifi:wlsim", |a| a.port.as_str());
         let watcher = watcher::Watcher::bind(port)?;
         let stop = AtomicBool::new(false);
         let mut service = thread::scope(|scope| {
-            let request = scope.spawn(|| Service::pause("wlsim", port));
+            let request = scope.spawn(|| Service::pause("wlsim", port, adapter.as_ref()));
             while !request.is_finished() {
                 if watcher.pause(&stop, || false) {
                     break;

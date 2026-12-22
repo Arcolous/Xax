@@ -424,7 +424,16 @@ impl Plan {
     }
 
     pub(super) fn create(&self, role: u32, name: &str, mac: Option<&Mac>) -> io::Result<u32> {
-        self.create_with_monitor_flags(role, name, mac, &[])
+        self.owner().create_with_monitor_flags(role, name, mac, &[])
+    }
+
+    fn owner(&self) -> Owner<'_> {
+        Owner {
+            nl: &self.nl,
+            parent: self.parent,
+            phy: self.phy,
+            mode: self.mode,
+        }
     }
 
     #[cfg(test)]
@@ -518,13 +527,76 @@ impl Plan {
 
     #[cfg(test)]
     pub(in crate::session::wifi) fn passive_monitor(&self, channel: u8) -> io::Result<u32> {
-        const SET_CHANNEL: u8 = 65;
-        let shared = self.mode == Mode::Share;
-        if !(shared || matches!(self.mode, Mode::Receiver { .. })) || self.scan[0] != channel {
+        if !(self.mode == Mode::Share || matches!(self.mode, Mode::Receiver { .. }))
+            || self.scan[0] != channel
+        {
             return Err(io::Error::other("observer cannot use the trial channel"));
         }
+        self.owner().passive_monitor(channel)
+    }
+}
+
+// A passive observer only needs a monitor. Do not run AP admission,
+// reserve a controller profile, or require management TX support.
+pub(in crate::session::wifi) struct Observer {
+    nl: Nl80211,
+    pub parent: u32,
+    pub phy: u32,
+}
+
+impl Observer {
+    pub fn inspect(name: &str, channel: Option<u8>) -> io::Result<Self> {
+        let (parent, phy) = report::inspect(name, None, |radio, _, _, parent| {
+            // A connected observer will be released only after consent.
+            // The monitor creation path checks again for an idle station.
+            station_link(radio.station)?;
+            if !radio.advertises(MONITOR) {
+                return Err(io::Error::other("observer requires monitor mode"));
+            }
+            if radio.channels.is_empty() || channel.is_some_and(|ch| !radio.channels.contains(&ch))
+            {
+                return Err(io::Error::other("observer cannot use the target channel"));
+            }
+            let phy = number(radio.station, WIPHY).ok_or_else(invalid)?;
+            Ok((parent, phy))
+        })??;
+        Ok(Self {
+            nl: Nl80211::open()?,
+            parent,
+            phy,
+        })
+    }
+
+    fn owner(&self) -> Owner<'_> {
+        Owner {
+            nl: &self.nl,
+            parent: self.parent,
+            phy: self.phy,
+            mode: Mode::Dedicated(None),
+        }
+    }
+
+    pub fn passive_monitor(&self, channel: u8) -> io::Result<u32> {
+        self.owner().passive_monitor(channel)
+    }
+
+    pub fn tune_observer(&self, idx: u32, channel: u8) -> io::Result<()> {
+        self.owner().tune_observer(idx, channel)
+    }
+}
+
+struct Owner<'a> {
+    nl: &'a Nl80211,
+    parent: u32,
+    phy: u32,
+    mode: Mode,
+}
+
+impl Owner<'_> {
+    fn passive_monitor(&self, channel: u8) -> io::Result<u32> {
+        let shared = self.mode == Mode::Share;
         check_station(
-            &query(&self.nl, self.parent)?,
+            &query(self.nl, self.parent)?,
             shared.then_some(frequency(channel)),
         )?;
         let mut flags = Attributes::default();
@@ -538,17 +610,41 @@ impl Plan {
         )?;
         // A connected observer follows the station. Never retune it.
         if !shared {
-            let mut attrs = Attributes::default();
-            attrs.number(IFINDEX, idx);
-            attrs.number(FREQ, frequency(channel));
-            attrs.number(WIDTH, 1); // 20 MHz
-            self.nl.apply(SET_CHANNEL, &attrs)?;
+            self.tune_observer(idx, channel)?;
+        } else if number(&query(self.nl, idx)?, FREQ).is_some_and(|freq| freq != frequency(channel))
+        {
+            return Err(io::Error::other("observer on the wrong shared channel"));
         }
-        let info = query(&self.nl, idx)?;
+        Ok(idx)
+    }
+
+    fn tune_observer(&self, idx: u32, channel: u8) -> io::Result<()> {
+        const SET_CHANNEL: u8 = 65;
+        let monitor = query(self.nl, idx)?;
+        if self.mode.is_shared()
+            || !permitted_channels(&hardware(self.nl, self.phy)?).contains(&channel)
+            || number(&monitor, WIPHY) != Some(self.phy)
+            || number(&monitor, IFTYPE) != Some(MONITOR)
+        {
+            return Err(io::Error::other(
+                "observer cannot follow the wireless channel",
+            ));
+        }
+        let station = query(self.nl, self.parent)?;
+        if number(&station, WIPHY) != Some(self.phy) {
+            return Err(station_changed());
+        }
+        check_station(&station, None)?;
+        let mut attrs = Attributes::default();
+        attrs.number(IFINDEX, idx);
+        attrs.number(FREQ, frequency(channel));
+        attrs.number(WIDTH, 1); // 20 MHz
+        self.nl.apply(SET_CHANNEL, &attrs)?;
+        let info = query(self.nl, idx)?;
         if number(&info, FREQ).is_some_and(|freq| freq != frequency(channel)) {
             return Err(io::Error::other("observer tuned to the wrong channel"));
         }
-        Ok(idx)
+        Ok(())
     }
 
     fn create_with_monitor_flags(
@@ -585,20 +681,20 @@ impl Plan {
         // unmanaged. A dongle session must never run nmcli.
         if matches!(role, AP | P2P_GO) && !matches!(self.mode, Mode::Receiver { .. }) {
             nm::claim_ap(name, idx, role == P2P_GO)?;
-            if number(&query(&self.nl, idx)?, IFTYPE) != Some(role) {
+            if number(&query(self.nl, idx)?, IFTYPE) != Some(role) {
                 let mut attrs = Attributes::default();
                 attrs.number(IFINDEX, idx);
                 attrs.number(IFTYPE, role);
                 self.nl.apply(SET_INTERFACE, &attrs)?;
             }
         }
-        let info = query(&self.nl, idx)?;
+        let info = query(self.nl, idx)?;
         let change = mac.filter(|addr| get(&info, MAC) != Some(addr.as_slice()));
         if matches!(role, AP | P2P_GO) {
             netlink::suppress_ap_addrgen(idx)?;
         }
         netlink::set_link(idx, true, change)?;
-        let info = query(&self.nl, idx)?;
+        let info = query(self.nl, idx)?;
         if number(&info, IFTYPE) != Some(role)
             || number(&info, WIPHY) != Some(self.phy)
             || mac.is_some_and(|addr| get(&info, MAC) != Some(addr))
@@ -609,7 +705,9 @@ impl Plan {
         }
         Ok(idx)
     }
+}
 
+impl Plan {
     // A new owner socket is essential. The failed start must relinquish
     // both interfaces before another role can reserve either name.
     pub fn start_card(
@@ -720,7 +818,8 @@ impl Plan {
                 return Err(io::Error::other("Wi-Fi address conflict during startup"));
             }
         }
-        if self.setup.policy.diagnostics {
+        let diagnostics = self.setup.policy.diagnostics || super::super::diagnose::guiding();
+        if diagnostics {
             self.nl.setup_diagnostics(true);
         }
         use crate::session::wifi::diagnose::{Step, step};
@@ -768,7 +867,7 @@ impl Plan {
             .channels
             .start_ap(&interfaces.nl, channel, false)?;
         interfaces.check()?;
-        if self.setup.policy.diagnostics {
+        if diagnostics {
             interfaces.nl.setup_diagnostics(false);
             let role = if self.ap_role == P2P_GO {
                 "P2P-GO"

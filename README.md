@@ -312,19 +312,19 @@ Environment=XAX_AUDIO_UID=1000
 
 Remove any previous `XAX_AUDIO_UID` setting to resume automatic discovery. After editing, run `sudo systemctl restart 'xax@*.service'`. This briefly disconnects controllers.
 
-## Test a Wi-Fi card and report a problem
+## Diagnose a Wi-Fi card or Xbox receiver
 
-Open the Xax tray icon and choose **Wi-Fi → Run diagnostics…**. This works with Wi-Fi mode off and no paired controllers. The terminal shows the report’s location in your home folder and waits for Enter before closing.
-
-You can also start the same tests as your regular user in a terminal. The report goes in the current folder.
+Choose **Wi-Fi → Run diagnostics…** in the tray or run the following command as your regular user. Select a computer card or an Xbox receiver by number. Wi-Fi mode can stay off.
 
 ```sh
 xax wifi diagnose
 ```
 
-Unplug any Xbox receivers, finish playing and keep one controller ready. Pick a card if prompted. **Choose 2 for first pairing**, even if no controller has ever connected. Choose 1 for a saved controller or 3 for a radio-only test. Follow the prompts and attach the **single `xax-diagnostic-*.jsonl` file** printed at the end to your issue. Xax keeps it local. You can also [review the results offline](TEST.md#guided-wi-fi-diagnostics).
+Leave the receiver plugged in to test it. For a computer card test, unplug Xbox receivers. Finish playing, leave controllers off until prompted, then choose **1** for a saved controller, **2** for pairing or **3** for a radio-only test. Pairing may replace the controller’s previous association. **Active testing can interrupt Wi-Fi.** Keep another way to reach the computer. Use `--report-only` for read-only checks without sudo.
 
-**Active testing can interrupt Wi-Fi.** Keep another way to reach the computer. Pairing can replace the controller’s previous association. For a read-only report without sudo or changes to your Wi-Fi connection, use `xax wifi diagnose --report-only`.
+For a failure during setup, run **`xax wifi diagnose --capture`** or press **c** in the test menu to include a [wireless capture](TEST.md#wireless-capture). Use `--port PORT` from `xax probe` to select a particular receiver. The guide offers a second card for simultaneous observation. If it cannot find one, confirm with **y** to continue locally. Receiver controller tests compare both permitted bands. Direct USB comparison is optional and only observes a session already running with your own firmware. Prefer an idle card. Taking over a connected card requires explicit confirmation and **disconnects Wi-Fi**, which can interrupt SSH or a VPN.
+
+Attach the **`xax-diagnostic-*.jsonl`** report to the issue, even after a failure. You can [review it offline](TEST.md#replay-a-submission) and optionally share the accompanying `.pcap` or `.pcapng` file. Xax prints the local paths and uploads nothing.
 
 ## Running the tests
 

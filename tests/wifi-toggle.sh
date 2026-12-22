@@ -20,6 +20,8 @@ mkdir -p bin /var/lib/xax /sys/bus/usb/devices /sys/class/net /etc/systemd/syste
 install -m0644 src/packaging/{xax-wifi@.service,xax-gamepads.service} /etc/systemd/system/
 touch /etc/systemd/system/multi-user.target
 ln -s /tmp/src/target/debug/xax bin/xax
+# Exercise the root-only diagnostic projection with the test adapter.
+./scan-test --ignored --exact radio::synthetic_slim::linux_status_follows_a_running_adapter_session
 # A computer-card session has no USB device. Keep the sleep hook waiting
 # until the last station cleanup releases its shared lock.
 mkdir -m 0700 /run/xax-sleep /var/lib/xax-bonds
@@ -50,6 +52,28 @@ EOF
 chmod +x bin/systemctl
 cat > /usr/bin/nmcli <<'EOF'
 #!/bin/bash
+if [[ ${XAX_TEST_OBSERVER:-} = yes ]]; then
+    active=/org/freedesktop/NetworkManager/ActiveConnection
+    carrier=/sys/class/net/wl-card/carrier
+    case "$*" in
+        "--wait 4 --colors no -g connection.uuid connection show apath $active/8")
+            echo 11111111-2222-3333-4444-555555555555; exit ;;
+        "--wait 4 --colors no -g connection.uuid connection show apath $active/9")
+            echo 11111111-2222-3333-4444-666666666666; exit ;;
+        '--wait 10 --colors no device disconnect wl-card')
+            echo 0 > "$carrier"; echo 30 > /tmp/nm-state; echo / > /tmp/activation
+            echo disconnect >> /tmp/observer-actions
+            [[ ! -e /tmp/disconnect-timeout ]]; exit ;;
+        '--wait 4 --colors no device set wl-card managed no')
+            echo 10 > /tmp/nm-state; echo pause >> /tmp/observer-actions; exit ;;
+        '--wait 4 --colors no device set wl-card managed reset')
+            echo 30 > /tmp/nm-state; echo reset >> /tmp/observer-actions; exit ;;
+        '--wait 30 --colors no connection up uuid 11111111-2222-3333-4444-555555555555 ifname wl-card')
+            [[ $(< /tmp/nm-state) = 30 && $(< /tmp/activation) = / ]] || exit 99
+            echo 1 > "$carrier"; echo 100 > /tmp/nm-state; echo "$active/8" > /tmp/activation
+            echo rejoin >> /tmp/observer-actions; exit ;;
+    esac
+fi
 case "$*" in
     '--wait 4 --colors no -g GENERAL.STATE device show wl-card') cat /tmp/nm-state ;;
     '--wait 4 --colors no -g STARTUP general status') cat /tmp/startup ;;
@@ -105,6 +129,32 @@ station() {
     echo 1 > "$path/carrier"
 }
 station wlan0 "$usb/1-2:1.0"
+# A receiver without a station must still produce useful evidence. No
+# privileged actions, fallback to a card or capture in a noninteractive run.
+for model in 02e6 02fe 02f9 091e; do
+    echo "$model" > "$usb/idProduct"
+    xax wifi diagnose --port 1-2 --capture --output "$model.jsonl" </dev/null
+    grep -q '"driver":"unbound"' "$model.jsonl"
+    if grep -E '1-2|wlan0|/sys/|/dev/' "$model.jsonl"; then exit 1; fi
+    test ! -e "$model.jsonl.pcap"
+    test ! -e "$model.jsonl.pcapng"
+    xax wifi replay "$model.jsonl" | grep -F "045e:$model"
+done
+echo 02e6 > "$usb/idProduct"
+ln -s /drivers/mt76x2u "$usb/1-2:1.0/driver"
+mkdir -p "$usb/1-2:1.0/net" /sys/class/net/wlan0/phy80211/rfkill4
+ln -s /sys/class/net/wlan0 "$usb/1-2:1.0/net/wlan0"
+echo 15 > /sys/class/net/wlan0/ifindex
+echo 2 > /sys/class/net/wlan0/phy80211/index
+echo 0 > /sys/class/net/wlan0/phy80211/rfkill4/hard
+echo 1 > /sys/class/net/wlan0/phy80211/rfkill4/soft
+xax wifi diagnose --report-only --output blocked.jsonl
+grep -q '"blocked":true' blocked.jsonl
+xax wifi diagnose wlan0 --report-only --output blocked-by-name.jsonl
+grep -q '"blocked":true' blocked-by-name.jsonl
+test "$(< /sys/class/net/wlan0/phy80211/rfkill4/soft)" = 1
+unlink "$usb/1-2:1.0/driver"
+unlink "$usb/1-2:1.0/net/wlan0"
 if xax wifi on || xax wifi on wlan0; then exit 1; fi
 test ! -e log
 station wl-card /sys/devices/pci
@@ -230,6 +280,19 @@ for case in ["interface::tests::live_ap_yields_to_activation",
     loop.run()
     assert process.wait() == 0 and Path("startup").read_text() == "started"
 PY
+echo 5 > /sys/class/net/wl-card/phy80211/index
+echo 1 > /sys/class/net/wl-card/carrier
+echo 100 > nm-state
+echo /org/freedesktop/NetworkManager/ActiveConnection/8 > activation
+trial=session::wifi::diagnose::observer::tests::observer_handoff
+./scan-test --list --ignored --exact "$trial" | grep -Fxq "$trial: test"
+mkdir -p /run/current-system/sw/bin
+cp /usr/bin/nmcli /run/current-system/sw/bin/nmcli
+mv /usr/bin/nmcli /usr/bin/nmcli-test
+# The observer cannot depend on terminal progress between disconnect and rejoin.
+XAX_TEST_OBSERVER=yes ./scan-test --ignored --exact "$trial" --nocapture | tee observer-output
+if grep -Fq 'NetworkManager' observer-output; then exit 1; fi
+mv /usr/bin/nmcli-test /usr/bin/nmcli
 rmdir /run/NetworkManager/devices /run/NetworkManager
 echo 1 > /sys/class/net/wl-card/carrier
 if fail_switch=yes xax wifi mode dedicated; then exit 1; fi
@@ -500,7 +563,7 @@ mkdir -p /run/systemd/system
 cat > bin/systemctl <<'EOF'
 #!/bin/bash
 set -eu
-[[ ${!#} == xax-wifi@wlsim.service ]]
+[[ ${!#} == "$XAX_EXPECT_UNIT" ]]
 case $1 in
     show)
         [[ "$*" == *ActiveState* && "$*" == *MainPID* ]]
@@ -524,7 +587,12 @@ case $1 in
 esac
 EOF
 trial=session::wifi::diagnose::suite::tests::idle_service_handoff
-XAX_TEST_PRIVATE_SERVICE=1 ./scan-test --ignored --exact "$trial"
+XAX_EXPECT_UNIT=xax-wifi@wlsim.service XAX_TEST_PRIVATE_SERVICE=1 ./scan-test --ignored --exact "$trial"
+test -e /tmp/restarted
+rm /tmp/{offered,stopping,inactive,restarted}
+XAX_EXPECT_UNIT=$(systemd-escape --path --template=xax@.service "$usb")
+export XAX_EXPECT_UNIT
+XAX_TEST_PRIVATE_SERVICE=1 XAX_TEST_RECEIVER=1 ./scan-test --ignored --exact "$trial"
 test -e /tmp/restarted
 echo 'Wi-Fi toggle passed.'
 TEST

@@ -26,8 +26,19 @@ fn network_manager_present() -> bool {
 }
 
 pub(super) fn nmcli(args: &[&str]) -> io::Result<String> {
-    let result = Command::new("/usr/bin/nmcli")
-        .args(["--wait", "4", "--colors", "no"])
+    nmcli_wait("4", args)
+}
+
+pub(super) fn nmcli_wait(seconds: &str, args: &[&str]) -> io::Result<String> {
+    // NixOS installs system packages in its active system profile.
+    // The privileged driver must never search the caller's PATH.
+    let command = if Path::new("/usr/bin/nmcli").try_exists()? {
+        "/usr/bin/nmcli"
+    } else {
+        "/run/current-system/sw/bin/nmcli"
+    };
+    let result = Command::new(command)
+        .args(["--wait", seconds, "--colors", "no"])
         .args(args)
         .env("LC_ALL", "C")
         // Ctrl-C belongs to Xax. Let an in-progress set/reset finish.
@@ -775,11 +786,11 @@ pub(super) fn restore_service(name: &str) -> io::Result<()> {
     if fields.next().is_some() {
         return Err(io::ErrorKind::InvalidData.into());
     }
-    restore(name, index, phy, Some(&file))?;
+    restore(name, index, phy, Some(&file), true)?;
     shared
 }
 
-fn same_station(path: &Path, index: u32, phy: Option<u32>) -> io::Result<bool> {
+pub(super) fn same_station(path: &Path, index: u32, phy: Option<u32>) -> io::Result<bool> {
     if !path.join("phy80211").try_exists()? || interface::index(path)? != index {
         return Ok(false);
     }
@@ -792,11 +803,19 @@ fn same_station(path: &Path, index: u32, phy: Option<u32>) -> io::Result<bool> {
     }
 }
 
-fn restore(name: &str, index: u32, phy: Option<u32>, file: Option<&Path>) -> io::Result<()> {
+fn restore(
+    name: &str,
+    index: u32,
+    phy: Option<u32>,
+    file: Option<&Path>,
+    announce: bool,
+) -> io::Result<()> {
     let path = Path::new("/sys/class/net").join(name);
     if same_station(&path, index, phy)? && state(name)? == 10 && same_station(&path, index, phy)? {
         nmcli(&["device", "set", name, "managed", "reset"])?;
-        println!("NetworkManager runtime override removed from {name}.");
+        if announce {
+            println!("NetworkManager runtime override removed from {name}.");
+        }
     }
     if let Some(path) = file {
         fs::remove_file(path)?;
@@ -913,10 +932,21 @@ pub(super) struct Pause<'a> {
     phy: u32,
     marker: Option<PathBuf>,
     pending: bool,
+    announce: bool,
 }
 
 impl<'a> Pause<'a> {
     pub fn start(name: &'a str, index: u32, phy: u32) -> io::Result<Self> {
+        Self::acquire(name, index, phy, true)
+    }
+
+    // The observer owns a time-limited station. Its thread must not wait
+    // for a terminal writer or the stdout lock before rejoining the network.
+    pub fn for_observer(name: &'a str, index: u32, phy: u32) -> io::Result<Self> {
+        Self::acquire(name, index, phy, false)
+    }
+
+    fn acquire(name: &'a str, index: u32, phy: u32, announce: bool) -> io::Result<Self> {
         let path = Path::new("/sys/class/net").join(name);
         if state(name)? != 30
             || !same_station(&path, index, Some(phy))?
@@ -938,6 +968,7 @@ impl<'a> Pause<'a> {
             phy,
             marker,
             pending: true,
+            announce,
         };
         nmcli(&["device", "set", name, "managed", "no"])?;
         if state(name)? != 10 || !same_station(&path, index, Some(phy))? {
@@ -945,7 +976,9 @@ impl<'a> Pause<'a> {
                 "NetworkManager did not release the idle station",
             ));
         }
-        println!("NetworkManager paused on {name} for this session.");
+        if announce {
+            println!("NetworkManager paused on {name} for this session.");
+        }
         Ok(guard)
     }
 
@@ -956,6 +989,7 @@ impl<'a> Pause<'a> {
                 self.index,
                 Some(self.phy),
                 self.marker.as_deref(),
+                self.announce,
             )?;
         }
         Ok(())

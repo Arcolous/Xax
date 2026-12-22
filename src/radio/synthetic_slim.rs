@@ -391,6 +391,7 @@ fn original_adapter_recovers_and_accepts_bonded_controller_after_usb_reset() -> 
         state.bulk_timeouts = 3;
     }
     let mut radio = Radio::init(&usb, "02e6", None, &firmware(), &stop)?;
+    assert_eq!(radio.usb_boot(), Some(UsbBoot::ColdUpload));
     {
         let state = usb.state.lock().unwrap();
         assert_eq!(state.usb_resets, 1);
@@ -454,8 +455,10 @@ fn wifi_takeover_replaces_ready_firmware_once_then_allows_warm_boot() -> io::Res
     for pid in ["02e6", "02fe"] {
         let (usb, _host) = adapter();
         usb.state.lock().unwrap().registers.insert((0x46, 0x230), 3);
-        Radio::init(&usb, pid, Some("mt76x2u"), &image, &stop)?;
-        Radio::init(&usb, pid, None, &image, &stop)?;
+        let takeover = Radio::init(&usb, pid, Some("mt76x2u"), &image, &stop)?;
+        assert_eq!(takeover.usb_boot(), Some(UsbBoot::Mt76x2uTakeover));
+        let warm = Radio::init(&usb, pid, None, &image, &stop)?;
+        assert_eq!(warm.usb_boot(), Some(UsbBoot::Resident));
         let state = usb.state.lock().unwrap();
         assert_eq!(state.firmware_resets, 1);
         assert_eq!(state.usb_resets, 0);
@@ -558,7 +561,8 @@ fn interrupted_cold_upload_restarts_and_warm_boot_skips_dma() -> io::Result<()> 
             assert_eq!(bytes, &image[32 + offset..32 + offset + len]);
         }
     }
-    Radio::init(&usb, "02fe", None, &image, &stop)?;
+    let warm = Radio::init(&usb, "02fe", Some("xone-dongle"), &image, &stop)?;
+    assert_eq!(warm.usb_boot(), Some(UsbBoot::XoneResident));
     let state = usb.state.lock().unwrap();
     assert_eq!(state.usb_resets, 0);
     assert_eq!(state.starts, 2);
@@ -797,6 +801,7 @@ fn linux_status_follows_a_running_adapter_session() -> io::Result<()> {
     let (usb, host) = adapter();
     let stop = AtomicBool::new(false);
     let mut radio = Radio::init(&usb, "02fe", None, &firmware(), &stop)?;
+    let expected = (radio.mac, radio.channel());
     let port = format!("synthetic-{}", std::process::id());
 
     thread::scope(|scope| {
@@ -805,6 +810,32 @@ fn linux_status_follows_a_running_adapter_session() -> io::Result<()> {
             host.led(2);
             let initial = status::read(name)?;
             assert!(!initial.pairing && initial.devices.is_empty());
+            let radio = crate::control_socket::request(
+                crate::control_socket::adapter(name)?,
+                "diagnostic-radio",
+            );
+            let sample = || {
+                crate::control_socket::request(
+                    crate::control_socket::adapter(name)?,
+                    "diagnostic-sample",
+                )
+            };
+            if nix::unistd::Uid::effective().is_root() {
+                assert_eq!(serde_json::from_str::<(Mac, u8)>(&radio?)?, expected);
+                let (filter, first): (Mac, serde_json::Value) = serde_json::from_str(&sample()?)?;
+                assert_eq!(filter, expected.0);
+                assert_eq!(first["channel"], expected.1);
+                assert_eq!(first["boot"], "cold_upload");
+                assert!(
+                    first["scan_remaining_ms"]
+                        .as_u64()
+                        .is_some_and(|t| t > 0 && t <= 60000)
+                );
+                assert!(first["devices"].as_array().unwrap().is_empty());
+            } else {
+                assert!(radio.is_err());
+                assert!(sample().is_err());
+            }
             thread::scope(|scope| -> io::Result<()> {
                 let waiter = scope.spawn(|| {
                     crate::control_socket::command(
@@ -847,6 +878,17 @@ fn linux_status_follows_a_running_adapter_session() -> io::Result<()> {
             assert_eq!(d.signal_dbm, Some(-51));
             assert_eq!(d.endpoint.product_id.as_deref(), Some("0b00"));
             assert_eq!(d.endpoint.firmware.as_deref(), Some("4.8.0.0"));
+            if nix::unistd::Uid::effective().is_root() {
+                let (_, evidence): (Mac, serde_json::Value) = serde_json::from_str(&sample()?)?;
+                assert_eq!(evidence["devices"][0]["state"], "identifying");
+                assert_eq!(evidence["devices"][0]["product"], 0x0b00);
+                assert_eq!(
+                    evidence["devices"][0]["version"],
+                    serde_json::json!([4, 8, 0, 0])
+                );
+                assert!(evidence["devices"][0].get("name").is_none());
+                assert!(evidence["devices"][0].get("control_id").is_none());
+            }
             assert!(d.endpoint.battery.is_none());
             host.events
                 .send(vec![4, 0, 0xe0, 0x4a, 1, 0, 0, 0, 4, 0, 0xe0, 0x4a])

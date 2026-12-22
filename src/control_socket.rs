@@ -60,7 +60,7 @@ fn may_control(driver: Uid, peer: Uid, active_user: impl FnOnce() -> Option<Uid>
     peer == driver || (driver.is_root() && active_user() == Some(peer))
 }
 
-fn peer_uid(stream: &UnixStream) -> io::Result<Uid> {
+pub(crate) fn peer_uid(stream: &UnixStream) -> io::Result<Uid> {
     Ok(Uid::from_raw(getsockopt(stream, PeerCredentials)?.uid()))
 }
 

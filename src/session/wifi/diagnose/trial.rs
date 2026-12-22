@@ -4,6 +4,32 @@ use super::*;
 use crate::session::GamepadAction;
 use serde_json::json;
 
+// The station is disconnected on a receiver. Measure the temporary AP
+// and monitor separately from the packet socket, outside the input loop.
+pub(super) const STATS: [&str; 6] = [
+    "rx_packets",
+    "tx_packets",
+    "rx_errors",
+    "tx_errors",
+    "rx_dropped",
+    "tx_dropped",
+];
+
+fn stats(path: &Path, index: u32) -> [Option<u64>; STATS.len()] {
+    let values = STATS.map(|field| {
+        std::fs::read_to_string(path.join("statistics").join(field))
+            .ok()?
+            .trim()
+            .parse::<u64>()
+            .ok()
+    });
+    if interface::index(path).ok() == Some(index) {
+        values
+    } else {
+        [None; STATS.len()]
+    }
+}
+
 pub(super) struct Trial<'a> {
     pub goal: Goal,
     pub target: &'a mut Option<Mac>,
@@ -13,17 +39,30 @@ pub(super) struct Trial<'a> {
     pub server: &'a mut status::Server,
     pub shared: &'a mut Option<roam::SharedConnection>,
     pub name: &'a str,
+    pub port: &'a str,
 }
 
 impl Trial<'_> {
-    pub fn run(&mut self, mut radio: Wifi<socket::Socket>, bonds: Bonds) -> io::Result<End> {
+    fn role(&self) -> Role<'static> {
+        if self.port.starts_with("wifi:") {
+            Role::Supplement
+        } else {
+            Role::Receiver(None, None)
+        }
+    }
+    pub fn run(&mut self, radio: &mut Wifi<socket::Socket>, bonds: Bonds) -> io::Result<End> {
         radio.target = *self.target;
         radio.diagnostic = true;
         let channels = radio.io.interfaces.channels.clone();
+        let links = radio.io.interfaces.diagnostic_links().map(|(name, index)| {
+            let path = Path::new("/sys/class/net").join(name);
+            let initial = stats(&path, index);
+            (path, index, initial)
+        });
         let result = if self.goal == Goal::Radio {
             let mut done = false;
             channels
-                .guard(Role::Supplement, None, self.shared, |guard| {
+                .guard(self.role(), None, self.shared, |guard| {
                     for _ in 0..10 {
                         if self.stop.load(Ordering::Relaxed)
                             || guard.ended()
@@ -39,12 +78,22 @@ impl Trial<'_> {
                 })
                 .map(|()| if done { End::Done } else { End::Interrupted })
         } else {
-            self.controller(&mut radio, bonds)
+            self.controller(radio, bonds)
         };
         *self.target = radio.target;
-        self.log.add(Evidence::Transport {
-            counters: radio.io.diagnostic_timing(),
-        })?;
+        for peer in radio.peers.values_mut() {
+            peer.finish_setup(false);
+        }
+        let mut counters = radio.io.diagnostic_timing();
+        for (label, (path, index, before)) in ["ap", "monitor"].into_iter().zip(links) {
+            let after = stats(&path, index);
+            for (i, field) in STATS.iter().enumerate() {
+                let delta = before[i].zip(after[i]).and_then(|(a, b)| b.checked_sub(a));
+                counters["interfaces"][label][*field] = json!(delta);
+            }
+        }
+        ui::transport(&counters, false);
+        self.log.add(Evidence::Transport { counters })?;
         result
     }
 
@@ -62,12 +111,7 @@ impl Trial<'_> {
         // Keep the normal desktop and CLI approval paths available during
         // first use, without exposing unrelated commands during the trial.
         let mut approvals = (self.goal == Goal::Pair)
-            .then(|| {
-                control_socket::Server::new(control_socket::adapter(&format!(
-                    "wifi:{}",
-                    self.name
-                ))?)
-            })
+            .then(|| control_socket::Server::new(control_socket::adapter(self.port)?))
             .transpose()?;
         let mut end = End::Interrupted;
         let mut progress = Progress::new(self.goal, start);
@@ -88,7 +132,7 @@ impl Trial<'_> {
                 .ok()
         };
         let first_rx = rx();
-        let result = channels.guard(Role::Supplement, None, self.shared, |guard| {
+        let result = channels.guard(self.role(), None, self.shared, |guard| {
             session.listen(self.stop, guard, None, self.server, |s, now| {
                 self.log.flush()?;
                 if let Some(control) = &mut approvals
@@ -119,7 +163,7 @@ impl Trial<'_> {
                         return Err(station_changed());
                     }
                 }
-                guidance.show(s, &progress, now, self.name);
+                guidance.show(s, &progress, now, self.port);
                 if let Some(reason) = progress.observe(s, now, self.motors) {
                     end = reason;
                     return Ok(true);
@@ -233,7 +277,7 @@ impl Guidance {
             Approval => ui::action(
                 "Review the device approval request",
                 &format!(
-                    "Use the desktop prompt or the command above in another\nterminal. Add --port wifi:{name} to the command."
+                    "Use the desktop prompt or the command above in another\nterminal. Add --port {name} to the command."
                 ),
             ),
             Verify => println!("  Checking the controller. Leave it on."),

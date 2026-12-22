@@ -318,12 +318,24 @@ pub(super) fn run(
     if trial.is_none() {
         session.resume_gamepads(mac);
     }
+    // A systemd receiver can yield at the same safe point as the card
+    // watcher. A missing diagnostic listener must never prevent normal use.
+    let receiver_pause = (matches!(role, Role::Receiver(..))
+        && start == Start::Normal
+        && std::env::var_os("INVOCATION_ID").is_some())
+    .then(|| {
+        watcher::Pause::bind(port)
+            .inspect_err(|e| eprintln!("Receiver diagnostics unavailable ({e})"))
+            .ok()
+    })
+    .flatten();
+    let diagnostics = watcher.map(|w| &w.diagnostics).or(receiver_pause.as_ref());
     let result = channels.guard(role, saved, &mut shared, |guard| {
         if let Some(service) = watcher {
             service.live();
         }
         let result = session.listen(stop, guard, Some(&mut control), &mut status, |s, now| {
-            if watcher.is_some_and(|service| {
+            if diagnostics.is_some_and(|service| {
                 service.pause(stop, || {
                     s.r.stations.installing()
                         || !s.r.stations.power_offs.is_empty()

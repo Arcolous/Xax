@@ -825,10 +825,12 @@ impl Endpoint {
                 match auth.receive(&data) {
                     Ok(Reply::Data(next)) => self.send_security(route, next)?,
                     Ok(Reply::VerifiedDeviceKey(next)) => {
+                        wifi::diagnose::verified_identity();
                         session_info!("{}: verified v2 signed device key", route.label(&self.name));
                         self.send_security(route, next)?;
                     }
                     Ok(Reply::VerifiedCertificate(next)) => {
+                        wifi::diagnose::verified_identity();
                         session_info!(
                             "{}: verified accessory certificate",
                             route.label(&self.name)
@@ -854,6 +856,7 @@ impl Endpoint {
                         self.auth_deadline = None;
                         self.security_sequence = self.security_sequence.wrapping_add(1).max(1);
                         self.key = Some((key, self.security_sequence, bond));
+                        wifi::diagnose::verified_finished();
                         session_info!("{}: verified security Finished", route.label(&self.name));
                     }
                     Ok(Reply::Ignore) => return Ok(()),
@@ -909,6 +912,9 @@ impl Endpoint {
                     Err(reason) => {
                         // Accept a correction within the original request's retry budget.
                         if self.metadata_error.replace(reason) != Some(reason) {
+                            if index == 0 {
+                                wifi::diagnose::metadata(self.protected, data.len(), false);
+                            }
                             eprintln!(
                                 "{}: ({vendor:04x}:{product:04x}): {reason}",
                                 route.label(&self.name)
@@ -937,7 +943,7 @@ impl Endpoint {
                     return Ok(());
                 }
                 if index == 0 {
-                    wifi::diagnose::metadata(self.protected);
+                    wifi::diagnose::metadata(self.protected, data.len(), true);
                 }
                 self.request = None;
                 self.metadata_error = None;
@@ -2336,7 +2342,30 @@ impl<'a, R: Wireless> Session<'a, R> {
             {
                 self.bonds.refresh_global_rumble();
             }
-            if request == "pair --wait" && !self.read_only {
+            if matches!(request.as_str(), "diagnostic-radio" | "diagnostic-sample") {
+                // The observer needs the current BSSID to filter in the
+                // kernel. Never expose it through public status or logs.
+                let response = if control_socket::peer_uid(&peer).is_ok_and(|uid| uid.is_root()) {
+                    if request == "diagnostic-sample" {
+                        let scan = self
+                            .pair
+                            .next_scan
+                            .map(|_| self.pair.until.saturating_duration_since(now));
+                        wifi::diagnose::telemetry(
+                            self.r.bssid(),
+                            self.snapshot(now),
+                            self.r.usb_boot(),
+                            scan,
+                        )
+                    } else {
+                        serde_json::to_string(&(self.r.bssid(), self.r.channel()))
+                            .map_err(io::Error::other)
+                    }
+                } else {
+                    Err(io::ErrorKind::PermissionDenied.into())
+                };
+                control_socket::reply(peer, response);
+            } else if request == "pair --wait" && !self.read_only {
                 self.wait_for_pairing(now, peer)?;
             } else {
                 self.adapter_command(&request, now, peer)?;
@@ -2391,6 +2420,7 @@ impl<'a, R: Wireless> Session<'a, R> {
                             client
                         })
                         .last_association = received;
+                    wifi::diagnose::associated();
                     self.r.led(self.pair.led(self.clients.0.len()))?;
                     session_info!("Slot {id}.0: wireless device associated");
                 }
@@ -2496,6 +2526,7 @@ impl<'a, R: Wireless> Session<'a, R> {
                     self.r
                         .gip(id, mac, false, &security_complete(0, sequence))?;
                     self.r.install_key(id, &key, pn)?;
+                    wifi::diagnose::installed();
 
                     client.link = Link::key_installed(sequence, Instant::now());
                 }
@@ -2565,6 +2596,7 @@ impl<'a, R: Wireless> Session<'a, R> {
             }
             other => {
                 if let Some((id, reason)) = self.clients.departure(other, received) {
+                    wifi::diagnose::departure();
                     self.signal_lost(id, reason, now)?;
                 }
             }

@@ -20,6 +20,22 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[derive(Debug)]
+struct InterfaceStopped;
+impl std::fmt::Display for InterfaceStopped {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Xbox Wi-Fi interface stopped")
+    }
+}
+impl std::error::Error for InterfaceStopped {}
+
+// Only a monitor removed by its own deadline can treat a hangup as
+// normal completion. A read, filter or file failure must stay visible.
+pub(super) fn capture_ended(error: &io::Error) -> bool {
+    error.get_ref().is_some_and(|e| e.is::<InterfaceStopped>())
+        || matches!(error.raw_os_error(), Some(libc::ENETDOWN | libc::ENODEV))
+}
+
 pub(super) struct Socket {
     fd: OwnedFd,
     tx: RefCell<Box<[u8; 4096]>>,
@@ -320,6 +336,23 @@ impl Socket {
         )
     }
 
+    // The optional capture runs on its own socket and thread. Read the
+    // kernel timestamp so a scheduling delay doesn't shift a burst of
+    // headers past the setup event that those frames triggered.
+    pub(super) fn capture_fd(
+        fd: &OwnedFd,
+        buf: &mut [u8],
+        timeout: Duration,
+        clock: &mut ReceiveClock,
+    ) -> io::Result<Option<usize>> {
+        let mut fds = [PollFd::new(fd.as_fd(), PollFlags::POLLIN)];
+        if !Self::ready(&mut fds, timeout)? {
+            return Ok(None);
+        }
+        clock.max_queue_us = None;
+        Self::received(clock.receive(fd, buf, None), buf.len())
+    }
+
     fn inject(&self, rt: &[u8], frame: &[u8], setup: bool) -> io::Result<()> {
         let result = send_monitor(&self.fd, &mut self.tx.borrow_mut(), rt, frame);
         if let Some(timing) = &self.timing {
@@ -343,7 +376,7 @@ impl Socket {
                         .revents()
                         .is_some_and(|p| p.contains(PollFlags::POLLIN)) =>
             {
-                Err(io::Error::other("Xbox Wi-Fi interface stopped"))
+                Err(io::Error::other(InterfaceStopped))
             }
             Ok(_) => Ok(true),
         }
@@ -449,6 +482,20 @@ mod tests {
     use super::*;
     use crate::wire::{self, tests::AP};
     use std::os::unix::net::UnixDatagram;
+
+    #[test]
+    fn poll_hangup_can_be_identified_without_matching_error_text() -> io::Result<()> {
+        let (read, write) = nix::unistd::pipe()?;
+        drop(write);
+        let mut fds = [PollFd::new(read.as_fd(), PollFlags::POLLIN)];
+        let err = Socket::ready(&mut fds, Duration::from_millis(100)).unwrap_err();
+        assert!(capture_ended(&err));
+        assert_eq!(err.to_string(), "Xbox Wi-Fi interface stopped");
+        assert!(!capture_ended(&io::Error::other(
+            "Xbox Wi-Fi interface stopped"
+        )));
+        Ok(())
+    }
 
     #[test]
     fn contested_reads_start_with_monitor_and_bound_feedback_delay() {

@@ -505,7 +505,7 @@ impl Network {
 
 // The same saved profile can be reactivated by the user. A new activation
 // is a different connection and must never be moved back by our cleanup.
-fn activation(name: &str) -> io::Result<Option<String>> {
+pub(super) fn activation(name: &str) -> io::Result<Option<String>> {
     let path = nmcli(&["-g", "GENERAL.CON-PATH", "device", "show", name])?;
     if matches!(path.as_str(), "" | "--" | "/") {
         return Ok(None);

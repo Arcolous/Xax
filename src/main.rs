@@ -66,8 +66,9 @@ const USAGE: &str = "Xax — Linux Xbox Wireless Adapter driver
   xax run wifi:INTERFACE
   xax wifi [status | on [INTERFACE] | off]
   xax wifi mode [shared | dedicated]
-  xax wifi diagnose [INTERFACE] [--report-only] [--output FILE]
-  xax wifi replay FILE [--verbose]
+  xax wifi diagnose [INTERFACE | --port PORT [--channel N]] [--output FILE]
+                         [--report-only | --capture | --observer INTERFACE]
+  xax wifi replay FILE [--verbose | --compare OTHER]
   xax wifi probe|report|test-radio|test-wake|run INTERFACE [OPTIONS]
   xax serve SYSFS_DEVICE [--no-native-wake] [--direct-usb PID...]
   xax control PID.SLOT.INDEX leds|led|mixer|force|power [ARGS...]
@@ -689,7 +690,19 @@ fn main() -> ExitCode {
             };
             options.run()
         }
-        [s, args @ ..] if s == "wifi" => session::wifi::command(args),
+        [s, args @ ..] if s == "wifi" => {
+            if matches!(args, [cmd, ..] if cmd == "replay") {
+                // Treat an early exit from head or a pager like a Unix filter.
+                // Only offline replay may exit this way. Live diagnostics must
+                // always get a chance to release radios and restore Wi-Fi.
+                // SAFETY: single-threaded CLI startup, no user signal handler.
+                use nix::libc::{SIG_DFL, SIG_ERR, SIGPIPE, signal};
+                if unsafe { signal(SIGPIPE, SIG_DFL) } == SIG_ERR {
+                    return exit_status(Err(io::Error::last_os_error()));
+                }
+            }
+            session::wifi::command(args)
+        }
         [s, args @ ..] if s == "tray" => tray::command(args),
         [s] if s == "probe" => probe(),
         [s] if s == "prepare-sleep" => power::wait_for_adapters(),

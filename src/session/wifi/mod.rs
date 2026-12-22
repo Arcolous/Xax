@@ -38,7 +38,7 @@ use super::{Bonds, Event, Mac, RetryBeacon, Session, Wireless, control_socket, w
 use crate::gip::SYSTEM;
 use crate::{power, status, usb};
 pub(crate) use command::{command, port};
-use diagnose::{Evidence, ReplyKind, Step, mark, step};
+use diagnose::{Confirmation, Evidence, ReplyKind, SetupRx, Step, mark, step};
 use frames::{Incoming, Kind, Rejection, Reply};
 #[cfg(test)]
 use hardware::MonitorLayout;
@@ -256,6 +256,17 @@ impl<T: Air> Wifi<T> {
         }
     }
 
+    fn encryption_reply(&self, peer: Mac, attempt: Confirmation) -> io::Result<Option<u64>> {
+        let result = self.reply(peer, 0x70, &wire::ENCRYPT_CONFIRM);
+        if self.diagnostic {
+            mark(Evidence::EncryptionReply {
+                attempt,
+                submitted: matches!(result, Ok(Some(_))),
+            });
+        }
+        result
+    }
+
     fn submit(&self, peer: Mac, kind: u16, body: &[u8]) -> io::Result<Option<u64>> {
         let sent = self.io.management(&wire::frame(kind, self.mac, peer, body));
         if let Err(e) = &sent {
@@ -448,8 +459,27 @@ impl<T: Air> Session<'_, Wifi<T>> {
                 // One poll grants one receive window, even if the radio
                 // sends several copies before hearing our ACK.
                 if station.last_poll.replace((tid, seq)) == Some((tid, seq)) && retry {
+                    if let Some(trace) = station.protected_setup.get_mut() {
+                        if trace.repeated_polls == 0 {
+                            mark(Evidence::FirstRx {
+                                kind: SetupRx::RepeatedPoll,
+                                signal_dbm: signal,
+                            });
+                        }
+                        trace.repeated_polls = trace.repeated_polls.saturating_add(1);
+                    }
                     self.r.io.rejected(Rejection::RepeatPoll);
                     return Ok(None);
+                }
+                if station
+                    .protected_setup
+                    .get()
+                    .is_some_and(|trace| station.polls == trace.polls_before)
+                {
+                    mark(Evidence::FirstRx {
+                        kind: SetupRx::Poll,
+                        signal_dbm: signal,
+                    });
                 }
                 station.polls = station.polls.saturating_add(1);
                 if station.polls != 1 || tid != 7 || !station.pending.get_mut().is_empty() {
@@ -493,6 +523,9 @@ impl<T: Air> Session<'_, Wifi<T>> {
                     return Ok(None);
                 }
                 diagnose::status(ReplyKind::Encryption, acked, cookie.is_some(), None);
+                if let Some(trace) = station.protected_setup.get_mut() {
+                    trace.first_ack = Some(acked);
+                }
                 station.encryption_reply.set(EncryptionReply::Closed);
                 // Even one accepted CCMP packet proves the pad switched.
                 // Retry only the management reply, leaving discovery intact.
@@ -504,7 +537,10 @@ impl<T: Air> Session<'_, Wifi<T>> {
                         );
                     }
                     // Keep potentially blocking log writes out of the reply window.
-                    let accepted = self.r.reply(peer, 0x70, &wire::ENCRYPT_CONFIRM)?.is_some();
+                    let accepted = self
+                        .r
+                        .encryption_reply(peer, Confirmation::NegativeAckRetry)?
+                        .is_some();
                     if defer_log {
                         let outcome = if accepted { "submitted" } else { "unconfirmed" };
                         eprintln!(
@@ -519,7 +555,12 @@ impl<T: Air> Session<'_, Wifi<T>> {
                     self.r.io.rejected(Rejection::NoKey);
                     return Ok(None);
                 };
-                let Some((pn, data)) = key.open(header, body) else {
+                let body_bytes = body.len();
+                let opened = key.open(header, body);
+                if let Some(trace) = station.protected_setup.get_mut() {
+                    trace.frame(header, body_bytes, signal, opened.as_ref().err().copied());
+                }
+                let Ok((pn, data)) = opened else {
                     self.r.io.rejected(Rejection::InvalidProtected);
                     return Ok(None);
                 };
@@ -560,6 +601,9 @@ impl<T: Air> Session<'_, Wifi<T>> {
                 Some(Event::Gip(slot, peer, false, body, signal, None))
             }
             Kind::Data(..) => {
+                if let Some(trace) = station.protected_setup.get_mut() {
+                    timing::ProtectedSetup::receive(&mut trace.clear, SetupRx::Clear, signal);
+                }
                 self.r.io.rejected(Rejection::UnexpectedClear);
                 None
             }
@@ -570,6 +614,9 @@ impl<T: Air> Session<'_, Wifi<T>> {
 }
 
 impl<T: Air> Wireless for Wifi<T> {
+    fn bssid(&self) -> Mac {
+        self.mac
+    }
     fn channel(&self) -> u8 {
         self.scan[self.selected]
     }
@@ -699,9 +746,10 @@ impl<T: Air> Wireless for Wifi<T> {
         }
     }
     fn remove(&mut self, id: u8) -> io::Result<()> {
-        let Some(peer) = self.peers.remove(&id) else {
+        let Some(mut peer) = self.peers.remove(&id) else {
             return Ok(());
         };
+        peer.finish_setup(false);
         mark(Evidence::Removed { polls: peer.polls });
         self.stations.release_peer(&self.io, peer.mac)?;
         let channel = self.channel();
@@ -724,6 +772,9 @@ impl<T: Air> Wireless for Wifi<T> {
         // Session has already checked the link state and replay counter.
         let multiple = !self.stopping && self.peers.len() > 1;
         if let Some(peer) = self.peers.get_mut(&id) {
+            if let Some(trace) = peer.protected_setup.get_mut() {
+                timing::ProtectedSetup::receive(&mut trace.fresh, SetupRx::Fresh, None);
+            }
             if (peer.setup || data.first() == Some(&4)) && peer.setup_window(data) {
                 self.response_window = Some(id);
             } else {
@@ -752,9 +803,23 @@ impl<T: Air> Wireless for Wifi<T> {
         else {
             return Err(io::Error::other("missing Wi-Fi link key"));
         };
-        let Some(cookie) = self.reply(peer, 0x70, &wire::ENCRYPT_CONFIRM)? else {
+        let first = station.encryption_reply.get() == EncryptionReply::Unsent;
+        let attempt = if first {
+            Confirmation::Initial
+        } else {
+            Confirmation::RepeatedRequest
+        };
+        let Some(cookie) = self.encryption_reply(peer, attempt)? else {
             return Ok(false);
         };
+        if self.diagnostic && first {
+            station.protected_setup.get_or_init(|| {
+                Box::new(timing::ProtectedSetup {
+                    polls_before: station.polls,
+                    ..Default::default()
+                })
+            });
+        }
         // A successfully submitted response to a repeated request already
         // replaces the first reply. Never rearm its automatic retry.
         station
@@ -790,6 +855,18 @@ impl<T: Air> Session<'_, Wifi<T>> {
             Ok(frame) => self.wifi_frame(frame, None, now),
             Err(reason) => {
                 self.r.io.rejected(reason);
+                if self.r.diagnostic
+                    && reason == Rejection::TxCopy
+                    && let Some(target) = self.r.target
+                    && let Some(copy) = diagnose::MonitorCopy::inspect(
+                        bytes,
+                        self.r.mac,
+                        target,
+                        self.r.io.policy().monitor,
+                    )
+                {
+                    mark(Evidence::UnmatchedTx { copy });
+                }
                 Ok(())
             }
         }
@@ -1036,6 +1113,7 @@ impl<T: Air> Session<'_, Wifi<T>> {
                 continue;
             };
             if let Some(reason) = peer.tx_failure.get() {
+                diagnose::transmit_failed();
                 self.link_lost(slot, reason)?;
             } else if matches!(client.link, super::Link::Open { .. })
                 && client.endpoints.is_empty()
@@ -1057,6 +1135,7 @@ impl<T: Air> Session<'_, Wifi<T>> {
                 let resync = self
                     .start_resync(mac, now, pairing::ResyncTrigger::LinkLost)
                     .is_some();
+                diagnose::silent();
                 self.remove(slot, "Wi-Fi controller silent before Hello")?;
                 if resync && self.pair.candidate == Some(mac) {
                     self.prepare_pairing_retry(mac, now)?;
@@ -1065,9 +1144,13 @@ impl<T: Air> Session<'_, Wifi<T>> {
                 && now.saturating_duration_since(peer.last_seen) >= Duration::from_secs(2)
             {
                 timed_out |= client.connected() && client.retirement().is_none();
+                diagnose::unresponsive();
                 self.signal_lost(slot, "Wi-Fi controller stopped responding", now)?;
             } else if client.connected() {
                 still_connected = true;
+                if peer.setup {
+                    peer.finish_setup(true);
+                }
                 peer.setup = false;
                 peer.next_empty.get_or_insert(now);
                 client.rx_stats.sample_wifi(now);

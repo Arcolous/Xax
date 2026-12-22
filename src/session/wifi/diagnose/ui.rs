@@ -109,6 +109,105 @@ pub fn first_reply(a: &Assessment, pairing: &enrollment::Report) {
     }
 }
 
+// Reports are untrusted. Print only known labels and numeric values.
+pub fn transport(c: &serde_json::Value, verbose: bool) {
+    let count = |v: &serde_json::Value| v.as_u64().unwrap_or(0);
+    let drops = c["socket_drops"].as_u64();
+    if verbose || drops.is_some_and(|v| v != 0) || count(&c["truncated"]) > 0 {
+        println!(
+            "  Monitor reads {}, truncated {}, socket drops {}",
+            count(&c["reads"]),
+            count(&c["truncated"]),
+            drops.map_or_else(|| "unknown".to_owned(), |n| n.to_string())
+        );
+    }
+    if verbose {
+        for role in ["ap", "monitor"] {
+            let stats = &c["interfaces"][role];
+            for field in trial::STATS {
+                if let Some(n) = stats[field].as_u64() {
+                    println!("  {role} {field}  {n}");
+                }
+            }
+        }
+        if let Some(delay) = c["read_delay_us"]["p95"].as_u64() {
+            println!("  Monitor queue delay p95 {delay} µs");
+        }
+        for (_, label) in Rejection::ALL {
+            let n = count(&c["rejected"][label]);
+            if n > 0 {
+                println!("  Rejected {n}  {label}");
+            }
+        }
+        for label in timing::Timing::transmit_labels() {
+            let tx = &c["tx"][label];
+            let accepted = count(&tx["accepted"]);
+            let rejected = count(&tx["rejected"]);
+            let unconfirmed = count(&tx["unconfirmed"]);
+            if accepted != 0 || rejected != 0 || unconfirmed != 0 {
+                println!(
+                    "  {label}  {accepted} accepted, {rejected} rejected, {unconfirmed} unconfirmed"
+                );
+            }
+        }
+    }
+}
+
+pub fn protected(connected: bool, c: &timing::ProtectedSetup) {
+    let status = match c.first_ack {
+        Some(true) => "ACK",
+        Some(false) => "negative",
+        None => "unknown",
+    };
+    println!(
+        "  First encryption reply  |  Matched TX status {status}\n  {} polls, {} repeated polls, {} protected submissions ({} Identify, {} metadata ACKs), {} rejected, {} queued\n  {} authenticated frames, {} fresh, {} invalid protected, {} unexpected clear",
+        c.polls,
+        c.repeated_polls,
+        c.submitted,
+        c.identify,
+        c.metadata_acks,
+        c.rejected,
+        c.queued,
+        c.authenticated,
+        c.fresh,
+        c.invalid,
+        c.clear
+    );
+    if let Some(reason) = c.first_rejection {
+        println!(
+            "  First protected frame rejection  {}",
+            reason.description()
+        );
+    }
+    if c.invalid > 1 && (c.zero_packet_numbers > 0 || c.verification_failures > 0) {
+        println!(
+            "  Of {} rejected, {} had a zero packet number and {} failed CCMP verification.",
+            c.invalid, c.zero_packet_numbers, c.verification_failures
+        );
+    }
+    if connected {
+        return;
+    }
+    let finding = if c.fresh > 0 {
+        "Fresh protected data reached Xax. Check metadata, transfer progress and input setup."
+    } else if c.authenticated > 0 {
+        "Protected data authenticated, but none passed the link and replay checks."
+    } else if c.invalid > 0 {
+        "Protected frames arrived but failed validation."
+    } else if c.clear > 0 {
+        "Clear data continued after the encryption reply. Check the reply status."
+    } else if c.polls == 0 && c.repeated_polls > 0 {
+        "Only repeated polls reached Xax. They did not open new reply windows."
+    } else if c.polls == 0 {
+        "No further polls or data reached Xax. Check monitor drops and compare an independent capture."
+    } else if c.identify == 0 {
+        "Polls continued without a protected Identify submission. Check the queue and send errors."
+    } else {
+        "Polls continued after encryption. Xax submitted Identify without seeing protected data."
+    };
+    println!("  {finding}");
+}
+
 pub fn result(a: &Assessment, end: End, r: &ResultSummary) {
     let verdict = match r.grade {
         Grade::Pass => "PASS",
@@ -117,6 +216,15 @@ pub fn result(a: &Assessment, end: End, r: &ResultSummary) {
         Grade::Skipped => "SKIPPED",
     };
     println!("  [{verdict}]  {:.1} s", r.elapsed_ms as f64 / 1000.);
+    if let Some((connected, counters)) = &a.protected {
+        protected(*connected, counters);
+    }
+    a.timeline.show(false);
+    if r.grade != Grade::Pass
+        && let Some(reason) = r.last_failure
+    {
+        println!("  Last setup failure  {reason:?}");
+    }
     if let Some(p) = &r.pairing {
         println!("  {}", p.finding.explain());
         first_reply(a, p);

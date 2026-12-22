@@ -76,6 +76,8 @@ struct Physical {
 
 #[derive(Debug, Serialize, Deserialize)]
 pub(in crate::session::wifi) struct Fixture {
+    #[serde(default)]
+    pub receiver: bool,
     pub report: Value,
     pub tx: TxCapabilities,
     revision: Option<u16>,
@@ -93,9 +95,9 @@ pub(in crate::session::wifi) struct Fixture {
     pub up: Option<bool>,
 }
 
-pub(in crate::session::wifi) fn capture(name: &str) -> io::Result<Fixture> {
-    report::inspect(name, |radio, device, nl, parent| {
-        let mut fixture = Fixture::read(radio, device);
+pub(in crate::session::wifi) fn capture(name: &str, receiver: Option<u32>) -> io::Result<Fixture> {
+    report::inspect(name, receiver, |radio, device, nl, parent| {
+        let mut fixture = Fixture::read(radio, device, receiver);
         fixture.up = interface_up(&Path::new("/sys/class/net").join(name)).ok();
         if fixture.mhz.is_some() {
             fixture.beacon_tu = health::station_interval(nl, parent);
@@ -106,6 +108,8 @@ pub(in crate::session::wifi) fn capture(name: &str) -> io::Result<Fixture> {
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 pub(in crate::session::wifi) struct Selection {
+    #[serde(default)]
+    pub receiver: bool,
     pub driver_uapsd: bool,
     #[serde(default)]
     pub driver_rate: bool,
@@ -129,7 +133,7 @@ pub(in crate::session::wifi) struct Selection {
 }
 
 impl Fixture {
-    fn read(radio: Radio<'_>, device: &Path) -> Self {
+    fn read(radio: Radio<'_>, device: &Path, receiver: Option<u32>) -> Self {
         let data = radio.data;
         let multi = radio.multi();
         let kind = if multi {
@@ -138,7 +142,11 @@ impl Fixture {
             COMBINATIONS
         };
         let station = station_link(radio.station).unwrap_or_default();
-        let report = report::build(radio, device);
+        let mode = receiver.map_or(Mode::Dedicated(None), |ifindex| Mode::Receiver {
+            ifindex,
+            resume: None,
+        });
+        let report = report::build_for(radio, device, mode);
         let rev = if report["hardware"]["bus"] == "usb" {
             "../bcdDevice"
         } else {
@@ -161,6 +169,7 @@ impl Fixture {
             }
         }
         Self {
+            receiver: receiver.is_some(),
             report,
             revision,
             tx: capabilities::tx_capabilities(data),
@@ -208,6 +217,9 @@ impl Fixture {
     }
 
     pub fn policy(&self) -> RadioPolicy {
+        if self.receiver {
+            return RadioPolicy::REFERENCE;
+        }
         let hw = &self.report["hardware"];
         let bus = serde_json::from_value(hw["bus"].clone()).ok();
         let id = |field: &str| {
@@ -306,10 +318,25 @@ impl Fixture {
             None => shared.check().ok().map(|_| shared.role),
         }
         .map(|role| role == P2P_GO);
-        let dedicated = ModeSupport::for_policy(radio, Mode::Dedicated(None), policy);
+        // Offline selection needs only the role. Admission on the live
+        // device always checks the actual ifindex and driver.
+        let dedicated_mode = if self.receiver {
+            Mode::Receiver {
+                ifindex: 0,
+                resume: None,
+            }
+        } else {
+            Mode::Dedicated(None)
+        };
+        let dedicated = ModeSupport::for_policy(radio, dedicated_mode, policy);
         let can_dedicate = dedicated.check().is_ok();
-        let setup = plan::Setup::resolve(mode, policy, self.tx);
+        let setup = plan::Setup::resolve(
+            if self.receiver { dedicated_mode } else { mode },
+            policy,
+            self.tx,
+        );
         Selection {
+            receiver: self.receiver,
             adaptive_setup: setup.adaptive,
             driver_uapsd: policy.delivery == ControllerDelivery::DriverUapsd,
             driver_rate: policy.driver_rate,
@@ -317,12 +344,17 @@ impl Fixture {
             retry_missed_pairing: policy.retry_missed(setup.adaptive),
             can_test_uapsd: policy.diagnostics && self.tx.new_station && self.tx.ap_uapsd,
             require_go: matches!(policy.shared_role, SharedRole::RequireGroupOwner(_)),
-            shared_go,
+            shared_go: if self.receiver { None } else { shared_go },
             dedicated: can_dedicate,
             dedicated_go: can_dedicate && dedicated.role == P2P_GO,
             extended_monitor: policy.monitor == super::super::hardware::MonitorLayout::Extended,
             try_nl80211: policy.feedback == Feedback::TryNl80211,
-            monitor_retry: setup.pairing.map(|s| s != pairing::Support::ApOnly),
+            monitor_retry: setup.pairing.map(|s| {
+                matches!(
+                    s,
+                    pairing::Support::MonitorRetry | pairing::Support::Station
+                )
+            }),
             temporary_station: setup.pairing.map(|s| s == pairing::Support::Station),
         }
     }
@@ -351,6 +383,7 @@ pub(in crate::session::wifi) fn simulated() -> Fixture {
             ..profile(data.bytes())
         },
         Path::new("/nonexistent"),
+        None,
     );
     card.report["driver"] = serde_json::json!("iwlwifi");
     card.tx = TxCapabilities {

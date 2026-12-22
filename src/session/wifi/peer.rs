@@ -1,8 +1,9 @@
 //! Per-controller command queue, sequencing and delivery on wake windows.
-use super::{Air, ControllerDelivery, Mac, adaptive::Tx, ccmp, tx_rejected, wire};
+use super::diagnose::SetupCommand;
+use super::{Air, ControllerDelivery, Mac, adaptive::Tx, ccmp, timing, tx_rejected, wire};
 use crate::gip::SYSTEM;
 use std::{
-    cell::{Cell, RefCell},
+    cell::{Cell, OnceCell, RefCell},
     collections::VecDeque,
     io,
     time::{Duration, Instant},
@@ -18,6 +19,7 @@ pub(super) struct Peer {
     pub(super) last_setup_seq: [Option<u16>; 16],
     pub(super) start_sent: bool,
     pub(super) encryption_reply: Cell<EncryptionReply>,
+    pub(super) protected_setup: OnceCell<Box<timing::ProtectedSetup>>,
     pub(super) setup: bool,
     pub(super) next_empty: Option<Instant>,
     pub(super) delivery: ControllerDelivery,
@@ -48,7 +50,10 @@ pub(super) struct Command {
 // Retire obsolete work without inspecting or reordering queued frames.
 #[derive(PartialEq)]
 enum CommandKind {
-    Discovery,
+    PauseOrStart {
+        pause: bool,
+    },
+    Identify,
     IdentifyRetry(u8),
     Rumble {
         endpoint: u8,
@@ -63,6 +68,17 @@ enum CommandKind {
 }
 
 impl Command {
+    fn diagnostic_kind(&self) -> SetupCommand {
+        match self.kind {
+            CommandKind::PauseOrStart { pause: true } => SetupCommand::Pause,
+            CommandKind::PauseOrStart { pause: false } => SetupCommand::Start,
+            CommandKind::Identify => SetupCommand::Identify,
+            CommandKind::IdentifyRetry(_) => SetupCommand::IdentifyRetry,
+            CommandKind::SetupAck { command: 4, .. } => SetupCommand::MetadataAck,
+            _ => SetupCommand::Other,
+        }
+    }
+
     // A queued Identify retry marks an unfinished discovery round. Never
     // discard a standalone Start or other output after discovery.
     fn retire_discovery(pending: &mut VecDeque<Self>) {
@@ -73,7 +89,9 @@ impl Command {
             pending.retain(|c| {
                 !matches!(
                     c.kind,
-                    CommandKind::Discovery | CommandKind::IdentifyRetry(_)
+                    CommandKind::PauseOrStart { .. }
+                        | CommandKind::Identify
+                        | CommandKind::IdentifyRetry(_)
                 )
             });
         }
@@ -120,6 +138,7 @@ impl Peer {
             last_setup_seq: [None; 16],
             start_sent: false,
             encryption_reply: Cell::new(EncryptionReply::Unsent),
+            protected_setup: OnceCell::new(),
             setup: true,
             next_empty: None,
             delivery,
@@ -150,6 +169,17 @@ impl Peer {
             "received QoS polls without setup data"
         } else {
             "submitted association reply without receiving polls or setup data"
+        }
+    }
+
+    pub(super) fn finish_setup(&mut self, connected: bool) {
+        if let Some(mut counters) = self.protected_setup.take() {
+            counters.polls = self.polls.saturating_sub(counters.polls_before);
+            counters.queued = self.pending.borrow().len();
+            super::mark(super::Evidence::ProtectedSetup {
+                connected,
+                counters: *counters,
+            });
         }
     }
 
@@ -305,7 +335,7 @@ impl Peer {
                 cmd.frame[1] & 0x40 == 0
                     && matches!(
                         cmd.kind,
-                        CommandKind::Discovery | CommandKind::IdentifyRetry(_)
+                        CommandKind::Identify | CommandKind::IdentifyRetry(_)
                     )
             });
         let mut rate = self.tx;
@@ -319,6 +349,10 @@ impl Peer {
             rate = Some(Tx::DriverRate);
         }
         let mut null = self.null;
+        let diagnostic = self.protected_setup.get().and_then(|_| {
+            let cmd = command.as_ref().filter(|c| c.frame[1] & 0x40 != 0)?;
+            Some(cmd.diagnostic_kind())
+        });
         let frame = match &mut command {
             Some(cmd) => cmd.frame.as_mut_slice(),
             None => &mut null,
@@ -337,6 +371,30 @@ impl Peer {
             let driver = rate == Some(Tx::Fixed);
             rate = Some(if driver { Tx::DriverRate } else { Tx::Fixed });
             result = self.transmit_at(io, frame, driver);
+        }
+        if let Some(command) = diagnostic
+            && let Some(trace) = self.protected_setup.get_mut()
+        {
+            // Correlate the first setup commands with the 802.11 sequence
+            // numbers in the scrubbed trace. Bound repeated backpressure.
+            if trace.submitted + trace.rejected < 32 {
+                super::mark(super::Evidence::SetupTx {
+                    command,
+                    sequence: u16::from_le_bytes([frame[22], frame[23]]) >> 4,
+                    submitted: result.is_ok(),
+                    errno: result.as_ref().err().and_then(io::Error::raw_os_error),
+                });
+            }
+            if result.is_ok() {
+                trace.submitted += 1;
+                match command {
+                    SetupCommand::Identify | SetupCommand::IdentifyRetry => trace.identify += 1,
+                    SetupCommand::MetadataAck => trace.metadata_acks += 1,
+                    _ => (),
+                }
+            } else {
+                trace.rejected += 1;
+            }
         }
         match result {
             Ok(()) => {
@@ -470,14 +528,14 @@ impl Peer {
                 if state == 1 && self.setup {
                     Command::retire_discovery(&mut pending);
                 }
-                CommandKind::Discovery
+                CommandKind::PauseOrStart { pause: state == 1 }
             }
             _ if identify => {
                 // Plain discovery starts at Identify, without a preceding Pause.
                 if !secure {
                     Command::retire_discovery(&mut pending);
                 }
-                CommandKind::Discovery
+                CommandKind::Identify
             }
             _ => CommandKind::Other,
         };

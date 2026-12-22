@@ -12,35 +12,57 @@ const MAX_LOG: u64 = 16 * 1024 * 1024;
 
 pub(super) struct Log {
     out: File,
+    path: PathBuf,
+    pub trace: Option<air::Trace>,
+    pub partner: Option<observer::Partner>,
+    pub independent: Option<u32>,
+    watch: Option<host::Watch>,
+    trial: correlate::Trial,
     start: Instant,
     seq: u64,
     attempt: u16,
     current: Option<Assessment>,
     comparisons: Comparisons,
     summary: ui::Summary,
+    overview: overview::Overview,
     length: u64,
+}
+
+pub(super) fn private_file(path: &Path) -> io::Result<File> {
+    let out = File::options()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)?;
+    if nix::unistd::Uid::effective().is_root()
+        && let Some(uid) = std::env::var("SUDO_UID")
+            .or_else(|_| std::env::var("PKEXEC_UID"))
+            .ok()
+            .and_then(|s| s.parse().ok())
+    {
+        nix::unistd::fchown(&out, Some(nix::unistd::Uid::from_raw(uid)), None)?;
+    }
+    Ok(out)
 }
 
 impl Log {
     pub fn create(path: &Path) -> io::Result<Self> {
-        let out = File::options()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(path)?;
-        if nix::unistd::Uid::effective().is_root()
-            && let Some(uid) = std::env::var("SUDO_UID").ok().and_then(|s| s.parse().ok())
-        {
-            nix::unistd::fchown(&out, Some(nix::unistd::Uid::from_raw(uid)), None)?;
-        }
+        let out = private_file(path)?;
         let mut log = Self {
             out,
+            path: path.to_owned(),
+            trace: None,
+            partner: None,
+            independent: None,
+            watch: None,
+            trial: correlate::Trial::default(),
             start: Instant::now(),
             seq: 0,
             attempt: 0,
             current: None,
             comparisons: Comparisons::default(),
             summary: ui::Summary::default(),
+            overview: overview::Overview::default(),
             length: 0,
         };
         log.add(Evidence::Header {
@@ -50,13 +72,210 @@ impl Log {
         })?;
         Ok(log)
     }
+    pub fn watch(&mut self, port: &str) -> io::Result<()> {
+        match host::Watch::start(port, self.start) {
+            Ok(watch) => self.watch = Some(watch),
+            Err(_) => self.add(Evidence::Host {
+                at_us: self.us(Instant::now()),
+                event: host::Event::Unavailable,
+            })?,
+        }
+        Ok(())
+    }
+
+    fn host_events(&mut self) -> io::Result<()> {
+        while let Some((at_us, event)) = self
+            .watch
+            .as_ref()
+            .and_then(|watch| watch.events.try_recv().ok())
+        {
+            event.show(at_us);
+            self.write(self.us(Instant::now()), Evidence::Host { at_us, event })?;
+        }
+        Ok(())
+    }
+
+    pub fn enable_capture(&mut self) -> io::Result<()> {
+        self.trace = Some(self.checked(Step::Capture, air::Trace::create(&self.path))?);
+        Ok(())
+    }
+
+    pub fn dual(
+        &mut self,
+        candidate: observer::Candidate,
+        stop: &std::sync::Arc<AtomicBool>,
+    ) -> io::Result<()> {
+        self.trace = Some(self.checked(Step::Capture, air::Trace::open(&self.path, true))?);
+        self.partner = Some(observer::Partner::start(candidate, stop)?);
+        Ok(())
+    }
+
+    pub fn sample(&mut self, sample: live::Sample) -> io::Result<()> {
+        self.flush()?;
+        let us = self.us(Instant::now());
+        sample.show(us, false);
+        self.write(us, Evidence::Live { sample })?;
+        self.host_events()
+    }
+
+    pub fn release_observer(&mut self) -> io::Result<()> {
+        self.independent = None;
+        if let Some(mut partner) = self.partner.take() {
+            let outcome = self.checked(Step::Cleanup, partner.finish())?;
+            if let Some(e) = outcome.failure {
+                self.error(Step::Observer, &e)?;
+            }
+            if let Some(e) = outcome.cleanup {
+                return self.checked(Step::Cleanup, Err(e));
+            }
+            self.check(Step::Cleanup, Grade::Pass, Reason::Complete)?;
+        }
+        Ok(())
+    }
+
+    pub fn prepare_observer(
+        &mut self,
+        channel: u8,
+        live: bool,
+        stop: &AtomicBool,
+    ) -> io::Result<bool> {
+        if stop.load(Ordering::Relaxed) {
+            return Ok(false);
+        }
+        let Some(owner) = &self.partner else {
+            return Ok(true);
+        };
+        self.independent = owner.tune(channel);
+        if self.independent.is_some() {
+            return Ok(true);
+        }
+        self.release_observer()?;
+        observer::fallback(self, live, stop)
+    }
+
+    pub fn monitor<T>(
+        &mut self,
+        monitor: u32,
+        mac: Mac,
+        channel: u8,
+        independent: bool,
+        stop: &AtomicBool,
+        run: impl FnOnce(&mut Self, Option<&air::Worker>) -> io::Result<T>,
+    ) -> io::Result<T> {
+        if self.trace.is_none() {
+            return run(self, None);
+        }
+        let mut other = None;
+        if !independent && let Some(second) = self.independent {
+            match air::Reader::start(
+                self.trace.as_ref().unwrap(),
+                self.start,
+                second,
+                mac,
+                channel,
+                true,
+                self.partner.as_ref().map(|p| p.expired.clone()),
+            ) {
+                Ok(reader) => other = Some(reader),
+                Err(e) => {
+                    self.error(Step::Observer, &e)?;
+                    self.release_observer()?;
+                    if !observer::fallback(self, false, stop)? {
+                        return Err(io::ErrorKind::Interrupted.into());
+                    }
+                }
+            }
+        }
+        let reader = match air::Reader::start(
+            self.trace.as_ref().unwrap(),
+            self.start,
+            monitor,
+            mac,
+            channel,
+            independent,
+            self.partner
+                .as_ref()
+                .filter(|_| independent)
+                .map(|p| p.expired.clone()),
+        ) {
+            Ok(reader) => Some(reader),
+            Err(error) => {
+                self.error(Step::Capture, &error)?;
+                if independent {
+                    return Err(error);
+                }
+                println!("  Continuing the controller test without local capture.");
+                None
+            }
+        };
+        let result = run(self, reader.as_ref());
+        // Stop both workers even on a failed or cancelled controller run.
+        let primary = reader.map(air::Worker::finish).transpose();
+        let secondary = other.map(air::Worker::finish).transpose();
+        let saved = (|| {
+            let mut batches = [None, None];
+            for (i, batch) in [primary, secondary].into_iter().enumerate() {
+                match batch {
+                    Ok(b) => batches[i] = b,
+                    Err(e) if independent => return Err(e),
+                    Err(e) => self.error(Step::Capture, &e)?,
+                }
+            }
+            let [a, b] = &batches;
+            if a.is_none() && b.is_none() {
+                return Ok(());
+            }
+            self.flush()?;
+            if !independent {
+                for details in self.trial.compare(
+                    a.as_ref(),
+                    b.as_ref(),
+                    self.us(Instant::now()),
+                    self.partner
+                        .as_ref()
+                        .is_some_and(observer::Partner::finished),
+                ) {
+                    details.show(false);
+                    self.add(Evidence::Delivery {
+                        details: Box::new(details),
+                    })?;
+                }
+            }
+            let write = self.trace.as_mut().unwrap().save(a.as_ref(), b.as_ref());
+            for batch in batches.into_iter().flatten() {
+                batch.summary.show();
+                self.add(Evidence::WirelessCapture {
+                    summary: batch.summary,
+                })?;
+                if let Some(e) = batch.error {
+                    if independent {
+                        return Err(e);
+                    }
+                    self.error(Step::Capture, &e)?;
+                }
+            }
+            write
+        })();
+        if let Err(error) = saved {
+            self.error(Step::Capture, &error)?;
+            if independent {
+                return result.and(Err(error));
+            }
+        }
+        result
+    }
+
     fn us(&self, at: Instant) -> u64 {
         at.saturating_duration_since(self.start).as_micros() as u64
     }
     fn write(&mut self, us: u64, data: Evidence) -> io::Result<()> {
         if let Some(a) = &mut self.current {
+            if self.trace.is_some() {
+                self.trial.observe(us, &data)
+            }
             a.observe(us, &data);
         }
+        self.overview.observe(us, &data);
         let mut line = serde_json::to_vec(&Record {
             seq: self.seq,
             us,
@@ -77,6 +296,7 @@ impl Log {
     }
     pub fn add(&mut self, data: Evidence) -> io::Result<()> {
         self.flush()?;
+        self.host_events()?;
         self.write(self.us(Instant::now()), data)
     }
     pub fn check(&mut self, step: Step, grade: Grade, reason: Reason) -> io::Result<()> {
@@ -136,6 +356,7 @@ impl Log {
         let comparison = self.comparisons.compare(self.attempt, &a, &result);
         ui::result(&a, cause, &result);
         self.summary.record(&a, &result);
+        self.overview.record(&a, &result, now);
         self.write(
             now,
             Evidence::End {
@@ -151,8 +372,12 @@ impl Log {
         if self.current.is_some() {
             self.end(End::Interrupted)?;
         }
+        if let Some(w) = self.watch.as_mut() {
+            w.stop()
+        }
         self.summary.print();
         self.add(Evidence::Finished { interrupted })?;
+        self.overview.show();
         self.out.sync_data()
     }
 }
@@ -162,6 +387,7 @@ fn describe(a: &Assessment, cause: End, r: &ResultSummary, comparison: Option<&C
         "  {:?} {:?}  {:?} ({cause:?}) at {:?} after {} ms",
         a.goal, a.variant, r.grade, r.step, r.elapsed_ms
     );
+    a.timeline.show(true);
     for (step, grade) in &r.checks {
         if *grade != Grade::Skipped {
             println!("    {step:?}  {grade:?}");
@@ -216,6 +442,17 @@ fn invalid() -> io::Error {
 }
 
 pub(in crate::session::wifi) fn replay(path: &Path, verbose: bool) -> io::Result<()> {
+    inspect(path, verbose).map(drop)
+}
+
+pub(in crate::session::wifi) fn compare(first: &Path, second: &Path) -> io::Result<()> {
+    let a = inspect(first, false)?;
+    let b = inspect(second, false)?;
+    a.compare(&b);
+    Ok(())
+}
+
+fn inspect(path: &Path, verbose: bool) -> io::Result<overview::Overview> {
     let file = File::options()
         .read(true)
         .custom_flags(nix::libc::O_NONBLOCK)
@@ -227,11 +464,13 @@ pub(in crate::session::wifi) fn replay(path: &Path, verbose: bool) -> io::Result
     read(BufReader::new(file), verbose)
 }
 
-fn read(mut input: impl BufRead, verbose: bool) -> io::Result<()> {
+fn read(mut input: impl BufRead, verbose: bool) -> io::Result<overview::Overview> {
+    let mut overview = overview::Overview::default();
     let mut summary = ui::Summary::default();
     let (mut seq, mut last, mut attempt, mut total) = (0, 0, 0u16, 0);
     let mut current: Option<Assessment> = None;
     let mut selection = None;
+    let mut receiver = false;
     let mut comparisons = Comparisons::default();
     let mut finished = false;
     let mut line = Vec::new();
@@ -266,17 +505,46 @@ fn read(mut input: impl BufRead, verbose: bool) -> io::Result<()> {
         if row.attempt != attempt {
             return Err(invalid());
         }
+        overview.observe(row.us, &row.data);
         match row.data {
+            Evidence::Delivery { details } if current.is_some() => details.show(verbose),
+            Evidence::Delivery { .. } => return Err(invalid()),
+            Evidence::Host { at_us, event }
+                if at_us <= row.us && (receiver || selection.is_some()) =>
+            {
+                event.show(at_us)
+            }
+            Evidence::Host { .. } => return Err(invalid()),
             Evidence::Header { schema: SCHEMA, .. } => ui::section(&format!(
                 "Xax Wi-Fi diagnostics  |  Offline replay v{SCHEMA}"
             )),
+            Evidence::Live { sample }
+                if attempt == 0
+                    && (receiver || selection.is_some())
+                    && interface::CHANNELS.contains(&sample.channel) =>
+            {
+                sample.show(row.us, verbose)
+            }
+            Evidence::WirelessCapture { summary }
+                if interface::CHANNELS.contains(&summary.channel)
+                    && (current.is_some()
+                        || summary.independent
+                            && attempt == 0
+                            && (receiver || selection.is_some())) =>
+            {
+                summary.show();
+            }
+            Evidence::Receiver { info } if !receiver && selection.is_none() && attempt == 0 => {
+                receiver = true;
+                info.show();
+            }
             Evidence::Card {
                 fixture,
                 mut selected,
             } if selection.is_none() && attempt == 0 => {
                 // Older captures derived the rate from delivery.
                 selected.driver_rate |= selected.driver_uapsd;
-                if fixture.channels.len() > 12 {
+                if fixture.channels.len() > 12 || fixture.receiver != receiver {
                     return Err(invalid());
                 }
                 let now = fixture.selection();
@@ -367,6 +635,7 @@ fn read(mut input: impl BufRead, verbose: bool) -> io::Result<()> {
                 let score = a.result(last, cause);
                 let differences = comparisons.compare(attempt, &a, &score);
                 summary.record(&a, &score);
+                overview.record(&a, &score, last);
                 if verbose {
                     describe(&a, cause, &score, differences.as_ref());
                 } else {
@@ -424,6 +693,9 @@ fn read(mut input: impl BufRead, verbose: bool) -> io::Result<()> {
                 finished = true;
             }
             Evidence::Header { .. }
+            | Evidence::Live { .. }
+            | Evidence::WirelessCapture { .. }
+            | Evidence::Receiver { .. }
             | Evidence::Card { .. }
             | Evidence::Finished { .. }
             | Evidence::Begin { .. } => return Err(invalid()),
@@ -457,17 +729,78 @@ fn read(mut input: impl BufRead, verbose: bool) -> io::Result<()> {
                         println!("  Switched to host replies after {polls} polls without Hello.")
                     }
                     Evidence::Plan { config } if !verbose => ui::settings(config),
+                    Evidence::Transport { counters } => ui::transport(counters, verbose),
                     _ if !verbose => (),
-                    Evidence::Step { step } => println!(
-                        "  +{} µs  {step:?}",
-                        row.us
-                            .saturating_sub(current.as_ref().ok_or_else(invalid)?.start)
+                    Evidence::Sample {
+                        reports,
+                        active,
+                        signal_dbm,
+                        max_gap_us,
+                        ..
+                    } => println!(
+                        "  Input reports {reports}, active {active}, signal {signal_dbm:?} dBm, maximum gap {max_gap_us:?} µs"
                     ),
+                    Evidence::Polls { count } => println!("  Controller polls {count}"),
+                    Evidence::EncryptionReply { attempt, submitted } => println!(
+                        "  @{} µs  Encryption reply {attempt:?}, submitted {submitted}",
+                        row.us
+                    ),
+                    Evidence::UnmatchedTx { copy } => {
+                        print!("  @{} µs", row.us);
+                        copy.show();
+                    }
+                    Evidence::ProtectedFrame {
+                        sequence,
+                        tid,
+                        retry,
+                        signal_dbm,
+                        body_bytes,
+                        rejection,
+                    } => {
+                        let outcome = rejection.map_or_else(
+                            || "authenticated".into(),
+                            |r| format!("rejected ({})", r.description()),
+                        );
+                        println!(
+                            "  @{} µs  Protected RX {outcome}, Wi-Fi sequence {sequence}, TID {tid}, retry {retry}, {body_bytes} body bytes, signal {signal_dbm:?}",
+                            row.us
+                        );
+                    }
+                    Evidence::SetupTx {
+                        command,
+                        sequence,
+                        submitted,
+                        errno,
+                    } => println!(
+                        "  @{} µs  Protected {command:?}, Wi-Fi sequence {sequence}, submitted {submitted}, errno {errno:?}",
+                        row.us
+                    ),
+                    Evidence::FirstRx { kind, signal_dbm } => println!(
+                        "  @{} µs  First {kind:?} after encryption reply, signal {signal_dbm:?}",
+                        row.us
+                    ),
+                    Evidence::Overflow { lost } => println!("  Dropped {lost} diagnostic events"),
+                    Evidence::ProtectedSetup {
+                        connected,
+                        counters,
+                    } => ui::protected(*connected, counters),
+                    Evidence::Failure { reason } => println!("  Setup failure  {reason:?}"),
+                    Evidence::Removed { polls } => {
+                        println!("  Association ended after {polls} polls")
+                    }
+                    Evidence::Step { step } => println!("  @{} µs  {step:?}", row.us),
                     Evidence::Enrollment { state, errno } => println!(
                         "  Pairing  {state:?}{}",
                         errno.map_or(String::new(), |n| format!(" (errno {n})"))
                     ),
                     Evidence::Plan { config } => println!("  {config:?}"),
+                    Evidence::Metadata {
+                        protected,
+                        bytes,
+                        accepted,
+                    } => println!(
+                        "  Metadata {bytes} bytes, protected {protected}, accepted {accepted}"
+                    ),
                     Evidence::Controller {
                         vendor,
                         product,
@@ -503,11 +836,6 @@ fn read(mut input: impl BufRead, verbose: bool) -> io::Result<()> {
                         total,
                     } => println!(
                         "  Incomplete transfer, security {security}, outbound {sending}, {done}/{total} bytes"
-                    ),
-                    Evidence::Transport { counters } => println!(
-                        "  Monitor reads {:?}, socket drops {:?}",
-                        counters["reads"].as_u64(),
-                        counters["socket_drops"].as_u64()
                     ),
                     Evidence::Kernel {
                         command,
@@ -557,8 +885,9 @@ fn read(mut input: impl BufRead, verbose: bool) -> io::Result<()> {
         }
     }
     summary.print();
+    overview.show();
     if !verbose {
         println!("\nAdd --verbose after the file for protocol events and settings.");
     }
-    Ok(())
+    Ok(overview)
 }

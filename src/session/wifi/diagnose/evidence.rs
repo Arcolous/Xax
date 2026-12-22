@@ -44,6 +44,8 @@ labels!(Grade {
 });
 labels!(Step {
     Discovery,
+    Capture,
+    Observer,
     Capabilities,
     Consent,
     Service,
@@ -67,6 +69,8 @@ labels!(Step {
     Identify,
     Metadata,
     Authentication,
+    IdentityVerified,
+    SecurityFinished,
     Encryption,
     Confirmed,
     ProtectedMetadata,
@@ -107,6 +111,10 @@ labels!(Reason {
     Error,
     Timeout,
     NoSignal,
+    Unresponsive,
+    Disassociation,
+    SilentBeforeHello,
+    TransmitFailed,
     Interrupted,
     StationChanged,
     Stalled,
@@ -121,6 +129,27 @@ labels!(ReplyKind {
     Association,
     Identify,
     Encryption
+});
+labels!(Confirmation {
+    Initial,
+    RepeatedRequest,
+    NegativeAckRetry
+});
+labels!(SetupCommand {
+    Pause,
+    Start,
+    Identify,
+    IdentifyRetry,
+    MetadataAck,
+    Other
+});
+labels!(SetupRx {
+    Poll,
+    RepeatedPoll,
+    Clear,
+    InvalidProtected,
+    Authenticated,
+    Fresh
 });
 labels!(Route {
     Ap,
@@ -185,6 +214,11 @@ impl Config {
         channel: u8,
         up: bool,
     ) -> Option<Self> {
+        if caps.receiver
+            && (shared || go || !matches!(variant, Variant::Baseline | Variant::OtherBand))
+        {
+            return None;
+        }
         let band = pairing::band(channel);
         if (shared && caps.require_go && !go)
             || (!shared && (!caps.dedicated || caps.dedicated_go != go))
@@ -258,6 +292,52 @@ impl Config {
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", tag = "event")]
 pub(in crate::session::wifi) enum Evidence {
+    Delivery {
+        details: Box<correlate::Delivery>,
+    },
+    Host {
+        at_us: u64,
+        #[serde(rename = "kind")]
+        event: host::Event,
+    },
+    Live {
+        sample: live::Sample,
+    },
+    WirelessCapture {
+        summary: air::Summary,
+    },
+    Receiver {
+        info: receiver::Receiver,
+    },
+    ProtectedSetup {
+        connected: bool,
+        counters: timing::ProtectedSetup,
+    },
+    EncryptionReply {
+        attempt: Confirmation,
+        submitted: bool,
+    },
+    UnmatchedTx {
+        copy: MonitorCopy,
+    },
+    ProtectedFrame {
+        sequence: u16,
+        tid: u8,
+        retry: bool,
+        signal_dbm: Option<i8>,
+        body_bytes: usize,
+        rejection: Option<ccmp::OpenError>,
+    },
+    SetupTx {
+        command: SetupCommand,
+        sequence: u16,
+        submitted: bool,
+        errno: Option<i32>,
+    },
+    FirstRx {
+        kind: SetupRx,
+        signal_dbm: Option<i8>,
+    },
     Header {
         schema: u8,
         xax: String,
@@ -324,6 +404,11 @@ pub(in crate::session::wifi) enum Evidence {
         netlink: bool,
         rate_500kbps: Option<u8>,
         retries: Option<u8>,
+    },
+    Metadata {
+        protected: bool,
+        bytes: usize,
+        accepted: bool,
     },
     Controller {
         vendor: u16,
@@ -491,6 +576,9 @@ struct Queue {
     lost: u64,
     probe: bool,
     power_on: bool,
+    // Reserve a separate budget for the encryption reply so repeated
+    // association or pairing reports cannot hide it.
+    copies: [u8; 2],
 }
 thread_local! {static EVENTS:RefCell<Option<Queue>> = const { RefCell::new(None) };}
 
@@ -507,6 +595,7 @@ impl Capture {
                 lost: 0,
                 probe: false,
                 power_on: false,
+                copies: [0; 2],
             })
         });
         Self
@@ -537,8 +626,22 @@ impl Drop for Capture {
 }
 
 pub(in crate::session::wifi) fn mark(event: Evidence) {
+    live::observe(&event);
     EVENTS.with_borrow_mut(|slot| {
         if let Some(q) = slot {
+            match &event {
+                Evidence::Step {
+                    step: Step::Association,
+                } => q.copies = [0; 2],
+                Evidence::UnmatchedTx { copy } => {
+                    let n = &mut q.copies[usize::from(copy.reply == ReplyKind::Encryption)];
+                    if *n >= 8 {
+                        return;
+                    }
+                    *n += 1;
+                }
+                _ => (),
+            }
             // Discovery traffic can repeat rapidly while the user holds sync.
             if let Evidence::Enrollment { state, .. } = &event {
                 match state {
@@ -570,6 +673,8 @@ pub(super) struct Assessment {
     pub request: bool,
     pub hello: bool,
     pub installed: bool,
+    pub protected: Option<(bool, timing::ProtectedSetup)>,
+    pub timeline: transport::SetupTimeline,
     pub first: Option<u64>,
     pub reports: u64,
     pub active: bool,
@@ -608,6 +713,8 @@ impl Assessment {
             request: false,
             hello: false,
             installed: false,
+            protected: None,
+            timeline: transport::SetupTimeline::default(),
             first: None,
             reports: 0,
             active: false,
@@ -638,7 +745,12 @@ impl Assessment {
         if self.goal == Goal::Pair {
             self.enrollment.observe(us, e);
         }
+        self.timeline.observe(us, e);
         match e {
+            Evidence::ProtectedSetup {
+                connected,
+                counters,
+            } => self.protected = Some((*connected, *counters)),
             Evidence::Plan { config } => self.config = Some(*config),
             Evidence::Step { step } => {
                 if !self.seen.contains(step) {
@@ -655,6 +767,9 @@ impl Assessment {
                         self.hello = false;
                         self.installed = false;
                         self.verified = false;
+                        self.protected = None;
+                        self.timeline = transport::SetupTimeline::default();
+                        self.last_failure = None;
                         self.first = None;
                         self.reports = 0;
                         self.active = false;
@@ -666,6 +781,8 @@ impl Assessment {
                                     | Step::Identify
                                     | Step::Metadata
                                     | Step::Authentication
+                                    | Step::IdentityVerified
+                                    | Step::SecurityFinished
                                     | Step::Encryption
                                     | Step::Confirmed
                                     | Step::ProtectedMetadata
@@ -867,6 +984,15 @@ impl Assessment {
                 step,
                 if !reached {
                     Skipped
+                } else if step == Step::Encryption
+                    && ok
+                    && self
+                        .protected
+                        .is_some_and(|(_, counters)| counters.fresh == 0)
+                {
+                    // Confirmed records a local submission. Even its TX
+                    // ACK does not prove the pad switched to encryption.
+                    Inconclusive
                 } else if ok {
                     Pass
                 } else if step == Step::Association && self.associations == 0 && !self.request {
@@ -990,6 +1116,14 @@ impl Assessment {
         let Some(plan) = self.config else {
             return vec![];
         };
+        if caps.receiver {
+            // Receiver trials keep the production delivery and station policy.
+            return if self.radio && self.variant == Baseline {
+                vec![OtherBand]
+            } else {
+                vec![]
+            };
+        }
         let adaptive = plan.shared && caps.adaptive_setup;
         if adaptive && self.inconclusive_delivery() {
             return vec![];

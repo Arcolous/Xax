@@ -1,6 +1,6 @@
 //! Boot a resident image or transfer the sections of a verified firmware file.
 use super::{
-    io,
+    UsbBoot, io,
     transport::{
         Destination, Port,
         Register::{Radio, System},
@@ -100,7 +100,7 @@ impl Image<'_> {
         bus: Port,
         previous_driver: Option<&str>,
         stop: &AtomicBool,
-        configure: impl Fn() -> io::Result<T>,
+        configure: impl Fn(UsbBoot) -> io::Result<T>,
     ) -> io::Result<T> {
         let takeover = previous_driver == Some("mt76x2u");
         let cold = || -> io::Result<T> {
@@ -116,13 +116,20 @@ impl Image<'_> {
             restart(bus)?;
             sleep(SETTLE);
             ADDRESS.expect(bus, 1, 1)?;
-            configure()
+            configure(if takeover {
+                UsbBoot::Mt76x2uTakeover
+            } else {
+                UsbBoot::ColdUpload
+            })
         };
         let warm = || -> io::Result<T> {
             restart(bus)?;
             ADDRESS.expect(bus, 1 << 31, 1 << 31)?;
             sleep(SETTLE);
-            configure()
+            configure(match previous_driver {
+                Some("xone-dongle" | "xone_dongle") => UsbBoot::XoneResident,
+                _ => UsbBoot::Resident,
+            })
         };
         let mut recovery = Some(bus.0);
         loop {

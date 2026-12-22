@@ -24,7 +24,7 @@ use super::{nm, pairing, passive, roam, saved};
 use crate::session::ReconnectChannel;
 use crate::wire::{self, Mac};
 use combinations::{Radio, Sharing};
-pub(super) use plan::{Plan, rejection};
+pub(super) use plan::{Observer, Plan, rejection};
 pub(super) use report::report;
 use std::{
     fs, io,
@@ -264,7 +264,7 @@ pub(super) fn unicast_address(permanent: &str) -> io::Result<Mac> {
     Ok(factory)
 }
 
-fn receiver_address(permanent: &str) -> io::Result<Mac> {
+pub(super) fn receiver_address(permanent: &str) -> io::Result<Mac> {
     unicast_address(permanent).map(crate::usb::xbox_address)
 }
 
@@ -493,6 +493,15 @@ pub(super) fn computer(name: &str, mode: Mode) -> io::Result<()> {
     if let Mode::Dedicated(_) = mode {
         check_channel(mode, None, &CHANNELS)?;
     }
+    if receiver_adapter(name)?.is_some() {
+        return Err(io::Error::other(
+            "select a computer Wi-Fi card, use xax run for Xbox adapters",
+        ));
+    }
+    Ok(())
+}
+
+pub(super) fn receiver_adapter(name: &str) -> io::Result<Option<crate::usb::Adapter>> {
     let radio = Path::new("/sys/class/net").join(name).join("phy80211");
     let device = radio
         .join("device")
@@ -500,13 +509,10 @@ pub(super) fn computer(name: &str, mode: Mode) -> io::Result<()> {
         .map_err(|_| io::Error::other(format!("{name} has no Wi-Fi radio")))?;
     if let Some(parent) = device.parent()
         && parent.join("idVendor").try_exists()?
-        && crate::usb::adapter_at(parent)?.is_some()
     {
-        return Err(io::Error::other(
-            "select a computer Wi-Fi card, use xax run for Xbox adapters",
-        ));
+        return crate::usb::adapter_at(parent);
     }
-    Ok(())
+    Ok(None)
 }
 
 fn prefer_channel(scan: &mut [u8], channel: u8) {
@@ -1112,6 +1118,13 @@ impl Guard {
 }
 
 impl Interfaces {
+    pub(super) fn diagnostic_links(&self) -> [(String, u32); 2] {
+        let phy = self.channels.phy;
+        [
+            (format!("xax{phy}ap"), self.channels.ap),
+            (format!("xax{phy}rx"), self.monitor),
+        ]
+    }
     #[cfg(test)]
     pub fn pause_nm<'a>(&self, name: &'a str) -> io::Result<super::nm::Pause<'a>> {
         if !matches!(self.channels.station, Station::Exclusive) {

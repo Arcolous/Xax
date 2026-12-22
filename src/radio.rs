@@ -52,10 +52,22 @@ fn prepare_link(bus: Port) -> io::Result<Mac> {
     Ok(mac)
 }
 
+// Record which path actually completed, including after a retry. Never
+// expose the driver's name, a firmware path or USB identifiers from here.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UsbBoot {
+    ColdUpload,
+    Mt76x2uTakeover,
+    XoneResident,
+    Resident,
+}
+
 pub struct Radio<'a> {
     bus: Port<'a>,
     pub mac: Mac,
     tuning: Tuning,
+    boot: UsbBoot,
 }
 
 enum Operation {
@@ -79,10 +91,15 @@ impl<'a> Radio<'a> {
             slim: pid == "02fe",
         };
         let bus = Port(usb);
-        firmware.boot(bus, previous_driver, stop, || {
+        firmware.boot(bus, previous_driver, stop, |boot| {
             let mac = prepare_link(bus)?;
             let tuning = Tuning::scan(bus)?;
-            let radio = Self { bus, mac, tuning };
+            let radio = Self {
+                bus,
+                mac,
+                tuning,
+                boot,
+            };
             std::thread::sleep(Duration::from_secs(1));
             radio.transition(Operation::Active)?;
             Ok(radio)
@@ -163,11 +180,15 @@ impl Radio<'_> {
 // Only the controller session is shared. Hardware setup and packet I/O stay
 // with their respective transports. Static dispatch keeps USB input monomorphic.
 pub trait Wireless {
+    fn bssid(&self) -> Mac;
     fn channel(&self) -> u8;
     // Only the transport knows the permitted channels and their scan order.
     fn alternatives(&self) -> impl Iterator<Item = u8>;
     fn tune(&mut self, channel: u8, pairing: bool) -> io::Result<()>;
     fn usb_stats(&self) -> Option<crate::usb::Stats>;
+    fn usb_boot(&self) -> Option<UsbBoot> {
+        None
+    }
     fn led(&self, mode: u8) -> io::Result<()>;
     fn next_channel(&mut self, pairing: bool) -> io::Result<()> {
         let next = self.alternatives().next();
@@ -205,12 +226,19 @@ pub trait Wireless {
 }
 
 impl Wireless for Radio<'_> {
+    fn bssid(&self) -> Mac {
+        self.mac
+    }
     fn channel(&self) -> u8 {
         self.tuning.current()
     }
 
     fn usb_stats(&self) -> Option<crate::usb::Stats> {
         Some(self.bus.0.stats())
+    }
+
+    fn usb_boot(&self) -> Option<UsbBoot> {
+        Some(self.boot)
     }
 
     fn led(&self, mode: u8) -> io::Result<()> {

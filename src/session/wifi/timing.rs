@@ -16,6 +16,41 @@ use std::{
 const WINDOW: usize = 1024;
 const IN_FLIGHT: usize = 32;
 
+// A receiver can associate repeatedly during one run. Count only the
+// interval from the first submitted encryption reply to the end of setup.
+// A successful CCMP check alone does not imply a fresh packet.
+#[derive(Debug, Default, Clone, Copy, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub(super) struct ProtectedSetup {
+    #[serde(skip)]
+    pub polls_before: u32,
+    pub polls: u32,
+    pub repeated_polls: u32,
+    pub queued: usize,
+    pub first_ack: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub first_rejection: Option<super::ccmp::OpenError>,
+    pub submitted: u64,
+    pub rejected: u64,
+    pub identify: u64,
+    pub metadata_acks: u64,
+    pub authenticated: u64,
+    pub fresh: u64,
+    pub invalid: u64,
+    pub zero_packet_numbers: u64,
+    pub verification_failures: u64,
+    pub clear: u64,
+}
+
+impl ProtectedSetup {
+    pub fn receive(count: &mut u64, kind: super::diagnose::SetupRx, signal_dbm: Option<i8>) {
+        if *count == 0 {
+            super::mark(super::Evidence::FirstRx { kind, signal_dbm });
+        }
+        *count += 1;
+    }
+}
+
 pub(super) struct Samples(VecDeque<Duration>);
 
 impl Samples {
@@ -159,6 +194,10 @@ pub(super) struct Timing {
 }
 
 impl Timing {
+    pub(super) fn transmit_labels() -> impl Iterator<Item = &'static str> {
+        Tx::ALL.into_iter().map(|(_, label)| label)
+    }
+
     pub(super) fn new(mac: Mac) -> Self {
         Self {
             mac,
@@ -448,7 +487,7 @@ impl Timing {
 }
 
 // PACKET_STATISTICS resets these socket-local counters. Read once at shutdown.
-fn packet_stats(fd: &OwnedFd) -> io::Result<libc::tpacket_stats> {
+pub(super) fn packet_stats(fd: &OwnedFd) -> io::Result<libc::tpacket_stats> {
     let mut stats = libc::tpacket_stats {
         tp_packets: 0,
         tp_drops: 0,

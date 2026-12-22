@@ -189,7 +189,51 @@ fn wireless_commands_are_available_in_the_standard_build() {
         &["wifi", "diagnose", "wlan0", "wlan1"],
         &["wifi", "diagnose", "--report-only", "--report-only"],
         &["wifi", "diagnose", "--output"],
+        &["wifi", "diagnose", "--port"],
+        &["wifi", "diagnose", "--port", "../1-2"],
+        &["wifi", "diagnose", "--port", "1-2", "wlan0"],
+        &["wifi", "diagnose", "--channel", "1"],
+        &["wifi", "diagnose", "wlan0", "--channel", "1"],
+        &["wifi", "diagnose", "--port", "1-2", "--channel", "0"],
+        &["wifi", "diagnose", "--port", "1-2", "--channel", "37"],
+        &[
+            "wifi",
+            "diagnose",
+            "--port",
+            "1-2",
+            "--channel",
+            "1",
+            "--channel",
+            "36",
+        ],
+        &[
+            "wifi",
+            "diagnose",
+            "--port",
+            "1-2",
+            "--channel",
+            "1",
+            "--report-only",
+        ],
+        &[
+            "wifi",
+            "diagnose",
+            "--port",
+            "1-2",
+            "--channel",
+            "1",
+            "--observer",
+            "wl1",
+        ],
+        &["wifi", "diagnose", "--capture", "--capture"],
+        &["wifi", "diagnose", "--capture", "--report-only"],
+        &["wifi", "diagnose", "--report-only", "--observer", "wlan1"],
+        &["wifi", "diagnose", "--observer", "../wl0"],
+        &["wifi", "diagnose", "--observer"],
         &["wifi", "diagnose", "--pair"],
+        &["wifi", "diagnose", "--usb-firmware", "02fe.bin"],
+        &["wifi", "diagnose", "--capture", "--takeover"],
+        &["wifi", "replay", "somefile", "--compare"],
         &["wifi", "replay"],
         &["wifi", "replay", "log.jsonl", "extra"],
         &["wifi", "report", "../wlan0"],
@@ -367,12 +411,21 @@ fn wifi_diagnose_keeps_a_single_private_log_on_discovery_failure() -> std::io::R
     let help = run(&["wifi", "diagnose", "--help"])?;
     assert!(help.status.success());
     assert!(String::from_utf8_lossy(&help.stdout).contains("wifi replay FILE"));
+    for option in ["--port", "--channel", "--capture", "--observer"] {
+        assert!(String::from_utf8_lossy(&help.stdout).contains(option));
+    }
     let output = run(&["wifi", "diagnose", "xxnohardware"])?;
     assert!(!output.status.success());
     assert_eq!(fs::read_dir(&dir)?.count(), 1);
     let path = fs::read_dir(&dir)?.next().unwrap()?.path();
     let name = path.file_name().unwrap().to_str().unwrap();
-    assert!(name.ends_with(".jsonl"));
+    let opaque = name
+        .strip_prefix("xax-diagnostic-")
+        .unwrap()
+        .strip_suffix(".jsonl")
+        .unwrap();
+    assert_eq!(opaque.len(), 16);
+    assert!(opaque.bytes().all(|b| b.is_ascii_hexdigit()));
     assert!(String::from_utf8_lossy(&output.stdout).contains(name));
     assert_eq!(path.metadata()?.permissions().mode() & 0o777, 0o600);
     let log = fs::read_to_string(&path)?;
@@ -386,14 +439,52 @@ fn wifi_diagnose_keeps_a_single_private_log_on_discovery_failure() -> std::io::R
     assert!(!replay.stdout.contains(&0x1b));
     assert!(!output.stdout.contains(&0x1b));
     assert!(String::from_utf8_lossy(&output.stdout).contains(">>> Attach this file"));
+    let compared = run(&["wifi", "replay", name, "--compare", name])?;
+    assert!(compared.status.success());
+    assert!(String::from_utf8_lossy(&compared.stdout).contains("No common channel"));
     let detail = run(&["wifi", "replay", name, "--verbose"])?;
     assert!(detail.status.success());
     assert!(String::from_utf8_lossy(&detail.stdout).contains("Discovery"));
+    // A pager may quit before the first line. Close the reader before
+    // spawning so the check does not depend on scheduling or pipe capacity.
+    use std::os::unix::process::ExitStatusExt;
+    let (reader, writer) = std::io::pipe()?;
+    drop(reader);
+    let closed = Command::new(env!("CARGO_BIN_EXE_xax"))
+        .current_dir(&dir)
+        .args(["wifi", "replay", name, "--verbose"])
+        .stdout(writer)
+        .output()?;
+    assert!(closed.status.success() || closed.status.signal() == Some(nix::libc::SIGPIPE));
+    assert!(closed.stderr.is_empty());
     assert!(
         !run(&["wifi", "diagnose", "--report-only", "lo", "--output", name])?
             .status
             .success()
     );
     assert_eq!(fs::read_to_string(&path)?, log);
+    for (flag, out) in [("--capture", "usb"), ("--observer", "observer")] {
+        let mut args = vec![
+            "wifi",
+            "diagnose",
+            "--port",
+            "99999-88.3",
+            "--output",
+            out,
+            flag,
+        ];
+        if flag == "--observer" {
+            args.push("noobserver");
+        } else {
+            args.extend(["--channel", "1"]);
+        }
+        let attempt = run(&args)?;
+        assert!(!attempt.status.success());
+        assert!(String::from_utf8_lossy(&attempt.stdout).contains("read-only"));
+        assert!(!dir.join(out).with_added_extension("pcap").exists());
+        assert!(!dir.join(out).with_added_extension("pcapng").exists());
+        assert!(!fs::read_to_string(dir.join(out))?.contains("99999"));
+        assert!(run(&["wifi", "replay", out])?.status.success());
+    }
     fs::remove_dir_all(dir)
 }

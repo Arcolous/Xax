@@ -27,7 +27,7 @@ pub(super) struct Watcher {
     server: status::Server,
     phase: Arc<Mutex<Phase>>,
     responder: Option<thread::JoinHandle<()>>,
-    diagnostics: UnixListener,
+    pub diagnostics: Pause,
 }
 
 fn address(port: &str) -> String {
@@ -85,8 +85,7 @@ pub(super) fn request_pause(port: &str, pid: i32) -> io::Result<()> {
 
 impl Watcher {
     pub fn bind(port: &str) -> io::Result<Self> {
-        let diagnostics = UnixListener::bind_addr(&SocketAddr::from_abstract_name(address(port))?)?;
-        diagnostics.set_nonblocking(true)?;
+        let diagnostics = Pause::bind(port)?;
         let server = status::Server::bind(port)?;
         let mut idle = server.share()?;
         let phase = Arc::new(Mutex::new(Phase::Waiting(WifiState::Starting)));
@@ -144,10 +143,23 @@ impl Watcher {
         *self.phase.lock().unwrap() = Phase::Live;
     }
 
+    pub fn pause(&self, stop: &AtomicBool, busy: impl FnOnce() -> bool) -> bool {
+        self.diagnostics.pause(stop, busy)
+    }
+}
+
+pub(super) struct Pause(UnixListener);
+impl Pause {
+    pub fn bind(port: &str) -> io::Result<Self> {
+        let listener = UnixListener::bind_addr(&SocketAddr::from_abstract_name(address(port))?)?;
+        listener.set_nonblocking(true)?;
+        Ok(Self(listener))
+    }
+
     // Called only at a safe point in the owning loop. No new admission,
     // pairing or setup can start between the check and the service stop.
     pub fn pause(&self, stop: &AtomicBool, busy: impl FnOnce() -> bool) -> bool {
-        let Ok((mut peer, _)) = self.diagnostics.accept() else {
+        let Ok((mut peer, _)) = self.0.accept() else {
             return false;
         };
         if owner(&peer).is_err() {
