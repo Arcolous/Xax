@@ -10,24 +10,24 @@ exclude = ["/.xax-local", "/target", "/tests/fixtures", "*.pem", "*.der", "*.crt
 
 [dependencies]
 evdev = "0.13.2"
-futures-lite = "2.6.1"
+futures-lite = "2.7.0"
 ksni = "0.3.9"
 nix = { version = "0.32.0", features = ["ioctl", "fs", "mman", "poll", "socket", "time", "uio", "user"] }
-openssl = "0.10.82"
-openssl-sys = "0.9.118"
+openssl = "0.10.83"
+openssl-sys = "0.9.119"
 # OpenSSL's X509 and Stack types implement the foreign-types 0.3 traits.
 foreign-types = "0.3.2"
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 signal-hook = { version = "0.4.6", default-features = false }
-tokio = { version = "1.54.1", features = ["rt-multi-thread", "time"] }
+tokio = { version = "1.55.0", features = ["rt-multi-thread", "time"] }
 # Share ksni's D-Bus stack with the tray and the NetworkManager listener.
 tray-zbus = { package = "zbus", version = "5.19.0", default-features = false, features = ["tokio"] }
 zeno = "0.3.3"
 zeroize = "1.9.2"
 
 [dev-dependencies]
-zbus = { version = "6.6.0", default-features = false, features = ["default-rt", "service"] }
+zbus = { version = "6.8.0", default-features = false, features = ["default-rt", "service"] }
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ["cfg(xax_wake_lab)", "cfg(xax_wake_ram)"] }
