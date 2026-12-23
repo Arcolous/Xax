@@ -6,6 +6,7 @@ use std::{collections::BTreeSet, fs, io, path::Path, process::Command, sync::Mut
 pub(super) const TEMPLATE: &str = "--template=xax-wifi@.service";
 const SYSTEM: &str = "/etc/systemd/system";
 const RUNTIME: &str = "/run/systemd/system";
+const RADIO: &str = "/var/lib/xax/wifi-radio";
 const DEDICATED: &str = "/var/lib/xax/wifi-dedicated";
 
 // Share deploy.sh's lock with diagnostics so a disable or uninstall cannot
@@ -184,6 +185,11 @@ fn change(action: &str, unit: &str, runtime: bool) -> io::Result<()> {
         cmd.arg("--now");
     }
     cmd.arg(unit);
+    if action == "enable" {
+        // The runtime .device has no unit file. Suppress systemctl's
+        // successful link report and its spurious missing-unit warning.
+        cmd.arg("--quiet");
+    }
     if runtime {
         cmd.arg("--runtime");
     }
@@ -312,13 +318,47 @@ pub(super) fn status() -> io::Result<()> {
     Ok(())
 }
 
+fn remove_if_present(path: &Path) -> io::Result<()> {
+    match fs::remove_file(path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        result => result,
+    }
+}
+
+// The desktop may randomize the netdev address. Only the permanent radio
+// address is stable across reconnects, including USB removal and reinsertion.
+fn identity(name: &str) -> io::Result<String> {
+    let mac = fs::read_to_string(format!("/sys/class/net/{name}/phy80211/macaddress"))?;
+    interface::unicast_address(mac.trim())?;
+    Ok(format!("{name} {}\n", mac.trim()))
+}
+
+pub(super) fn selected_radio(name: &str) -> io::Result<bool> {
+    // A netdev with the same name may not even be a wireless device.
+    // A missing selection or PHY must not trigger a systemd restart loop.
+    let matches = fs::read_to_string(RADIO).and_then(|saved| Ok(saved == identity(name)?));
+    match matches {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        result => result,
+    }
+}
+
+fn clear_stall(name: &str) -> io::Result<()> {
+    remove_if_present(Path::new(&format!("/run/xax-wifi-{name}/stalled")))
+}
+
 pub(super) fn off() -> io::Result<()> {
     let _lock = lock_changes()?;
     for root in [SYSTEM, RUNTIME] {
         for unit in configured(&[root])? {
             change("disable", &unit, root == RUNTIME)?;
+            let name = escape(&["--unescape", TEMPLATE, &unit])?;
+            if interface::valid_name(&name) {
+                clear_stall(&name)?;
+            }
         }
     }
+    remove_if_present(Path::new(RADIO))?;
     println!("Supplemental Wi-Fi is off. Manual sessions continue until you stop them.");
     Ok(())
 }
@@ -327,7 +367,7 @@ fn select(mut names: Vec<String>) -> io::Result<String> {
     names.sort();
     match names.len() {
         0 => Err(io::Error::other(
-            "no computer Wi-Fi card found. Xbox receivers are excluded",
+            "no managed computer Wi-Fi station found. Xbox receivers, access points and monitors are excluded",
         )),
         1 => Ok(names.remove(0)),
         _ => Err(io::Error::other(format!(
@@ -345,7 +385,7 @@ fn temporary(name: &str) -> bool {
 }
 
 pub(super) fn cards() -> io::Result<Vec<String>> {
-    let mut names = Vec::new();
+    let mut radios = std::collections::BTreeMap::new();
     for entry in fs::read_dir("/sys/class/net")? {
         let entry = entry?;
         let file = entry.file_name();
@@ -353,12 +393,19 @@ pub(super) fn cards() -> io::Result<Vec<String>> {
             && interface::valid_name(name)
             && entry.path().join("phy80211").is_dir()
             && !temporary(name)
-            && fs::read_to_string(entry.path().join("type"))?.trim() == "1"
-            && interface::computer(name, interface::Mode::Share).is_ok()
+            && let Ok((phy, index)) = interface::station_id(name)
         {
-            names.push(name.to_owned());
+            // Present each radio once. Prefer its earliest station over
+            // later virtual interfaces. Explicit station names remain valid.
+            let current = radios
+                .entry(phy)
+                .or_insert_with(|| (index, name.to_owned()));
+            if index < current.0 {
+                *current = (index, name.to_owned());
+            }
         }
     }
+    let mut names: Vec<_> = radios.into_values().map(|(_, name)| name).collect();
     names.sort();
     Ok(names)
 }
@@ -376,11 +423,22 @@ pub(super) fn on(requested: Option<&str>) -> io::Result<()> {
     if !interface::valid_name(&name) {
         return Err(io::Error::other("invalid Wi-Fi interface"));
     }
-    interface::computer(&name, interface::Mode::Share)?;
+    if temporary(&name) {
+        return Err(io::Error::other(
+            "select the managed station, not the temporary Xbox AP",
+        ));
+    }
+    interface::station_id(&name)?;
     let unit = escape(&[TEMPLATE, &name])?;
     if units.iter().any(|u| u != &unit) {
         return Err(io::Error::other(
             "another card is enabled. Run xax wifi off before changing cards",
+        ));
+    }
+    let radio = identity(&name)?;
+    if !units.is_empty() && Path::new(RADIO).try_exists()? && fs::read_to_string(RADIO)? != radio {
+        return Err(io::Error::other(
+            "Wi-Fi hardware changed. Run xax wifi off before changing cards",
         ));
     }
     let warning = match preference()? {
@@ -398,6 +456,11 @@ pub(super) fn on(requested: Option<&str>) -> io::Result<()> {
          Use xax pair --wait to pair without a dongle. Changes apply to the selected profile.\n\
          Disable with sudo xax wifi off."
     );
+    crate::bonds::replace_state_file(Path::new(RADIO), |file| {
+        use std::io::Write;
+        file.write_all(radio.as_bytes())
+    })?;
+    clear_stall(&name)?;
     change("enable", &unit, false)?;
     drop(lock);
     status()
@@ -414,6 +477,29 @@ mod tests {
         assert_eq!(select(vec!["wlan0".into()]).unwrap(), "wlan0");
         let error = select(vec!["wlan1".into(), "wlan0".into()]).unwrap_err();
         assert!(error.to_string().contains("wlan0, wlan1"));
+    }
+
+    #[test]
+    #[ignore = "requires XAX_TEST_WIFI on a real computer station, read-only"]
+    fn linux_wifi_station_selection() -> io::Result<()> {
+        let name = std::env::var("XAX_TEST_WIFI").unwrap_or_default();
+        assert!(interface::valid_name(&name));
+        let (phy, _) = interface::station_id(&name)?;
+        let choices = cards()?;
+        assert_eq!(
+            choices
+                .iter()
+                .filter(|card| { interface::station_id(card).is_ok_and(|(radio, _)| radio == phy) })
+                .count(),
+            1
+        );
+        for suffix in ["ap", "rx"] {
+            let temporary = format!("xax{phy}{suffix}");
+            assert!(!choices.contains(&temporary));
+            assert!(interface::station_id(&temporary).is_err());
+        }
+        identity(&name)?;
+        Ok(())
     }
 
     #[test]

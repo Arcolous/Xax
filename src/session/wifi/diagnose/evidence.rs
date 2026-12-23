@@ -205,7 +205,11 @@ impl Config {
             Variant::Baseline,
             self.shared,
             go,
-            self.channel,
+            if self.shared {
+                caps.separate_channel.unwrap_or(self.channel)
+            } else {
+                self.channel
+            },
             self.up,
         )
     }

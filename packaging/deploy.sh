@@ -127,7 +127,7 @@ remove_installation() {
     fi
     if [[ $mode == uninstall ]] && owns "$supplement"; then
         systemctl stop 'xax-wifi@*.service'
-        rm -f -- "$state/wifi-dedicated"
+        rm -f -- "$state/wifi-dedicated" "$state/wifi-radio"
         local link
         for link in /{etc,run}/systemd/system/multi-user.target.wants/xax-wifi@?*.service; do
             [[ -L $link ]] || continue
@@ -236,6 +236,30 @@ chmod 0644 "$pending"
 mv -fT -- "$pending" "$receipt"
 pending=''
 
+# Add the device activation link to existing selections without starting a
+# stopped service. Retain runtime-only enablement and the selected radio.
+for link in /{etc,run}/systemd/system/multi-user.target.wants/xax-wifi@?*.service; do
+    [[ -L $link ]] || continue
+    instance=${link##*/}
+    name=$(systemd-escape --unescape --template=xax-wifi@.service "$instance")
+    [[ $name =~ ^[a-zA-Z0-9_.][a-zA-Z0-9_.-]{0,14}$ && $name != . && $name != .. ]] || continue
+    if [[ ! -e $state/wifi-radio ]]; then
+        address=/sys/class/net/$name/phy80211/macaddress
+        if [[ -r $address ]]; then
+            pending=$(mktemp --tmpdir="$state" .wifi-radio-XXXXXXXX)
+            printf '%s %s\n' "$name" "$(< "$address")" > "$pending"
+            mv -fT -- "$pending" "$state/wifi-radio"
+            pending=''
+        else
+            echo "Reconnect $name and run sudo xax wifi on $name to confirm its identity." >&2
+        fi
+    fi
+    scope=()
+    if [[ $link == /run/* ]]; then scope=(--runtime); fi
+    # The .device unit exists at runtime only. Some systemctl versions
+    # warn while printing successful link changes. Errors still propagate.
+    systemctl --no-reload "${scope[@]}" enable --quiet "$instance"
+done
 systemctl daemon-reload
 udevadm control --reload
 systemctl try-restart xax-gamepads.service

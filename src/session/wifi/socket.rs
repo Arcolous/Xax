@@ -459,8 +459,8 @@ impl Air for Socket {
         self.interfaces.pairing(pairing)
     }
 
-    fn tune(&self, channel: u8, pairing: bool) -> io::Result<()> {
-        self.interfaces.tune(channel, pairing)
+    fn tune(&self, channel: u8, pairing: bool, scan: &[u8]) -> io::Result<super::interface::Tuned> {
+        self.interfaces.tune(channel, pairing, scan)
     }
 
     fn station_installer(&self) -> io::Result<super::stations::Installer> {

@@ -623,29 +623,34 @@ fn connected_shared_card(go: bool) -> Wifi<Recording> {
 }
 
 #[test]
-fn shared_second_controller_refusal_is_local_after_cleanup() -> io::Result<()> {
+fn second_controller_refusal_is_local_after_cleanup() -> io::Result<()> {
     use nix::libc::{EIO, ENODEV};
-    for go in [false, true] {
+    for (mode, go) in [
+        (Mode::Share, false),
+        (Mode::Share, true),
+        (Mode::Independent, false),
+        (Mode::Dedicated(None), false),
+    ] {
         for errno in [EOPNOTSUPP, EINVAL, EBUSY, ENODEV, EIO, EPERM] {
             for uapsd in [false, true] {
-                let mut r = connected_shared_card(go);
-                if uapsd {
-                    let profile = Profile {
-                        play: Default::default(),
-                        go,
-                        channel: 36,
-                        down: false,
-                        tx: Tx::Uapsd,
-                        reply: Reply::Ap,
-                    };
-                    r.adaptive = Some(Adaptive::new(
-                        Mode::Share,
-                        FULL_TX,
-                        go,
-                        false,
-                        Some((SECOND, profile)),
-                    ));
+                let mut r = card(FULL_TX, None);
+                r.shared = mode == Mode::Share;
+                if r.shared {
+                    r.scan.truncate(1);
                 }
+                r.pairing_support = pairing::Support::select(mode, FULL_TX);
+                let preferred = Profile {
+                    go,
+                    down: false,
+                    ..preference(Tx::Uapsd, Reply::Ap)
+                };
+                r.adaptive = Some(Adaptive::new(
+                    mode,
+                    FULL_TX,
+                    go,
+                    false,
+                    uapsd.then_some((SECOND, preferred)),
+                ));
                 let mut s = Session::new(
                     &mut r,
                     false,
@@ -688,11 +693,12 @@ fn shared_second_controller_refusal_is_local_after_cleanup() -> io::Result<()> {
 }
 
 #[test]
-fn shared_isolation_preserves_other_session_errors() -> io::Result<()> {
+fn isolation_preserves_unrelated_session_errors() -> io::Result<()> {
     for (other, shared, generic) in [
         (false, true, true),
-        (true, false, true),
+        (false, false, true),
         (true, true, false),
+        (true, false, false),
     ] {
         let mut r = connected_shared_card(false);
         r.shared = shared;
@@ -718,8 +724,13 @@ fn shared_isolation_preserves_other_session_errors() -> io::Result<()> {
 
 #[test]
 fn saved_shared_poll_stalls_change_only_the_next_fresh_association() -> io::Result<()> {
-    for go in [false, true] {
+    for (go, handoff) in [(false, false), (true, false), (true, true)] {
         let mut radio = connected_shared_card(go);
+        if handoff {
+            radio.shared = false;
+            radio.scan = vec![36, 1];
+            radio.adaptive = Some(Adaptive::new(Mode::Independent, FULL_TX, go, false, None));
+        }
         let mut s = Session::new(
             &mut radio,
             false,
@@ -727,6 +738,16 @@ fn saved_shared_poll_stalls_change_only_the_next_fresh_association() -> io::Resu
             Bonds::fixture([FIRST, SECOND]),
         );
         connect(&mut s, 1, FIRST, 1)?;
+        let guard = interface::Guard::default();
+        if handoff {
+            s.wifi_packet(&mut packet(SECOND, 0, &[0; 14]), Instant::now())?;
+            s.r.peers.get_mut(&2).unwrap().before_hello =
+                Some((Instant::now() - Duration::from_secs(3), 300));
+            guard.transition(interface::Transition::Shared);
+            s.confirm_channel(&guard);
+            assert!(s.r.peers[&2].before_hello.is_none());
+            s.remove(2, "test")?;
+        }
         let mut now = Instant::now();
         for expected in [
             Tx::Fixed,
@@ -753,6 +774,10 @@ fn saved_shared_poll_stalls_change_only_the_next_fresh_association() -> io::Resu
             assert_eq!(s.r.peers[&1].tx, Some(Tx::Fixed));
             assert!(s.clients.0[&1].input_ready());
             assert!(s.r.io.changes.borrow().is_empty());
+            if handoff {
+                s.confirm_channel(&guard);
+                assert!(guard.observations.lock().unwrap().is_empty());
+            }
             assert!(!s.pair.accepts(now));
         }
     }
@@ -1289,4 +1314,159 @@ fn disabling_delivery_comparisons_leaves_pairing_and_timing_independent() -> io:
     assert_eq!(a.reply(FIRST, 36), Reply::Ap);
     assert_eq!(a.play(FIRST, 36, Tx::Fixed), calibration::Play::default());
     Ok(())
+}
+
+#[test]
+fn idle_scan_skips_a_refused_beacon_without_extending_pairing() -> io::Result<()> {
+    for mode in [Mode::Independent, Mode::Dedicated(None)] {
+        for pairing in [false, true] {
+            let mut r = card(FULL_TX, None);
+            r.adaptive = Some(Adaptive::new(mode, FULL_TX, false, false, None));
+            let start = Instant::now() - Duration::from_secs(16);
+            let mut s = Session::new(&mut r, false, start, Bonds::fixture([FIRST]));
+            if pairing {
+                s.start_pairing(start)?;
+            } else {
+                s.pair.reconnect_scan(start, ReconnectChannel::Candidate);
+            }
+            let deadline = s.pair.until;
+            s.r.io.tune_error.set(Some(EINVAL));
+            s.tick()?;
+            assert_eq!(*s.r.io.changes.borrow(), [(40, pairing), (1, pairing)]);
+            assert_eq!(s.r.channel(), 1);
+            assert_eq!(s.r.scan, [36, 1]);
+            assert_eq!(s.pair.until, deadline);
+            assert_eq!(s.pair.opened_at.is_some(), pairing);
+            s.r.next_channel(pairing)?;
+            assert_eq!(s.r.channel(), 36);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn scan_recovery_requires_a_definite_refusal_and_a_fresh_legal_alternative() {
+    use interface::{beacon_error, restart_scan};
+    let refused = |ch| beacon_error(ch, io::Error::from_raw_os_error(EINVAL));
+    for allowed in [vec![40], vec![36, 40], vec![36, 40, 1]] {
+        let mut attempts = vec![];
+        let result = restart_scan(
+            40,
+            &[36, 40, 1],
+            |ch| {
+                attempts.push(ch);
+                Err(refused(ch))
+            },
+            || Ok(allowed.clone()),
+        );
+        assert!(result.is_err());
+        assert_eq!(
+            attempts,
+            match allowed.len() {
+                1 => vec![40],
+                2 => vec![40, 36],
+                _ => vec![40, 1],
+            }
+        );
+    }
+    let error = restart_scan(
+        40,
+        &[36, 40, 1],
+        |ch| Err(refused(ch)),
+        || Err(station_changed()),
+    )
+    .unwrap_err();
+    assert!(is_station_change(&error));
+    for error in [
+        io::Error::from_raw_os_error(EINVAL),
+        beacon_error(40, io::Error::from_raw_os_error(ETIMEDOUT)),
+    ] {
+        let mut failure = Some(error);
+        assert!(
+            restart_scan(
+                40,
+                &[36, 40, 1],
+                |_| Err(failure.take().unwrap()),
+                || panic!()
+            )
+            .is_err()
+        );
+    }
+    for (adaptive, directed) in [(false, false), (true, true)] {
+        let mut r = card(FULL_TX, None);
+        if !adaptive {
+            r.adaptive = None;
+        }
+        r.io.tune_error.set(Some(EINVAL));
+        let result = if directed {
+            r.tune(40, false)
+        } else {
+            r.next_channel(false)
+        };
+        assert!(result.is_err());
+        assert_eq!(r.channel(), 36);
+        assert_eq!(*r.io.changes.borrow(), [(40, false)]);
+    }
+}
+
+#[test]
+fn unpair_discards_only_the_forgotten_controllers_delivery_settings() -> io::Result<()> {
+    let dir = nix::unistd::mkdtemp("/tmp/xax-unpair-XXXXXX")?;
+    let now = Instant::now();
+    let mut bonds = Bonds::load(&dir, AP)?;
+    let bond = Bonds::fixture([FIRST]).credential(FIRST).unwrap();
+    bonds.invite(FIRST, now);
+    assert!(bonds.authorize(FIRST, bond, now)?);
+    let preferred = preference(Tx::Uapsd, Reply::Monitor);
+    let mut radio = card(FULL_TX, None);
+    let mut adaptive = Adaptive::new(
+        Mode::Dedicated(None),
+        FULL_TX,
+        false,
+        true,
+        [(FIRST, preferred), (SECOND, preferred)],
+    )
+    .with_cooling(vec![(
+        FIRST,
+        preference(Tx::Fixed, Reply::Ap),
+        now + Duration::from_secs(60),
+    )]);
+    for peer in [FIRST, SECOND] {
+        adaptive.success(
+            peer,
+            36,
+            Tx::Uapsd,
+            Default::default(),
+            Some(Reply::Monitor),
+            1,
+        );
+        adaptive.observe(
+            peer,
+            36,
+            Tx::Fixed,
+            Default::default(),
+            adaptive::Outcome::Failed,
+        );
+    }
+    radio.adaptive = Some(adaptive);
+    radio.delivery.confirmed = Some((FIRST, 36, Reply::Monitor));
+    let mut s = Session::new(&mut radio, false, now, bonds);
+    let mut reply = Vec::new();
+    s.adapter_command("unpair 7e0203040506", now, &mut reply)?;
+    assert_eq!(reply, b"OK Unpaired 7e0203040506");
+    assert!(!s.bonds.admits(FIRST, now));
+    assert!(s.r.delivery.confirmed.is_none());
+    let settings = s.r.adaptive.as_ref().unwrap();
+    assert_eq!(settings.feedback.len(), 1);
+    assert_eq!(settings.feedback[0].peer, SECOND);
+    assert_eq!(settings.select(SECOND, 36), Tx::Uapsd);
+    assert_eq!(settings.reply(SECOND, 36), Reply::Monitor);
+    s.start_pairing(now)?;
+    s.wifi_packet(&mut packet(FIRST, 0x70, &[0x70, 1]), now)?;
+    assert!(s.bonds.invited(FIRST, now));
+    s.wifi_packet(&mut packet(FIRST, 0, &[0; 14]), now)?;
+    assert!(s.bonds.paired().is_empty());
+    assert_eq!(s.r.io.monitor_retries.get(), 0);
+    assert_eq!(s.r.peers[&1].tx, Some(Tx::Fixed));
+    std::fs::remove_dir_all(dir)
 }

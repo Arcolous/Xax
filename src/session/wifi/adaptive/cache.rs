@@ -121,7 +121,18 @@ impl Record {
         self.working.iter().chain(&self.others)
     }
 
-    fn signature(&self, peer: Mac, profile: Profile) -> io::Result<[u8; 32]> {
+    fn matching_peer(&self, bonds: &Bonds, profile: Profile, signature: [u8; 32]) -> Option<Mac> {
+        bonds.paired().iter().find_map(|(&mac, saved)| {
+            (self.signature(mac, saved.enrolled_at, profile).ok() == Some(signature)).then_some(mac)
+        })
+    }
+
+    fn signature(
+        &self,
+        peer: Mac,
+        enrolled_at: Option<std::time::SystemTime>,
+        profile: Profile,
+    ) -> io::Result<[u8; 32]> {
         // A reconnect normally has no pairing exchange.
         let base = (
             self.hardware,
@@ -133,7 +144,9 @@ impl Record {
         );
         // Preserve old signatures for default pacing. A new play setting
         // needs its own matching input and reconnect.
-        let bytes = if profile.play == super::Play::default() {
+        let bytes = if let Some(enrolled_at) = enrolled_at {
+            serde_json::to_vec(&(base, profile.play, enrolled_at))?
+        } else if profile.play == super::Play::default() {
             serde_json::to_vec(&base)?
         } else {
             serde_json::to_vec(&(base, profile.play))?
@@ -270,11 +283,7 @@ impl Cache {
                 {
                     return None;
                 }
-                let peer = bonds
-                    .paired()
-                    .keys()
-                    .copied()
-                    .find(|&mac| record.signature(mac, p).ok() == Some(entry.signature))?;
+                let peer = record.matching_peer(bonds, p, entry.signature)?;
                 Some((peer, p))
             })
             .collect()
@@ -288,11 +297,7 @@ impl Cache {
             .iter()
             .filter(|r| r.cooling(time))
             .filter_map(|r| {
-                let peer = bonds
-                    .paired()
-                    .keys()
-                    .copied()
-                    .find(|&m| self.record.signature(m, r.profile).ok() == Some(r.signature))?;
+                let peer = self.record.matching_peer(bonds, r.profile, r.signature)?;
                 let remaining = COOLDOWN - (time - r.updated);
                 Some((peer, r.profile, start + Duration::from_secs(remaining)))
             })
@@ -328,6 +333,7 @@ impl Cache {
         let mut changed = false;
         let time = now();
         for Observation {
+            enrolled_at,
             outcome,
             peer,
             mut profile,
@@ -336,7 +342,7 @@ impl Cache {
         {
             // A reconnect has no pairing exchange. Retain the unambiguous
             // reply from enrollment when the same link settings work again.
-            let signature = record.signature(peer, profile)?;
+            let signature = record.signature(peer, enrolled_at, profile)?;
             changed = true;
             if !matches!(outcome, Outcome::Input(_)) {
                 record.rate(signature, profile, outcome, time);
@@ -358,7 +364,9 @@ impl Cache {
                     .chain(std::mem::take(&mut record.others))
                 {
                     let p = old.profile;
-                    if !p.same_radio(profile) || old.signature != record.signature(peer, p)? {
+                    if !p.same_radio(profile)
+                        || old.signature != record.signature(peer, enrolled_at, p)?
+                    {
                         others.push(old);
                     }
                 }
@@ -429,6 +437,7 @@ mod tests {
             reply: Reply::Monitor,
         };
         let first = Observation {
+            enrolled_at: None,
             outcome: Outcome::Input(0),
             peer: [2; 6],
             profile,
@@ -504,6 +513,54 @@ mod tests {
     }
 
     #[test]
+    fn re_enrollment_cannot_confirm_or_restore_previous_hints() -> io::Result<()> {
+        let dir = nix::unistd::mkdtemp("/tmp/xax-reenroll-XXXXXX")?;
+        let load = || Cache::load(dir.join("card.json"), [1; 32]);
+        let peer = [2; 6];
+        let radio = [4; 6];
+        let bond = Bonds::fixture([peer]).credential(peer).unwrap();
+        let enroll = |bonds: &mut Bonds| -> io::Result<_> {
+            let now = Instant::now();
+            bonds.invite(peer, now);
+            assert!(bonds.authorize(peer, bond, now)?);
+            Ok(Observation {
+                enrolled_at: bonds.paired()[&peer].enrolled_at,
+                peer,
+                profile: Profile {
+                    play: Default::default(),
+                    go: false,
+                    channel: 36,
+                    down: true,
+                    tx: Tx::Uapsd,
+                    reply: Reply::Monitor,
+                },
+                reply_confirmed: true,
+                outcome: Outcome::Input(100),
+            })
+        };
+        let mut bonds = Bonds::load(&dir, radio)?;
+        let first = enroll(&mut bonds)?;
+        load().store(vec![first, first])?;
+        assert_eq!(
+            load().profiles(&Bonds::load(&dir, radio)?, FULL_TX).len(),
+            1
+        );
+        bonds.forget(peer)?;
+        let second = enroll(&mut bonds)?;
+        // Old observations can still be draining from the watcher.
+        let failed = Observation {
+            outcome: Outcome::Failed,
+            ..first
+        };
+        load().store(vec![failed, failed, first, second])?;
+        assert!(load().profiles(&bonds, FULL_TX).is_empty());
+        assert!(load().cooling(&bonds).is_empty());
+        load().store(vec![second])?;
+        assert_eq!(load().profiles(&bonds, FULL_TX), [(peer, second.profile)]);
+        fs::remove_dir_all(dir)
+    }
+
+    #[test]
     fn confirmed_delivery_survives_other_players_and_profile_updates() -> io::Result<()> {
         let dir = nix::unistd::mkdtemp("/tmp/xax-players-XXXXXX")?;
         let path = dir.join("shared.json");
@@ -513,6 +570,7 @@ mod tests {
             let peer = [id * 2; 6];
             pads.push(peer);
             let observation = Observation {
+                enrolled_at: None,
                 outcome: Outcome::Input(0),
                 peer,
                 profile: Profile {
@@ -558,6 +616,7 @@ mod tests {
         assert_eq!(radio.select(pads[1], 36), Tx::DriverRate);
         assert_eq!(radio.select(pads[0], 161), Tx::Fixed);
         let changed = Observation {
+            enrolled_at: None,
             outcome: Outcome::Input(0),
             peer: pads[0],
             profile: Profile {
@@ -588,6 +647,7 @@ mod tests {
         let dir = nix::unistd::mkdtemp("/tmp/xax-roles-XXXXXX")?;
         let load = || Cache::load(dir.join("shared.json"), [1; 32]);
         let a = Observation {
+            enrolled_at: None,
             outcome: Outcome::Input(0),
             peer: [2; 6],
             profile: Profile {
@@ -601,6 +661,7 @@ mod tests {
             reply_confirmed: true,
         };
         let b = Observation {
+            enrolled_at: None,
             outcome: Outcome::Input(0),
             peer: [4; 6],
             profile: Profile {
@@ -639,6 +700,7 @@ mod tests {
         let peer = [2; 6];
         let bonds = Bonds::fixture([peer]);
         let first = Observation {
+            enrolled_at: None,
             peer,
             profile: Profile {
                 play: Play::default(),
@@ -682,6 +744,7 @@ mod tests {
         let peer = [2; 6];
         let bonds = Bonds::fixture([peer]);
         let a = Observation {
+            enrolled_at: None,
             peer,
             profile: Profile {
                 play: Default::default(),
@@ -703,10 +766,12 @@ mod tests {
             ..a
         };
         let failed = Observation {
+            enrolled_at: None,
             outcome: Outcome::Failed,
             ..a
         };
         let healthy = Observation {
+            enrolled_at: None,
             outcome: Outcome::Quality(true),
             ..b
         };

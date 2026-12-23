@@ -247,6 +247,13 @@ pub(crate) fn command(args: &[String]) -> io::Result<()> {
         println!("Radio test passed. Controller connections were not tested.");
         return Ok(());
     }
+    let stall = nm::marker(name, "stalled").filter(|_| automatic);
+    if stall.is_some() && !toggle::selected_radio(name)? {
+        eprintln!(
+            "No matching Wi-Fi selection for {name}. Check the card, then run xax wifi off and xax wifi on {name}."
+        );
+        return Ok(());
+    }
     interface::computer(name, mode)?;
     crate::check_inputs()?;
     let port = format!("wifi:{name}");
@@ -350,7 +357,14 @@ pub(crate) fn command(args: &[String]) -> io::Result<()> {
         }) {
             // Handle a confirmed stall before a concurrent carrier change
             // can hide it. Exit without a systemd restart or a second roam.
-            Err(e) if reception_stalled(&e) => return Err(e),
+            Err(e) if reception_stalled(&e) => {
+                if let Some(marker) = &stall
+                    && let Err(error) = std::fs::write(marker, [])
+                {
+                    eprintln!("Could not mark Wi-Fi reception stall: {error}");
+                }
+                return Err(e);
+            }
             Err(e) if mode == Mode::Share && is_station_change(&e) => {
                 publish(WifiState::Recovering);
                 println!("{e}.");

@@ -85,12 +85,24 @@ impl Air for Recording {
         Ok(())
     }
 
-    fn tune(&self, channel: u8, pairing: bool) -> io::Result<()> {
-        self.changes.borrow_mut().push((channel, pairing));
-        if let Some(errno) = self.tune_error.take() {
-            return Err(io::Error::from_raw_os_error(errno));
-        }
-        Ok(())
+    fn tune(&self, channel: u8, pairing: bool, scan: &[u8]) -> io::Result<interface::Tuned> {
+        interface::restart_scan(
+            channel,
+            scan,
+            |ch| {
+                self.changes.borrow_mut().push((ch, pairing));
+                if let Some(errno) = self.tune_error.take() {
+                    let error = io::Error::from_raw_os_error(errno);
+                    return Err(if scan.is_empty() {
+                        error
+                    } else {
+                        interface::beacon_error(ch, error)
+                    });
+                }
+                Ok(())
+            },
+            || Ok(scan.to_vec()),
+        )
     }
 
     fn station_installer(&self) -> io::Result<stations::Installer> {

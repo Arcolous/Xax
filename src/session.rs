@@ -2317,11 +2317,14 @@ impl<'a, R: Wireless> Session<'a, R> {
                         self.pair.last_paired = None;
                         self.pair.feedback = None;
                     }
-                    if self.pair.candidate == Some(mac) {
-                        self.end_pairing(PairingFeedback::Cancelled)?;
+                    let cleanup = if self.pair.candidate == Some(mac) {
+                        self.end_pairing(PairingFeedback::Cancelled)
                     } else {
-                        self.disconnect_unpaired(mac, "unpaired")?;
-                    }
+                        self.disconnect_unpaired(mac, "unpaired")
+                    };
+                    // Teardown can itself finish an outstanding radio trial.
+                    self.r.forget(mac);
+                    cleanup?;
                 }
                 result.map(|()| format!("Unpaired {}", crate::hex(&mac)))
             }

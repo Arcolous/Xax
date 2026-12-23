@@ -286,6 +286,9 @@ grep -Fxq 'Restart=on-failure' "$supplement"
 grep -Fxq 'RestartPreventExitStatus=69' "$supplement"
 grep -Fxq 'RuntimeDirectory=xax-wifi-%I' "$supplement"
 grep -Fxq 'RuntimeDirectoryMode=0700' "$supplement"
+grep -Fxq 'RuntimeDirectoryPreserve=yes' "$supplement"
+grep -Fxq 'ConditionPathExists=!/run/xax-wifi-%I/stalled' "$supplement"
+grep -Fxq 'WantedBy=multi-user.target sys-subsystem-net-devices-%i.device' "$supplement"
 grep -Fxq 'KillMode=mixed' "$supplement"
 grep -Fxq 'ExecStopPost=/usr/local/bin/xax wifi restore %I' "$supplement"
 grep -Fxq 'try-restart xax-gamepads.service' /tmp/systemctl-log
@@ -433,6 +436,17 @@ mkdir -p /{etc,run}/systemd/system/multi-user.target.wants
 touch "$state/wifi-dedicated"
 ln -s "$supplement" /etc/systemd/system/multi-user.target.wants/xax-wifi@wlan7.service
 ln -s "$supplement" /run/systemd/system/multi-user.target.wants/xax-wifi@wlan8.service
+# Upgrade enabled instances without starting them or taking over another radio.
+mkdir -p /sys/class/net/wlan7/phy80211
+echo 02:11:22:33:44:55 > /sys/class/net/wlan7/phy80211/macaddress
+: > /tmp/systemctl-log
+./install.sh
+grep -Fxq -- '--no-reload enable --quiet xax-wifi@wlan7.service' /tmp/systemctl-log
+grep -Fxq -- '--no-reload --runtime enable --quiet xax-wifi@wlan8.service' /tmp/systemctl-log
+test "$(< "$state/wifi-radio")" = 'wlan7 02:11:22:33:44:55'
+echo 02:11:22:33:44:66 > /sys/class/net/wlan7/phy80211/macaddress
+./install.sh
+test "$(< "$state/wifi-radio")" = 'wlan7 02:11:22:33:44:55'
 # An unsuccessful removal must leave the receipt available for a retry.
 touch /tmp/trigger-failure
 : > /tmp/systemctl-log
@@ -441,6 +455,7 @@ if ./uninstall.sh >/tmp/uninstall-log 2>&1; then exit 1; fi
 if grep -qE '^(try-restart|--no-block start) ' /tmp/systemctl-log; then exit 1; fi
 rm /tmp/trigger-failure
 ./uninstall.sh
+test ! -e "$state/wifi-radio"
 grep -Fxq 'disable xax-wifi@wlan7.service' /tmp/systemctl-log
 grep -Fxq 'disable --runtime xax-wifi@wlan8.service' /tmp/systemctl-log
 grep -Fxq 'stop xax-gamepads.service' /tmp/systemctl-log

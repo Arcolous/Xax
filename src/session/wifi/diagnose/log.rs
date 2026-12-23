@@ -551,7 +551,13 @@ fn read(mut input: impl BufRead, verbose: bool) -> io::Result<overview::Overview
             } if selection.is_none() && attempt == 0 => {
                 // Older captures derived the rate from delivery.
                 selected.driver_rate |= selected.driver_uapsd;
-                if fixture.channels.len() > 12 || fixture.receiver != receiver {
+                let station_only = fixture.station_only.as_deref().unwrap_or_default();
+                if fixture.channels.len() + station_only.len() > interface::CHANNELS.len()
+                    || station_only.iter().any(|ch| {
+                        !interface::CHANNELS.contains(ch) || fixture.channels.contains(ch)
+                    })
+                    || fixture.receiver != receiver
+                {
                     return Err(invalid());
                 }
                 let now = fixture.selection();
@@ -579,6 +585,21 @@ fn read(mut input: impl BufRead, verbose: bool) -> io::Result<overview::Overview
                 );
                 if verbose {
                     println!("Recorded policy {selected:?}\nCurrent policy  {now:?}");
+                }
+                if let Some(ch) = now.separate_channel {
+                    println!(
+                        "  Wi-Fi stays connected. Xbox uses a separate Wi-Fi Direct group on channel {ch}."
+                    );
+                } else if fixture.station_only.is_none()
+                    && fixture
+                        .mhz
+                        .and_then(interface::xbox_channel)
+                        .is_some_and(|ch| ch >= 36 && !fixture.channels.contains(&ch))
+                {
+                    println!(
+                        "  This capture lacks station-only channel permissions. The shared role is unknown."
+                    );
+                    selected.shared_go = None;
                 }
                 if now != selected {
                     println!("  Radio policy has changed since capture.");
@@ -677,7 +698,11 @@ fn read(mut input: impl BufRead, verbose: bool) -> io::Result<overview::Overview
                     }
                     if score.grade == Grade::Pass && verbose {
                         let default = plan.baseline(caps, a.goal);
-                        if default == Some(plan) {
+                        if default.is_none() {
+                            println!(
+                                "  No default configuration could be determined for this trial."
+                            );
+                        } else if default == Some(plan) {
                             println!(
                                 "  Current default TX settings match this passing configuration."
                             );

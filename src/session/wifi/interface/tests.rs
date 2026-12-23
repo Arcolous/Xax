@@ -1,4 +1,5 @@
 use super::*;
+pub(super) use fixture::add_channel;
 
 #[test]
 fn scan_timing_retries_each_transition_once_and_handles_cancellation() {
@@ -452,20 +453,6 @@ fn shared_ap_cannot_start_on_an_incompatible_frequency() {
     assert!(check_channel(Mode::Dedicated(Some(52)), None, &CHANNELS).is_err());
 }
 
-pub(super) fn add_channel(phy: &mut Attributes, channel: u8, flags: &[u16]) {
-    let mut f = Attributes::default();
-    f.number(1, frequency(channel));
-    for &flag in flags {
-        f.put(flag, &[]);
-    }
-    for ty in [0, 1, 1] {
-        let mut nest = Attributes::default();
-        nest.put(ty, f.bytes());
-        f = nest;
-    }
-    phy.put(BANDS, f.bytes());
-}
-
 #[test]
 fn only_enabled_initiating_channels() {
     for flag in [None, Some(2), Some(3), Some(5), Some(16)] {
@@ -656,4 +643,36 @@ fn separate_and_shared_hardware_limits_respect_software_monitor() {
     ] {
         assert_eq!(supports(&[&combination(&roles, max, 1)], true), expected);
     }
+}
+
+#[test]
+fn scan_restart_after_partial_start_requires_cleanup_and_prunes_revoked_channels() {
+    use nix::libc::{EINVAL, EIO, ETIMEDOUT};
+    let mut stopped = false;
+    let tuned = restart_scan(
+        40,
+        &[36, 40, 1, 44],
+        |ch| {
+            if ch == 40 {
+                Err(rate_error(ch, io::Error::from_raw_os_error(EINVAL), || {
+                    stopped = true;
+                    Ok(())
+                }))
+            } else {
+                assert!(stopped);
+                Ok(())
+            }
+        },
+        || Ok(vec![40, 1, 44, 149]),
+    )
+    .unwrap();
+    assert_eq!(tuned.channel, 1);
+    assert_eq!(tuned.remaining, Some(vec![1, 44]));
+    let cleanup = rate_error(40, io::Error::from_raw_os_error(EINVAL), || {
+        Err(io::Error::from_raw_os_error(EIO))
+    });
+    assert_eq!(cleanup.raw_os_error(), Some(EIO));
+    assert!(rejection(&cleanup).is_none());
+    let uncertain = rate_error(40, io::Error::from_raw_os_error(ETIMEDOUT), || panic!());
+    assert!(rejection(&uncertain).is_none());
 }

@@ -495,10 +495,39 @@ pub(super) fn connection(path: &Path) -> io::Result<(u32, u64)> {
     Ok((index(path)?, count.trim().parse().map_err(|_| invalid())?))
 }
 
-fn active_frequency(data: &[u8], path: &Path) -> io::Result<Option<u32>> {
+fn managed_station(data: &[u8]) -> io::Result<()> {
     if number(data, IFTYPE) != Some(STATION) {
         return Err(io::Error::other("select a managed Wi-Fi interface"));
     }
+    Ok(())
+}
+
+// APs also report ARPHRD_ETHER. Check the actual nl80211 interface type
+// before offering a station or enabling its service, even when offline.
+pub(super) fn station_id(name: &str) -> io::Result<(u32, u32)> {
+    computer(name, Mode::Share)?;
+    let path = Path::new("/sys/class/net").join(name);
+    let parent = index(&path)?;
+    #[cfg(not(xax_simulated_station))]
+    let data = query(&Nl80211::open()?, parent)?;
+    #[cfg(xax_simulated_station)]
+    let data = fs::read(path.join("get_interface"))?;
+    managed_station(&data)?;
+    let phy = number(&data, WIPHY).ok_or_else(invalid)?;
+    if number(&data, IFINDEX) != Some(parent)
+        || get(&data, IFNAME).and_then(|v| v.strip_suffix(&[0])) != Some(name.as_bytes())
+        || fs::read_to_string(path.join("phy80211/index"))?
+            .trim()
+            .parse()
+            != Ok(phy)
+    {
+        return Err(invalid());
+    }
+    Ok((phy, parent))
+}
+
+fn active_frequency(data: &[u8], path: &Path) -> io::Result<Option<u32>> {
+    managed_station(data)?;
     let connected = carrier(path)?;
     let mhz = number(station_link(data)?, FREQ);
     if connected && mhz.is_none() {
@@ -800,11 +829,7 @@ impl Channels {
 
     fn verified_channels(&self, nl: &Nl80211, monitor: u32) -> io::Result<Vec<u8>> {
         let station = self.check(nl)?;
-        let info = query(nl, monitor)?;
-        if number(&info, WIPHY) != Some(self.phy) || number(&info, IFTYPE) != Some(MONITOR) {
-            return Err(invalid());
-        }
-        let phy = hardware(nl, self.phy)?;
+        let phy = self.monitor_phy(nl, monitor)?;
         let channels = permitted_channels(&phy);
         let radio = Radio {
             data: &phy,
@@ -829,6 +854,14 @@ impl Channels {
             }
         }
         Ok(available)
+    }
+
+    fn monitor_phy(&self, nl: &Nl80211, monitor: u32) -> io::Result<Vec<u8>> {
+        let info = query(nl, monitor)?;
+        if number(&info, WIPHY) != Some(self.phy) || number(&info, IFTYPE) != Some(MONITOR) {
+            return Err(invalid());
+        }
+        hardware(nl, self.phy)
     }
 
     fn reception_watch(&self) -> io::Result<health::Watch> {
@@ -1225,19 +1258,40 @@ impl Interfaces {
         self.nl.submit_frame(&attrs)
     }
 
-    pub fn tune(&self, next: u8, pairing: bool) -> io::Result<()> {
+    pub fn tune(&self, next: u8, pairing: bool, scan: &[u8]) -> io::Result<Tuned> {
         let mut channel = self.channels.channel.lock().unwrap();
         self.channels.check_parent(&self.nl, *channel)?;
-        let mut attrs = Attributes::default();
-        attrs.number(IFINDEX, self.channels.ap);
         self.channels.station.can_tune()?;
-        self.nl.apply(STOP_AP, &attrs)?;
-        self.channels.station.can_tune()?;
-        self.channels.start_ap(&self.nl, next, pairing)?;
-        // A scan stop starts only once the driver reports the requested AP.
-        self.channels.check_ap(&self.nl, next)?;
-        *channel = next;
-        Ok(())
+        self.channels.stop_ap(&self.nl)?;
+        let tuned = restart_scan(
+            next,
+            scan,
+            |ch| {
+                self.channels.station.can_tune()?;
+                self.channels.start_ap(&self.nl, ch, pairing)
+            },
+            || {
+                // STOP_AP already succeeded. Recheck the parent, monitor and
+                // current restrictions without querying the stopped beacon.
+                self.channels.station.can_tune()?;
+                let station = self.channels.check_parent(&self.nl, *channel)?;
+                let mode = match self.channels.station {
+                    Station::Shared { .. } => Mode::Independent,
+                    Station::Exclusive => Mode::Dedicated(None),
+                };
+                let phy = self.channels.monitor_phy(&self.nl, self.monitor)?;
+                let radio = Radio {
+                    data: &phy,
+                    station: &station,
+                    channels: &permitted_channels(&phy),
+                };
+                capabilities::ModeSupport::for_role(radio, mode, self.channels.ap_role).check()?;
+                Ok(radio.available(mode, self.channels.ap_role))
+            },
+        )?;
+        self.channels.check_ap(&self.nl, tuned.channel)?;
+        *channel = tuned.channel;
+        Ok(tuned)
     }
 
     pub fn pairing(&self, enabled: bool) -> io::Result<()> {
@@ -1246,22 +1300,89 @@ impl Interfaces {
     }
 }
 
+fn rate_error(channel: u8, e: io::Error, stop: impl FnOnce() -> io::Result<()>) -> io::Error {
+    let error = plan::setup_error("setting Xbox basic rate", Some(channel), e);
+    // START_AP succeeded. A failed cleanup must prevent retry.
+    if rejection(&error).is_some()
+        && let Err(cleanup) = stop()
+    {
+        return cleanup;
+    }
+    error
+}
+
+pub(super) fn beacon_error(channel: u8, e: io::Error) -> io::Error {
+    plan::setup_error(
+        &format!("radio rejected Xbox beacon on channel {channel}"),
+        Some(channel),
+        e,
+    )
+}
+
+#[derive(Debug)]
+pub(super) struct Tuned {
+    pub channel: u8,
+    pub remaining: Option<Vec<u8>>,
+}
+
+// The old AP is down. Only a definite beacon or rate rejection permits
+// one more start, on a different channel still legal for this role.
+pub(super) fn restart_scan(
+    next: u8,
+    scan: &[u8],
+    mut start: impl FnMut(u8) -> io::Result<()>,
+    recheck: impl FnOnce() -> io::Result<Vec<u8>>,
+) -> io::Result<Tuned> {
+    let refused = match start(next) {
+        Ok(()) => {
+            return Ok(Tuned {
+                channel: next,
+                remaining: None,
+            });
+        }
+        Err(e) if !scan.is_empty() && rejection(&e).is_some() => e,
+        Err(e) => return Err(e),
+    };
+    let allowed = recheck()?;
+    let index = scan.iter().position(|&ch| ch == next).ok_or_else(invalid)?;
+    let Some(&other) = scan[index + 1..]
+        .iter()
+        .chain(&scan[..index])
+        .find(|ch| allowed.contains(ch))
+    else {
+        return Err(refused);
+    };
+    eprintln!("{refused}. Trying channel {other}.");
+    start(other)?;
+    // Never reintroduce a withdrawn channel on a later dwell or restore.
+    let remaining = scan
+        .iter()
+        .copied()
+        .filter(|&ch| ch != next && allowed.contains(&ch))
+        .collect();
+    Ok(Tuned {
+        channel: other,
+        remaining: Some(remaining),
+    })
+}
+
 impl Channels {
+    fn stop_ap(&self, nl: &Nl80211) -> io::Result<()> {
+        let mut attrs = Attributes::default();
+        attrs.number(IFINDEX, self.ap);
+        nl.apply(STOP_AP, &attrs)
+    }
+
     fn start_ap(&self, nl: &Nl80211, channel: u8, pairing: bool) -> io::Result<()> {
         self.check_watch()?;
-        self.beacon(nl, channel, pairing, true).map_err(|e| {
-            plan::setup_error(
-                &format!("radio rejected Xbox beacon on channel {channel}"),
-                Some(channel),
-                e,
-            )
-        })?;
+        self.beacon(nl, channel, pairing, true)
+            .map_err(|e| beacon_error(channel, e))?;
         // The receiver uses 6 Mb/s as the basic rate on both bands.
         let mut rates = Attributes::default();
         rates.number(IFINDEX, self.ap);
         rates.put(BASIC_RATES, &[12]);
         nl.apply(SET_BSS, &rates)
-            .map_err(|e| plan::setup_error("setting Xbox basic rate", Some(channel), e))
+            .map_err(|e| rate_error(channel, e, || self.stop_ap(nl)))
     }
 
     fn beacon(&self, nl: &Nl80211, channel: u8, pairing: bool, start: bool) -> io::Result<()> {

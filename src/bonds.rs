@@ -26,6 +26,10 @@ pub struct Bond {
 pub struct SavedDevice {
     #[serde(flatten)]
     pub bond: Bond,
+    // Separate disposable Wi-Fi preferences across enrollments, including
+    // re-pairing the same physical controller on a different radio.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) enrolled_at: Option<std::time::SystemTime>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub nickname: Option<String>,
     #[serde(default)]
@@ -276,6 +280,7 @@ impl Bonds {
             mac,
             SavedDevice {
                 bond,
+                enrolled_at: Some(std::time::SystemTime::now()),
                 nickname: None,
                 rumble_disabled: false,
                 chatpad: None,
@@ -379,6 +384,7 @@ impl Bonds {
         };
         let device = SavedDevice {
             bond,
+            enrolled_at: None,
             nickname: None,
             rumble_disabled: false,
             chatpad: None,

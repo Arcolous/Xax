@@ -31,4 +31,4 @@ zeroize = "1.9.2"
 zbus = { version = "6.8.0", default-features = false, features = ["default-rt", "service"] }
 
 [lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ["cfg(xax_wake_lab)", "cfg(xax_wake_ram)"] }
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(xax_wake_lab)", "cfg(xax_wake_ram)", "cfg(xax_simulated_station)"] }

@@ -3,7 +3,8 @@
 # abstract socket namespace. No running Xax service or desktop is involved.
 set -euo pipefail
 cd -- "$(dirname -- "$0")/.."
-cargo build --locked
+# Keep the private GET_INTERFACE fixture out of normal CLI builds.
+cargo rustc --locked --config 'profile.simulated.inherits="dev"' --profile simulated --bin xax -- --cfg xax_simulated_station
 # Simulate authorization only inside the private mount namespace.
 auth=$(mktemp)
 trap 'rm -f -- "$auth"' EXIT
@@ -20,10 +21,11 @@ chmod +x "$auth"
 bwrap --unshare-user --uid 1000 --gid 1000 --unshare-net --unshare-pid --die-with-parent \
     --ro-bind / / --proc /proc --dev /dev --tmpfs /sys --tmpfs /run --tmpfs /tmp \
     --tmpfs /var/lib --tmpfs /usr/local --ro-bind "$auth" /usr/bin/pkexec \
-    --tmpfs /etc/systemd/system --ro-bind "$PWD/target/debug/xax" /tmp/build \
+    --tmpfs /etc/systemd/system --ro-bind "$PWD/target/simulated/xax" /tmp/build --ro-bind "$PWD/tests/wifi_station.py" /tmp/wifi_station.py \
     --unsetenv XDG_RUNTIME_DIR --setenv HOME /tmp --setenv XDG_CONFIG_HOME /tmp/config --chdir /tmp \
     -- dbus-run-session -- /usr/bin/python3 - <<'PY'
 import dbus, dbus.service, dbus.mainloop.glib
+from wifi_station import station as interface
 import json, os, pty, select, shutil, socket, subprocess, threading, time
 from gi.repository import GLib
 from pathlib import Path
@@ -106,7 +108,9 @@ os.environ["PATH"] = "/usr/local/bin:/usr/bin"
 station = Path("/sys/class/net/wl0")
 (station / "phy80211/device").mkdir(parents=True)
 (station / "type").write_text("1")
+(station / "phy80211/macaddress").write_text("02:11:22:33:44:55")
 (station / "carrier").write_text("0")
+interface("wl0", 0, 12)
 usb = Path("/sys/bus/usb/devices")
 usb.mkdir(parents=True)
 shutil.copyfile("build", "xax")
@@ -573,6 +577,7 @@ click("Wi-Fi", "Enable Wi-Fi mode")
 wait_for(lambda: setting("Enable Wi-Fi mode", 0))
 assert not list(wants.iterdir())
 shutil.copytree(station, station.parent / "wl1")
+interface("wl1", 1, 13)
 wait_for(lambda: ("Wi-Fi", "Enable Wi-Fi mode on…", "wl0") in layout())
 click("Wi-Fi", "Enable Wi-Fi mode on…", "wl0")
 wait_for(lambda: setting("Enable Wi-Fi mode", 1))

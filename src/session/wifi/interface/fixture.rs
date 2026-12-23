@@ -86,6 +86,9 @@ pub(in crate::session::wifi) struct Fixture {
     commands: Option<Vec<u8>>,
     frames: Vec<(u16, u16)>,
     pub channels: Vec<u8>,
+    // An existing station may use NO_IR while the controller beacon
+    // needs a different channel. Older captures omitted this distinction.
+    pub station_only: Option<Vec<u8>>,
     limits: Vec<Combination>,
     radios: Option<Vec<Physical>>,
     radio_mask: Option<u32>,
@@ -122,6 +125,8 @@ pub(in crate::session::wifi) struct Selection {
     pub can_test_uapsd: bool,
     pub require_go: bool,
     pub shared_go: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub separate_channel: Option<u8>,
     pub dedicated: bool,
     // Schema 1 already records support. Only GO-only cards need a role override.
     #[serde(default)]
@@ -130,6 +135,20 @@ pub(in crate::session::wifi) struct Selection {
     pub try_nl80211: bool,
     pub monitor_retry: [bool; 2],
     pub temporary_station: [bool; 2],
+}
+
+pub(super) fn add_channel(phy: &mut Attributes, channel: u8, flags: &[u16]) {
+    let mut f = Attributes::default();
+    f.number(1, frequency(channel));
+    for &flag in flags {
+        f.put(flag, &[]);
+    }
+    for ty in [0, 1, 1] {
+        let mut nest = Attributes::default();
+        nest.put(ty, f.bytes());
+        f = nest;
+    }
+    phy.put(BANDS, f.bytes());
 }
 
 impl Fixture {
@@ -189,6 +208,12 @@ impl Fixture {
             }),
             frames,
             channels: radio.channels.to_vec(),
+            station_only: Some(
+                CHANNELS
+                    .into_iter()
+                    .filter(|&ch| channel_access(data, ch) == ChannelAccess::StationOnly)
+                    .collect(),
+            ),
             limits: values(data, kind)
                 .flat_map(attributes)
                 .map(|(_, c)| Combination::read(c))
@@ -243,6 +268,9 @@ impl Fixture {
 
     pub fn selection(&self) -> Selection {
         let mut data = Attributes::default();
+        for &channel in self.station_only.as_deref().unwrap_or_default() {
+            add_channel(&mut data, channel, &[3]);
+        }
         data.put(SUPPORTED, flags(&self.types).bytes());
         data.put(SOFTWARE, flags(&self.software).bytes());
         if let Some(commands) = &self.commands {
@@ -308,13 +336,20 @@ impl Fixture {
             Mode::Independent
         };
         let shared = ModeSupport::for_policy(radio, mode, policy);
+        let mut separate_channel = None;
         let shared_go = match self.mhz {
             Some(mhz) => shared
                 .shared_start(radio, policy, mhz, || self.beacon_tu)
                 .ok()
                 .and_then(|start| match start {
-                    SharedStart::Current(role) => Some(role),
-                    SharedStart::Separate { .. } => Some(P2P_GO),
+                    SharedStart::Current(role) => {
+                        check_channel(mode, self.mhz, &radio.available(mode, role)).ok()?;
+                        Some(role)
+                    }
+                    SharedStart::Separate { xbox, .. } => {
+                        separate_channel = Some(xbox);
+                        Some(P2P_GO)
+                    }
                     SharedStart::Roam(choices) => choices.first().map(|c| c.role),
                 }),
             None => shared.check().ok().map(|_| shared.role),
@@ -347,6 +382,11 @@ impl Fixture {
             can_test_uapsd: policy.diagnostics && self.tx.new_station && self.tx.ap_uapsd,
             require_go: matches!(policy.shared_role, SharedRole::RequireGroupOwner(_)),
             shared_go: if self.receiver { None } else { shared_go },
+            separate_channel: if self.receiver {
+                None
+            } else {
+                separate_channel
+            },
             dedicated: can_dedicate,
             dedicated_go: can_dedicate && dedicated.role == P2P_GO,
             extended_monitor: policy.monitor == super::super::hardware::MonitorLayout::Extended,
@@ -450,5 +490,53 @@ mod tests {
         fixture.types.retain(|&t| t != MONITOR as u16);
         assert!(!fixture.selection().dedicated);
         assert_eq!(fixture.selection().shared_go, None);
+    }
+
+    #[test]
+    fn replay_preserves_a_station_only_channel_and_the_separate_group_owner() {
+        use super::super::tests::{combination, radio};
+        let ap = combination(&[(1, &[STATION]), (1, &[AP])], 2, 2);
+        let go = combination(&[(1, &[STATION]), (1, &[P2P_GO])], 2, 2);
+        let mut data = capabilities::tests::advertise(
+            radio(&[&ap, &go], true),
+            &[STATION, AP, P2P_GO, MONITOR],
+            None,
+        );
+        add_channel(&mut data, 149, &[3]);
+        add_channel(&mut data, 36, &[]);
+        add_channel(&mut data, 40, &[2]);
+        let mut station = Attributes::default();
+        station.number(FREQ, frequency(149));
+        station.number(WIDTH, 1);
+        let view = Radio {
+            data: data.bytes(),
+            station: station.bytes(),
+            channels: &permitted_channels(data.bytes()),
+        };
+        let fixture = Fixture::read(view, Path::new("/nonexistent"), None);
+        let policy = fixture.policy();
+        let live = ModeSupport::for_policy(view, Mode::Share, policy)
+            .shared_start(view, policy, frequency(149), || Some(100))
+            .unwrap();
+        assert_eq!(
+            live,
+            SharedStart::Separate {
+                station: 149,
+                xbox: 36
+            }
+        );
+        let mut encoded = serde_json::to_value(&fixture).unwrap();
+        let replay: Fixture = serde_json::from_value(encoded.clone()).unwrap();
+        assert_eq!(replay.channels, [36]);
+        assert_eq!(replay.station_only, Some(vec![149]));
+        let selected = replay.selection();
+        assert_eq!(
+            (selected.shared_go, selected.separate_channel),
+            (Some(true), Some(36))
+        );
+        encoded.as_object_mut().unwrap().remove("station_only");
+        let older: Fixture = serde_json::from_value(encoded).unwrap();
+        assert_eq!(older.selection().shared_go, None);
+        assert_eq!(older.selection().separate_channel, None);
     }
 }

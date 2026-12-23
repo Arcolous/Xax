@@ -128,7 +128,7 @@ trait Air {
     fn policy(&self) -> &RadioPolicy;
     fn rejected(&self, reason: Rejection);
     fn beacon(&self, pairing: bool) -> io::Result<()>;
-    fn tune(&self, channel: u8, pairing: bool) -> io::Result<()>;
+    fn tune(&self, channel: u8, pairing: bool, scan: &[u8]) -> io::Result<interface::Tuned>;
     fn retry_pairing(&self, frame: &[u8]) -> io::Result<()>;
     fn station_installer(&self) -> io::Result<stations::Installer>;
     fn station_with(
@@ -237,6 +237,32 @@ impl<T: Air> Wifi<T> {
         }
     }
 
+    fn retune(&mut self, channel: u8, pairing: bool, scanning: bool) -> io::Result<()> {
+        if !self.peers.is_empty() || self.channel() == channel {
+            return Ok(());
+        }
+        if !self.scan.contains(&channel) {
+            return Err(io::Error::other("unavailable Xbox channel"));
+        }
+        // Never carry a late station ACK or pairing hint across an AP stop.
+        self.stations.cancel_install(&self.io)?;
+        self.stations.release_hint(&self.io)?;
+        let retry = scanning && !self.shared && !self.diagnostic && self.adaptive.is_some();
+        let tuned = self
+            .io
+            .tune(channel, pairing, if retry { &self.scan } else { &[] })?;
+        self.stations.ap_stopped();
+        if let Some(remaining) = tuned.remaining {
+            self.scan = remaining;
+        }
+        self.selected = self
+            .scan
+            .iter()
+            .position(|&ch| ch == tuned.channel)
+            .ok_or_else(|| io::Error::other("unexpected Xbox channel"))?;
+        Ok(())
+    }
+
     fn other_player(&self, peer: Mac) -> bool {
         self.peers
             .values()
@@ -251,11 +277,12 @@ impl<T: Air> Wifi<T> {
             // slots from a new request, and live players from another slot's
             // retries. Pairing handles its own submission evidence separately.
             Err(e)
-                if self.shared
-                    && self.adaptive.is_some()
+                if self.adaptive.is_some()
                     && unsupported(&e)
-                    && !self.peers.is_empty()
-                    && (!self.peers.values().any(|p| p.mac == peer) || self.other_player(peer)) =>
+                    && (self.other_player(peer)
+                        || (self.shared
+                            && !self.peers.is_empty()
+                            && !self.peers.values().any(|p| p.mac == peer))) =>
             {
                 Ok(None)
             }
@@ -367,7 +394,10 @@ impl<T: Air> Session<'_, Wifi<T>> {
                     adaptive
                         .feedback
                         .drain(..)
-                        .filter(|o| self.bonds.paired().contains_key(&o.peer))
+                        .filter_map(|mut o| {
+                            o.enrolled_at = self.bonds.paired().get(&o.peer)?.enrolled_at;
+                            Some(o)
+                        })
                         .take(room),
                 );
             }
@@ -382,6 +412,9 @@ impl<T: Air> Session<'_, Wifi<T>> {
             if let Some(adaptive) = &mut self.r.adaptive {
                 adaptive.handoff();
                 self.r.delivery.confirmed = None;
+                for peer in self.r.peers.values_mut() {
+                    peer.before_hello = None;
+                }
             }
             // The AP stayed up. Keep the peers, keys and sequence numbers.
             // Only offline operation may select a different channel later.
@@ -736,24 +769,18 @@ impl<T: Air> Wireless for Wifi<T> {
             .copied()
     }
     fn tune(&mut self, channel: u8, pairing: bool) -> io::Result<()> {
-        if self.peers.is_empty() && self.channel() != channel {
-            let next = self
-                .scan
-                .iter()
-                .position(|&ch| ch == channel)
-                .ok_or_else(|| io::Error::other("unavailable Xbox channel"))?;
-            // Never let a late ACK grant ownership on a different AP.
-            self.stations.cancel_install(&self.io)?;
-            // A directed pairing hint belongs to the AP about to be stopped.
-            self.stations.release_hint(&self.io)?;
-            self.io.tune(channel, pairing)?;
-            self.stations.ap_stopped();
-            self.selected = next;
+        // A directed optimization must land on the exact channel it reports.
+        self.retune(channel, pairing, false)
+    }
+    fn next_channel(&mut self, pairing: bool) -> io::Result<()> {
+        let next = self.alternatives().next();
+        if let Some(channel) = next {
+            self.retune(channel, pairing, true)?;
         }
         Ok(())
     }
     fn restore_preferred_channel(&mut self) -> io::Result<()> {
-        self.tune(self.scan[0], false)
+        self.retune(self.scan[0], false, true)
     }
     fn pairing(&self, enabled: bool) -> io::Result<()> {
         self.io.beacon(enabled)
@@ -840,6 +867,19 @@ impl<T: Air> Wireless for Wifi<T> {
         self.stations
             .queue_power_off(peer, frame, station.driver_rate(&self.io));
         Ok(())
+    }
+    fn forget(&mut self, peer: Mac) {
+        self.stations.invalidate(peer);
+        if self
+            .delivery
+            .confirmed
+            .is_some_and(|(mac, _, _)| mac == peer)
+        {
+            self.delivery.confirmed = None;
+        }
+        if let Some(adaptive) = &mut self.adaptive {
+            adaptive.forget(peer);
+        }
     }
     fn identify_timeout(&mut self, id: u8) {
         let current = self.channel();

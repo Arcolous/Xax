@@ -1028,6 +1028,20 @@ fn an_existing_controller_does_not_prove_a_new_invitation_worked() {
 }
 
 #[test]
+fn shared_replay_uses_the_separate_channel_only_for_shared_baselines() {
+    let mut caps = simulated().selection();
+    caps.shared_go = Some(true);
+    caps.separate_channel = Some(1);
+    let mut trial = config();
+    trial.channel = 149;
+    trial.shared = true;
+    let shared = trial.baseline(caps, Goal::Saved).unwrap();
+    assert_eq!((shared.go, shared.channel), (true, 1));
+    trial.shared = false;
+    assert_eq!(trial.baseline(caps, Goal::Saved).unwrap().channel, 149);
+}
+
+#[test]
 fn dedicated_go_can_start_guided_trials() {
     let caps = interface::fixture::simulated_dedicated_go().selection();
     assert!(caps.dedicated && caps.dedicated_go);

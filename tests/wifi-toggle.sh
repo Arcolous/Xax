@@ -2,7 +2,8 @@
 # Exercise the built CLI with fake hardware and real systemd enablement links.
 set -euo pipefail
 cd -- "$(dirname -- "$0")/.."
-cargo build --locked
+# Keep the private GET_INTERFACE fixture out of normal CLI builds.
+cargo rustc --locked --config 'profile.simulated.inherits="dev"' --profile simulated --bin xax -- --cfg xax_simulated_station
 runner=$(cargo test --locked --bin xax --no-run --message-format=json-render-diagnostics | python3 -c '
 import json, sys
 runner, = (m["executable"] for m in map(json.loads, sys.stdin)
@@ -19,7 +20,7 @@ ln -s /tmp/tools/{bash,systemctl} /usr/bin/
 mkdir -p bin /var/lib/xax /sys/bus/usb/devices /sys/class/net /etc/systemd/system
 install -m0644 src/packaging/{xax-wifi@.service,xax-gamepads.service} /etc/systemd/system/
 touch /etc/systemd/system/multi-user.target
-ln -s /tmp/src/target/debug/xax bin/xax
+ln -s /tmp/src/target/simulated/xax bin/xax
 # Exercise the root-only diagnostic projection with the test adapter.
 ./scan-test --ignored --exact radio::synthetic_slim::linux_status_follows_a_running_adapter_session
 # A computer-card session has no USB device. Keep the sleep hook waiting
@@ -125,10 +126,12 @@ station() {
     local path=/sys/class/net/$1
     mkdir -p "$path/phy80211" "$2"
     ln -s "$2" "$path/phy80211/device"
+    echo 02:11:22:33:44:55 > "$path/phy80211/macaddress"
     echo 1 > "$path/type"
     echo 1 > "$path/carrier"
+    python3 src/tests/wifi_station.py "$1" "${3:-5}" "${4:-23}" "${5:-2}"
 }
-station wlan0 "$usb/1-2:1.0"
+station wlan0 "$usb/1-2:1.0" 2 15
 # A receiver without a station must still produce useful evidence. No
 # privileged actions, fallback to a card or capture in a noninteractive run.
 for model in 02e6 02fe 02f9 091e; do
@@ -158,7 +161,38 @@ unlink "$usb/1-2:1.0/net/wlan0"
 if xax wifi on || xax wifi on wlan0; then exit 1; fi
 test ! -e log
 station wl-card /sys/devices/pci
+# One radio, with temporary monitor/AP, guest AP and a later virtual station.
+station guest-ap /sys/devices/pci 5 26 3
+station xax5ap /sys/devices/pci 5 27 3
+station xax5rx /sys/devices/pci 5 28 6
+station alias0 /sys/devices/pci 5 29
+for invalid in guest-ap xax5ap xax5rx; do
+    if xax wifi on "$invalid"; then exit 1; fi
+done
+test ! -e log
 xax wifi on 2>warning | grep 'standby, Xbox receiver preferred'
+device_link='/etc/systemd/system/sys-subsystem-net-devices-wl\x2dcard.device.wants/xax-wifi@wl\x2dcard.service'
+test -L "$device_link"
+if grep -F 'non-existent unit' warning; then exit 1; fi
+for extra in guest-ap xax5ap xax5rx alias0; do
+    mv "/sys/class/net/$extra" /tmp/
+done
+test "$(< /var/lib/xax/wifi-radio)" = 'wl-card 02:11:22:33:44:55'
+# Disappearance leaves enablement intact. Reusing the name with a different
+# physical radio cannot start an automatic session or replace the selection.
+mv /sys/class/net/wl-card /tmp/replug
+test -L "$device_link"
+mkdir /sys/class/net/wl-card
+RUNTIME_DIRECTORY=/run/xax-wifi-wl-card xax wifi run wl-card --auto 2>&1 | grep 'No matching Wi-Fi selection'
+station wl-card /sys/devices/other
+echo 02:11:22:33:44:66 > /sys/class/net/wl-card/phy80211/macaddress
+RUNTIME_DIRECTORY=/run/xax-wifi-wl-card xax wifi run wl-card --auto 2>&1 | grep 'No matching Wi-Fi selection'
+if xax wifi on wl-card; then exit 1; fi
+test "$(< /var/lib/xax/wifi-radio)" = 'wl-card 02:11:22:33:44:55'
+mv /sys/class/net/wl-card /tmp/other
+mv /tmp/replug /sys/class/net/wl-card
+# The original hardware can have a new ifindex after replug.
+python3 src/tests/wifi_station.py wl-card 5 31
 grep -q 'Warning.*wl-card' warning
 grep -q 'xax pair --wait' warning
 grep -q '6 GHz to 5 GHz' warning
@@ -168,12 +202,26 @@ grep -q '60 seconds' warning
 xax wifi > overview
 grep 'on for wl-card' overview
 grep -q 'sudo xax wifi off' overview
+mkdir -p /run/xax-wifi-wl-card
+touch /run/xax-wifi-wl-card/stalled
 xax wifi on 2>/dev/null | grep 'on for wl-card'
-station wlan1 /sys/devices/pci2
+test ! -e /run/xax-wifi-wl-card/stalled
+rmdir /run/xax-wifi-wl-card
+station wlan1 /sys/devices/pci2 6 24
 if xax wifi on wlan1; then exit 1; fi
 xax wifi off
+test ! -L "$device_link"
+test ! -e /var/lib/xax/wifi-radio
 xax wifi status | grep 'is off'
 if xax wifi on; then exit 1; fi
+# Quiet enablement must still surface an actual device-link conflict.
+mkdir -p "${device_link%/*}"
+touch "$device_link"
+if xax wifi on wl-card 2>conflict; then exit 1; fi
+grep -Fq 'could not enable' conflict
+test -f "$device_link"
+test ! -L "$device_link"
+unlink "$device_link"
 xax wifi on wl-card 2>/dev/null | grep 'on for wl-card'
 test "$(cat /sys/class/net/wl-card/carrier)" = 1
 # Removing the dongle makes the enabled service the default for commands.
@@ -183,7 +231,7 @@ xax probe | grep -F 'wifi:wl-card'
 xax status --json | grep -F '"port":"wifi:wl-card"'
 xax wifi status | grep -F 'Wi-Fi connected'
 echo 0 > /sys/class/net/wl-card/carrier
-echo 23 > /sys/class/net/wl-card/ifindex
+python3 src/tests/wifi_station.py wl-card 5 23
 xax wifi status | grep -F 'Wi-Fi disconnected, independent session not ready'
 # Use a private system bus. The fake station begins activation with carrier
 # still down, before the radio can accept a managed connection.
@@ -553,9 +601,10 @@ restore 23
 xax wifi off
 xax wifi off
 xax wifi status | grep 'is off'
-/usr/bin/systemctl --root=/ --runtime enable xax-wifi@wl2.service
+/usr/bin/systemctl --root=/ --runtime enable --quiet xax-wifi@wl2.service
 xax wifi off
 test ! -L /run/systemd/system/multi-user.target.wants/xax-wifi@wl2.service
+test ! -L /run/systemd/system/sys-subsystem-net-devices-wl2.device.wants/xax-wifi@wl2.service
 if grep -E 'wlan0|wlan1|xax@' log; then exit 1; fi
 # The watcher acknowledges its own stop. The diagnostic must wait for
 # ExecStopPost, then start exactly the unit that released the port.
@@ -581,7 +630,7 @@ case $1 in
                 off|switch)
                     xax wifi off >&2
                     if [[ $XAX_TEST_HANDOFF == switch ]]; then
-                        /usr/bin/systemctl --root=/ --runtime enable xax-wifi@wl2.service
+                        /usr/bin/systemctl --root=/ --runtime enable --quiet xax-wifi@wl2.service
                     fi ;;
                 failed-query) exit 1 ;;
                 unreadable)
@@ -610,7 +659,7 @@ for XAX_TEST_HANDOFF in manual receiver enabled failed-query unreadable off swit
     XAX_EXPECT_UNIT=xax-wifi@wlsim.service
     case $XAX_TEST_HANDOFF in
         receiver) XAX_EXPECT_UNIT=$(systemd-escape --path --template=xax@.service "$usb") ;;
-        enabled|switch) /usr/bin/systemctl --root=/ enable "$XAX_EXPECT_UNIT" ;;
+        enabled|switch) /usr/bin/systemctl --root=/ enable --quiet "$XAX_EXPECT_UNIT" ;;
     esac
     XAX_TEST_PRIVATE_SERVICE=1 ./scan-test --ignored --exact "$trial"
     case $XAX_TEST_HANDOFF in

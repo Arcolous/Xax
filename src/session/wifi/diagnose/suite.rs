@@ -211,6 +211,7 @@ fn observation(a: &Assessment, peer: Mac) -> Option<adaptive::Observation> {
         adaptive::Tx::Fixed
     };
     Some(adaptive::Observation {
+        enrolled_at: None,
         outcome: adaptive::Outcome::Input(a.input_ms()),
         peer,
         profile: adaptive::Profile {
@@ -666,7 +667,10 @@ impl<'a> Suite<'a> {
                 "y" | "yes"
             ) {
                 self.validate()?;
-                if Bonds::open(profile)?.paired().contains_key(&first.peer) {
+                if let Some(saved) = Bonds::open(profile)?.paired().get(&first.peer) {
+                    for observation in &mut observations {
+                        observation.enrolled_at = saved.enrolled_at;
+                    }
                     cache.store(observations)?;
                     println!("  Saved the verified Wi-Fi settings for this mode.");
                 }

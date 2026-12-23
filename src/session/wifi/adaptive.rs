@@ -105,6 +105,7 @@ pub(super) enum Outcome {
 
 #[derive(Clone, Copy)]
 pub(super) struct Observation {
+    pub enrolled_at: Option<std::time::SystemTime>,
     pub outcome: Outcome,
     pub peer: Mac,
     pub profile: Profile,
@@ -234,6 +235,7 @@ impl Adaptive {
                 reply: Reply::Ap,
             };
             self.feedback.push(Observation {
+                enrolled_at: None,
                 peer,
                 profile,
                 outcome,
@@ -314,7 +316,9 @@ impl Adaptive {
     // Compare one variable on a new association. Switching from U-APSD
     // keeps driver rates. Do not install a station mid-association.
     pub(super) fn finish_poll_trial(&mut self, peer: &super::Peer, channel: u8) -> Option<Tx> {
-        if !self.cacheable || peer.key.is_some() {
+        // A handoff disables writes under the old startup profile, but
+        // a fresh saved association can still compare delivery locally.
+        if !self.permissions.delivery || peer.key.is_some() {
             return None;
         }
         let current = peer.tx?;
@@ -441,6 +445,13 @@ impl Adaptive {
         });
     }
 
+    pub(super) fn forget(&mut self, peer: Mac) {
+        self.cooling.retain(|(mac, ..)| *mac != peer);
+        self.feedback.retain(|o| o.peer != peer);
+        self.preferred.retain(|(mac, _)| *mac != peer);
+        self.trials.retain(|(mac, _), _| *mac != peer);
+    }
+
     pub(super) fn handoff(&mut self) {
         self.cooling.clear();
         self.feedback.clear();
@@ -475,6 +486,7 @@ impl Adaptive {
             ..Trial::default()
         };
         Observation {
+            enrolled_at: None,
             outcome: Outcome::Input(input_ms),
             peer,
             profile,

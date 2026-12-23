@@ -3,6 +3,8 @@ Description=Xax supplemental Wi-Fi on %I
 BindsTo=sys-subsystem-net-devices-%i.device
 Wants=xax-gamepads.service
 After=sys-subsystem-net-devices-%i.device xax-gamepads.service NetworkManager.service
+# A device arriving again must not bypass a confirmed reception stall.
+ConditionPathExists=!/run/xax-wifi-%I/stalled
 StartLimitIntervalSec=60
 StartLimitBurst=5
 
@@ -12,6 +14,7 @@ ExecStart=/usr/local/bin/xax wifi run %I --auto
 ExecStopPost=/usr/local/bin/xax wifi restore %I
 RuntimeDirectory=xax-wifi-%I
 RuntimeDirectoryMode=0700
+RuntimeDirectoryPreserve=yes
 KillMode=mixed
 Restart=on-failure
 # Leave a stalled station available for network recovery.
@@ -28,4 +31,4 @@ InaccessiblePaths=-/home -/root
 PrivateTmp=yes
 
 [Install]
-WantedBy=multi-user.target
+WantedBy=multi-user.target sys-subsystem-net-devices-%i.device
