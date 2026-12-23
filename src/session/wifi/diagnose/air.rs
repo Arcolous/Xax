@@ -128,7 +128,7 @@ impl Summary {
         );
         if !self.independent && self.protected_from_ap > 0 {
             println!(
-                "  Protected TX reports from AP  {} positive, {} negative. Missing status is unknown.",
+                "  Protected TX reports in this capture interval  {} positive, {} negative. Match individual commands by sequence and time.",
                 self.protected_tx_acked, self.protected_tx_failed
             );
         }

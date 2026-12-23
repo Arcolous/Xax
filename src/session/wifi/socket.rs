@@ -95,7 +95,7 @@ fn receive_filter(fd: &OwnedFd, mac: Mac, layout: MonitorLayout) -> io::Result<(
         BPF_ABS, BPF_B, BPF_H, BPF_IND, BPF_JEQ, BPF_JMP, BPF_JSET, BPF_K, BPF_LD, BPF_RET, BPF_W,
     };
     let padded_identify = match layout {
-        MonitorLayout::Reference => false,
+        MonitorLayout::Reference | MonitorLayout::SlimReceiver => false,
         MonitorLayout::Extended => true,
     };
     // Only accept traffic addressed to the Xbox AP, plus kernel TX status
@@ -575,7 +575,11 @@ mod tests {
     #[test]
     #[ignore = "requires Linux Unix datagrams and SO_ATTACH_FILTER"]
     fn linux_wifi_filter_padded_identify_is_generic_only() -> io::Result<()> {
-        for layout in [MonitorLayout::Reference, MonitorLayout::Extended] {
+        for layout in [
+            MonitorLayout::Reference,
+            MonitorLayout::SlimReceiver,
+            MonitorLayout::Extended,
+        ] {
             let (tx, rx) = UnixDatagram::pair()?;
             rx.set_nonblocking(true)?;
             let fd = OwnedFd::from(rx);
@@ -617,6 +621,31 @@ mod tests {
                 }
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires Linux Unix datagrams and SO_ATTACH_FILTER"]
+    fn linux_wifi_filter_delivers_padded_management_status_to_the_slim_decoder() -> io::Result<()> {
+        use super::super::frames::{Kind, Reply, parse};
+        let layout = MonitorLayout::SlimReceiver;
+        let (tx, rx) = UnixDatagram::pair()?;
+        rx.set_nonblocking(true)?;
+        let fd = OwnedFd::from(rx);
+        receive_filter(&fd, AP, layout)?;
+        let rx = UnixDatagram::from(fd);
+        // RATE 6 Mb/s, TX_FLAGS FAIL, DATA_RETRIES, then the management
+        // reply and four zeros. Both the filter and decoder must accept it.
+        let mut data = vec![0, 0, 13, 0, 4, 0x80, 2, 0, 12, 0, 1, 0, 2];
+        data.extend(wire::frame(0x70, AP, [2; 6], &wire::ENCRYPT_CONFIRM));
+        data.extend([0; 4]);
+        tx.send(&data)?;
+        let mut bytes = [0; 128];
+        let n = rx.recv(&mut bytes)?;
+        assert!(matches!(
+            parse(&mut bytes[..n], AP, layout).unwrap().kind,
+            Kind::Sent(Reply::PaddedEncryptionFailure, false)
+        ));
         Ok(())
     }
 

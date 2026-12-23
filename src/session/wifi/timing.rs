@@ -26,8 +26,12 @@ pub(super) struct ProtectedSetup {
     pub polls_before: u32,
     pub polls: u32,
     pub repeated_polls: u32,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub deferred_poll: bool,
     pub queued: usize,
     pub first_ack: Option<bool>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub padded_failure: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub first_rejection: Option<super::ccmp::OpenError>,
     pub submitted: u64,
@@ -125,7 +129,7 @@ impl Tx {
     fn management(reply: Reply) -> Self {
         match reply {
             Reply::Pairing(_) => Self::Pairing,
-            Reply::Encryption => Self::Encryption,
+            Reply::Encryption | Reply::PaddedEncryptionFailure => Self::Encryption,
             Reply::Association | Reply::Reassociation => Self::Association,
             Reply::Metadata { .. } => Self::Other,
         }
@@ -437,7 +441,7 @@ impl Timing {
                 continue;
             }
             eprintln!(
-                "Wi-Fi TX · {label} · {} accepted · {} rejected · {} unconfirmed · read to first submission · {}",
+                "Wi-Fi TX · {label} submissions · {} accepted · {} rejected · {} unconfirmed · read to first submission · {}",
                 flow.accepted,
                 flow.rejected,
                 flow.uncertain,
@@ -457,13 +461,13 @@ impl Timing {
             ] {
                 if delivery.tracked > 0 {
                     eprintln!(
-                        "Wi-Fi nl80211 · {label} · {} ACKs · {} negative reports · {} without matched status",
+                        "Wi-Fi nl80211 · {label} · {} positive reports · {} negative reports · {} without matched status",
                         delivery.acknowledged,
                         delivery.negative,
                         delivery.missing()
                     );
                     eprintln!(
-                        "Wi-Fi nl80211 · {label} submission to ACK · {} · to negative report · {}",
+                        "Wi-Fi nl80211 · {label} submission to positive report · {} · to negative report · {}",
                         delivery.ack.summary(),
                         delivery.no_ack.summary()
                     );

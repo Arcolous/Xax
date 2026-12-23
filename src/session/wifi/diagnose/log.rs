@@ -384,8 +384,12 @@ impl Log {
 
 fn describe(a: &Assessment, cause: End, r: &ResultSummary, comparison: Option<&Comparison>) {
     println!(
-        "  {:?} {:?}  {:?} ({cause:?}) at {:?} after {} ms",
-        a.goal, a.variant, r.grade, r.step, r.elapsed_ms
+        "  {:?} {:?}  {:?} ({cause:?}) at {} after {} ms",
+        a.goal,
+        a.variant,
+        r.grade,
+        r.step.milestone(),
+        r.elapsed_ms
     );
     a.timeline.show(true);
     for (step, grade) in &r.checks {
@@ -423,10 +427,13 @@ fn describe(a: &Assessment, cause: End, r: &ResultSummary, comparison: Option<&C
         }
     }
     if let Some(reason) = r.last_failure {
-        println!("  Last setup failure  {reason:?}");
+        println!("  Last setup failure  {}", reason.failure_label());
     }
     if let Some(ms) = r.first_input_ms {
-        println!("  First encrypted input at {ms} ms, {} reports", r.reports);
+        println!(
+            "  First encrypted input {ms} ms after trial start, {} reports",
+            r.reports
+        );
     } else if r.associations > 0 {
         println!(
             "  {} association attempts, {} polls, {} positive and {} negative TX reports",
@@ -776,7 +783,7 @@ fn read(mut input: impl BufRead, verbose: bool) -> io::Result<overview::Overview
                         row.us
                     ),
                     Evidence::FirstRx { kind, signal_dbm } => println!(
-                        "  @{} µs  First {kind:?} after encryption reply, signal {signal_dbm:?}",
+                        "  @{} µs  First {kind:?} processed after reply submission, signal {signal_dbm:?}",
                         row.us
                     ),
                     Evidence::Overflow { lost } => println!("  Dropped {lost} diagnostic events"),
@@ -784,11 +791,13 @@ fn read(mut input: impl BufRead, verbose: bool) -> io::Result<overview::Overview
                         connected,
                         counters,
                     } => ui::protected(*connected, counters),
-                    Evidence::Failure { reason } => println!("  Setup failure  {reason:?}"),
+                    Evidence::Failure { reason } => {
+                        println!("  Setup failure  {}", reason.failure_label())
+                    }
                     Evidence::Removed { polls } => {
                         println!("  Association ended after {polls} polls")
                     }
-                    Evidence::Step { step } => println!("  @{} µs  {step:?}", row.us),
+                    Evidence::Step { step } => println!("  @{} µs  {}", row.us, step.milestone()),
                     Evidence::Enrollment { state, errno } => println!(
                         "  Pairing  {state:?}{}",
                         errno.map_or(String::new(), |n| format!(" (errno {n})"))
@@ -827,7 +836,7 @@ fn read(mut input: impl BufRead, verbose: bool) -> io::Result<overview::Overview
                         rate_500kbps,
                         retries,
                     } => println!(
-                        "  {reply:?} ACK {ack}, nl80211 {netlink}, rate in 500 kb/s {rate_500kbps:?}, retries {retries:?}"
+                        "  {reply:?} TX report, ACK {ack}, nl80211 {netlink}, rate in 500 kb/s {rate_500kbps:?}, retries {retries:?}"
                     ),
                     Evidence::Transfer {
                         security,

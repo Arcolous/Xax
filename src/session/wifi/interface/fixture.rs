@@ -217,9 +217,6 @@ impl Fixture {
     }
 
     pub fn policy(&self) -> RadioPolicy {
-        if self.receiver {
-            return RadioPolicy::REFERENCE;
-        }
         let hw = &self.report["hardware"];
         let bus = serde_json::from_value(hw["bus"].clone()).ok();
         let id = |field: &str| {
@@ -231,13 +228,17 @@ impl Fixture {
                 }
             })
         };
-        Device {
+        let device = Device {
             driver: self.report["driver"].as_str().map(str::to_owned),
             bus,
             vendor: id("vendor"),
             product: id("product"),
+        };
+        if self.receiver {
+            device.receiver_defaults()
+        } else {
+            device.card_policy(self.tx)
         }
-        .card_policy(self.tx)
     }
 
     pub fn selection(&self) -> Selection {

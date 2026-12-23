@@ -145,6 +145,20 @@ fn diagnostic_setup_counts_zero_packet_numbers_without_advancing_the_link() -> i
     Ok(())
 }
 
+fn discovery_radio(policy: RadioPolicy, trial: bool, diagnostic: bool) -> Wifi<Recording> {
+    let mut radio = Wifi::new(
+        AP,
+        vec![1, 36],
+        Recording {
+            policy,
+            ..Recording::default()
+        },
+    );
+    radio.defer_elite_poll = trial;
+    radio.diagnostic = diagnostic;
+    radio
+}
+
 #[test]
 fn diagnostic_setup_preserves_elite_protected_discovery_and_input() -> io::Result<()> {
     let hello = hello(0, 0x045e, 0x02e3, [2, 3, 2388, 0]);
@@ -158,15 +172,18 @@ fn diagnostic_setup_preserves_elite_protected_discovery_and_input() -> io::Resul
         &[],
     );
     assert_eq!(blob.len(), 286);
-    let exercise = |timing| -> io::Result<_> {
-        let mut radio = Wifi::new(AP, vec![1, 36], Recording::default());
-        radio.diagnostic = timing;
+    let exercise = |policy, trial, timing, delayed| -> io::Result<_> {
+        let mut radio = discovery_radio(policy, trial, timing);
         let mut s = Session::new(&mut radio, false, Instant::now(), Bonds::fixture([FIRST]));
         let identify = gip::packet(4, SYSTEM, 2, &blob);
         begin_discovery_for(&mut s, 1, FIRST, 9, &hello, &identify)?;
         let before = s.r.peers[&1].polls;
         s.wifi_packet(&mut encryption_status(FIRST, true), Instant::now())?;
         s.r.io.error.set(Some(nix::libc::ENOBUFS));
+        if delayed {
+            poll(&mut s, FIRST)?;
+            assert_eq!(s.r.io.error.get(), Some(nix::libc::ENOBUFS));
+        }
         poll(&mut s, FIRST)?; // Busy, leave Pause queued.
         poll(&mut s, FIRST)?;
         poll(&mut s, FIRST)?;
@@ -195,7 +212,8 @@ fn diagnostic_setup_preserves_elite_protected_discovery_and_input() -> io::Resul
         if let Some(trace) = peer.protected_setup.get() {
             assert_eq!(trace.first_ack, Some(true));
             assert_eq!(trace.polls_before, before);
-            assert_eq!(peer.polls - before, 3);
+            assert_eq!(trace.deferred_poll, delayed);
+            assert_eq!(peer.polls - before, 3 + u32::from(delayed));
             assert_eq!(
                 (trace.submitted, trace.identify, trace.metadata_acks),
                 (7, 1, 5)
@@ -216,6 +234,7 @@ fn diagnostic_setup_preserves_elite_protected_discovery_and_input() -> io::Resul
         if timing {
             let (connected, stats) = setups[0];
             assert!(connected);
+            assert_eq!(stats.deferred_poll, delayed);
             assert_eq!(stats.metadata_acks, 5);
             assert!(stats.fresh >= 5);
         }
@@ -223,7 +242,170 @@ fn diagnostic_setup_preserves_elite_protected_discovery_and_input() -> io::Resul
         assert!(s.r.io.changes.borrow().is_empty());
         Ok((s.r.io.frames.take(), s.r.io.rates.take()))
     };
-    assert_eq!(exercise(false)?, exercise(true)?);
+    // The extra poll must leave the sealed frames, ordering, packet
+    // numbers, rates and busy-socket recovery identical to the control.
+    let original = receiver("02e6").receiver_policy(42, 42)?;
+    let slim = receiver("02fe").receiver_policy(42, 42)?;
+    let baseline = exercise(original, false, false, false)?;
+    for timing in [false, true] {
+        for policy in [
+            original,
+            mt7922_card().card_policy(FULL_TX),
+            RadioPolicy::CARD,
+        ] {
+            assert_eq!(exercise(policy, true, timing, false)?, baseline);
+        }
+        assert_eq!(exercise(slim, false, timing, false)?, baseline);
+        assert_eq!(exercise(slim, true, timing, true)?, baseline);
+    }
+    Ok(())
+}
+
+fn begin_elite(s: &mut Session<Wifi<Recording>>, key: u8) -> io::Result<()> {
+    let identity = hello(0, 0x045e, 0x02e3, [2, 3, 2388, 0]);
+    let blob = metadata::gamepad_example((2, 3), 29, false);
+    let identify = gip::packet(4, SYSTEM, 2, &blob);
+    begin_discovery_for(s, 1, FIRST, key, &identity, &identify)
+}
+
+#[test]
+fn diagnostic_setup_slim_defers_one_elite_window_across_feedback_and_retries() -> io::Result<()> {
+    let mut radio = discovery_radio(receiver("02fe").receiver_policy(42, 42)?, true, true);
+    let mut s = Session::new(&mut radio, false, Instant::now(), Bonds::fixture([FIRST]));
+    begin_elite(&mut s, 9)?;
+    let previous = s.r.peers[&1].sequence.get();
+    s.r.io.frames.borrow_mut().clear();
+    let now = Instant::now();
+    let mut wake = packet(FIRST, 0x11c8, &[1, 0]);
+    // Polls 1638 and 1639 bracketed the channel 1 confirmation in the
+    // original receiver recording. Model the first queued at dispatch.
+    wake[30..32].copy_from_slice(&(1638u16 << 4).to_le_bytes());
+    s.wifi_packet(&mut wake, now)?;
+    wake[9] |= 8;
+    s.wifi_packet(&mut wake, now + Duration::from_micros(200))?;
+    let peer = &s.r.peers[&1];
+    assert_eq!(peer.last_seen, now);
+    assert_eq!(peer.sequence.get(), previous);
+    assert_eq!(peer.pending.borrow().len(), 3);
+    assert!(s.r.io.frames.borrow().is_empty());
+    let mut padded = encryption_status(FIRST, true);
+    padded.extend([0; 4]);
+    let feedback = now + Duration::from_millis(1);
+    let events = diagnose::tests::events(|| {
+        s.wifi_packet(&mut padded, feedback)?;
+        padded[8] = 1;
+        s.wifi_packet(&mut padded, feedback)?;
+        s.wifi_packet(&mut padded, feedback)
+    })?;
+    assert!(matches!(
+        events.as_slice(),
+        [
+            Evidence::UnmatchedTx { .. },
+            Evidence::Status {
+                reply: ReplyKind::Encryption,
+                ack: false,
+                netlink: false,
+                ..
+            },
+            Evidence::EncryptionReply {
+                attempt: Confirmation::NegativeAckRetry,
+                submitted: true
+            },
+        ]
+    ));
+    s.wifi_packet(&mut packet(FIRST, 0x70, &wire::ENCRYPT_CONFIRM), feedback)?;
+    assert_eq!(s.r.io.frames.borrow().len(), 2);
+    // The first copy seen of a new poll can itself carry the Retry bit.
+    wake[30..32].copy_from_slice(&(1639u16 << 4).to_le_bytes());
+    s.wifi_packet(&mut wake, now + Duration::from_micros(7950))?;
+    let peer = &s.r.peers[&1];
+    let trace = peer.protected_setup.get().unwrap();
+    assert_eq!(trace.first_ack, Some(false));
+    assert!(trace.padded_failure && trace.deferred_poll);
+    assert_eq!(
+        (peer.polls - trace.polls_before, trace.repeated_polls),
+        (2, 1)
+    );
+    assert_eq!((trace.submitted, trace.identify), (1, 0));
+    assert_eq!(peer.pending.borrow().len(), 2);
+    assert_eq!(s.r.io.frames.borrow().len(), 3);
+    Ok(())
+}
+
+#[test]
+fn diagnostic_setup_slim_silence_expires_and_reconnect_gets_its_own_poll() -> io::Result<()> {
+    let mut radio = discovery_radio(receiver("02fe").receiver_policy(42, 42)?, true, true);
+    let mut s = Session::new(&mut radio, false, Instant::now(), Bonds::fixture([FIRST]));
+    begin_elite(&mut s, 9)?;
+    let now = Instant::now();
+    s.wifi_packet(&mut packet(FIRST, 0x11c8, &[1, 0]), now)?;
+    // Neither a repeat of the skipped poll nor a rejected protected frame
+    // may extend the two-second silence limit.
+    let late = now + Duration::from_secs(1);
+    s.wifi_packet(&mut packet(FIRST, 0x19c8, &[1, 0]), late)?;
+    s.wifi_packet(&mut encrypted(FIRST, 8, 1, &[0; 8]), late)?;
+    let setups = diagnose::tests::setup_events(|| {
+        s.expire_wifi(now + Duration::from_secs(2))?;
+        Ok(())
+    })?;
+    let [(false, stats)] = setups.as_slice() else {
+        panic!("expected a single failed association");
+    };
+    assert!(stats.deferred_poll);
+    assert_eq!(
+        (stats.polls, stats.repeated_polls, stats.invalid),
+        (1, 1, 1)
+    );
+    assert_eq!((stats.submitted, stats.queued), (0, 3));
+    assert!(
+        s.last_disconnect
+            .as_deref()
+            .unwrap()
+            .contains("without an accepted poll or fresh protected data")
+    );
+    assert!(s.r.peers.is_empty());
+    begin_elite(&mut s, 7)?;
+    poll(&mut s, FIRST)?;
+    assert_eq!(s.r.peers[&1].pending.borrow().len(), 3);
+    poll(&mut s, FIRST)?;
+    assert_eq!(s.r.peers[&1].pending.borrow().len(), 2);
+    Ok(())
+}
+
+#[test]
+fn diagnostic_setup_slim_delay_spares_other_pads_fresh_metadata_and_shutdown() -> io::Result<()> {
+    for shutdown in [false, true] {
+        let mut radio = discovery_radio(receiver("02fe").receiver_policy(42, 42)?, true, false);
+        let mut s = Session::new(
+            &mut radio,
+            false,
+            Instant::now(),
+            Bonds::fixture([FIRST, SECOND]),
+        );
+        begin_elite(&mut s, 9)?;
+        begin_protected_discovery(&mut s, 2, SECOND, 7)?;
+        s.r.io.frames.borrow_mut().clear();
+        poll(&mut s, SECOND)?;
+        assert_eq!(s.r.peers[&2].pending.borrow().len(), 2);
+        assert_eq!(s.r.peers[&1].pending.borrow().len(), 3);
+        if shutdown {
+            s.prepare_sleep()?;
+            s.sleep_packet(&mut packet(FIRST, 0x11c8, &[1, 0]), Instant::now())?;
+        } else {
+            let chunk = [4, 0xf0, 5, 2, 0xba, 1, 1, 2];
+            s.wifi_packet(&mut encrypted(FIRST, 9, 1, &chunk), Instant::now())?;
+        }
+        let mut frames = s.r.io.frames.borrow_mut();
+        assert_eq!(frames.len(), 2);
+        let (header, body) = frames[1].split_first_chunk_mut::<26>().unwrap();
+        let (_, command) = ccmp::Key::new(&[9; 16], 1)?.open(header, body).unwrap();
+        if shutdown {
+            assert!(matches!(command, [5, SYSTEM, _, 1, 4]));
+        } else {
+            assert!(matches!(command, [1, SYSTEM, 5, 9, 0, 4, ..]));
+        }
+        assert!(!s.r.peers[&1].defer_first_poll.get());
+    }
     Ok(())
 }
 

@@ -40,9 +40,7 @@ use crate::{power, status, usb};
 pub(crate) use command::{command, port};
 use diagnose::{Confirmation, Evidence, ReplyKind, SetupRx, Step, mark, step};
 use frames::{Incoming, Kind, Rejection, Reply};
-#[cfg(test)]
-use hardware::MonitorLayout;
-use hardware::{ControllerDelivery, RadioPolicy};
+use hardware::{ControllerDelivery, MonitorLayout, RadioPolicy};
 pub(crate) use interface::receiver_wake;
 use interface::{Mode, Plan};
 use peer::{COMMAND_TID, EncryptionReply, Peer};
@@ -180,6 +178,7 @@ struct Wifi<T> {
     trial_start: Option<Instant>,
     // A guided diagnostic may admit only its original test controller.
     diagnostic: bool,
+    defer_elite_poll: bool,
     target: Option<Mac>,
     response_window: Option<u8>,
     stopping: bool,
@@ -223,6 +222,7 @@ impl<T: Air> Wifi<T> {
             #[cfg(test)]
             trial_start: None,
             diagnostic: false,
+            defer_elite_poll: std::env::var("XAX_WIFI_DEFER_ELITE").as_deref() == Ok("1"),
             target: None,
             response_window: None,
             stopping: false,
@@ -399,6 +399,7 @@ impl<T: Air> Session<'_, Wifi<T>> {
         }
         for peer in self.r.peers.values_mut() {
             peer.pending.get_mut().clear();
+            peer.defer_first_poll.set(false);
             peer.tx_failure.set(None);
         }
         for (&id, client) in &mut self.clients.0 {
@@ -483,6 +484,21 @@ impl<T: Air> Session<'_, Wifi<T>> {
                 }
                 station.polls = station.polls.saturating_add(1);
                 if station.polls != 1 || tid != 7 || !station.pending.get_mut().is_empty() {
+                    // A poll already queued alongside the confirmation can
+                    // put Pause in the management reply's wake window.
+                    // Give that window to the reply alone in the Elite trial.
+                    if station.defer_first_poll.take()
+                        && let Some(client) = self.clients.0.get_mut(&slot)
+                        && let Some(id) = client.endpoints.get(&0).and_then(|ep| ep.identity)
+                        && (id.vendor(), id.product()) == (0x045e, 0x02e3)
+                    {
+                        station.last_seen = now;
+                        client.rx_stats.wake(now);
+                        if let Some(trace) = station.protected_setup.get_mut() {
+                            trace.deferred_poll = true;
+                        }
+                        return Ok(None);
+                    }
                     let previous = (station.last_seen, station.sequence.get());
                     station.respond(&self.r.io, now, multiple)?;
                     // Count only consecutive submitted replies before Hello.
@@ -512,7 +528,7 @@ impl<T: Air> Session<'_, Wifi<T>> {
             }
             Kind::Disconnect => Some(Event::Disassociate(slot, peer)),
             Kind::Confirm => Some(Event::Encrypt(slot, peer)),
-            Kind::Sent(Reply::Encryption, acked) => {
+            Kind::Sent(reply @ (Reply::Encryption | Reply::PaddedEncryptionFailure), acked) => {
                 let Some(client) = self.clients.matched(slot, peer, now) else {
                     return Ok(None);
                 };
@@ -525,15 +541,17 @@ impl<T: Air> Session<'_, Wifi<T>> {
                 diagnose::status(ReplyKind::Encryption, acked, cookie.is_some(), None);
                 if let Some(trace) = station.protected_setup.get_mut() {
                     trace.first_ack = Some(acked);
+                    trace.padded_failure = reply == Reply::PaddedEncryptionFailure;
                 }
                 station.encryption_reply.set(EncryptionReply::Closed);
                 // Even one accepted CCMP packet proves the pad switched.
                 // Retry only the management reply, leaving discovery intact.
                 if !acked && client.awaiting_metadata() && client.counters.is_none() {
-                    let defer_log = self.r.io.policy().prioritize_input;
+                    let defer_log = self.r.io.policy().prioritize_input
+                        || reply == Reply::PaddedEncryptionFailure;
                     if !defer_log {
                         eprintln!(
-                            "Slot {slot} · No acknowledgment for encryption reply. Retrying once."
+                            "Slot {slot} · Driver reported no ACK for the encryption reply. Retrying once."
                         );
                     }
                     // Keep potentially blocking log writes out of the reply window.
@@ -543,8 +561,13 @@ impl<T: Air> Session<'_, Wifi<T>> {
                         .is_some();
                     if defer_log {
                         let outcome = if accepted { "submitted" } else { "unconfirmed" };
+                        let padding = if reply == Reply::PaddedEncryptionFailure {
+                            " (four extra zero bytes in TX report)"
+                        } else {
+                            ""
+                        };
                         eprintln!(
-                            "Slot {slot} · No acknowledgment for encryption reply. One retry {outcome}."
+                            "Slot {slot} · Driver reported no ACK for the encryption reply{padding}. One retry {outcome}."
                         );
                     }
                 }
@@ -772,6 +795,9 @@ impl<T: Air> Wireless for Wifi<T> {
         // Session has already checked the link state and replay counter.
         let multiple = !self.stopping && self.peers.len() > 1;
         if let Some(peer) = self.peers.get_mut(&id) {
+            // Fresh data proves the controller has switched. Use its
+            // window immediately, including for protected fragment ACKs.
+            peer.defer_first_poll.set(false);
             if let Some(trace) = peer.protected_setup.get_mut() {
                 timing::ProtectedSetup::receive(&mut trace.fresh, SetupRx::Fresh, None);
             }
@@ -812,6 +838,10 @@ impl<T: Air> Wireless for Wifi<T> {
         let Some(cookie) = self.encryption_reply(peer, attempt)? else {
             return Ok(false);
         };
+        if first && self.defer_elite_poll && self.io.policy().monitor == MonitorLayout::SlimReceiver
+        {
+            station.defer_first_poll.set(true);
+        }
         if self.diagnostic && first {
             station.protected_setup.get_or_init(|| {
                 Box::new(timing::ProtectedSetup {
@@ -1145,7 +1175,11 @@ impl<T: Air> Session<'_, Wifi<T>> {
             {
                 timed_out |= client.connected() && client.retirement().is_none();
                 diagnose::unresponsive();
-                self.signal_lost(slot, "Wi-Fi controller stopped responding", now)?;
+                self.signal_lost(
+                    slot,
+                    "Wi-Fi timeout after 2 s without an accepted poll or fresh protected data",
+                    now,
+                )?;
             } else if client.connected() {
                 still_connected = true;
                 if peer.setup {

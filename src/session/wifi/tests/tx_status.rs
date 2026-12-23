@@ -2,7 +2,24 @@ use super::*;
 
 #[test]
 fn missed_encryption_reply_retries_once_without_restarting_discovery() -> io::Result<()> {
-    let mut radio = Wifi::new(AP, vec![44], Recording::default());
+    check_encryption_retry(RadioPolicy::REFERENCE, &[])
+}
+
+#[test]
+fn encryption_feedback_retries_padded_slim_failure_once_without_restarting_discovery()
+-> io::Result<()> {
+    check_encryption_retry(receiver("02fe").receiver_policy(42, 42)?, &[0; 4])
+}
+
+fn check_encryption_retry(policy: RadioPolicy, padding: &[u8]) -> io::Result<()> {
+    let mut radio = Wifi::new(
+        AP,
+        vec![44],
+        Recording {
+            policy,
+            ..Recording::default()
+        },
+    );
     let mut s = Session::new(&mut radio, false, Instant::now(), Bonds::fixture([FIRST]));
     begin_protected_discovery(&mut s, 1, FIRST, 9)?;
     let associated = s.clients.0[&1].last_association;
@@ -19,7 +36,11 @@ fn missed_encryption_reply_retries_once_without_restarting_discovery() -> io::Re
 
     // The radio reports the miss after Xax has switched to protected Identify.
     let mut missed = encryption_status(FIRST, false);
+    missed.extend(padding);
     s.wifi_packet(&mut missed, associated - Duration::from_millis(1))?;
+    let mut other = encryption_status(SECOND, false);
+    other.extend(padding);
+    s.wifi_packet(&mut other, Instant::now())?;
     assert!(s.r.io.frames.borrow().is_empty());
     for _ in 0..3 {
         s.wifi_packet(&mut missed, Instant::now())?;
@@ -181,7 +202,23 @@ fn rejected_encryption_retry_waits_for_a_new_controller_request() -> io::Result<
 
 #[test]
 fn ack_or_protected_traffic_suppresses_late_encryption_failures() -> io::Result<()> {
-    let mut radio = Wifi::new(AP, vec![44], Recording::default());
+    check_late_failure(RadioPolicy::REFERENCE, &[])
+}
+
+#[test]
+fn encryption_feedback_suppresses_late_padded_slim_failures() -> io::Result<()> {
+    check_late_failure(receiver("02fe").receiver_policy(42, 42)?, &[0; 4])
+}
+
+fn check_late_failure(policy: RadioPolicy, padding: &[u8]) -> io::Result<()> {
+    let mut radio = Wifi::new(
+        AP,
+        vec![44],
+        Recording {
+            policy,
+            ..Recording::default()
+        },
+    );
     let mut s = Session::new(
         &mut radio,
         false,
@@ -197,7 +234,9 @@ fn ack_or_protected_traffic_suppresses_late_encryption_failures() -> io::Result<
     assert!(s.clients.0[&2].awaiting_metadata());
     s.r.io.frames.borrow_mut().clear();
     for mac in [FIRST, SECOND] {
-        s.wifi_packet(&mut encryption_status(mac, false), Instant::now())?;
+        let mut failed = encryption_status(mac, false);
+        failed.extend(padding);
+        s.wifi_packet(&mut failed, Instant::now())?;
     }
     assert!(s.r.io.frames.borrow().is_empty());
     Ok(())

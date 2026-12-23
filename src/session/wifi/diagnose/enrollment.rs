@@ -100,7 +100,7 @@ impl Finding {
                 "Xax submitted a pairing reply. No delivery status or association followed."
             }
             NoAssociationAfterAck => {
-                "A pairing reply was acknowledged but the controller did not associate."
+                "The driver reported an ACK for a pairing reply. No association followed."
             }
             AssociationReplyFailed => {
                 "An association request arrived but Xax could not submit the response."
@@ -119,10 +119,10 @@ impl Finding {
             ApprovalRequired => "The device needed explicit approval. No approval was recorded.",
             Denied => "Device approval was declined. No new pairing was saved.",
             NoEncryptionConfirmation => {
-                "A key was installed but Xax received no encryption confirmation."
+                "Xax installed the link key. No successful encryption reply submission was recorded."
             }
             NoProtectedMetadata => {
-                "Encryption started but protected device identification did not complete."
+                "Xax submitted the encryption reply. Protected device identification did not complete."
             }
             NoInput => "Xax did not receive usable encrypted input after identification.",
             Verified => "Pairing completed and Xax verified encrypted input.",

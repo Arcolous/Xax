@@ -14,7 +14,7 @@ mod uapsd;
 
 use super::hardware::{
     TxCapabilities,
-    tests::{FULL_TX, intel_43f0, intel_card},
+    tests::{FULL_TX, intel_43f0, intel_card, mt7922_card, receiver},
 };
 use super::peer::{EMPTY_INTERVAL, MAX_PENDING};
 use super::*;

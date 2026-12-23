@@ -249,6 +249,66 @@ fn generic_tx_alignment_skips_odd_padding_and_preserves_failure() {
 }
 
 #[test]
+fn encryption_feedback_accepts_only_slim_failed_confirm_with_exact_usb_padding() {
+    let layout = MonitorLayout::SlimReceiver;
+    let mut failed = encryption_status(FIRST, false);
+    failed.extend([0; 4]);
+    assert!(matches!(
+        frames::parse(&mut failed, AP, layout).unwrap().kind,
+        Kind::Sent(Reply::PaddedEncryptionFailure, false)
+    ));
+    // Keep the shared nl80211 decoder exact and all other layouts unchanged.
+    assert!(frames::tx_reply(&failed[11..], AP, false).is_none());
+    for other in [MonitorLayout::Reference, MonitorLayout::Extended] {
+        assert!(matches!(
+            frames::parse(&mut failed, AP, other),
+            Err(Rejection::TxCopy)
+        ));
+    }
+    for n in [1, 2, 3, 5, 8] {
+        let mut copy = encryption_status(FIRST, false);
+        copy.extend(vec![0; n]);
+        assert!(frames::parse(&mut copy, AP, layout).is_err());
+    }
+    // ACK, NOACK, subtype, protection, addresses, fragment, body and each pad byte.
+    for (index, mask) in [
+        (8, 1),
+        (8, 8),
+        (11, 0x60),
+        (12, 0x40),
+        (15, 1),
+        (21, 1),
+        (27, 1),
+        (33, 1),
+        (35, 1),
+        (39, 1),
+        (40, 1),
+        (41, 1),
+        (42, 1),
+    ] {
+        let mut bad = failed.clone();
+        bad[index] ^= mask;
+        assert!(frames::parse(&mut bad, AP, layout).is_err(), "{index}");
+    }
+    for (kind, body) in [
+        (0x70, &wire::PAIR_RESPONSE[..]),
+        (0x10, &wire::ASSOC_RESPONSE[..]),
+        (0x0288, &[6, 0, 4, 0x20, 1, 0][..]),
+    ] {
+        let mut copy = failed[..11].to_vec();
+        copy.extend(wire::frame(kind, AP, FIRST, body));
+        copy.extend([0; 4]);
+        assert!(frames::parse(&mut copy, AP, layout).is_err());
+    }
+    let mut rx = packet(FIRST, 0x70, &wire::ENCRYPT_CONFIRM);
+    rx.extend([0; 4]);
+    assert!(frames::parse(&mut rx, AP, layout).is_err());
+    let mut extended = vec![0, 0, 12, 0, 0, 0x88, 0, 0, 1, 0, 1, 0];
+    extended.extend(&failed[11..]);
+    assert!(frames::parse(&mut extended, AP, layout).is_err());
+}
+
+#[test]
 fn metadata_tx_status_never_reaches_the_input_handler() {
     for flags in [0x02, 0x22] {
         for no_ack in [0, 1] {

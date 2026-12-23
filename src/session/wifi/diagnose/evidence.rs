@@ -694,7 +694,7 @@ pub(super) struct Assessment {
     requested: Option<u64>,
     associated: Option<u64>,
     paired_ms: Option<u64>,
-    verified: bool,
+    reply_submitted: bool,
     station_rx: Option<u64>,
     changed: bool,
     submitted: bool,
@@ -734,7 +734,7 @@ impl Assessment {
             requested: None,
             associated: None,
             paired_ms: None,
-            verified: false,
+            reply_submitted: false,
             station_rx: None,
             changed: false,
             submitted: false,
@@ -766,7 +766,7 @@ impl Assessment {
                         self.sustained_polls = false;
                         self.hello = false;
                         self.installed = false;
-                        self.verified = false;
+                        self.reply_submitted = false;
                         self.protected = None;
                         self.timeline = transport::SetupTimeline::default();
                         self.last_failure = None;
@@ -795,9 +795,9 @@ impl Assessment {
                     }
                     Step::Hello => self.hello = true,
                     Step::Encryption => self.installed = true,
-                    Step::Confirmed => self.verified = self.installed,
+                    Step::Confirmed => self.reply_submitted = self.installed,
                     Step::Input
-                        if self.verified
+                        if self.reply_submitted
                             && self.associated.is_some()
                             && self.seen.contains(&Step::ProtectedMetadata) =>
                     {
@@ -900,7 +900,7 @@ impl Assessment {
     }
 
     pub fn grade(&self, cause: End) -> Grade {
-        let input = self.first.is_some() && self.reports > 0 && self.verified;
+        let input = self.first.is_some() && self.reports > 0 && self.reply_submitted;
         let complete = match self.goal {
             Goal::Radio => self.radio,
             Goal::Pair => self.request && self.submitted && self.enrollment.verified() && input,
@@ -965,6 +965,14 @@ impl Assessment {
             },
         ));
         let mut reached = self.radio && self.goal != Goal::Radio;
+        let metadata = self.seen.contains(&Step::ProtectedMetadata);
+        // Older reports can lack counters, and a live trial can end before
+        // their summary. Require affirmative evidence from this association.
+        let protected_rx = metadata
+            || self.timeline.fresh.is_some()
+            || self
+                .protected
+                .is_some_and(|(_, counters)| counters.fresh > 0);
         for (step, ok) in [
             (
                 Step::Association,
@@ -973,23 +981,15 @@ impl Assessment {
             (Step::Hello, self.hello),
             (Step::Metadata, self.seen.contains(&Step::Metadata)),
             (Step::Authentication, self.installed),
-            (Step::Encryption, self.verified),
-            (
-                Step::ProtectedMetadata,
-                self.seen.contains(&Step::ProtectedMetadata),
-            ),
+            (Step::Encryption, self.reply_submitted),
+            (Step::ProtectedMetadata, metadata),
             (Step::Input, self.first.is_some() && self.reports > 0),
         ] {
             checks.push((
                 step,
                 if !reached {
                     Skipped
-                } else if step == Step::Encryption
-                    && ok
-                    && self
-                        .protected
-                        .is_some_and(|(_, counters)| counters.fresh == 0)
-                {
+                } else if step == Step::Encryption && ok && !protected_rx {
                     // Confirmed records a local submission. Even its TX
                     // ACK does not prove the pad switched to encryption.
                     Inconclusive

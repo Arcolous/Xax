@@ -275,7 +275,7 @@ impl Overview {
             let mode = if direct { "Direct USB" } else { "Linux Wi-Fi" };
             let time = row.time();
             println!(
-                "  {mode} channel {ch}  |  {} associations, {} confirmations, {} protected metadata, {} first inputs. Confirmation to input {time}.",
+                "  {mode} channel {ch}  |  {} associations, {} initial encryption replies submitted, {} protected metadata, {} first inputs. Reply submission to input {time}.",
                 row.connections, row.confirmed, row.metadata, row.inputs
             );
             if let Some(n) = row.reports {
@@ -291,7 +291,7 @@ impl Overview {
             }
             if row.pass + row.failed_setup > 0 {
                 println!(
-                    "    {} passed trials, {} failed between confirmation and input.",
+                    "    {} passed trials, {} failed between reply submission and input.",
                     row.pass, row.failed_setup
                 );
             }
@@ -299,7 +299,7 @@ impl Overview {
         if let Some(i) = self.band_failure() {
             let bands = ["2.4 GHz", "5 GHz"];
             println!(
-                "  In these trials the post-confirmation failure occurred only on {}. {} passed. The channel alone does not establish the cause.",
+                "  In these trials setup failed after reply submission only on {}. {} passed. The channel alone does not establish the cause.",
                 bands[i],
                 bands[1 - i]
             );
@@ -330,7 +330,7 @@ impl Overview {
                 common = true;
                 let (wifi, usb) = if direct { (b, a) } else { (a, b) };
                 println!(
-                    "  Channel {ch}  |  First input after confirmation  Wi-Fi {}/{}  Direct USB {}/{}",
+                    "  Channel {ch}  |  First input after reply submission  Wi-Fi {}/{}  Direct USB {}/{}",
                     wifi.inputs, wifi.confirmed, usb.inputs, usb.confirmed
                 );
                 let (wifi_log, usb_log) = if direct { (other, self) } else { (self, other) };
@@ -350,7 +350,7 @@ impl Overview {
         }
         if !common {
             println!(
-                "  No common channel with observed confirmations on both backends. Band and backend effects cannot be separated."
+                "  No common channel with recorded encryption reply submissions on both backends. Band and backend effects cannot be separated."
             );
             for (wifi, usb) in [(self, other), (other, self)] {
                 if wifi.receiver

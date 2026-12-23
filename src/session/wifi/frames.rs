@@ -71,6 +71,7 @@ pub(super) enum Reply {
     Association,
     Reassociation,
     Encryption,
+    PaddedEncryptionFailure,
     Metadata { sequence: u16, request: u8 },
 }
 
@@ -313,7 +314,7 @@ pub(super) fn tx_reply(mpdu: &[u8], mac: Mac, data_pad: bool) -> Option<(Mac, Re
 
 // Call only after radiotap() has validated the presence words.
 pub(super) fn accepts_tx_layout(rt: &[u8], layout: MonitorLayout) -> bool {
-    layout != MonitorLayout::Reference || (rt[4] & !4 == 0 && rt[5] == 0x80 && rt[7] & 0x80 == 0)
+    layout == MonitorLayout::Extended || (rt[4] & !4 == 0 && rt[5] == 0x80 && rt[7] & 0x80 == 0)
 }
 
 pub(super) fn parse(
@@ -348,7 +349,20 @@ pub(super) fn parse(
         if !accepts_tx_layout(rt, layout) {
             return Err(Rejection::TxCopy);
         }
-        let (peer, mut stage) = tx_reply(mpdu, mac, flags & 0x20 != 0).ok_or(Rejection::TxCopy)?;
+        let (peer, mut stage) = match tx_reply(mpdu, mac, flags & 0x20 != 0) {
+            Some(reply) => reply,
+            // mt76 USB can leave four zero bytes on a monitor copy.
+            // Only an explicit failure can spend the existing retry.
+            // Padded positives remain diagnostic observations.
+            None if layout == MonitorLayout::SlimReceiver && !acked => {
+                let frame = mpdu.strip_suffix(&[0; 4]).ok_or(Rejection::TxCopy)?;
+                let Some((peer, Reply::Encryption)) = tx_reply(frame, mac, false) else {
+                    return Err(Rejection::TxCopy);
+                };
+                (peer, Reply::PaddedEncryptionFailure)
+            }
+            None => return Err(Rejection::TxCopy),
+        };
         if let Reply::Pairing(tx) = &mut stage {
             tx.rate_500kbps = rate.filter(|&r| r != 0);
             tx.retries = retries;

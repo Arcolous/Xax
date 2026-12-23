@@ -33,6 +33,47 @@ pub fn mt7922_card() -> Device {
     }
 }
 
+pub fn receiver(product: &str) -> Device {
+    Device {
+        driver: Some("mt76x2u".into()),
+        bus: Some(Bus::Usb),
+        vendor: Some("045e".into()),
+        product: Some(product.into()),
+    }
+}
+
+#[test]
+fn slim_monitor_requires_the_verified_receiver_and_usb_identity() {
+    let mut slim = receiver("02fe");
+    assert_eq!(
+        slim.receiver_policy(42, 42).unwrap(),
+        RadioPolicy {
+            monitor: MonitorLayout::SlimReceiver,
+            ..RadioPolicy::REFERENCE
+        }
+    );
+    assert!(slim.receiver_policy(42, 43).is_err());
+    assert_eq!(slim.card_policy(FULL_TX), RadioPolicy::CARD);
+    for other in [
+        receiver("02e6"),
+        Device {
+            vendor: Some("1234".into()),
+            ..receiver("02fe")
+        },
+        Device {
+            bus: None,
+            ..receiver("02fe")
+        },
+    ] {
+        assert_eq!(
+            other.receiver_policy(42, 42).unwrap(),
+            RadioPolicy::REFERENCE
+        );
+    }
+    slim.driver = Some("mt7921e".into());
+    assert!(slim.receiver_policy(42, 42).is_err());
+}
+
 #[test]
 fn optional_tx_status_preserves_the_mt7922_and_receiver_paths() {
     let device = Device {

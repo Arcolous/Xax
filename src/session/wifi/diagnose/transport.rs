@@ -157,7 +157,7 @@ pub(super) struct SetupTimeline {
     finished: bool,
     monitor: Option<(u64, MonitorCopy, bool)>,
     rejected: Option<u64>,
-    fresh: Option<u64>,
+    pub(super) fresh: Option<u64>,
     metadata: Option<u64>,
     input: Option<u64>,
 }
@@ -225,7 +225,7 @@ impl SetupTimeline {
         ];
         if times.iter().any(Option::is_some) {
             times.sort_by_key(|entry| entry.map(|(us, _)| us));
-            println!("  Time from first encryption reply");
+            println!("  Time from first encryption reply submission");
             for (us, label) in times.into_iter().flatten() {
                 println!("    {:>8.1} ms  {label}", us as f64 / 1000.);
             }

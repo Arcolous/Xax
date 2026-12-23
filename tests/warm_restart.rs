@@ -60,7 +60,8 @@ fn cycle(port: &str, timeout: Duration) -> io::Result<Duration> {
             Metadata,
             Certificate,
             Finished,
-            Encrypted,
+            ReplySubmitted,
+            ProtectedMetadata,
         }
         let mut stages = std::collections::BTreeMap::new();
         for line in BufReader::new(output).lines().map_while(Result::ok) {
@@ -86,10 +87,10 @@ fn cycle(port: &str, timeout: Duration) -> io::Result<Duration> {
                 continue;
             };
             match event {
-                "wireless device associated" | "disconnected" | "powering off or resetting" => {
+                "wireless device associated" | "powering off or resetting" => {
                     stages.remove(id);
                 }
-                event if event.starts_with("Hello ") => {
+                event if event.starts_with("Hello ") || event.starts_with("disconnected") => {
                     stages.remove(id);
                 }
                 event if warm && event.starts_with("accepted ") => {
@@ -101,11 +102,20 @@ fn cycle(port: &str, timeout: Duration) -> io::Result<Duration> {
                 "verified security Finished" if stages.get(id) == Some(&Stage::Certificate) => {
                     stages.insert(id.to_owned(), Stage::Finished);
                 }
-                "enabled wireless encryption" if stages.get(id) == Some(&Stage::Finished) => {
-                    stages.insert(id.to_owned(), Stage::Encrypted);
+                "submitted encryption reply, awaiting protected metadata"
+                    if stages.get(id) == Some(&Stage::Finished) =>
+                {
+                    stages.insert(id.to_owned(), Stage::ReplySubmitted);
+                }
+                event
+                    if event.starts_with("verified ")
+                        && event.contains(" metadata bytes ")
+                        && stages.get(id) == Some(&Stage::ReplySubmitted) =>
+                {
+                    stages.insert(id.to_owned(), Stage::ProtectedMetadata);
                 }
                 "first input report delivered" => {
-                    let result = if stages.get(id) == Some(&Stage::Encrypted) {
+                    let result = if stages.get(id) == Some(&Stage::ProtectedMetadata) {
                         Ok(())
                     } else {
                         Err(io::Error::other(

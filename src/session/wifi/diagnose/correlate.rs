@@ -166,10 +166,12 @@ impl Delivery {
             }
             if self.xax_polls == Some(0) {
                 if self.polls > 0 {
-                    println!("  Polls continued on the observer but none reached Xax.");
+                    println!(
+                        "  The observer recorded polls. Xax accepted no new polls during protected setup."
+                    );
                 } else {
                     println!(
-                        "  Neither receiver recorded further controller polls after the encryption reply."
+                        "  The observer recorded no further polls after reply submission. Xax accepted no new polls."
                     );
                 }
             }

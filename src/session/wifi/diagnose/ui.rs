@@ -4,6 +4,29 @@ use super::{evidence::*, *};
 
 const LINE: &str = "----------------------------------------------------";
 
+// Keep the original schema labels for saved reports. In the event stream
+// these are host actions, distinct from the scored encryption check.
+impl Step {
+    pub(super) fn milestone(self) -> String {
+        match self {
+            Self::Encryption => "Link key installed".into(),
+            Self::Confirmed => "Encryption reply submitted".into(),
+            Self::ProtectedMetadata => "Protected metadata verified".into(),
+            _ => format!("{self:?}"),
+        }
+    }
+}
+
+impl Reason {
+    pub(super) fn failure_label(self) -> String {
+        match self {
+            Self::Unresponsive => "No accepted poll or fresh protected data for 2 s".into(),
+            Self::NoActiveStatus => "Active status timed out before authentication".into(),
+            _ => format!("{self:?}"),
+        }
+    }
+}
+
 fn title(text: &str) -> String {
     if io::stdout().is_terminal()
         && std::env::var_os("NO_COLOR").is_none()
@@ -146,7 +169,7 @@ pub fn transport(c: &serde_json::Value, verbose: bool) {
             let unconfirmed = count(&tx["unconfirmed"]);
             if accepted != 0 || rejected != 0 || unconfirmed != 0 {
                 println!(
-                    "  {label}  {accepted} accepted, {rejected} rejected, {unconfirmed} unconfirmed"
+                    "  {label} submissions  {accepted} accepted, {rejected} rejected, {unconfirmed} unconfirmed"
                 );
             }
         }
@@ -155,7 +178,8 @@ pub fn transport(c: &serde_json::Value, verbose: bool) {
 
 pub fn protected(connected: bool, c: &timing::ProtectedSetup) {
     let status = match c.first_ack {
-        Some(true) => "ACK",
+        Some(true) => "positive",
+        Some(false) if c.padded_failure => "negative (four extra zero bytes)",
         Some(false) => "negative",
         None => "unknown",
     };
@@ -173,6 +197,9 @@ pub fn protected(connected: bool, c: &timing::ProtectedSetup) {
         c.invalid,
         c.clear
     );
+    if c.deferred_poll {
+        println!("  Elite trial skipped the first eligible poll after reply submission.");
+    }
     if let Some(reason) = c.first_rejection {
         println!(
             "  First protected frame rejection  {}",
@@ -188,24 +215,31 @@ pub fn protected(connected: bool, c: &timing::ProtectedSetup) {
     if connected {
         return;
     }
-    let finding = if c.fresh > 0 {
+    println!("  {}", protected_finding(c));
+}
+
+pub(super) fn protected_finding(c: &timing::ProtectedSetup) -> &'static str {
+    if c.fresh > 0 {
         "Fresh protected data reached Xax. Check metadata, transfer progress and input setup."
     } else if c.authenticated > 0 {
         "Protected data authenticated, but none passed the link and replay checks."
     } else if c.invalid > 0 {
         "Protected frames arrived but failed validation."
     } else if c.clear > 0 {
-        "Clear data continued after the encryption reply. Check the reply status."
+        "Xax saw clear data after submitting the encryption reply. Check the TX report."
     } else if c.polls == 0 && c.repeated_polls > 0 {
         "Only repeated polls reached Xax. They did not open new reply windows."
     } else if c.polls == 0 {
-        "No further polls or data reached Xax. Check monitor drops and compare an independent capture."
+        "Xax recorded no polls or data during protected setup. Check monitor drops and compare an independent capture."
+    } else if c.deferred_poll && c.polls == 1 {
+        "Only the deferred poll arrived. No further window opened for protected commands."
+    } else if c.identify == 0 && c.rejected > 0 {
+        "Xax saw polls and rejected writes. Check send errors for Pause and Identify."
     } else if c.identify == 0 {
-        "Polls continued without a protected Identify submission. Check the queue and send errors."
+        "Xax saw polls but did not submit a protected Identify. Check the available reply windows."
     } else {
-        "Polls continued after encryption. Xax submitted Identify without seeing protected data."
-    };
-    println!("  {finding}");
+        "Xax submitted Identify but recorded no protected response."
+    }
 }
 
 pub fn result(a: &Assessment, end: End, r: &ResultSummary) {
@@ -223,7 +257,7 @@ pub fn result(a: &Assessment, end: End, r: &ResultSummary) {
     if r.grade != Grade::Pass
         && let Some(reason) = r.last_failure
     {
-        println!("  Last setup failure  {reason:?}");
+        println!("  Last setup failure  {}", reason.failure_label());
     }
     if let Some(p) = &r.pairing {
         println!("  {}", p.finding.explain());
@@ -238,11 +272,11 @@ pub fn result(a: &Assessment, end: End, r: &ResultSummary) {
             println!("  Pairing saved.");
         }
     } else if r.grade != Grade::Pass && r.grade != Grade::Skipped {
-        println!("  Last stage {:?} ({end:?})", r.step);
+        println!("  Last stage {} ({end:?})", r.step.milestone());
     }
     if let Some(ms) = r.first_input_ms {
         println!(
-            "  Encrypted input after {:.1} s  |  {} reports",
+            "  First encrypted input {:.1} s after trial start  |  {} reports",
             ms as f64 / 1000.,
             r.reports
         );

@@ -356,17 +356,18 @@ enum Retirement {
 }
 
 impl Retirement {
-    fn message(self) -> &'static str {
+    fn message(self, protected: bool) -> &'static str {
         match self {
             Self::Reset => "controller session reset",
             Self::InactiveStatus => "controller reported inactive status",
             Self::Authentication => "controller authentication timed out",
             Self::SecurityTimeout => "security exchange timed out",
             Self::SecurityFailed => "security exchange failed",
-            Self::ActiveStatus => "timed out awaiting active status",
+            Self::ActiveStatus => "timed out awaiting active status before authentication",
             Self::FirstInput => "timed out waiting for first gamepad input",
             Self::Configuration => "class configuration timed out",
-            Self::Metadata => "timed out waiting for metadata",
+            Self::Metadata if protected => "timed out waiting for protected metadata",
+            Self::Metadata => "timed out waiting for initial metadata",
             Self::RejectedMetadata(reason) => reason,
             Self::InputFailed => "Linux input device failed",
         }
@@ -739,7 +740,11 @@ impl Endpoint {
 
     fn fail(&mut self, route: &Route, test: &mut TriggerTest, reason: Retirement) {
         if route.index != 0 {
-            eprintln!("{}: {}", route.label(&self.name), reason.message());
+            eprintln!(
+                "{}: {}",
+                route.label(&self.name),
+                reason.message(self.protected)
+            );
         }
         self.reset(route, test);
         if route.index == 0 {
@@ -1600,7 +1605,7 @@ impl Endpoint {
                         if acked < total {
                             wifi::diagnose::expired(true, true, acked, total);
                             eprintln!(
-                                "{}: security transfer expired after {acked}/{total} bytes acknowledged",
+                                "{}: security message timed out with GIP acknowledgments for {acked}/{total} bytes",
                                 route.label(&self.name)
                             );
                         }
@@ -2559,7 +2564,10 @@ impl<'a, R: Wireless> Session<'a, R> {
                                 .filter(|peer| peer.slot == id)
                                 .and_then(|peer| peer.pad)
                         };
-                        session_info!("{}: enabled wireless encryption", client.label(id));
+                        session_info!(
+                            "{}: submitted encryption reply, awaiting protected metadata",
+                            client.label(id)
+                        );
                         if let Some(ep) = client.endpoints.get_mut(&0) {
                             let pause = ep.audio.is_none();
                             // Drop every cleartext fragment, pending command and
@@ -2618,7 +2626,7 @@ impl<'a, R: Wireless> Session<'a, R> {
         {
             self.r.disassociate(client.mac)?;
         }
-        self.link_lost(id, reason.message())
+        self.link_lost(id, reason.message(client.link == Link::Encrypted))
     }
     fn link_lost(&mut self, id: u8, reason: &'static str) -> io::Result<()> {
         if let Some(client) = self.clients.0.get_mut(&id)
@@ -2730,14 +2738,17 @@ impl<'a, R: Wireless> Session<'a, R> {
         for id in expired {
             let mac = self.clients.0[&id].mac;
             eprintln!(
-                "{}: timed out enabling wireless encryption, requesting fresh association",
+                "{}: encryption exchange timed out, requesting fresh association",
                 self.clients.0[&id].label(id)
             );
             // The controller can still think it is associated after a warm
             // restart. Only a previously lost link can arm adapter recovery.
             self.reconnects.confirmation_expired(mac, now);
             self.r.disassociate(mac)?;
-            self.remove(id, "encryption confirmation timed out")?;
+            self.remove(
+                id,
+                "timed out before Xax could confirm encryption reply submission",
+            )?;
         }
         let mut abandoned = Vec::new();
         for (&id, client) in &mut self.clients.0 {
@@ -3313,7 +3324,7 @@ mod tests {
                 s.last_disconnect
                     .as_ref()
                     .unwrap()
-                    .ends_with("(timed out awaiting active status)")
+                    .ends_with("(timed out awaiting active status before authentication)")
             );
             assert!(s.clients.0[&1].connected());
 
@@ -5273,7 +5284,7 @@ mod tests {
                 s.last_disconnect
                     .as_ref()
                     .unwrap()
-                    .ends_with("(timed out waiting for metadata)")
+                    .ends_with("(timed out waiting for protected metadata)")
             );
             assert_eq!(s.reconnects.0[0].pad.as_ref().unwrap().until, deadline);
             assert!(s.clients.0[&2].connected());
@@ -5326,7 +5337,7 @@ mod tests {
             assert_eq!(wireless(2).history.reconnects, 0);
             assert_eq!(
                 wireless(0).history.recent_disconnects[0].reason,
-                "timed out waiting for metadata"
+                "timed out waiting for protected metadata"
             );
             assert_eq!(
                 wireless(0).history.recent_disconnects[1].reason,

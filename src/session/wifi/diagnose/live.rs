@@ -172,10 +172,14 @@ impl Sample {
 
     pub fn show(&self, us: u64, verbose: bool) {
         for &(age, step) in &self.milestones {
-            println!("  +{} µs  {step:?}", us.saturating_sub(age));
+            println!("  +{} µs  {}", us.saturating_sub(age), step.milestone());
         }
         for &(age, reason) in &self.failures {
-            println!("  +{} µs  {reason:?}", us.saturating_sub(age));
+            println!(
+                "  +{} µs  {}",
+                us.saturating_sub(age),
+                reason.failure_label()
+            );
         }
         if self.lost != 0 {
             println!("  {} session events omitted", self.lost);

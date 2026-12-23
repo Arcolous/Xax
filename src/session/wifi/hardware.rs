@@ -69,6 +69,9 @@ pub(super) enum Feedback {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum MonitorLayout {
     Reference,
+    // Same radiotap fields as Reference. An encryption failure report
+    // can include four bytes of USB padding after the management frame.
+    SlimReceiver,
     Extended,
 }
 
@@ -162,7 +165,24 @@ impl Device {
                 "Xbox adapter interface changed during discovery",
             ));
         }
-        Ok(RadioPolicy::REFERENCE)
+        Ok(self.receiver_defaults())
+    }
+
+    pub fn receiver_defaults(&self) -> RadioPolicy {
+        // Ordinary USB cards can also bind mt76x2u. Keep unknown devices
+        // and the original receiver on their measured reference path.
+        if self.driver.as_deref() == Some(mediatek::RECEIVER_DRIVER)
+            && self.bus == Some(Bus::Usb)
+            && self.vendor.as_deref() == Some("045e")
+            && self.product.as_deref() == Some("02fe")
+        {
+            RadioPolicy {
+                monitor: MonitorLayout::SlimReceiver,
+                ..RadioPolicy::REFERENCE
+            }
+        } else {
+            RadioPolicy::REFERENCE
+        }
     }
 }
 

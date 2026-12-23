@@ -235,6 +235,12 @@ fn metadata_timeout_requests_one_fresh_association_only_for_a_saved_pad() -> io:
         assert!(!s.r.peers.contains_key(&2));
         assert!(s.r.io.changes.borrow().is_empty());
         assert_eq!(s.r.io.frames.borrow().len(), usize::from(saved));
+        let reason = if protected {
+            "(timed out waiting for protected metadata)"
+        } else {
+            "(timed out waiting for initial metadata)"
+        };
+        assert!(s.last_disconnect.as_deref().unwrap().ends_with(reason));
         if saved {
             assert_eq!(
                 s.r.io.frames.borrow()[0],

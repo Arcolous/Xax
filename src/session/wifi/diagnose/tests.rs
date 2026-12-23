@@ -45,6 +45,13 @@ fn a_submitted_reply_does_not_prove_protected_reception_or_survive_reassociation
     ] {
         a.observe(1, &Evidence::Step { step });
     }
+    // A truncated or older report can have neither a setup summary nor
+    // an input frame. The host submission alone cannot pass encryption.
+    assert!(
+        a.result(1, End::Timeout)
+            .checks
+            .contains(&(Step::Encryption, Grade::Inconclusive))
+    );
     for (fresh, expected) in [(0, Grade::Inconclusive), (1, Grade::Pass)] {
         a.observe(
             2,
@@ -80,6 +87,102 @@ fn a_submitted_reply_does_not_prove_protected_reception_or_survive_reassociation
     );
     assert!(a.protected.is_none());
     assert_eq!(a.result(6, End::Timeout).last_failure, None);
+}
+
+#[test]
+fn setup_milestones_keep_old_event_names_and_require_evidence_from_this_association() {
+    assert_eq!(Step::Encryption.milestone(), "Link key installed");
+    assert_eq!(Step::Confirmed.milestone(), "Encryption reply submitted");
+    assert_eq!(
+        serde_json::to_string(&Step::Confirmed).unwrap(),
+        r#""confirmed""#
+    );
+    assert_eq!(
+        Step::ProtectedMetadata.milestone(),
+        "Protected metadata verified"
+    );
+    let mut a = Assessment::new(Goal::Saved, Variant::Baseline, 0);
+    for (i, proof) in [
+        Evidence::FirstRx {
+            kind: SetupRx::Fresh,
+            signal_dbm: None,
+        },
+        Evidence::Step {
+            step: Step::ProtectedMetadata,
+        },
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let at = i as u64 * 10;
+        for step in [
+            Step::Beacon,
+            Step::Association,
+            Step::Hello,
+            Step::Metadata,
+            Step::Encryption,
+        ] {
+            a.observe(at, &Evidence::Step { step });
+        }
+        a.observe(
+            at + 1,
+            &Evidence::EncryptionReply {
+                attempt: Confirmation::Initial,
+                submitted: true,
+            },
+        );
+        a.observe(
+            at + 2,
+            &Evidence::Step {
+                step: Step::Confirmed,
+            },
+        );
+        a.observe(
+            at + 3,
+            &Evidence::Status {
+                reply: ReplyKind::Encryption,
+                ack: true,
+                netlink: false,
+                rate_500kbps: None,
+                retries: None,
+            },
+        );
+        assert!(
+            a.result(at + 4, End::Timeout)
+                .checks
+                .contains(&(Step::Encryption, Grade::Inconclusive))
+        );
+        a.observe(at + 5, &proof);
+        let result = a.result(at + 6, End::Timeout);
+        assert!(result.checks.contains(&(Step::Encryption, Grade::Pass)));
+        assert_eq!(result.first_input_ms, None);
+        assert_eq!(result.grade, Grade::Fail);
+    }
+}
+
+#[test]
+fn protected_setup_findings_distinguish_missing_windows_from_rejected_writes() {
+    let mut c = timing::ProtectedSetup {
+        deferred_poll: true,
+        polls: 1,
+        queued: 3,
+        ..Default::default()
+    };
+    assert!(ui::protected_finding(&c).contains("deferred poll"));
+    c.polls += 1;
+    c.submitted += 1;
+    c.queued -= 1;
+    assert!(ui::protected_finding(&c).contains("reply windows"));
+    c.rejected += 1;
+    assert!(ui::protected_finding(&c).contains("rejected writes"));
+    c.identify += 1;
+    assert!(ui::protected_finding(&c).contains("submitted Identify"));
+    c.invalid += 1;
+    assert!(ui::protected_finding(&c).contains("failed validation"));
+    c.authenticated += 1;
+    assert!(ui::protected_finding(&c).contains("replay checks"));
+    c.fresh += 1;
+    assert!(ui::protected_finding(&c).contains("Fresh protected data"));
 }
 
 fn config() -> Config {
@@ -949,9 +1052,13 @@ fn receivers_preserve_delivery_and_pairing_policy_and_replay_protected_failure()
         let mut card = simulated();
         card.receiver = true;
         card.report["driver"] = "mt76x2u".into();
+        card.report["hardware"] = serde_json::json!({"bus":"usb","vendor":"045e","product":pid});
         card.mhz = None;
         let selected = card.selection();
-        assert_eq!(card.policy(), RadioPolicy::REFERENCE);
+        assert_eq!(
+            card.policy(),
+            hardware::tests::receiver(pid).receiver_policy(15, 15)?
+        );
         assert!(selected.receiver && selected.dedicated);
         assert!(!selected.try_nl80211 && !selected.adaptive_setup && !selected.extended_monitor);
         assert!(selected.shared_go.is_none());

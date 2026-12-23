@@ -109,7 +109,7 @@ pub(super) fn build_for(radio: Radio<'_>, device: &Path, mode: Mode) -> Value {
     let identity = Device::read(device);
     let tx = capabilities::tx_capabilities(radio.data);
     let policy = if matches!(mode, Mode::Receiver { .. }) {
-        RadioPolicy::REFERENCE
+        identity.receiver_defaults()
     } else {
         identity.card_policy(tx)
     };
