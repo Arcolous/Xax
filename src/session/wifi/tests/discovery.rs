@@ -587,6 +587,78 @@ fn delayed_protected_metadata_supersedes_queued_discovery_before_ack() -> io::Re
 }
 
 #[test]
+fn idle_poll_ack_preserves_delivery_mode_and_command_priority() -> io::Result<()> {
+    for (policy, secure) in [
+        (receiver("02e6").receiver_policy(42, 42)?, false),
+        (RadioPolicy::CARD, true),
+        (intel_card().card_policy(FULL_TX), false),
+    ] {
+        let mut radio = Wifi::new(
+            AP,
+            vec![6],
+            Recording {
+                policy,
+                ..Recording::default()
+            },
+        );
+        let mut s = Session::new(&mut radio, false, Instant::now(), Bonds::fixture([FIRST]));
+        if secure {
+            begin_protected_discovery(&mut s, 1, FIRST, 9)?;
+        } else {
+            s.wifi_packet(&mut packet(FIRST, 0, &[0; 14]), Instant::now())?;
+            let hello = hello(0, 0x045e, 0x02d1, [1, 1, 279, 2]);
+            s.wifi_packet(&mut packet(FIRST, 0x1188, &hello), Instant::now())?;
+        }
+        drain(&mut s, 1)?;
+        let fragment = gip::Reliable::start(4, SYSTEM, 2, vec![7; 186], Instant::now())?;
+        let mut data = if secure {
+            encrypted(FIRST, 9, 1, fragment.packet())
+        } else {
+            packet(FIRST, 0x1188, fragment.packet())
+        };
+        // A busy socket leaves the original ACK queued. It must use the
+        // first poll without spending a retry or adding a second copy.
+        s.r.io.error.set(Some(nix::libc::ENOBUFS));
+        s.wifi_packet(&mut data, Instant::now())?;
+        assert_eq!(s.r.peers[&1].pending.borrow().len(), 1);
+        s.r.io.frames.borrow_mut().clear();
+        let at = Instant::now() + Duration::from_millis(40);
+        let wake = || packet(FIRST, 0x11c8, &[1, 0]);
+        s.wifi_packet(&mut wake(), at)?;
+        assert!(s.r.peers[&1].pending.borrow().is_empty());
+        assert!(!s.clients.0[&1].endpoints[&0].rx.retrying(4));
+        s.wifi_packet(&mut packet(FIRST, 0x19c8, &[1, 0]), at)?;
+        assert_eq!(s.r.io.frames.borrow().len(), 1);
+        let host = policy.delivery == ControllerDelivery::HostManaged;
+        let later = at + Duration::from_millis(8);
+        s.wifi_packet(&mut wake(), later)?;
+        s.expire_wifi(later)?;
+        assert_eq!(s.r.peers[&1].next_empty.is_some(), host);
+        assert_eq!(s.clients.0[&1].endpoints[&0].rx.retrying(4), host);
+        assert!(s.clients.0[&1].endpoints[&0].request.is_some());
+        s.wifi_packet(&mut wake(), later + Duration::from_millis(8))?;
+        let frames = s.r.io.frames.borrow();
+        let acks: Vec<_> = frames.iter().filter(|f| f[0] == 0x88).cloned().collect();
+        assert_eq!(acks.len(), 1 + usize::from(host));
+        if secure && host {
+            assert_ne!(&acks[0][26..34], &acks[1][26..34]);
+        }
+        let key = ccmp::Key::new(&[9; 16], 1)?;
+        for mut frame in acks {
+            let (header, body) = frame.split_first_chunk_mut::<26>().unwrap();
+            assert_eq!(header[1] & 0x40 != 0, secure);
+            let ack = if secure {
+                key.open(header, body).unwrap().1
+            } else {
+                body
+            };
+            assert_eq!(ack, [1, SYSTEM, 2, 9, 0, 4, SYSTEM, 58, 0, 0, 0, 128, 0]);
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn protected_metadata_acks_follow_progress_in_the_same_wake() -> io::Result<()> {
     let mut radio = Wifi::new(AP, vec![36], Recording::default());
     let mut s = Session::new(&mut radio, false, Instant::now(), Bonds::fixture([FIRST]));

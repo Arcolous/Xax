@@ -671,7 +671,7 @@ fn read(mut input: impl BufRead, verbose: bool) -> io::Result<overview::Overview
                     // from a prior attempt. A single variant cannot reconstruct it.
                     if predicted != Some(plan)
                         && verbose
-                        && !(plan.shared && caps.adaptive_setup && a.variant != Variant::Baseline)
+                        && !(caps.adaptive_setup && a.variant != Variant::Baseline)
                     {
                         println!("  Current TX settings for this trial  {predicted:?}");
                     }
@@ -737,6 +737,7 @@ fn read(mut input: impl BufRead, verbose: bool) -> io::Result<overview::Overview
                     }
                     Evidence::Plan { config } if !verbose => ui::settings(config),
                     Evidence::Transport { counters } => ui::transport(counters, verbose),
+                    Evidence::Pacing { sample, selected } => ui::pacing(sample, *selected),
                     _ if !verbose => (),
                     Evidence::Sample {
                         reports,

@@ -367,7 +367,9 @@ impl<T: Air> Session<'_, Wifi<T>> {
             match admission {
                 Admission::Ready => (),
                 Admission::Unsupported => {
-                    let Some(adaptive) = &mut self.r.adaptive else {
+                    let Some(adaptive) =
+                        self.r.adaptive.as_mut().filter(|a| a.permissions.delivery)
+                    else {
                         return Ok(());
                     };
                     adaptive.station_refused(peer, channel);

@@ -22,6 +22,7 @@ fn card(caps: TxCapabilities, preferred: Option<Profile>) -> Wifi<Recording> {
 
 fn preference(tx: Tx, reply: Reply) -> Profile {
     Profile {
+        play: Default::default(),
         go: false,
         down: true,
         channel: 36,
@@ -62,7 +63,7 @@ fn successful_first_identify_keeps_measured_card_and_receiver_rates() -> io::Res
         };
         let mut r = Wifi::new(AP, vec![channel], io);
         r.pairing_support = pairing::Support::select(mode, FULL_TX);
-        if adaptive::eligible(mode, policy) {
+        if policy.adapt.for_mode(mode).delivery {
             r.adaptive = Some(Adaptive::new(mode, FULL_TX, false, true, None));
         }
         let now = Instant::now();
@@ -90,23 +91,33 @@ fn successful_first_identify_keeps_measured_card_and_receiver_rates() -> io::Res
 }
 
 #[test]
-fn only_ordinary_card_defaults_are_adaptive() {
+fn measured_defaults_and_receiver_roles_are_pinned() {
     let receiver = Mode::Receiver {
         ifindex: 42,
         resume: None,
     };
-    assert!(!adaptive::eligible(receiver, RadioPolicy::CARD));
+    assert_eq!(
+        RadioPolicy::CARD.adapt.for_mode(receiver),
+        adaptive::Permissions::PINNED
+    );
     for mode in [Mode::Dedicated(None), Mode::Share, Mode::Independent] {
         for policy in [
             RadioPolicy::REFERENCE,
             hardware::tests::mt7922_card().card_policy(FULL_TX),
             intel_43f0().card_policy(FULL_TX),
-            intel_card().card_policy(FULL_TX),
         ] {
-            assert!(!adaptive::eligible(mode, policy));
+            assert_eq!(policy.adapt.for_mode(mode), adaptive::Permissions::PINNED);
         }
-        assert!(adaptive::eligible(mode, panda().card_policy(FULL_TX)));
-        assert!(adaptive::eligible(mode, RadioPolicy::CARD));
+        for policy in [
+            panda().card_policy(FULL_TX),
+            intel_card().card_policy(FULL_TX),
+            RadioPolicy::CARD,
+        ] {
+            let permissions = policy.adapt.for_mode(mode);
+            assert!(permissions.role && permissions.delivery && permissions.learn);
+            assert_eq!(permissions.station, matches!(mode, Mode::Dedicated(_)));
+            assert_eq!(permissions.channel, mode == Mode::Dedicated(None));
+        }
     }
 }
 
@@ -620,6 +631,7 @@ fn shared_second_controller_refusal_is_local_after_cleanup() -> io::Result<()> {
                 let mut r = connected_shared_card(go);
                 if uapsd {
                     let profile = Profile {
+                        play: Default::default(),
                         go,
                         channel: 36,
                         down: false,
@@ -1054,5 +1066,227 @@ fn pending_station_does_not_block_input_or_admit_stale_requests() -> io::Result<
             }
         );
     }
+    Ok(())
+}
+
+#[test]
+fn unmeasured_intel_starts_with_driver_queues_and_can_recover() -> io::Result<()> {
+    for mode in [Mode::Share, Mode::Independent, Mode::Dedicated(None)] {
+        let policy = intel_card().card_policy(FULL_TX);
+        let mut r = card(FULL_TX, None);
+        r.io.policy = policy;
+        r.adaptive = Some(Adaptive::for_card(
+            mode, policy, FULL_TX, false, false, None,
+        ));
+        r.shared = mode == Mode::Share;
+        let mut now = Instant::now();
+        let mut s = Session::new(&mut r, false, now, Bonds::fixture([FIRST, SECOND]));
+        for expected in [Tx::Uapsd, Tx::Uapsd, Tx::DriverRate] {
+            if let Some(c) = s.clients.0.get_mut(&1) {
+                c.last_association = Instant::now() - Duration::from_secs(3);
+            }
+            s.wifi_packet(&mut packet(FIRST, 0, &[0; 14]), now)?;
+            assert_eq!(s.r.peers[&1].tx, Some(expected));
+            assert_eq!(s.r.peers[&1].delivery, expected.delivery());
+            assert_eq!(
+                s.r.stations.owned.contains_key(&FIRST),
+                expected == Tx::Uapsd
+            );
+            for _ in 0..270 {
+                now += Duration::from_millis(8);
+                s.wifi_packet(&mut packet(FIRST, 0x11c8, &[1, 0]), now)?;
+            }
+            assert_eq!(s.r.peers[&1].tx, Some(expected));
+        }
+        assert_eq!(*s.r.io.stations.borrow(), [(FIRST, true), (FIRST, false)]);
+        s.r.io.station_error.set(Some(EOPNOTSUPP));
+        s.wifi_packet(&mut packet(SECOND, 0, &[0; 14]), now)?;
+        assert_eq!(s.r.peers[&2].tx, Some(Tx::DriverRate));
+        assert!(s.r.stations.owned.is_empty());
+    }
+    Ok(())
+}
+
+#[test]
+fn repeated_association_without_poll_only_reorders_an_idle_dedicated_scan() -> io::Result<()> {
+    for mode in [
+        Mode::Share,
+        Mode::Independent,
+        Mode::Dedicated(Some(36)),
+        Mode::Dedicated(None),
+    ] {
+        let mut r = card(FULL_TX, None);
+        r.adaptive = Some(Adaptive::new(mode, FULL_TX, false, false, None));
+        let now = Instant::now();
+        let mut s = Session::new(&mut r, false, now, Bonds::fixture([FIRST]));
+        for _ in 0..3 {
+            s.wifi_packet(&mut packet(FIRST, 0, &[0; 14]), now)?;
+        }
+        assert!(s.r.io.changes.borrow().is_empty());
+        assert_eq!(s.r.channel(), 36);
+        assert_eq!(s.r.scan[1] == 1, mode == Mode::Dedicated(None));
+    }
+    Ok(())
+}
+
+#[test]
+fn calibrated_gameplay_only_affects_the_verified_controller_after_setup() -> io::Result<()> {
+    use calibration::{Pace, Play};
+    let play = Play {
+        pace: Pace::Short,
+        driver_rate: Some(true),
+    };
+    let profile = Profile {
+        play,
+        ..preference(Tx::Fixed, Reply::Ap)
+    };
+    // The normal second Identify copy may already use a driver rate.
+    // A saved gameplay preference must leave every setup submission intact.
+    let mut baseline = card(FULL_TX, None);
+    connect(
+        &mut Session::new(
+            &mut baseline,
+            false,
+            Instant::now(),
+            Bonds::fixture([FIRST, SECOND]),
+        ),
+        1,
+        FIRST,
+        1,
+    )?;
+    let mut r = card(FULL_TX, Some(profile));
+    let mut s = Session::new(
+        &mut r,
+        false,
+        Instant::now(),
+        Bonds::fixture([FIRST, SECOND]),
+    );
+    connect(&mut s, 1, FIRST, 1)?;
+    assert_eq!(s.r.io.rates, baseline.io.rates);
+    connect(&mut s, 2, SECOND, 2)?;
+    let now = Instant::now();
+    s.expire_wifi(now)?;
+    assert_eq!(s.r.peers[&1].play, Play::default());
+    s.confirm_channel(&interface::Guard::default());
+    for (slot, mac, ms, driver) in [(1, FIRST, 30, true), (2, SECOND, 62, false)] {
+        let before = s.r.io.frames.borrow().len();
+        s.wifi_packet(&mut packet(mac, 0x11c8, &[1, 0]), now)?;
+        let peer = &s.r.peers[&slot];
+        assert_eq!(peer.tx, Some(Tx::Fixed));
+        assert!(peer.meter.is_none());
+        assert_eq!(peer.next_empty, Some(now + Duration::from_millis(ms)));
+        assert_eq!(s.r.io.rates.borrow().last(), Some(&driver));
+        s.wifi_packet(
+            &mut packet(mac, 0x11c8, &[1, 0]),
+            now + Duration::from_millis(ms - 1),
+        )?;
+        assert_eq!(s.r.io.frames.borrow().len(), before + 1);
+    }
+    Ok(())
+}
+
+#[test]
+fn timing_sweep_requires_input_and_a_fresh_reconnect_and_never_changes_setup() -> io::Result<()> {
+    use calibration::{Pace, Play};
+    let mut r = card(FULL_TX, None);
+    r.adaptive = None;
+    r.diagnostic = true;
+    r.calibrate = true;
+    let mut s = Session::new(&mut r, false, Instant::now(), Bonds::fixture([FIRST]));
+    let expected = Play {
+        pace: Pace::Short,
+        driver_rate: None,
+    };
+    for reconnect in [false, true] {
+        connect(&mut s, 1, FIRST, 1)?;
+        let start = Instant::now();
+        s.expire_wifi(start)?;
+        let mut advance = diagnose::tests::pacing_progress(start, reconnect);
+        let events = diagnose::tests::events(|| {
+            assert!(!advance(&mut s, start));
+            let mut now = start;
+            let windows: &[u64] = if reconnect {
+                assert_eq!(s.r.peers[&1].play, expected);
+                &[8]
+            } else {
+                assert!(s.r.peers[&1].meter.is_none());
+                now += Duration::from_secs(12);
+                assert!(!advance(&mut s, now));
+                &[10, 8, 10, 8, 8]
+            };
+            let mut pn = 2;
+            for (index, &ms) in windows.iter().enumerate() {
+                // The recording pad uses real time for movement. Supply
+                // motion on our simulated clock while driving real packets.
+                s.r.peers
+                    .get_mut(&1)
+                    .unwrap()
+                    .meter
+                    .as_mut()
+                    .unwrap()
+                    .motion(true, Some(50));
+                for _ in 0..4000 / ms {
+                    pn += 1;
+                    let data = gip::packet(0x20, 0, (pn % 255 + 1) as u8, &[0; 14]);
+                    now += Duration::from_millis(ms);
+                    s.wifi_packet(&mut encrypted(FIRST, 1, pn, &data), now)?;
+                }
+                assert_eq!(advance(&mut s, now), index + 1 == windows.len());
+            }
+            Ok(())
+        })?;
+        assert_eq!(events.iter().filter(|e|matches!(e,Evidence::Pacing { selected:true, sample } if sample.play == expected)).count(),1);
+        assert_eq!(s.r.peers[&1].play, expected);
+        assert!(s.r.peers[&1].meter.is_none());
+        assert!(s.r.io.changes.borrow().is_empty());
+        s.remove(1, "reconnect")?;
+        s.r.trial_play = expected;
+    }
+    Ok(())
+}
+
+#[test]
+fn disabling_delivery_comparisons_leaves_pairing_and_timing_independent() -> io::Result<()> {
+    let mut policy = RadioPolicy::CARD;
+    policy.adapt.delivery = false;
+    let play = calibration::Play {
+        pace: calibration::Pace::Long,
+        driver_rate: None,
+    };
+    let profile = Profile {
+        play,
+        ..preference(Tx::Fixed, Reply::Monitor)
+    };
+    let a = Adaptive::for_card(
+        Mode::Dedicated(None),
+        policy,
+        FULL_TX,
+        false,
+        true,
+        [(FIRST, profile)],
+    );
+    assert_eq!(a.reply(FIRST, 36), Reply::Monitor);
+    assert_eq!(a.play(FIRST, 36, Tx::Fixed), play);
+    let mut r = card(FULL_TX, None);
+    r.io.policy = policy;
+    r.adaptive = Some(a);
+    let mut s = Session::new(&mut r, false, Instant::now(), Bonds::fixture([FIRST]));
+    connect(&mut s, 1, FIRST, 1)?;
+    s.confirm_channel(&interface::Guard::default());
+    assert_eq!(s.r.peers[&1].tx, None);
+    assert_eq!(s.r.peers[&1].play, play);
+    policy.adapt.delivery = true;
+    policy.adapt.timing = false;
+    policy.adapt.pairing = false;
+    let a = Adaptive::for_card(
+        Mode::Dedicated(None),
+        policy,
+        FULL_TX,
+        false,
+        true,
+        [(FIRST, profile)],
+    );
+    assert_eq!(a.reply(FIRST, 36), Reply::Ap);
+    assert_eq!(a.play(FIRST, 36, Tx::Fixed), calibration::Play::default());
     Ok(())
 }

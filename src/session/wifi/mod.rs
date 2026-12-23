@@ -6,6 +6,7 @@
 //! and owns Linux interfaces. The socket module handles packet I/O.
 //! Stations tracks kernel AP entries independently of each peer's queue.
 mod adaptive;
+mod calibration;
 mod ccmp;
 mod command;
 pub(super) mod diagnose;
@@ -44,8 +45,8 @@ use hardware::{ControllerDelivery, MonitorLayout, RadioPolicy};
 pub(crate) use interface::receiver_wake;
 use interface::{Mode, Plan};
 use peer::{COMMAND_TID, EncryptionReply, Peer};
-pub(crate) use run::receiver;
 use run::run;
+pub(crate) use run::{receiver, receiver_offline};
 use std::{
     collections::BTreeMap,
     io,
@@ -178,6 +179,8 @@ struct Wifi<T> {
     trial_start: Option<Instant>,
     // A guided diagnostic may admit only its original test controller.
     diagnostic: bool,
+    calibrate: bool,
+    trial_play: calibration::Play,
     defer_elite_poll: bool,
     target: Option<Mac>,
     response_window: Option<u8>,
@@ -222,6 +225,8 @@ impl<T: Air> Wifi<T> {
             #[cfg(test)]
             trial_start: None,
             diagnostic: false,
+            calibrate: false,
+            trial_play: calibration::Play::default(),
             defer_elite_poll: std::env::var("XAX_WIFI_DEFER_ELITE").as_deref() == Ok("1"),
             target: None,
             response_window: None,
@@ -300,8 +305,8 @@ impl<T: Air> Session<'_, Wifi<T>> {
             return;
         };
         for (&id, peer) in &mut self.r.peers {
+            let tx = peer.tx.unwrap_or(adaptive.initial);
             if !peer.reported
-                && let Some(tx) = peer.tx
                 && self.clients.0.get(&id).is_some_and(|client| {
                     client.mac == peer.mac && client.input_ready() && client.retirement().is_none()
                 })
@@ -316,15 +321,55 @@ impl<T: Air> Session<'_, Wifi<T>> {
                 } else {
                     None
                 };
-                let observation = adaptive.success(peer.mac, channel, tx, reply);
+                // Resolve timing only after the first encrypted input. A
+                // setup fallback can change the rate after association.
+                peer.play = adaptive.play(peer.mac, channel, tx);
+                let elapsed = self.clients.0[&id].last_association.elapsed().as_millis();
+                let observation = adaptive.success(
+                    peer.mac,
+                    channel,
+                    tx,
+                    peer.play,
+                    reply,
+                    elapsed.min(u128::from(u32::MAX)) as u32,
+                );
                 peer.reported = true;
-                if !self.read_only && adaptive.cacheable {
-                    let mut observations = guard.observations.lock().unwrap();
-                    if observations.len() < usize::from(super::MAX_SLOTS) {
-                        observations.push(observation);
-                    }
-                }
+                adaptive.feedback.push(observation);
+            } else if peer.reported
+                && peer.rated != Some(false)
+                && adaptive.permissions.learn
+                && adaptive.cacheable
+                && !self.read_only
+                && let Some(client) = self.clients.0.get(&id)
+                && let Some(good) = adaptive::quality(client, channel)
+                && peer.rated != Some(good)
+                && (!self.r.shared || guard.station_rx.load(Ordering::Relaxed))
+            {
+                // At most one clean rating and one subsequent degradation
+                // per association. A quiet internet connection is neutral.
+                adaptive.observe(
+                    peer.mac,
+                    channel,
+                    tx,
+                    peer.play,
+                    adaptive::Outcome::Quality(good),
+                );
+                peer.rated = Some(good);
             }
+        }
+        if !adaptive.feedback.is_empty() {
+            if !self.read_only && adaptive.permissions.learn && adaptive.cacheable {
+                let mut queue = guard.observations.lock().unwrap();
+                let room = (usize::from(super::MAX_SLOTS) * 2).saturating_sub(queue.len());
+                queue.extend(
+                    adaptive
+                        .feedback
+                        .drain(..)
+                        .filter(|o| self.bonds.paired().contains_key(&o.peer))
+                        .take(room),
+                );
+            }
+            adaptive.feedback.clear();
         }
     }
 
@@ -499,17 +544,28 @@ impl<T: Air> Session<'_, Wifi<T>> {
                         }
                         return Ok(None);
                     }
+                    // Only an empty host-managed window can carry an early
+                    // cumulative ACK. Leave driver queues and sleep alone.
+                    if station.setup
+                        && !self.r.stopping
+                        && station.delivery == ControllerDelivery::HostManaged
+                        && station.pending.get_mut().is_empty()
+                        && let Some(client) = self.clients.matched(slot, peer, now)
+                        && let Some((protected, ack)) = client.setup_ack_on_poll(now)
+                    {
+                        station.queue(self.r.mac, protected, &ack)?;
+                    }
                     let previous = (station.last_seen, station.sequence.get());
                     station.respond(&self.r.io, now, multiple)?;
-                    // Count only consecutive submitted replies before Hello.
-                    // Gaps during scans and backpressure break the sample.
-                    if self.r.shared
+                    // Only a saved pad with pairing closed can start a trial.
+                    // U-APSD answers empty polls without a host submission.
+                    if station.tx.is_some()
                         && station.key.is_none()
-                        && station.tx == Some(adaptive::Tx::Fixed)
                         && station.last_setup_seq.iter().all(Option::is_none)
                     {
                         if now.saturating_duration_since(previous.0) >= Duration::from_millis(100)
-                            || previous.1 == station.sequence.get()
+                            || (station.delivery == ControllerDelivery::HostManaged
+                                && previous.1 == station.sequence.get())
                             || self.pair.opened_at.is_some()
                             || self.pair.candidate.is_some()
                             || !self.bonds.paired().contains_key(&peer)
@@ -614,12 +670,23 @@ impl<T: Air> Session<'_, Wifi<T>> {
                         .identity
                         .is_some_and(crate::gip::Identity::original_xbox_one)
                 {
+                    // A lost Pause can leave stick reports competing with
+                    // the next fragment. Retry once only if reports persist
+                    // into a stalled transfer and no ACK or command is due.
+                    let retry_pause = !station.pause_retried
+                        && ep.authentication_retrying(now)
+                        && station.pending.get_mut().is_empty();
+                    station.pause_retried |= retry_pause;
                     let route = super::Route {
                         id: slot,
                         index: 0,
                         transmit: &|bytes| self.r.gip(slot, peer, false, bytes),
                     };
-                    ep.acknowledge_start(&route)?;
+                    if retry_pause {
+                        ep.send(&route, 5, crate::gip::SYSTEM, &[1])?;
+                    } else {
+                        ep.acknowledge_start(&route)?;
+                    }
                 }
                 Some(Event::Gip(slot, peer, false, body, signal, None))
             }
@@ -695,7 +762,11 @@ impl<T: Air> Wireless for Wifi<T> {
     fn associate(&mut self, id: u8, peer: Mac) -> io::Result<bool> {
         step(Step::Association);
         let channel = self.channel();
-        let mut tx = self.adaptive.as_ref().map(|a| a.select(peer, channel));
+        let mut tx = self
+            .adaptive
+            .as_ref()
+            .filter(|a| a.permissions.delivery)
+            .map(|a| a.select(peer, channel));
         // A repeat request must leave the existing station and its queues
         // intact if the response is refused.
         if let Some(current) = self.peers.get(&id) {
@@ -725,15 +796,21 @@ impl<T: Air> Wireless for Wifi<T> {
             return sent.map(|_| false);
         }
         diagnose::milestone(diagnose::Milestone::AssociationReply);
-        let mut station = Peer::new(self.mac, peer, delivery);
         // Only a submitted new association replaces the previous window.
         if let Some(previous) = self.peers.get(&id)
             && previous.mac == peer
             && let Some(adaptive) = &mut self.adaptive
             && let Some(rate) = adaptive.finish_poll_trial(previous, channel)
         {
+            if delivery != rate.delivery() {
+                // The previous AP station is ours. Release it only after
+                // the new association response was actually submitted.
+                self.stations.remove(&self.io, peer)?;
+                delivery = rate.delivery();
+            }
             tx = Some(rate);
         }
+        let mut station = Peer::new(self.mac, peer, delivery);
         station.tx = tx;
         self.peers.insert(id, station);
         Ok(true)
@@ -884,6 +961,14 @@ impl<T: Air> Session<'_, Wifi<T>> {
         match frames::parse(bytes, self.r.mac, self.r.io.policy().monitor) {
             Ok(frame) => self.wifi_frame(frame, None, now),
             Err(reason) => {
+                if self.r.calibrate
+                    && reason == Rejection::TxCopy
+                    && let Some(peer) = self.r.peers.values_mut().next()
+                    && let Some(meter) = &mut peer.meter
+                    && meter.status(bytes, self.r.mac, peer.mac).is_some()
+                {
+                    return Ok(());
+                }
                 self.r.io.rejected(reason);
                 if self.r.diagnostic
                     && reason == Rejection::TxCopy
@@ -1033,8 +1118,7 @@ impl<T: Air> Session<'_, Wifi<T>> {
                 // A saved reconnect can end just as the user opens pairing.
                 // Drop only its pre-Hello evidence, preserving proven settings
                 // and the normal Identify policy for this controller.
-                if self.r.shared && (self.pair.opened_at.is_some() || self.pair.candidate.is_some())
-                {
+                if self.pair.opened_at.is_some() || self.pair.candidate.is_some() {
                     let channel = self.r.channel();
                     if let Some(id) = self.clients.existing_slot(peer)
                         && let Some(station) = self.r.peers.get_mut(&id)
@@ -1054,7 +1138,26 @@ impl<T: Air> Session<'_, Wifi<T>> {
                     && matches!(self.clients.0[&id].link, super::Link::Open { deadline } if now < deadline)
                     && self.bonds.admits(peer, now)
                 {
-                    self.r.reply(peer, 0x10, &wire::ASSOC_RESPONSE)?;
+                    if self.r.reply(peer, 0x10, &wire::ASSOC_RESPONSE)?.is_some()
+                        && self.r.peers.len() == 1
+                        && self
+                            .r
+                            .adaptive
+                            .as_ref()
+                            .is_some_and(|a| a.permissions.channel && a.cacheable)
+                        && self.pair.opened_at.is_none()
+                        && self.pair.candidate.is_none()
+                        && self.bonds.paired().contains_key(&peer)
+                    {
+                        // Repeated association with zero polls is different
+                        // from a working receive path with no Hello. Only
+                        // change the order of a future idle scan.
+                        let peer = self.r.peers.get_mut(&id).unwrap();
+                        peer.repeats = peer.repeats.saturating_add(1);
+                        if peer.repeats == 2 {
+                            self.r.prioritize_other_band();
+                        }
+                    }
                     return Ok(());
                 }
                 Some(Event::Associate(peer))
@@ -1190,10 +1293,17 @@ impl<T: Air> Session<'_, Wifi<T>> {
                 client
                     .rx_stats
                     .sample_wifi(now, peer.dropped_audio_periods.get());
-            } else if competing && peer.start_sent {
-                // Leave airtime for simultaneous handshakes after START.
-                // Keep the setup rate and ACK handling through discovery.
-                peer.next_empty.get_or_insert(now);
+            } else if peer.delivery == ControllerDelivery::HostManaged
+                && peer.next_empty.is_none()
+                && ((competing && peer.start_sent) || client.setup_retrying(now))
+            {
+                // A delayed setup can compete with this pad's own empty
+                // replies, even with only one controller. Keep the setup
+                // rate and every command window until input is ready.
+                peer.next_empty = Some(now);
+                if !competing {
+                    session_info!("Slot {slot}.0: spacing empty Wi-Fi replies during setup retry");
+                }
             }
         }
         Ok(timed_out && !still_connected)

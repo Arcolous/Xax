@@ -68,6 +68,105 @@ fn sequence_wrap_and_confirmation_do_not_leak_cleartext_or_drop_protected_frames
 }
 
 #[test]
+fn retry_spaces_only_empty_setup_replies_on_host_managed_radios() -> io::Result<()> {
+    for (policy, product) in [
+        (receiver("02e6").receiver_policy(42, 42)?, 0x02d1),
+        (receiver("02fe").receiver_policy(42, 42)?, 0x02ea),
+        (intel_43f0().card_policy(FULL_TX), 0x02d1),
+        (mt7922_card().card_policy(FULL_TX), 0x02d1),
+        (RadioPolicy::CARD, 0x02ea),
+        (intel_card().card_policy(FULL_TX), 0x02d1),
+    ] {
+        let mut radio = Wifi::new(
+            AP,
+            vec![6],
+            Recording {
+                policy,
+                ..Recording::default()
+            },
+        );
+        let mut s = Session::new(&mut radio, false, Instant::now(), Bonds::fixture([FIRST]));
+        begin_pad_security(&mut s, 1, FIRST, product)?;
+        let wake = || packet(FIRST, 0x11c8, &[1, 0]);
+        let before = Instant::now();
+        s.expire_wifi(before)?;
+        assert!(s.r.peers[&1].next_empty.is_none());
+        let at = before + Duration::from_millis(110);
+        tick_security(&mut s, at)?;
+        s.expire_wifi(at)?;
+        let host = policy.delivery == ControllerDelivery::HostManaged;
+        assert_eq!(s.r.peers[&1].next_empty.is_some(), host);
+        s.r.io.frames.borrow_mut().clear();
+        for ms in [0, 8, 16, 24] {
+            s.wifi_packet(&mut wake(), at + Duration::from_millis(ms))?;
+        }
+        let frames = s.r.io.frames.borrow();
+        assert_eq!(&frames[0][26..30], &[6, 0x30, 1, 58]);
+        assert_eq!(frames.len(), 1 + usize::from(host));
+        assert_eq!(s.r.peers[&1].last_seen, at + Duration::from_millis(24));
+        assert!(s.r.peers[&1].setup);
+    }
+    Ok(())
+}
+
+#[test]
+fn receiver_setup_spacing_never_delays_either_pads_pending_commands() -> io::Result<()> {
+    let policy = receiver("02e6").receiver_policy(42, 42)?;
+    let mut radio = Wifi::new(
+        AP,
+        vec![6],
+        Recording {
+            policy,
+            ..Recording::default()
+        },
+    );
+    let mut s = Session::new(
+        &mut radio,
+        false,
+        Instant::now(),
+        Bonds::fixture([FIRST, SECOND]),
+    );
+    begin_security(&mut s, 1, FIRST)?;
+    begin_security(&mut s, 2, SECOND)?;
+    let at = Instant::now() + Duration::from_millis(110);
+    tick_security(&mut s, at)?;
+    s.expire_wifi(at)?;
+    assert!(s.r.peers[&1].next_empty.is_some());
+    assert!(s.r.peers[&2].next_empty.is_none());
+    drain(&mut s, 1)?;
+    s.r.io.frames.borrow_mut().clear();
+    for mac in [FIRST, SECOND] {
+        s.wifi_packet(&mut packet(mac, 0x11c8, &[1, 0]), at)?;
+    }
+    assert_eq!(s.r.io.frames.borrow().len(), 2);
+    for mac in [SECOND, FIRST] {
+        let reply = gip::packet(6, 0x30, 7, &[0, 0xc1, 0, 1, 0, 0]);
+        s.wifi_packet(
+            &mut packet(mac, 0x1188, &reply),
+            at + Duration::from_millis(8),
+        )?;
+        let frames = s.r.io.frames.borrow();
+        let ack = frames.last().unwrap();
+        assert_eq!(&ack[4..10], &mac);
+        assert_eq!(&ack[26..30], &[1, SYSTEM, 7, 9]);
+    }
+    for mac in [FIRST, SECOND] {
+        s.wifi_packet(
+            &mut packet(mac, 0x11c8, &[1, 0]),
+            at + Duration::from_millis(16),
+        )?;
+        let frames = s.r.io.frames.borrow();
+        let read = frames.last().unwrap();
+        assert_eq!(&read[4..10], &mac);
+        assert_eq!(&read[26..30], &[6, 0x30, 2, 14]);
+        assert!(s.r.io.last_setup.get());
+    }
+    assert_eq!(s.r.io.frames.borrow().len(), 6);
+    assert!(!s.r.io.rates.borrow().iter().any(|&driver| driver));
+    Ok(())
+}
+
+#[test]
 fn simultaneous_handshakes_keep_each_pads_own_ack_window() -> io::Result<()> {
     let mut radio = Wifi::new(AP, vec![44], Recording::default());
     radio.shared = true;

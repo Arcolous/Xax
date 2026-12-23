@@ -261,6 +261,9 @@ enum Confirmation {
 }
 
 impl Link {
+    const CONFIRM_TIMEOUT: Duration = Duration::from_secs(4);
+    const CONFIRM_RETRY: Duration = Duration::from_secs(1);
+
     fn open(now: Instant) -> Self {
         // Bound even silent associations and repeated announcements. Each
         // individual exchange still has its own shorter retry deadline.
@@ -272,8 +275,8 @@ impl Link {
     fn key_installed(sequence: u8, now: Instant) -> Self {
         Self::KeyInstalled {
             sequence,
-            next_retry: now + Duration::from_secs(1),
-            deadline: now + Duration::from_secs(4),
+            next_retry: now + Self::CONFIRM_RETRY,
+            deadline: now + Self::CONFIRM_TIMEOUT,
         }
     }
 
@@ -293,7 +296,7 @@ impl Link {
                 next_retry,
                 ..
             } if now >= *next_retry => {
-                *next_retry = now + Duration::from_secs(1);
+                *next_retry = now + Self::CONFIRM_RETRY;
                 Confirmation::Repeat(*sequence)
             }
             _ => Confirmation::Wait,
@@ -509,6 +512,38 @@ impl Client {
 
     fn input_ready(&self) -> bool {
         self.connected() && self.endpoints.get(&0).is_some_and(|ep| ep.input_seen)
+    }
+
+    fn setup_retrying(&self, now: Instant) -> bool {
+        if let Link::KeyInstalled { deadline, .. } = self.link {
+            return now >= deadline - Link::CONFIRM_TIMEOUT + Link::CONFIRM_RETRY;
+        }
+        self.endpoints.get(&0).is_some_and(|ep| {
+            ep.authentication_retrying(now)
+                || ep
+                    .start_request
+                    .as_ref()
+                    .is_some_and(RequestTimer::retrying)
+                || ep.request.as_ref().is_some_and(|request| {
+                    ep.rx.retrying(4) || (ep.protected && request.retrying())
+                })
+        })
+    }
+
+    fn setup_ack_on_poll(&mut self, now: Instant) -> Option<(bool, gip::Ack)> {
+        let protected = match self.link {
+            Link::Open { deadline } if now < deadline => false,
+            Link::Encrypted => true,
+            _ => return None,
+        };
+        let ep = self
+            .endpoints
+            .get_mut(&0)
+            .filter(|ep| ep.protected == protected)?;
+        let ack = ep
+            .rx
+            .retry_on_poll(now, ep.request.is_some(), ep.auth_deadline)?;
+        Some((protected, ack))
     }
 
     fn stop_outputs(&mut self, id: u8, radio: &impl Wireless) {
@@ -1521,6 +1556,11 @@ impl Endpoint {
         Ok(())
     }
 
+    fn authentication_retrying(&self, now: Instant) -> bool {
+        self.auth_deadline.is_some_and(|deadline| now < deadline)
+            && (self.rx.retrying(6) || self.tx.as_ref().is_some_and(gip::Reliable::retrying))
+    }
+
     fn send_security(&mut self, route: &Route, data: Vec<u8>) -> io::Result<()> {
         self.security_sequence = self.security_sequence.wrapping_add(1).max(1);
         self.tx = Some(route.start_reliable(6, SYSTEM, self.security_sequence, data)?);
@@ -1592,7 +1632,7 @@ impl Endpoint {
             _ => {}
         }
         if let Some(tx) = &mut self.tx {
-            match tx.tick(now) {
+            match tx.tick(now, self.auth_deadline) {
                 Retry::Send => route.send_reliable(tx)?,
                 Retry::Expired => {
                     if tx.command() == ENABLE_PADDLES {

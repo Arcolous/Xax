@@ -295,6 +295,7 @@ pub(super) struct Progress {
     approval: bool,
     sample_at: Instant,
     attempted: bool,
+    sweep: Option<calibration::Sweep>,
 }
 
 impl Progress {
@@ -312,6 +313,7 @@ impl Progress {
             approval: false,
             sample_at: start,
             attempted: false,
+            sweep: None,
         }
     }
     pub fn observe<T: Air>(
@@ -364,10 +366,22 @@ impl Progress {
             return Some(End::Disconnected);
         }
         let elapsed = now.saturating_duration_since(first);
-        let done =
-            elapsed >= Duration::from_secs(if self.goal == Goal::Reconnect { 2 } else { 12 });
+        let reconnect = self.goal == Goal::Reconnect;
+        let measure =
+            s.r.calibrate && (!reconnect || s.r.trial_play != calibration::Play::default());
+        let done = elapsed >= Duration::from_secs(if reconnect { 2 } else { 12 });
         if now == first {
-            if self.goal == Goal::Reconnect {
+            if measure && reconnect {
+                ui::action(
+                    "Move both sticks for 4 seconds",
+                    "Checking the chosen timing on a fresh connection.",
+                );
+            } else if measure {
+                ui::action(
+                    "Move both sticks for up to 32 seconds",
+                    "Keep moving until the comparison ends. Tap a few buttons and feel for the motor pulses.",
+                );
+            } else if reconnect {
                 println!("  Encrypted input received. Checking stability for 2 seconds.");
             } else {
                 ui::action(
@@ -375,9 +389,14 @@ impl Progress {
                     "Keep moving them and tap a few buttons.\nFeel for pulses in the grips and triggers.",
                 );
             }
-            self.deadline = now + Duration::from_secs(20);
+            self.deadline = now + Duration::from_secs(if measure { 40 } else { 20 });
         }
-        if due || now == first || done {
+        let measuring = measure && (done || reconnect);
+        if due
+            || now == first
+            || (done && !measure)
+            || (measuring && self.sweep.as_ref().is_none_or(|s| s.due(now)))
+        {
             let wireless = client.wireless(now);
             let active = client
                 .endpoints
@@ -395,6 +414,55 @@ impl Progress {
                 timing: json!({"polling":wireless.wifi_polling,"driver_delay":wireless.driver_delay,"last_report_ms":wireless.last_report_ms_ago}),
             });
             self.sample_at = now + Duration::from_secs(1);
+            if measuring {
+                use calibration::{Meter, Next, Play, Sweep};
+                // Keep all comparisons on one verified, active host-managed link.
+                if s.r.peers.len() != 1 {
+                    return Some(End::Interrupted);
+                }
+                let rate = s.r.io.policy().driver_rate;
+                let peer = s.r.peers.get_mut(&slot)?;
+                if peer.setup || peer.delivery != ControllerDelivery::HostManaged {
+                    return None;
+                }
+                if reconnect && self.sweep.is_none() {
+                    peer.play = s.r.trial_play;
+                }
+                let reports = wireless.input_reports;
+                let sweep = self
+                    .sweep
+                    .get_or_insert_with(|| Sweep::new(now, reports, rate, reconnect));
+                if let Some(meter) = &mut peer.meter {
+                    meter.motion(active, wireless.driver_delay.map(|delay| delay.max_us));
+                    if !sweep.due(now) {
+                        return None;
+                    }
+                    let sample = peer
+                        .meter
+                        .take()?
+                        .finish(peer.play, reports.saturating_sub(sweep.reports));
+                    let next = sweep.advance(sample);
+                    let selected = next == Next::Verified;
+                    mark(Evidence::Pacing { sample, selected });
+                    ui::pacing(&sample, selected);
+                    match next {
+                        Next::Verified => return Some(End::Done),
+                        Next::Default => {
+                            peer.play = Play::default();
+                            println!(
+                                "  No repeatable timing improvement. Keeping the default timing."
+                            );
+                            return Some(End::Done);
+                        }
+                        Next::Measure(play) => peer.play = play,
+                    }
+                }
+                sweep.reports = reports;
+                sweep.start = now;
+                peer.meter = Some(Meter::new());
+                peer.next_empty = Some(now);
+                return None;
+            }
         }
         if self.goal != Goal::Reconnect
             && !*motors
@@ -423,7 +491,7 @@ impl Progress {
                 }
             }
         }
-        done.then_some(End::Done)
+        (done && !measure).then_some(End::Done)
     }
 }
 

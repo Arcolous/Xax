@@ -62,7 +62,7 @@ impl ModeSupport {
     pub(super) fn for_policy(radio: Radio<'_>, mode: Mode, policy: RadioPolicy) -> Self {
         let primary = ModeSupport::read(radio, mode, policy.shared_role);
         if matches!(mode, Mode::Dedicated(_))
-            && super::super::adaptive::eligible(mode, policy)
+            && policy.adapt.for_mode(mode).role
             && primary.unavailable().is_some()
         {
             let go = ModeSupport::for_role(radio, mode, P2P_GO);
@@ -159,7 +159,7 @@ impl ModeSupport {
         let rejection = match direct {
             Ok(Some(role)) => return Ok(SharedStart::Current(role)),
             Ok(None) => None,
-            Err(e) if low && super::super::adaptive::eligible(Mode::Share, policy) => Some(e),
+            Err(e) if low && policy.adapt.for_mode(Mode::Share).role => Some(e),
             Err(e) => return Err(e),
         };
         let choices = Self::roam_channels(radio, policy.shared_role);
@@ -392,7 +392,7 @@ impl Survey {
         if mode == Mode::Share
             && matches!(self.current, Some(2400..=2500))
             && shared.unavailable().is_some()
-            && super::super::adaptive::eligible(mode, self.policy)
+            && self.policy.adapt.for_mode(mode).role
         {
             println!("  Current channel   {}", shared.describe());
             let choices = ModeSupport::roam_channels(self.radio(), self.policy.shared_role);
@@ -447,7 +447,7 @@ impl Survey {
                 println!("  Controller TX     U-APSD on the Xbox AP · driver-selected rates");
             } else if self.policy.driver_rate {
                 println!("  Controller TX     Host replies · driver-selected rates");
-            } else if super::super::adaptive::eligible(mode, self.policy) {
+            } else if self.policy.adapt.for_mode(mode).delivery {
                 let fallback = if self.tx.new_station && self.tx.ap_uapsd {
                     " · U-APSD eligible on reconnect"
                 } else {
@@ -601,6 +601,7 @@ pub(super) mod tests {
             RadioPolicy {
                 delivery: ControllerDelivery::DriverUapsd,
                 driver_rate: true,
+                lower_idle_station: false,
                 ..RadioPolicy::CARD
             }
         );

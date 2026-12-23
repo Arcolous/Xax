@@ -1,4 +1,4 @@
-//! Guided diagnostics. Saving a verified shared configuration is opt-in.
+//! Guided diagnostics. Saving a verified card configuration is opt-in.
 //! The offline reader shares the policy engine and evidence reducer only.
 mod air;
 mod correlate;
@@ -174,7 +174,7 @@ Radio addresses are replaced. No packet bodies or keys are saved.
 Choose a saved controller, first pairing or a radio-only test.
 Active tests require administrator access and can interrupt Wi-Fi.
 Keep another connection available.
-After a successful shared reconnect, you may be offered the option
+After a successful shared or dedicated reconnect, you may be offered the option
 to remember the verified settings for this controller.
 Without a terminal or with --report-only, only inspect capabilities.
 Xax creates a private JSONL report locally and never uploads it.
@@ -295,15 +295,36 @@ fn from_tray() -> io::Result<()> {
     result.map(drop)
 }
 
-pub(super) fn command(args: &[String]) -> io::Result<()> {
-    if matches!(args, [arg] if arg == "--from-tray") {
+const CALIBRATE_HELP: &str = "Usage: xax wifi calibrate INTERFACE [--output FILE]
+
+Compare settings on a generic computer Wi-Fi card with one controller.
+Use a terminal. Active tests require administrator access and may interrupt
+Wi-Fi. Keep another connection available. Xbox receivers and cards with
+pinned settings are excluded. Choose a saved controller or first pairing.
+Pairing saves a bond even if you decline to remember the settings.
+
+For host replies, move the sticks for up to 32 seconds to compare empty
+reply intervals and gameplay rates. Reconnect the same controller before
+choosing whether to save. Driver-managed replies keep their own timing.
+A private JSONL report stays on this computer. Use xax wifi replay FILE.";
+
+#[derive(Clone, Copy, PartialEq)]
+enum Guide {
+    Report,
+    Diagnose,
+    Calibrate,
+}
+
+pub(super) fn command(args: &[String], calibrate: bool) -> io::Result<()> {
+    let help = if calibrate { CALIBRATE_HELP } else { HELP };
+    if !calibrate && matches!(args, [arg] if arg == "--from-tray") {
         return from_tray();
     }
     if matches!(args,[arg] if matches!(arg.as_str(),"-h"|"--help")) {
-        println!("{HELP}");
+        println!("{help}");
         return Ok(());
     }
-    let invalid = || io::Error::new(io::ErrorKind::InvalidInput, HELP);
+    let invalid = || io::Error::new(io::ErrorKind::InvalidInput, help);
     let (mut target, mut report, mut output) = (None, false, None::<PathBuf>);
     let mut capture = false;
     let mut observer = None;
@@ -311,6 +332,7 @@ pub(super) fn command(args: &[String]) -> io::Result<()> {
     let mut args = args.iter();
     while let Some(arg) = args.next() {
         match arg.as_str() {
+            _ if calibrate && arg.starts_with('-') && arg != "--output" => return Err(invalid()),
             "--report-only" if !report && !capture && observer.is_none() => report = true,
             "--capture" if !capture && !report => capture = true,
             "--observer" if !report && observer.is_none() => {
@@ -364,7 +386,29 @@ pub(super) fn command(args: &[String]) -> io::Result<()> {
     }
     capture |= observer.is_some();
     let interactive = io::stdin().is_terminal() && io::stdout().is_terminal();
+    if calibrate {
+        if target.is_none() {
+            return Err(invalid());
+        }
+        if !interactive {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Wi-Fi calibration requires an interactive terminal",
+            ));
+        }
+    }
     let target = choose(target, interactive)?;
+    if calibrate && !matches!(target, Some(Target::Card(_))) {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "Xbox receivers use their measured settings. Use xax wifi diagnose to test a receiver",
+        ));
+    }
+    let title = if calibrate {
+        "Xax Wi-Fi calibration"
+    } else {
+        "Xax Wi-Fi diagnostics"
+    };
     if capture && !interactive {
         println!("  Capture requires an interactive terminal. Collecting a read-only report.");
     }
@@ -374,7 +418,7 @@ pub(super) fn command(args: &[String]) -> io::Result<()> {
         && !nix::unistd::Uid::effective().is_root()
     {
         let n = t.label();
-        ui::section("Xax Wi-Fi diagnostics");
+        ui::section(title);
         println!(
             "  Active tests on {n} need sudo and can interrupt Wi-Fi.\n  Keep another connection available.\n  Press Enter for a read-only report."
         );
@@ -385,7 +429,7 @@ pub(super) fn command(args: &[String]) -> io::Result<()> {
             let mut cmd = Command::new("sudo");
             cmd.arg("--")
                 .arg(std::env::current_exe()?)
-                .args(["wifi", "diagnose"]);
+                .args(["wifi", if calibrate { "calibrate" } else { "diagnose" }]);
             match t {
                 Target::Card(name) => cmd.arg(name),
                 Target::Receiver(port) => cmd.args(["--port", port]),
@@ -416,7 +460,7 @@ pub(super) fn command(args: &[String]) -> io::Result<()> {
         format!("xax-diagnostic-{}.jsonl", crate::hex(&id)).into()
     };
     let mut log = Log::create(&path)?;
-    ui::section("Xax Wi-Fi diagnostics");
+    ui::section(title);
     println!("  Saving one local report to {}", path.display());
     let stop = crate::stop_signals()?;
     signal_hook::flag::register(signal_hook::consts::SIGHUP, stop.clone())?;
@@ -424,7 +468,13 @@ pub(super) fn command(args: &[String]) -> io::Result<()> {
         Some(target) => guide(
             &mut log,
             target,
-            report,
+            if report {
+                Guide::Report
+            } else if calibrate {
+                Guide::Calibrate
+            } else {
+                Guide::Diagnose
+            },
             &stop,
             capture && !report,
             observer.filter(|_| !report),
@@ -446,7 +496,11 @@ pub(super) fn command(args: &[String]) -> io::Result<()> {
         );
     }
     ui::action(
-        "Attach this file to your Xax issue",
+        if calibrate {
+            "Review the local report with xax wifi replay"
+        } else {
+            "Attach this file to your Xax issue"
+        },
         &format!(
             "{}\nReview the report and optional capture before sharing. Terminal output can contain private details.\nNothing was uploaded.",
             std::path::absolute(&path)?.display()
@@ -458,12 +512,14 @@ pub(super) fn command(args: &[String]) -> io::Result<()> {
 fn guide(
     log: &mut Log,
     target: Target,
-    report: bool,
+    guide: Guide,
     stop: &std::sync::Arc<AtomicBool>,
     mut capture: bool,
     observer: Option<&str>,
     channel: Option<u8>,
 ) -> io::Result<()> {
+    let report = guide == Guide::Report;
+    let calibrate = guide == Guide::Calibrate;
     let (name, adapter, receiver_index) = match target {
         Target::Card(name) => (name, None, None),
         Target::Receiver(port) => {
@@ -554,6 +610,10 @@ fn guide(
             Reason::Ineligible
         },
     )?;
+    if calibrate && (!policy.adapt.timing || !selected.adaptive_setup) {
+        println!("  This card uses measured settings. No calibration or radio changes.");
+        return log.check(Step::Beacon, Grade::Skipped, Reason::Ineligible);
+    }
     if report || !supported {
         return log.check(
             Step::Beacon,
@@ -624,26 +684,34 @@ fn guide(
         println!("  No saved controllers. Choose 2 for first pairing.\n");
     }
     println!(
-        "  [2]  Pair and test a controller\n       Saves the pairing and may replace an existing association.\n  [3]  Test the radio only\n\n  [Enter]  Finish with a read-only report"
+        "  [2]  Pair and test a controller\n       Saves the pairing and may replace an existing association."
     );
-    let prompt = if saved {
+    if !calibrate {
+        println!("  [3]  Test the radio only");
+        println!(
+            "  [c]  Toggle a wireless capture. Only frame headers are saved, with addresses replaced."
+        );
+    }
+    println!("  [Enter]  Finish with a read-only report");
+    let prompt = if calibrate {
+        "Choose a controller test."
+    } else if saved {
         "Select a test [1/2/3/c]."
     } else {
         "Select a test [2/3/c]."
     };
-    println!(
-        "  [c]  Toggle a wireless capture. Only frame headers are saved, with addresses replaced."
-    );
     let goal = loop {
-        println!(
-            "  Wireless capture is {}.",
-            if capture { "on" } else { "off" }
-        );
+        if !calibrate {
+            println!(
+                "  Wireless capture is {}.",
+                if capture { "on" } else { "off" }
+            );
+        }
         match answer(prompt, Some(stop))?.as_str() {
-            "c" => capture = !capture,
+            "c" if !calibrate => capture = !capture,
             "1" if saved => break Goal::Saved,
             "2" => break Goal::Pair,
-            "3" => break Goal::Radio,
+            "3" if !calibrate => break Goal::Radio,
             "" => return log.check(Step::Consent, Grade::Skipped, Reason::Declined),
             "1" => println!("  No controller is saved yet. Choose 2 for first pairing."),
             _ => println!("  Choose a listed number or press Enter for a read-only report."),
@@ -680,6 +748,7 @@ fn guide(
         Step::Station,
         suite::Suite::new(name, mode, adapter.as_ref(), stop, policy, tx, selected),
     )?;
+    suite.calibrate = calibrate;
     suite.run(log, goal, channel)
 }
 

@@ -62,6 +62,7 @@ struct Attempts {
     adaptive: bool,
     progress: u8,
     rejected: [bool; 2],
+    rejected_radios: BTreeSet<(bool, u8, bool)>,
     queue: VecDeque<(Variant, Config)>,
     tried: Vec<Config>,
 }
@@ -74,6 +75,7 @@ impl Attempts {
             adaptive,
             progress: 0,
             rejected: [false; 2],
+            rejected_radios: BTreeSet::new(),
             queue: VecDeque::from([(Variant::Baseline, baseline)]),
             tried: Vec::new(),
         }
@@ -117,7 +119,15 @@ impl Attempts {
             // Startup and association replies precede any data rate choice.
             // Changing rates cannot repair either refusal on this role.
             if cause == End::Error && (!a.radio || a.association_refused()) {
-                self.reject_role(current.go);
+                if current.shared {
+                    self.reject_role(current.go);
+                } else {
+                    // A dedicated role may still work on another band or
+                    // after lowering the idle station. Only veto this tuple.
+                    let key = current.radio();
+                    self.rejected_radios.insert(key);
+                    self.queue.retain(|(_, c)| c.radio() != key);
+                }
             }
             if a.progress() < self.progress {
                 return;
@@ -133,6 +143,9 @@ impl Attempts {
             } else {
                 self.baseline
             };
+            // A comparison changes the conditions under which pacing was
+            // measured. Only the exact reconnect can carry that preference.
+            base.play = calibration::Play::default();
             match variant {
                 OtherRole => base.go = !base.go,
                 StationDown => base.up = false,
@@ -141,6 +154,13 @@ impl Attempts {
                         continue;
                     };
                     base.channel = channel;
+                    // A new band has its own pairing routes. Do not carry
+                    // a monitor or station trial to an unsupported band.
+                    let band = pairing::band(channel);
+                    base.monitor_retry = caps.monitor_retry[band];
+                    base.temporary_station = caps.temporary_station[band];
+                    base.prepare_first_pairing = caps.prepare_first_pairing;
+                    base.monitor_first = false;
                 }
                 _ => (),
             }
@@ -159,6 +179,7 @@ impl Attempts {
             };
             let Some(config) = config else { continue };
             if !self.rejected[usize::from(config.go)]
+                && !self.rejected_radios.contains(&config.radio())
                 && !self.tried.contains(&config)
                 && !self.queue.iter().any(|(_, c)| *c == config)
             {
@@ -172,12 +193,12 @@ impl Attempts {
 // receives the controller address or access to the state directory.
 fn observation(a: &Assessment, peer: Mac) -> Option<adaptive::Observation> {
     let config = a.config?;
-    if !config.shared
-        || !config.up
-        || !a.station_receiving()
+    if (config.shared && (!config.up || !a.station_receiving()))
+        || a.last_failure_is_terminal()
         || a.grade(End::Done) != Grade::Pass
         || a.goal == Goal::Radio
         || a.host_fallback
+        || (config.play != calibration::Play::default() && a.pacing.is_none())
     {
         return None;
     }
@@ -190,11 +211,13 @@ fn observation(a: &Assessment, peer: Mac) -> Option<adaptive::Observation> {
         adaptive::Tx::Fixed
     };
     Some(adaptive::Observation {
+        outcome: adaptive::Outcome::Input(a.input_ms()),
         peer,
         profile: adaptive::Profile {
             go: config.go,
             channel: config.channel,
-            down: false,
+            down: !config.up,
+            play: config.play,
             tx,
             reply: reply.unwrap_or_default(),
         },
@@ -338,6 +361,7 @@ pub(super) struct Suite<'a> {
     target: Option<Mac>,
     motors: bool,
     unsafe_restart: bool,
+    pub(super) calibrate: bool,
 }
 
 struct Run<'a> {
@@ -378,6 +402,7 @@ impl<'a> Suite<'a> {
             target: None,
             motors: false,
             unsafe_restart: false,
+            calibrate: false,
         })
     }
     fn validate(&self) -> io::Result<()> {
@@ -515,6 +540,10 @@ impl<'a> Suite<'a> {
         let device = self.adapter.map_or(dir, usb::Adapter::sysfs);
         let active = power::try_active_lock(&device, Path::new(power::SLEEP))?
             .ok_or_else(|| io::Error::from(io::ErrorKind::Interrupted))?;
+        if self.calibrate && goal == Goal::Saved && bonds.paired().is_empty() {
+            println!("  No saved controller for this profile. Calibration skipped.");
+            return log.check(Step::Profile, Grade::Skipped, Reason::NoProfile);
+        }
         if goal == Goal::Saved && bonds.paired().is_empty() {
             println!(
                 "No saved controller. Running radio checks only. Choose pairing on the next run to add one."
@@ -525,6 +554,9 @@ impl<'a> Suite<'a> {
         if goal != Goal::Radio
             && let Err(e) = crate::check_inputs()
         {
+            if self.calibrate {
+                return log.checked(Step::Inputs, Err(e));
+            }
             log.error(Step::Inputs, &e)?;
             println!("Controller setup is unavailable. Running radio checks only.");
             goal = Goal::Radio;
@@ -542,7 +574,7 @@ impl<'a> Suite<'a> {
         )?;
         let mut shared = log.checked(Step::Prepare, plan.prepare_share(self.name))?;
         let mut observations = Vec::new();
-        let cache = (self.mode == Mode::Share && plan.setup.adaptive && goal != Goal::Radio)
+        let cache = (plan.setup.adapt.learn && goal != Goal::Radio)
             .then(|| adaptive::Cache::open(&plan, native, &bonds))
             .flatten();
         let result = (|| {
@@ -616,10 +648,15 @@ impl<'a> Suite<'a> {
             && first.peer == second.peer
             && first.profile.same_radio(second.profile)
             && first.profile.tx == second.profile.tx
+            && first.profile.play == second.profile.play
             && !self.stop.load(Ordering::Relaxed)
             && !Path::new(power::SLEEP).try_exists()?
         {
-            println!("  Encrypted input and Wi-Fi reception passed on both connections.");
+            println!("  Verified encrypted input on both connections.");
+            if self.mode == Mode::Share {
+                println!("  The Wi-Fi station received traffic on both runs.");
+            }
+            ui::profile(first.profile);
             if matches!(
                 answer(
                     "Remember these settings for this controller on this card? [y/N]",
@@ -631,9 +668,13 @@ impl<'a> Suite<'a> {
                 self.validate()?;
                 if Bonds::open(profile)?.paired().contains_key(&first.peer) {
                     cache.store(observations)?;
-                    println!("  Saved the verified shared Wi-Fi settings.");
+                    println!("  Saved the verified Wi-Fi settings for this mode.");
                 }
             }
+        } else if self.calibrate {
+            println!(
+                "  No settings saved. Saving requires two matching verified connections and a writable card profile."
+            );
         }
         Ok(())
     }
@@ -661,8 +702,7 @@ impl<'a> Suite<'a> {
             .iter()
             .copied()
             .find(|&ch| pairing::band(ch) != pairing::band(run.baseline));
-        let mut attempts =
-            Attempts::new(baseline, other_band, shared && self.selected.adaptive_setup);
+        let mut attempts = Attempts::new(baseline, other_band, self.selected.adaptive_setup);
         let mut comparison = (self.adapter.is_some() && log.trace.is_some() && goal != Goal::Radio)
             .then(|| ReceiverTrials::new(&plan.scan, baseline.channel));
         if let Some(c) = &comparison {
@@ -680,6 +720,7 @@ impl<'a> Suite<'a> {
         }
         let mut first = Some(plan);
         let mut verified = false;
+        let mut chosen_timing = None;
         while let Some((variant, config)) = attempts.next() {
             self.validate()?;
             if interface::connection(&self.path)? != run.link {
@@ -743,7 +784,7 @@ impl<'a> Suite<'a> {
                         End::Changed
                     } else if e.kind() == io::ErrorKind::Interrupted {
                         End::Interrupted
-                    } else if !attempts.adaptive
+                    } else if (!attempts.adaptive || variant == Variant::StationDown)
                         && e.kind() == io::ErrorKind::Unsupported
                         && variant != Variant::Baseline
                     {
@@ -758,6 +799,7 @@ impl<'a> Suite<'a> {
                 }
             };
             let a = log.end(cause)?;
+            let config = a.config.unwrap_or(config);
             if matches!(
                 cause,
                 End::Interrupted | End::Stalled | End::Changed | End::Approval
@@ -765,8 +807,13 @@ impl<'a> Suite<'a> {
                 return outcome.map(drop);
             }
             if cause == End::Ineligible {
-                if attempts.adaptive && a.config.is_none() {
-                    attempts.reject_role(config.go);
+                if attempts.adaptive && a.config.is_none() && variant == Variant::OtherRole {
+                    if config.shared {
+                        attempts.reject_role(config.go);
+                    } else {
+                        attempts.rejected_radios.insert(config.radio());
+                        attempts.queue.retain(|(_, c)| c.radio() != config.radio());
+                    }
                 }
                 continue;
             }
@@ -777,8 +824,20 @@ impl<'a> Suite<'a> {
                 return outcome.map(drop);
             }
             let pass = a.grade(cause) == Grade::Pass;
+            let mut consistent = true;
+            if goal != Goal::Reconnect {
+                chosen_timing = a.pacing;
+            } else if pass && let Some(first) = chosen_timing {
+                consistent = a.pacing.is_some_and(|sample| {
+                    sample.play == first.play && sample.consistent_with(first)
+                });
+                if !consistent {
+                    println!("  Timing did not hold on reconnect. Keeping the previous settings.");
+                }
+            }
             if attempts.adaptive
                 && pass
+                && consistent
                 && let Some(peer) = self.target
                 && let Some(setting) = observation(&a, peer)
             {
@@ -915,9 +974,19 @@ impl<'a> Suite<'a> {
         log.add(Evidence::Plan { config })?;
         self.validate()?;
         let bonds = Bonds::open(run.profile)?;
+        let calibrate = self.calibrate
+            && plan.setup.adapt.timing
+            && !config.driver_uapsd
+            && goal != Goal::Radio;
+        if self.calibrate && config.driver_uapsd {
+            println!("  The driver handles empty replies. Checking setup and reconnect only.");
+        }
         let interfaces = plan.start()?;
         step(Step::Bind);
         let mut socket = socket::Socket::bind(interfaces, run.profile)?;
+        if calibrate {
+            socket.observe_empty(run.profile)?;
+        }
         socket.enable_timing(run.profile);
         socket.beacon(false)?;
         socket.interfaces.check()?;
@@ -925,6 +994,8 @@ impl<'a> Suite<'a> {
         log.flush()?;
         let mut radio = Wifi::new(run.profile, vec![channel], socket);
         radio.shared = self.mode == Mode::Share;
+        radio.calibrate = calibrate;
+        radio.trial_play = config.play;
         radio.pairing_support = pairing_support;
         log.monitor(
             radio.io.interfaces.monitor,
@@ -1087,6 +1158,95 @@ mod tests {
         let caps = fixture.selection();
         let config = Config::select(caps, Goal::Saved, Baseline, true, false, 36, true).unwrap();
         (caps, config)
+    }
+
+    #[test]
+    fn dedicated_trials_keep_station_down_while_comparing_rates_and_reconnecting() {
+        let (caps, shared) = generic();
+        let base = Config {
+            shared: false,
+            ..shared
+        };
+        let mut attempts = Attempts::new(base, Some(1), true);
+        assert_eq!(attempts.next(), Some((Baseline, base)));
+        let mut a = Assessment::new(Goal::Saved, Baseline, 0);
+        a.config = Some(base);
+        a.radio = true;
+        a.observe(
+            1,
+            &Evidence::Step {
+                step: Step::Association,
+            },
+        );
+        // Silence alone cannot select a rate or lower a station.
+        assert!(a.comparisons(End::Timeout, caps).is_empty());
+        a.observe(
+            2,
+            &Evidence::Enrollment {
+                state: Milestone::AssociationReply,
+                errno: None,
+            },
+        );
+        assert_eq!(
+            a.comparisons(End::Timeout, caps),
+            [StationDown, OtherRole, OtherBand]
+        );
+        attempts.compare(&a, End::Timeout, caps);
+        let down = Config { up: false, ..base };
+        assert_eq!(attempts.next(), Some((StationDown, down)));
+        a.config = Some(down);
+        a.observe(3, &Evidence::Step { step: Step::Hello });
+        attempts.compare(&a, End::Timeout, caps);
+        let driver = Config {
+            driver_rate: true,
+            ..down
+        };
+        assert_eq!(attempts.next(), Some((DriverRate, driver)));
+        a.config = Some(driver);
+        for step in [
+            Step::Encryption,
+            Step::Confirmed,
+            Step::ProtectedMetadata,
+            Step::Input,
+        ] {
+            a.observe(4, &Evidence::Step { step });
+        }
+        a.reports = 8;
+        let first = observation(&a, [2; 6]).unwrap();
+        assert!(first.profile.down && first.profile.tx == adaptive::Tx::DriverRate);
+        attempts.reconnect(DriverRate, driver);
+        assert_eq!(attempts.next(), Some((DriverRate, driver)));
+        assert!(attempts.next().is_none());
+        a.goal = Goal::Reconnect;
+        assert_eq!(observation(&a, [2; 6]).unwrap().profile, first.profile);
+    }
+
+    #[test]
+    fn a_dedicated_beacon_refusal_excludes_only_that_radio_and_rechecks_band_support() {
+        let (mut caps, shared) = generic();
+        caps.monitor_retry[0] = false;
+        caps.temporary_station[0] = false;
+        let base = Config {
+            shared: false,
+            ..shared
+        };
+        let mut attempts = Attempts::new(base, Some(1), true);
+        attempts.next();
+        let mut a = Assessment::new(Goal::Pair, Baseline, 0);
+        a.config = Some(base);
+        a.stage = Step::StartAp;
+        attempts.compare(&a, End::Error, caps);
+        let (variant, other) = attempts.next().unwrap();
+        assert_eq!(variant, OtherBand);
+        assert_eq!(other.channel, 1);
+        assert_eq!(other.pairing(), pairing::Support::ApOnly);
+        assert!(attempts.queue.iter().any(|(_, c)| !c.up && c.channel == 36));
+        assert!(
+            attempts
+                .queue
+                .iter()
+                .all(|(_, c)| c.radio() != base.radio())
+        );
     }
 
     #[test]

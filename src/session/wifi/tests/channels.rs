@@ -531,6 +531,16 @@ fn shared_mode_measures_stable_and_stalled_windows_without_retuning() -> io::Res
             };
             assert_eq!(passive.quality, expected);
             assert_eq!(guard.passive_quality(), expected);
+            let rating = adaptive::quality(&s.clients.0[&1], 161);
+            assert_eq!(
+                rating,
+                match n / 625 {
+                    3 => Some(true),
+                    5 => Some(false),
+                    _ => None,
+                }
+            );
+            assert_eq!(adaptive::quality(&s.clients.0[&1], 36), None);
             assert_eq!(view.channel, Some(161));
             assert!(view.channel_optimization.is_none());
             assert!(s.pair.next_scan.is_none());

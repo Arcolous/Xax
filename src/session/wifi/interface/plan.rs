@@ -10,7 +10,7 @@ use capabilities::{ModeSupport, SharedStart};
 pub(in crate::session::wifi) struct Setup {
     pub policy: RadioPolicy,
     pub pairing: [pairing::Support; 2],
-    pub adaptive: bool,
+    pub adapt: super::super::adaptive::Permissions,
 }
 
 impl Setup {
@@ -18,7 +18,7 @@ impl Setup {
         Self {
             policy,
             pairing: pairing::Support::select(mode, tx),
-            adaptive: super::super::adaptive::eligible(mode, policy),
+            adapt: policy.adapt.for_mode(mode),
         }
     }
 }
@@ -59,10 +59,7 @@ impl IndependentRole {
         primary: u32,
         scan: &[u8],
     ) -> Option<Self> {
-        if !radio.multi()
-            || !super::super::adaptive::eligible(Mode::Independent, policy)
-            || policy.shared_role != SharedRole::Automatic
-        {
+        if !radio.multi() || !policy.adapt.role || policy.shared_role != SharedRole::Automatic {
             return None;
         }
         let role = if primary == AP { P2P_GO } else { AP };
@@ -148,8 +145,8 @@ pub(in crate::session::wifi) fn rejection(e: &io::Error) -> Option<&Refused> {
     e.get_ref()?.downcast_ref()
 }
 
-// With no alternate role, a rejected beacon can still be specific to
-// the primary frequency. Never retune a shared or user-pinned channel.
+// A rejected beacon can be specific to the primary frequency. Never
+// retune a shared or user-pinned channel.
 fn alternate_channel(mode: Mode, scan: &[u8], error: &io::Error) -> Option<u8> {
     let failed = rejection(error)?.channel?;
     if mode != Mode::Dedicated(None) {
@@ -722,6 +719,7 @@ impl Plan {
             self.parent,
             self.mac,
         );
+        let adapt = self.setup.adapt;
         let (policy, tx, go) = (self.setup.policy, self.tx, self.is_go());
         let preference = self.preference.clone();
         let path = Path::new("/sys/class/net").join(&name);
@@ -753,7 +751,7 @@ impl Plan {
         {
             return Err(station_changed());
         }
-        if let Some(other) = retry.independent.take() {
+        if let Some(other) = retry.independent.take().filter(|_| adapt.role) {
             if let Some((role, handoff)) = other.after_refusal(&mut retry.scan, go, scan[0])? {
                 retry.ap_role = role;
                 retry.handoff = handoff;
@@ -769,19 +767,23 @@ impl Plan {
         retry.use_saved(mac)?;
         retry.preference = preference;
         prefer_channel(&mut retry.scan, scan[0]);
-        if retry.is_go() == go
-            && let Err(e) = retry.alternate_role()
-        {
-            if super::super::is_station_change(&e) {
-                return Err(e);
-            }
-            let Some(channel) = alternate_channel(mode, &retry.scan, &first)
-                .filter(|_| e.kind() == io::ErrorKind::Unsupported)
-            else {
-                return Err(first);
-            };
+        // A refused beacon or basic rate can be band-specific. Keep
+        // the proven interface combination if a different band is legal.
+        let channel = alternate_channel(mode, &retry.scan, &first)
+            .filter(|_| adapt.channel && retry.is_go() == go);
+        if let Some(channel) = channel {
             retry.scan.retain(|&ch| ch != scan[0]);
             prefer_channel(&mut retry.scan, channel);
+        } else if !adapt.role {
+            return Err(first);
+        } else if retry.is_go() == go
+            && let Err(e) = retry.alternate_role()
+        {
+            return Err(if e.kind() == io::ErrorKind::Unsupported {
+                first
+            } else {
+                e
+            });
         }
         if cancelled()? {
             return Err(io::ErrorKind::Interrupted.into());

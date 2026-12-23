@@ -338,11 +338,11 @@ impl Fixture {
         );
         Selection {
             receiver: self.receiver,
-            adaptive_setup: setup.adaptive,
+            adaptive_setup: setup.adapt.delivery,
             driver_uapsd: policy.delivery == ControllerDelivery::DriverUapsd,
             driver_rate: policy.driver_rate,
             prepare_first_pairing: policy.prepare_first_pairing,
-            retry_missed_pairing: policy.retry_missed(setup.adaptive),
+            retry_missed_pairing: policy.retry_missed(setup.adapt.pairing),
             can_test_uapsd: policy.diagnostics && self.tx.new_station && self.tx.ap_uapsd,
             require_go: matches!(policy.shared_role, SharedRole::RequireGroupOwner(_)),
             shared_go: if self.receiver { None } else { shared_go },

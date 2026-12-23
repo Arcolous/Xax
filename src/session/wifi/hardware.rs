@@ -10,6 +10,7 @@ mod intel;
 mod mediatek;
 mod qualcomm;
 
+use super::adaptive::Permissions;
 use std::fmt;
 
 #[cfg(test)]
@@ -96,6 +97,8 @@ impl fmt::Display for WakeHint {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) struct RadioPolicy {
+    pub adapt: Permissions,
+    pub lower_idle_station: bool,
     pub wake_hint: WakeHint,
     pub shared_role: SharedRole,
     pub reception: ReceptionCheck,
@@ -116,6 +119,8 @@ impl RadioPolicy {
 
     // Both reference radios have measured monitor layouts and reply timing.
     pub const REFERENCE: Self = Self {
+        adapt: Permissions::PINNED,
+        lower_idle_station: false,
         wake_hint: WakeHint::Unknown,
         shared_role: SharedRole::Automatic,
         reception: ReceptionCheck::Standard,
@@ -130,6 +135,8 @@ impl RadioPolicy {
     };
 
     pub const CARD: Self = Self {
+        adapt: Permissions::CARD,
+        lower_idle_station: true,
         wake_hint: WakeHint::Unknown,
         shared_role: SharedRole::Automatic,
         reception: ReceptionCheck::Standard,

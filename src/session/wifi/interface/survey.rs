@@ -148,7 +148,7 @@ impl Survey {
         // A blocked or busy probe can finish before planning. In that case
         // still require hardware support here, including any legal destination.
         if let (Mode::Share, Some(mhz)) = (mode, current)
-            && super::super::adaptive::eligible(mode, policy)
+            && policy.adapt.for_mode(mode).role
         {
             if probe {
                 let support = survey.support(mode);
@@ -161,19 +161,17 @@ impl Survey {
         }
         if !probe && busy(&path, phy, false)? {
             let cause = io::Error::other("another interface is active on this radio");
-            return Err(
-                if mode.is_shared() && super::super::adaptive::eligible(mode, policy) {
-                    Admission::Occupied { phy, busy: true }.refusal(cause)
-                } else {
-                    cause
-                },
-            );
+            return Err(if mode.is_shared() && policy.adapt.for_mode(mode).role {
+                Admission::Occupied { phy, busy: true }.refusal(cause)
+            } else {
+                cause
+            });
         }
         Ok(survey)
     }
 
     pub(super) fn channel_refusal(&self, cause: io::Error) -> io::Error {
-        if super::super::adaptive::eligible(Mode::Share, self.policy)
+        if self.policy.adapt.for_mode(Mode::Share).role
             && !super::super::is_station_change(&cause)
             && matches!(
                 cause.kind(),

@@ -188,6 +188,7 @@ fn protected_setup_findings_distinguish_missing_windows_from_rejected_writes() {
 fn config() -> Config {
     Config {
         shared: false,
+        play: Default::default(),
         go: false,
         channel: 36,
         up: true,
@@ -424,6 +425,9 @@ pub(in crate::session::wifi) fn first_pair_failure(
 fn test_comparisons_follow_evidence_and_stop_on_stalls() {
     use Variant::*;
     let mut caps = simulated().selection();
+    // Exercise the non-adaptive comparison rules explicitly. The simulated
+    // iwlwifi device now qualifies for progressive trials.
+    caps.adaptive_setup = false;
     caps.driver_uapsd = false;
     caps.driver_rate = false;
     let mut a = Assessment::new(Goal::Pair, Baseline, 0);
@@ -751,7 +755,17 @@ fn wake_gap_comparison_needs_recent_activity_and_stops_after_a_carrier_change() 
     let mut a = Assessment::new(Goal::Saved, Variant::Baseline, 0);
     let caps = simulated().selection();
     a.observe(1, &Evidence::Plan { config: config() });
-    a.observe(2, &Evidence::Step { step: Step::Beacon });
+    for step in [
+        Step::Beacon,
+        Step::Association,
+        Step::Hello,
+        Step::Encryption,
+        Step::Confirmed,
+        Step::ProtectedMetadata,
+        Step::Input,
+    ] {
+        a.observe(2, &Evidence::Step { step });
+    }
     for (us, active, gap) in [(3, false, 400_000), (4, true, 249_999), (5, true, 250_000)] {
         a.observe(
             us,
@@ -1294,4 +1308,171 @@ fn replay_understands_dual_traces_and_session_only_usb_without_packet_files() ->
     replay(&wifi, true)?;
     compare(&wifi, &usb)?;
     fs::remove_dir_all(dir)
+}
+
+#[test]
+fn calibration_requires_one_card_and_rejects_receiver_or_capture_options() {
+    for args in [
+        vec![],
+        vec!["--port", "1-2"],
+        vec!["--from-tray"],
+        vec!["wlan0", "wlan1"],
+        vec!["wlan0", "--report-only"],
+        vec!["wlan0", "--capture"],
+        vec!["wlan0", "--channel", "36"],
+        vec!["wlan0", "--observer", "wlan1"],
+    ] {
+        let args = args.into_iter().map(String::from).collect::<Vec<_>>();
+        let err = command(&args, true).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert!(err.to_string().contains("calibrate INTERFACE"));
+    }
+}
+
+#[test]
+fn replay_retains_only_verified_timing_and_requires_a_matching_reconnect() -> io::Result<()> {
+    use calibration::{Pace, Play, Sample};
+    let dir = nix::unistd::mkdtemp("/tmp/xax-calibration-XXXXXX")?;
+    let path = dir.join("calibration");
+    let mut log = submission(&path)?;
+    let play = Play {
+        pace: Pace::Long,
+        driver_rate: None,
+    };
+    let sample = Sample {
+        play,
+        intervals: 490,
+        reports: 440,
+        p95_us: 8500,
+        max_us: 13000,
+        active: true,
+        delay_us: Some(600),
+        sent: 41,
+        ..Sample::default()
+    };
+    log.begin(Goal::Saved, Variant::Baseline)?;
+    log.add(Evidence::Plan { config: config() })?;
+    log.add(Evidence::Pacing {
+        sample,
+        selected: true,
+    })?;
+    let a = log.end(End::Done)?;
+    assert!(a.pacing.is_some());
+    let config = a.config.unwrap();
+    assert_eq!(config.play, play);
+    for (s, verified) in [
+        (
+            Sample {
+                active: false,
+                ..sample
+            },
+            false,
+        ),
+        (
+            Sample {
+                play: Play::default(),
+                ..sample
+            },
+            false,
+        ),
+        (sample, true),
+    ] {
+        log.begin(Goal::Reconnect, Variant::Baseline)?;
+        log.add(Evidence::Plan { config })?;
+        log.add(Evidence::Pacing {
+            sample: s,
+            selected: true,
+        })?;
+        let a = log.end(End::Done)?;
+        assert_eq!(a.pacing.is_some(), verified);
+        assert_eq!(a.config, Some(config));
+    }
+    log.finish(false)?;
+    drop(log);
+    replay(&path, true)?;
+    fs::remove_dir_all(dir)
+}
+
+// Drive the same calibration observation loop as a guided controller trial.
+pub(in crate::session::wifi) fn pacing_progress<T: Air>(
+    start: Instant,
+    reconnect: bool,
+) -> impl FnMut(&mut Session<Wifi<T>>, Instant) -> bool {
+    let mut progress = trial::Progress::new(
+        if reconnect {
+            Goal::Reconnect
+        } else {
+            Goal::Saved
+        },
+        start,
+    );
+    move |s, now| match progress.observe(s, now, &mut true) {
+        None => false,
+        Some(End::Done) => true,
+        Some(other) => panic!("unexpected calibration end {other:?}"),
+    }
+}
+
+#[test]
+fn generic_early_station_trial_needs_two_clear_misses_and_support_on_the_current_band() {
+    let mut fixture = simulated();
+    fixture.report["driver"] = "generic".into();
+    let mut caps = fixture.selection();
+    let mut a = Assessment::new(Goal::Pair, Variant::Baseline, 0);
+    let plan = config();
+    a.observe(1, &Evidence::Plan { config: plan });
+    a.observe(2, &Evidence::Step { step: Step::Beacon });
+    a.observe(
+        3,
+        &Evidence::Request {
+            dbm: None,
+            retry: false,
+        },
+    );
+    for route in [Route::Ap, Route::Monitor] {
+        a.observe(
+            4,
+            &Evidence::Submitted {
+                route,
+                accepted: true,
+            },
+        );
+        assert!(
+            !a.comparisons(End::Timeout, caps)
+                .contains(&Variant::EarlyStation)
+        );
+        a.observe(
+            5,
+            &Evidence::Status {
+                reply: ReplyKind::Pairing,
+                ack: false,
+                netlink: false,
+                rate_500kbps: None,
+                retries: None,
+            },
+        );
+    }
+    assert_eq!(
+        a.comparisons(End::Timeout, caps).first(),
+        Some(&Variant::EarlyStation)
+    );
+    let early = plan
+        .change(caps, Goal::Pair, Variant::EarlyStation)
+        .unwrap();
+    assert_eq!(
+        early,
+        Config {
+            prepare_first_pairing: true,
+            ..plan
+        }
+    );
+    assert!(
+        plan.change(caps, Goal::Saved, Variant::EarlyStation)
+            .is_none()
+    );
+    caps.temporary_station[pairing::band(plan.channel)] = false;
+    assert!(
+        plan.change(caps, Goal::Pair, Variant::EarlyStation)
+            .is_none()
+    );
 }

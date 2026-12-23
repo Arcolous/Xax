@@ -1,7 +1,7 @@
 //! Disposable radio hints. The watcher and opt-in diagnostics write these
 //! outside the input loop. Only a reconnect by the same controller can
 //! confirm a first encrypted connection.
-use super::{Mode, Observation, Profile, Reply, Tx, hardware};
+use super::{Mode, Observation, Outcome, Profile, Reply, Tx, hardware};
 use crate::session::wifi::{Bonds, Mac, Plan};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -9,6 +9,7 @@ use std::{
     io::{self, Read},
     os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
+    time::{Duration, Instant},
 };
 
 #[derive(Serialize, Deserialize)]
@@ -29,35 +30,121 @@ struct Working {
 #[serde(deny_unknown_fields)]
 struct Record {
     hardware: [u8; 32],
-    // The last confirmation supplies the startup role. Keep other proven
-    // delivery settings when the next player confirms a different one.
+    // The last confirmation wins ties. Keep other proven delivery
+    // settings when the next player confirms a different one.
     working: Option<Working>,
     #[serde(default)]
     others: Vec<Working>,
     pending: Vec<Witness>,
+    #[serde(default)]
+    ratings: Vec<Rating>,
+    #[serde(default)]
+    stalled: Option<(bool, u8, u64)>,
+}
+
+// Keep failure and performance evidence separate from verification.
+// A score alone cannot confirm a configuration or a pairing route.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Rating {
+    signature: [u8; 32],
+    profile: Profile,
+    score: i8,
+    failures: u8,
+    updated: u64,
+}
+
+const COOLDOWN: u64 = 30 * 60;
+const MAX_AGE: u64 = 7 * 86400;
+
+fn now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+impl Rating {
+    fn cooling(&self, time: u64) -> bool {
+        self.failures >= 2
+            && time
+                .checked_sub(self.updated)
+                .is_some_and(|age| age < COOLDOWN)
+    }
+
+    fn observe(&mut self, outcome: Outcome, time: u64) {
+        if time
+            .checked_sub(self.updated)
+            .is_none_or(|age| age >= COOLDOWN)
+        {
+            self.failures = 0;
+        }
+        let delta = match outcome {
+            Outcome::Failed => {
+                self.failures = self.failures.saturating_add(1);
+                -3
+            }
+            Outcome::Quality(true) => 2,
+            Outcome::Quality(false) => -2,
+            Outcome::Input(ms) => {
+                self.failures = 0;
+                if (1..=2000).contains(&ms) { 2 } else { 1 }
+            }
+        };
+        self.score = self.score.saturating_add(delta).clamp(-8, 8);
+        self.updated = time;
+    }
 }
 
 impl Record {
+    fn rate(&mut self, signature: [u8; 32], mut profile: Profile, outcome: Outcome, time: u64) {
+        // A failed connection is never a witness for a pairing path.
+        profile.reply = Reply::Ap;
+        let mut rating = if let Some(i) = self.ratings.iter().position(|r| r.signature == signature)
+        {
+            self.ratings.remove(i)
+        } else {
+            Rating {
+                signature,
+                profile,
+                score: 0,
+                failures: 0,
+                updated: time,
+            }
+        };
+        rating.observe(outcome, time);
+        self.ratings.insert(0, rating);
+        self.ratings.truncate(LIMIT * 2);
+    }
+
     fn confirmed(&self) -> impl Iterator<Item = &Working> {
         self.working.iter().chain(&self.others)
     }
 
     fn signature(&self, peer: Mac, profile: Profile) -> io::Result<[u8; 32]> {
         // A reconnect normally has no pairing exchange.
-        Ok(openssl::sha::sha256(&serde_json::to_vec(&(
+        let base = (
             self.hardware,
             peer,
             profile.go,
             profile.channel,
             profile.down,
             profile.tx,
-        ))?))
+        );
+        // Preserve old signatures for default pacing. A new play setting
+        // needs its own matching input and reconnect.
+        let bytes = if profile.play == super::Play::default() {
+            serde_json::to_vec(&base)?
+        } else {
+            serde_json::to_vec(&(base, profile.play))?
+        };
+        Ok(openssl::sha::sha256(&bytes))
     }
 }
 
 const LIMIT: usize = crate::session::MAX_SLOTS as usize;
 // Room for one working profile and one pending witness per slot.
-const MAX_BYTES: u64 = 8192;
+const MAX_BYTES: u64 = 32768;
 
 pub(in crate::session::wifi) struct Cache {
     path: PathBuf,
@@ -122,7 +209,14 @@ impl Cache {
             if !meta.is_file() || meta.len() > MAX_BYTES {
                 return None;
             }
-            let record: Record = serde_json::from_reader(file.take(MAX_BYTES + 1)).ok()?;
+            let mut record: Record = serde_json::from_reader(file.take(MAX_BYTES + 1)).ok()?;
+            if record.ratings.len() > LIMIT * 2 {
+                return None;
+            }
+            let time = now();
+            record
+                .ratings
+                .retain(|r| time.checked_sub(r.updated).is_some_and(|age| age < MAX_AGE));
             (record.hardware == hardware
                 && record.pending.len() <= LIMIT
                 && record.others.len() < LIMIT)
@@ -133,6 +227,8 @@ impl Cache {
             working: None,
             others: Vec::new(),
             pending: Vec::new(),
+            ratings: Vec::new(),
+            stalled: None,
         });
         Self { path, record }
     }
@@ -145,11 +241,28 @@ impl Cache {
         caps: hardware::TxCapabilities,
     ) -> Vec<(Mac, Profile)> {
         let record = &self.record;
-        record
+        let time = now();
+        let mut ranked = record
             .confirmed()
             .filter_map(|entry| {
+                let rating = record
+                    .ratings
+                    .iter()
+                    .find(|r| r.signature == entry.signature);
+                if rating.is_some_and(|r| r.cooling(time)) {
+                    return None;
+                }
+                Some((rating.map_or(0, |r| r.score), entry))
+            })
+            .collect::<Vec<_>>();
+        // Preserve the most recently verified order on ties.
+        ranked.sort_by_key(|(score, _)| std::cmp::Reverse(*score));
+        ranked
+            .into_iter()
+            .filter_map(|(_, entry)| {
                 let p = entry.profile;
-                if !super::super::interface::CHANNELS.contains(&p.channel)
+                if !p.play.valid(p.tx)
+                    || !super::super::interface::CHANNELS.contains(&p.channel)
                     || (p.tx == Tx::Uapsd && !(caps.new_station && caps.ap_uapsd))
                     || (p.reply != Reply::Ap
                         && !caps.basic_rates[super::super::pairing::band(p.channel)])
@@ -167,6 +280,37 @@ impl Cache {
             .collect()
     }
 
+    pub(in crate::session::wifi) fn cooling(&self, bonds: &Bonds) -> Vec<(Mac, Profile, Instant)> {
+        let time = now();
+        let start = Instant::now();
+        self.record
+            .ratings
+            .iter()
+            .filter(|r| r.cooling(time))
+            .filter_map(|r| {
+                let peer = bonds
+                    .paired()
+                    .keys()
+                    .copied()
+                    .find(|&m| self.record.signature(m, r.profile).ok() == Some(r.signature))?;
+                let remaining = COOLDOWN - (time - r.updated);
+                Some((peer, r.profile, start + Duration::from_secs(remaining)))
+            })
+            .collect()
+    }
+
+    pub(in crate::session::wifi) fn stalled_role(&self, channel: u8) -> Option<bool> {
+        let (go, ch, time) = self.record.stalled?;
+        (channel == ch && now().checked_sub(time)? < MAX_AGE).then_some(go)
+    }
+
+    pub(in crate::session::wifi) fn stall(&mut self, go: bool, channel: u8) {
+        self.record.stalled = Some((go, channel, now()));
+        if let Err(e) = self.write() {
+            eprintln!("Cannot save Wi-Fi stall: {e}");
+        }
+    }
+
     pub(in crate::session::wifi) fn remember(&mut self, observations: Vec<Observation>) {
         if observations.is_empty() {
             return;
@@ -182,7 +326,9 @@ impl Cache {
     ) -> io::Result<()> {
         let record = &mut self.record;
         let mut changed = false;
+        let time = now();
         for Observation {
+            outcome,
             peer,
             mut profile,
             reply_confirmed,
@@ -191,8 +337,14 @@ impl Cache {
             // A reconnect has no pairing exchange. Retain the unambiguous
             // reply from enrollment when the same link settings work again.
             let signature = record.signature(peer, profile)?;
+            changed = true;
+            if !matches!(outcome, Outcome::Input(_)) {
+                record.rate(signature, profile, outcome, time);
+                continue;
+            }
             if let Some(i) = record.pending.iter().position(|w| w.signature == signature) {
                 let previous = record.pending.remove(i);
+                record.rate(signature, profile, outcome, time);
                 if !reply_confirmed {
                     profile.reply = previous.reply;
                 }
@@ -214,7 +366,8 @@ impl Cache {
                 record.others = others;
                 record.working = Some(Working { signature, profile });
             } else {
-                if let Some(known) = record.confirmed().find(|w| w.signature == signature) {
+                let known = record.confirmed().find(|w| w.signature == signature);
+                if let Some(known) = known {
                     if !reply_confirmed {
                         profile.reply = known.profile.reply;
                     }
@@ -226,6 +379,7 @@ impl Cache {
                             .find(|w| w.profile.channel == profile.channel)
                             .is_some_and(|w| w.profile.same_radio(profile))
                     {
+                        record.rate(signature, profile, outcome, time);
                         continue;
                     }
                 }
@@ -237,14 +391,18 @@ impl Cache {
                     reply: profile.reply,
                 });
             }
-            changed = true;
         }
         if changed {
-            crate::bonds::replace_state_file(&self.path, |f| {
-                Ok(serde_json::to_writer(f, &record)?)
-            })?;
-            File::open(self.path.parent().unwrap())?.sync_all()?;
+            self.write()?;
         }
+        Ok(())
+    }
+
+    fn write(&self) -> io::Result<()> {
+        crate::bonds::replace_state_file(&self.path, |f| {
+            Ok(serde_json::to_writer(f, &self.record)?)
+        })?;
+        File::open(self.path.parent().unwrap())?.sync_all()?;
         Ok(())
     }
 }
@@ -263,6 +421,7 @@ mod tests {
         let a = Bonds::fixture([[2; 6]]);
         let hint = || load().profiles(&a, FULL_TX).first().map(|&(_, p)| p);
         let profile = Profile {
+            play: Default::default(),
             go: true,
             down: true,
             channel: 36,
@@ -270,6 +429,7 @@ mod tests {
             reply: Reply::Monitor,
         };
         let first = Observation {
+            outcome: Outcome::Input(0),
             peer: [2; 6],
             profile,
             reply_confirmed: true,
@@ -353,8 +513,10 @@ mod tests {
             let peer = [id * 2; 6];
             pads.push(peer);
             let observation = Observation {
+                outcome: Outcome::Input(0),
                 peer,
                 profile: Profile {
+                    play: Default::default(),
                     go: true,
                     down: false,
                     channel: 36,
@@ -373,7 +535,14 @@ mod tests {
             if id == 1 {
                 // A file written before multiplayer hints must still load.
                 let mut file: serde_json::Value = serde_json::from_slice(&fs::read(&path)?)?;
-                file.as_object_mut().unwrap().remove("others");
+                let record = file.as_object_mut().unwrap();
+                for key in ["others", "ratings", "stalled"] {
+                    record.remove(key);
+                }
+                record.get_mut("working").unwrap()["profile"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("play");
                 fs::write(&path, serde_json::to_vec(&file)?)?;
             }
             let mut other = observation;
@@ -389,8 +558,10 @@ mod tests {
         assert_eq!(radio.select(pads[1], 36), Tx::DriverRate);
         assert_eq!(radio.select(pads[0], 161), Tx::Fixed);
         let changed = Observation {
+            outcome: Outcome::Input(0),
             peer: pads[0],
             profile: Profile {
+                play: Default::default(),
                 go: true,
                 channel: 36,
                 down: false,
@@ -417,8 +588,10 @@ mod tests {
         let dir = nix::unistd::mkdtemp("/tmp/xax-roles-XXXXXX")?;
         let load = || Cache::load(dir.join("shared.json"), [1; 32]);
         let a = Observation {
+            outcome: Outcome::Input(0),
             peer: [2; 6],
             profile: Profile {
+                play: Default::default(),
                 go: false,
                 down: false,
                 channel: 36,
@@ -428,8 +601,10 @@ mod tests {
             reply_confirmed: true,
         };
         let b = Observation {
+            outcome: Outcome::Input(0),
             peer: [4; 6],
             profile: Profile {
+                play: Default::default(),
                 go: true,
                 reply: Reply::Ap,
                 ..a.profile
@@ -453,6 +628,111 @@ mod tests {
             load().profiles(&bonds, FULL_TX),
             [(a.peer, a.profile), (b.peer, b.profile)]
         );
+        fs::remove_dir_all(dir)
+    }
+
+    #[test]
+    fn calibration_needs_its_own_reconnect_and_never_migrates_to_driver_queues() -> io::Result<()> {
+        use crate::session::wifi::calibration::{Pace, Play};
+        let dir = nix::unistd::mkdtemp("/tmp/xax-pacing-XXXXXX")?;
+        let load = || Cache::load(dir.join("card.json"), [1; 32]);
+        let peer = [2; 6];
+        let bonds = Bonds::fixture([peer]);
+        let first = Observation {
+            peer,
+            profile: Profile {
+                play: Play::default(),
+                go: false,
+                channel: 36,
+                down: true,
+                tx: Tx::Fixed,
+                reply: Reply::Ap,
+            },
+            reply_confirmed: false,
+            outcome: Outcome::Input(650),
+        };
+        let play = Play {
+            pace: Pace::Short,
+            driver_rate: Some(true),
+        };
+        let changed = Observation {
+            profile: Profile {
+                play,
+                ..first.profile
+            },
+            ..first
+        };
+        load().store(vec![first, first, changed])?;
+        assert_eq!(load().profiles(&bonds, FULL_TX), [(peer, first.profile)]);
+        load().store(vec![changed])?;
+        let profiles = load().profiles(&bonds, FULL_TX);
+        assert_eq!(profiles, [(peer, changed.profile)]);
+        let a = super::super::Adaptive::new(Mode::Dedicated(None), FULL_TX, false, true, profiles);
+        assert_eq!(a.play(peer, 36, Tx::Fixed), play);
+        assert_eq!(a.play(peer, 36, Tx::Uapsd), Play::default());
+        assert_eq!(a.play(peer, 36, Tx::DriverRate), Play::default());
+        assert_eq!(a.play([4; 6], 36, Tx::Fixed), Play::default());
+        fs::remove_dir_all(dir)
+    }
+
+    #[test]
+    fn scoring_prefers_fast_stable_links_and_only_cools_repeated_failures() -> io::Result<()> {
+        let dir = nix::unistd::mkdtemp("/tmp/xax-scoring-XXXXXX")?;
+        let load = || Cache::load(dir.join("card.json"), [1; 32]);
+        let peer = [2; 6];
+        let bonds = Bonds::fixture([peer]);
+        let a = Observation {
+            peer,
+            profile: Profile {
+                play: Default::default(),
+                go: true,
+                channel: 36,
+                down: true,
+                tx: Tx::Fixed,
+                reply: Reply::Ap,
+            },
+            reply_confirmed: false,
+            outcome: Outcome::Input(600),
+        };
+        let b = Observation {
+            profile: Profile {
+                go: false,
+                ..a.profile
+            },
+            outcome: Outcome::Input(4100),
+            ..a
+        };
+        let failed = Observation {
+            outcome: Outcome::Failed,
+            ..a
+        };
+        let healthy = Observation {
+            outcome: Outcome::Quality(true),
+            ..b
+        };
+        load().store(vec![a, a, b, b])?;
+        assert_eq!(load().profiles(&bonds, FULL_TX)[0].1, a.profile);
+        load().store(vec![healthy])?;
+        assert_eq!(load().profiles(&bonds, FULL_TX)[0].1, b.profile);
+        load().store(vec![failed])?;
+        assert!(load().cooling(&bonds).is_empty());
+        load().store(vec![failed])?;
+        let mut cache = load();
+        assert_eq!(cache.profiles(&bonds, FULL_TX), [(peer, b.profile)]);
+        assert!(cache.cooling(&Bonds::fixture([[4; 6]])).is_empty());
+        let radio = super::super::Adaptive::new(Mode::Dedicated(None), FULL_TX, true, true, [])
+            .with_cooling(cache.cooling(&bonds));
+        assert_eq!(radio.select(peer, 36), Tx::DriverRate);
+        assert_eq!(radio.select(peer, 1), Tx::Fixed);
+        assert_eq!(radio.select([4; 6], 36), Tx::Fixed);
+        let mut expired = cache.cooling(&bonds);
+        expired[0].2 = Instant::now();
+        assert_eq!(radio.with_cooling(expired).select(peer, 36), Tx::Fixed);
+        cache.record.ratings[0].updated -= COOLDOWN;
+        assert!(cache.cooling(&bonds).is_empty());
+        cache.stall(true, 36);
+        assert_eq!(load().stalled_role(36), Some(true));
+        assert_eq!(load().stalled_role(1), None);
         fs::remove_dir_all(dir)
     }
 

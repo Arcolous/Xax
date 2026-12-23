@@ -66,12 +66,13 @@ pub fn trial(number: u16, goal: Goal, variant: Variant) {
     let test = goal_name(goal);
     let setting = match variant {
         Variant::Baseline => "Default settings",
-        Variant::OtherRole => "Alternate shared radio role",
+        Variant::OtherRole => "Alternate radio role",
         Variant::StationDown => "Idle station down",
         Variant::DriverRate => "Driver-selected rate",
         Variant::DriverUapsd => "Driver-managed replies",
         Variant::HostDelivery => "Host replies, driver-selected rate",
         Variant::FixedRate => "Host replies, fixed rate",
+        Variant::EarlyStation => "Prepare a temporary station at sync",
         Variant::DeferredStation => "Skip temporary station setup at sync",
         Variant::MonitorFirst => "Send the first reply through the monitor",
         Variant::ApOnly => "Access point replies only",
@@ -80,6 +81,57 @@ pub fn trial(number: u16, goal: Goal, variant: Variant) {
     };
     section(&format!("Trial {number}  |  {test}"));
     println!("  {setting}");
+}
+
+pub fn profile(p: adaptive::Profile) {
+    let role = if p.go { "P2P-GO" } else { "AP" };
+    let station = if p.down { "down" } else { "up" };
+    let delivery = match p.tx {
+        adaptive::Tx::Fixed => "host replies with requested rates",
+        adaptive::Tx::DriverRate => "host replies with driver-selected rates",
+        adaptive::Tx::Uapsd => "driver-managed U-APSD",
+    };
+    println!(
+        "  {role} on channel {} with station {station}, {delivery}",
+        p.channel
+    );
+    if p.tx != adaptive::Tx::Uapsd {
+        println!(
+            "  During play, {} ms between empty replies, {}.",
+            p.play.interval().as_millis(),
+            play_rate(p.play)
+        );
+    }
+}
+
+fn play_rate(play: calibration::Play) -> &'static str {
+    match play.driver_rate {
+        None => "same rate policy as setup",
+        Some(true) => "driver-selected rate",
+        Some(false) => "fixed rate",
+    }
+}
+
+pub fn pacing(sample: &calibration::Sample, selected: bool) {
+    let result = if selected {
+        "  verified"
+    } else if !sample.usable() {
+        "  inconclusive"
+    } else {
+        ""
+    };
+    let status = if sample.ack == 0 && sample.missed == 0 {
+        "ACK status unavailable".to_string()
+    } else {
+        format!("{} missed ACKs, {} acknowledged", sample.missed, sample.ack)
+    };
+    println!(
+        "  {} ms, {}. Wake p95 {} µs, max {} µs. {status}.{result}",
+        sample.play.interval().as_millis(),
+        play_rate(sample.play),
+        sample.p95_us,
+        sample.max_us
+    );
 }
 
 pub fn settings(config: &Config) {

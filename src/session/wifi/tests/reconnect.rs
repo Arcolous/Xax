@@ -1,6 +1,75 @@
 use super::*;
 
 #[test]
+fn late_confirmation_and_first_input_recover_in_the_same_association() -> io::Result<()> {
+    for confirmation in [true, false] {
+        let policy = receiver("02e6").receiver_policy(42, 42)?;
+        let mut radio = Wifi::new(
+            AP,
+            vec![6],
+            Recording {
+                policy,
+                ..Recording::default()
+            },
+        );
+        let mut s = Session::new(&mut radio, false, Instant::now(), Bonds::fixture([FIRST]));
+        let metadata = gip::packet(4, SYSTEM, 2, &metadata::SAMPLE);
+        if confirmation {
+            // Model a verified device that missed the first Security Complete.
+            s.wifi_packet(&mut packet(FIRST, 0, &[0; 14]), Instant::now())?;
+            for data in [hello(0, 0x045e, 0x02d1, [1, 0, 0, 0]), metadata.clone()] {
+                s.wifi_packet(&mut packet(FIRST, 0x1188, &data), Instant::now())?;
+                drain(&mut s, 1)?;
+            }
+            let client = s.clients.0.get_mut(&1).unwrap();
+            client.endpoints.get_mut(&0).unwrap().record_input = true;
+            client.link = Link::key_installed(3, Instant::now() - Duration::from_millis(1100));
+            s.r.install_key(1, &[1; 16], 1)?;
+            s.tick()?;
+        } else {
+            identify(&mut s, 1, FIRST, 1)?;
+            let ep = s
+                .clients
+                .0
+                .get_mut(&1)
+                .unwrap()
+                .endpoints
+                .get_mut(&0)
+                .unwrap();
+            ep.start_request = Some(gip::RequestTimer::new(
+                Instant::now() - Duration::from_millis(510),
+            ));
+            s.tick()?;
+        }
+        assert!(!s.clients.0[&1].connected());
+        assert!(s.r.peers[&1].next_empty.is_none());
+        s.expire_wifi(Instant::now())?;
+        assert!(s.r.peers[&1].next_empty.is_some());
+        assert_eq!(s.r.peers[&1].pending.borrow().len(), 1);
+        poll(&mut s, FIRST)?;
+        if confirmation {
+            assert_eq!(
+                &s.r.io.frames.borrow().last().unwrap()[26..],
+                crate::session::security_complete(0, 3)
+            );
+            s.wifi_packet(
+                &mut packet(FIRST, 0x70, &wire::ENCRYPT_CONFIRM),
+                Instant::now(),
+            )?;
+            drain(&mut s, 1)?;
+            s.wifi_packet(&mut encrypted(FIRST, 1, 1, &metadata), Instant::now())?;
+            drain(&mut s, 1)?;
+        }
+        let input = gip::packet(0x20, 0, 1, &[0; 14]);
+        s.wifi_packet(&mut encrypted(FIRST, 1, 2, &input), Instant::now())?;
+        assert!(s.clients.0[&1].input_ready());
+        assert!(s.r.io.changes.borrow().is_empty());
+        assert!(s.last_disconnect.is_none());
+    }
+    Ok(())
+}
+
+#[test]
 fn saved_candidate_retries_encryption_on_preferred_channel_until_first_input() -> io::Result<()> {
     let mut radio = Wifi::new(AP, vec![40, 6], Recording::default());
     let mut s = Session::new(

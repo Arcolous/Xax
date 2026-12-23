@@ -9,6 +9,11 @@ const INITIAL: u8 = 0x40;
 const FRAGMENT: u8 = 0x80;
 const ACK_INTERVAL: Duration = Duration::from_millis(100);
 const TIMEOUT: Duration = Duration::from_secs(1);
+const MAX_ACK_RETRIES: u8 = 8;
+
+fn security_interval(retries: u8) -> Duration {
+    ACK_INTERVAL * (1 << retries.saturating_sub(2).min(3))
+}
 
 // A four-byte base-128 field may be padded to make the header length even.
 fn length(bytes: &mut &[u8]) -> Option<usize> {
@@ -145,6 +150,39 @@ pub enum ReceiveTick {
 }
 
 impl Receiver {
+    pub fn retrying(&self, command: u8) -> bool {
+        self.transfer
+            .as_ref()
+            .is_some_and(|t| t.id.command == command && t.id.flags == SYSTEM && t.retries != 0)
+    }
+
+    // Reuse one otherwise idle Wi-Fi wake after roughly four missing
+    // 8 ms intervals. Charge the normal retry budget. Even a full buffer
+    // still needs its matching terminator before it can become a message.
+    pub fn retry_on_poll(
+        &mut self,
+        now: Instant,
+        identifying: bool,
+        auth_deadline: Option<Instant>,
+    ) -> Option<Ack> {
+        let t = self.transfer.as_mut()?;
+        let deadline = match (t.id.command, t.id.flags) {
+            (4, SYSTEM) if identifying => t.last_progress + TIMEOUT,
+            (6, SYSTEM) => auth_deadline?,
+            _ => return None,
+        };
+        if t.retries != 0
+            || t.data.is_empty()
+            || t.last_ack < t.last_progress
+            || now >= deadline
+            || now.duration_since(t.last_ack) < Duration::from_millis(32)
+        {
+            return None;
+        }
+        t.retries = 1;
+        Some(t.ack(now))
+    }
+
     pub fn receive<'a>(&mut self, frame: Frame<'a>, now: Instant) -> Received<'a> {
         let mut result = Received::default();
         let id = MessageId {
@@ -215,8 +253,7 @@ impl Receiver {
         // security deadline. Contiguous progress resets the backoff.
         let (deadline, interval) = match auth_deadline {
             Some(due) if t.id.command == 6 && t.id.flags & SYSTEM != 0 => {
-                let shift = t.retries.saturating_sub(2).min(3);
-                (due, ACK_INTERVAL * (1 << shift))
+                (due, security_interval(t.retries))
             }
             _ => (t.last_progress + TIMEOUT, ACK_INTERVAL),
         };
@@ -229,7 +266,7 @@ impl Receiver {
             self.transfer = None;
             return expired;
         }
-        if t.retries < 8 && now.duration_since(t.last_ack) >= interval {
+        if t.retries < MAX_ACK_RETRIES && now.duration_since(t.last_ack) >= interval {
             t.retries += 1;
             return ReceiveTick::Ack(t.ack(now));
         }
@@ -273,6 +310,7 @@ pub struct Reliable {
     packet: Vec<u8>,
     sent: Instant,
     progress: Instant,
+    retries: u8,
 }
 
 impl Reliable {
@@ -300,6 +338,7 @@ impl Reliable {
             packet: Vec::new(),
             sent: now,
             progress: now,
+            retries: 0,
         };
         tx.prepare(usize::MAX, now);
         Ok(tx)
@@ -365,6 +404,10 @@ impl Reliable {
         (!self.paused).then_some(self.packet())
     }
 
+    pub fn retrying(&self) -> bool {
+        self.retries != 0
+    }
+
     pub fn acknowledge(&mut self, sequence: u8, ack: &[u8], now: Instant) -> TxAck {
         let Ok(&[0, command, flags, a, b, c, d, lo, hi]) = <&[u8; 9]>::try_from(ack) else {
             return TxAck::Ignore;
@@ -386,6 +429,9 @@ impl Reliable {
 
         if next > self.offset {
             self.progress = now;
+            if self.fragmented {
+                self.retries = 0;
+            }
         }
         self.offset = next;
         self.paused = self.fragmented && next < self.data.len() && window == 0;
@@ -400,14 +446,25 @@ impl Reliable {
         }
     }
 
-    pub fn tick(&mut self, now: Instant) -> Retry {
-        if now.duration_since(self.progress) >= TIMEOUT {
+    pub fn tick(&mut self, now: Instant, auth_deadline: Option<Instant>) -> Retry {
+        // The controller can take several seconds to answer a short
+        // security request. Spread its retries over the same fixed stage
+        // as the receive ACKs. Keep independent fragment/window timers.
+        let (deadline, interval, limit) = match auth_deadline {
+            Some(due) if self.id.command == 6 && self.id.flags == SYSTEM && !self.fragmented => {
+                (due, security_interval(self.retries), MAX_ACK_RETRIES)
+            }
+            _ => (self.progress + TIMEOUT, ACK_INTERVAL, u8::MAX),
+        };
+        if now >= deadline {
             return Retry::Expired;
         }
         if !self.paused
+            && self.retries < limit
             && (self.offset < self.data.len() || !self.fragmented)
-            && now.duration_since(self.sent) >= ACK_INTERVAL
+            && now.duration_since(self.sent) >= interval
         {
+            self.retries += 1;
             self.sent = now;
             return Retry::Send;
         }
@@ -459,6 +516,10 @@ pub enum Retry {
 }
 
 impl RequestTimer {
+    pub fn retrying(&self) -> bool {
+        self.attempts > 1
+    }
+
     pub fn new(now: Instant) -> Self {
         Self {
             attempts: 1,
@@ -535,6 +596,72 @@ mod tests {
             receive(&mut rx, &[9, 0x13, 8, 1, 0], now).ack.unwrap()[..7],
             [1, 0x23, 8, 9, 0, 9, 3]
         );
+    }
+
+    #[test]
+    fn idle_poll_ack_uses_one_retry_per_offset_and_requires_the_terminator() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let mut rx = Receiver::default();
+        let data = vec![7; 186];
+        let mut tx = Reliable::start(4, SYSTEM, 2, data.clone(), start).unwrap();
+        for (i, offset) in [58, 116, 174, 186].into_iter().enumerate() {
+            let ms = 100 * i as u64;
+            let result = receive(&mut rx, tx.packet(), at(ms));
+            assert!(result.message.is_none());
+            let ack = result.ack.unwrap();
+            assert_eq!(ack[7], offset);
+            assert!(!rx.retrying(4));
+            assert_eq!(rx.retry_on_poll(at(ms + 31), true, None), None);
+            assert_eq!(rx.retry_on_poll(at(ms + 32), false, None), None);
+            assert_eq!(rx.retry_on_poll(at(ms + 32), true, None), Some(ack));
+            assert!(rx.retrying(4));
+            assert_eq!(rx.retry_on_poll(at(ms + 70), true, None), None);
+            assert!(matches!(rx.tick(at(ms + 99), None), ReceiveTick::Idle));
+            assert_eq!(
+                tx.acknowledge(2, &ack[4..], at(ms + 32)),
+                if offset == 186 {
+                    TxAck::CompleteFragment
+                } else {
+                    TxAck::Send
+                }
+            );
+        }
+        for n in 1..=7 {
+            assert!(matches!(
+                rx.tick(at(332 + n * 100), None),
+                ReceiveTick::Ack(_)
+            ));
+        }
+        assert!(matches!(rx.tick(at(1132), None), ReceiveTick::Idle));
+        assert_eq!(
+            receive(&mut rx, tx.packet(), at(1150)).message.as_deref(),
+            Some(data.as_slice())
+        );
+        assert!(!rx.retrying(4));
+    }
+
+    #[test]
+    fn idle_poll_ack_requires_live_primary_setup() {
+        let start = Instant::now();
+        let now = start + Duration::from_millis(40);
+        let due = start + TIMEOUT;
+        for (command, flags, deadline, expected) in [
+            (6, SYSTEM, None, false),
+            (6, SYSTEM, Some(now), false),
+            (6, SYSTEM, Some(due), true),
+            (6, SYSTEM | 1, Some(due), false),
+            (4, 0, Some(due), false),
+            (3, SYSTEM, Some(due), false),
+        ] {
+            let mut rx = Receiver::default();
+            let fragment = [command, flags | 0xd0, 1, 1, 2, 0];
+            receive(&mut rx, &fragment, start);
+            assert_eq!(rx.retry_on_poll(now, true, deadline).is_some(), expected);
+        }
+        let mut rx = Receiver::default();
+        receive(&mut rx, &[4, 0xf0, 1, 1, 2, 0], start);
+        assert!(rx.retry_on_poll(due, true, None).is_none());
     }
 
     #[test]
@@ -663,14 +790,47 @@ mod transmit_tests {
     use super::*;
 
     #[test]
+    fn security_request_retries_respect_the_stage_and_keep_other_deadlines() {
+        let start = Instant::now();
+        let deadline = start + Duration::from_secs(4);
+        let mut read = Reliable::start(6, SYSTEM, 2, vec![1; 14], start).unwrap();
+        let mut retries = vec![];
+        for n in 1..40 {
+            let now = start + ACK_INTERVAL * n;
+            match read.tick(now, Some(deadline)) {
+                Retry::Send => retries.push(n),
+                Retry::Wait => {}
+                Retry::Expired => panic!("ended a live stage"),
+            }
+        }
+        assert_eq!(retries, [1, 2, 3, 5, 9, 17, 25, 33]);
+        assert!(matches!(
+            read.tick(deadline, Some(deadline)),
+            Retry::Expired
+        ));
+        for (command, flags, length, due) in [
+            (6, SYSTEM, 14, None),
+            (6, SYSTEM, 274, Some(deadline)),
+            (6, SYSTEM | 1, 14, Some(deadline)),
+            (0x4d, 0, 2, Some(deadline)),
+        ] {
+            let mut tx = Reliable::start(command, flags, 2, vec![1; length], start).unwrap();
+            assert!(matches!(tx.tick(start + TIMEOUT, due), Retry::Expired));
+        }
+    }
+
+    #[test]
     fn full_length_initial_write_preserves_the_retry_window() {
         let start = Instant::now();
         let mut tx = Reliable::start(0x4d, 0, 1, vec![7, 0], start).unwrap();
         let completed = start + TIMEOUT;
         tx.initial_write_completed(completed);
-        assert!(matches!(tx.tick(completed), Retry::Wait));
-        assert!(matches!(tx.tick(completed + ACK_INTERVAL), Retry::Send));
-        assert!(matches!(tx.tick(completed + TIMEOUT), Retry::Expired));
+        assert!(matches!(tx.tick(completed, None), Retry::Wait));
+        assert!(matches!(
+            tx.tick(completed + ACK_INTERVAL, None),
+            Retry::Send
+        ));
+        assert!(matches!(tx.tick(completed + TIMEOUT, None), Retry::Expired));
     }
 
     #[test]
@@ -709,10 +869,13 @@ mod transmit_tests {
         let start = Instant::now();
         let mut tx = Reliable::start(6, SYSTEM, 4, vec![0; 70], start).unwrap();
         let id = tx.id;
-        assert!(matches!(tx.tick(start + ACK_INTERVAL), Retry::Send));
+        assert!(matches!(tx.tick(start + ACK_INTERVAL, None), Retry::Send));
         let ack = id.ack(58, 0);
         assert_eq!(tx.acknowledge(4, &ack[4..], start), TxAck::Ignore);
-        assert!(matches!(tx.tick(start + ACK_INTERVAL * 2), Retry::Wait));
+        assert!(matches!(
+            tx.tick(start + ACK_INTERVAL * 2, None),
+            Retry::Wait
+        ));
         let ack = id.ack(58, 5);
         assert_eq!(tx.acknowledge(4, &ack[4..], start), TxAck::Send);
         assert_eq!(Frame::decode(tx.packet()).unwrap().0.payload.len(), 5);
@@ -728,6 +891,6 @@ mod transmit_tests {
             );
         }
         assert!(Frame::decode(tx.packet()).unwrap().0.payload.is_empty());
-        assert!(matches!(tx.tick(start + TIMEOUT), Retry::Expired));
+        assert!(matches!(tx.tick(start + TIMEOUT, None), Retry::Expired));
     }
 }

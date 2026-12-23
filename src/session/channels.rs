@@ -24,7 +24,7 @@ pub(super) struct Optimizer {
     last_change: Option<(Instant, ChannelChange)>,
 }
 
-fn stalled(sample: &HealthSample) -> bool {
+pub(super) fn stalled(sample: &HealthSample) -> bool {
     // A quiet gamepad can stop sending input. Polls continue at rest. Avoid
     // penalizing a slower polling cadence.
     let (Some(hz), Some(gap)) = (sample.wake_hz, sample.max_wake_interval_us) else {

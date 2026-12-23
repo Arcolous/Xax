@@ -91,6 +91,15 @@ pub(super) fn radiotap_filter() -> Vec<libc::sock_filter> {
 }
 
 fn receive_filter(fd: &OwnedFd, mac: Mac, layout: MonitorLayout) -> io::Result<()> {
+    filtered_layout(fd, mac, layout, false)
+}
+
+fn filtered_layout(
+    fd: &OwnedFd,
+    mac: Mac,
+    layout: MonitorLayout,
+    calibration: bool,
+) -> io::Result<()> {
     use libc::{
         BPF_ABS, BPF_B, BPF_H, BPF_IND, BPF_JEQ, BPF_JMP, BPF_JSET, BPF_K, BPF_LD, BPF_RET, BPF_W,
     };
@@ -98,6 +107,7 @@ fn receive_filter(fd: &OwnedFd, mac: Mac, layout: MonitorLayout) -> io::Result<(
         MonitorLayout::Reference | MonitorLayout::SlimReceiver => false,
         MonitorLayout::Extended => true,
     };
+    let observe_empty = calibration && padded_identify;
     // Only accept traffic addressed to the Xbox AP, plus kernel TX status
     // for management and identification from that AP.
     let first = u32::from_be_bytes(mac[..4].try_into().unwrap());
@@ -123,7 +133,12 @@ fn receive_filter(fd: &OwnedFd, mac: Mac, layout: MonitorLayout) -> io::Result<(
         op(BPF_JMP | BPF_JEQ | BPF_K, last, 8),
         op(BPF_LD | BPF_B | BPF_IND, 0, 0),
         op(BPF_JMP | BPF_JSET | BPF_K, 0x0c, 5),
-        op(BPF_JMP | BPF_JEQ | BPF_K, 0x88, 5),
+        // Only calibration checks for a QoS null after the padded block.
+        op(
+            BPF_JMP | BPF_JEQ | BPF_K,
+            0x88,
+            if observe_empty { 14 } else { 5 },
+        ),
         op(BPF_LD | BPF_B | BPF_IND, 1, 0),
         libc::sock_filter {
             jt: 3,
@@ -155,6 +170,9 @@ fn receive_filter(fd: &OwnedFd, mac: Mac, layout: MonitorLayout) -> io::Result<(
             accept,
             reject,
         ]);
+    }
+    if observe_empty {
+        filter.extend([op(BPF_JMP | BPF_JEQ | BPF_K, 0xc8, 1), accept, reject]);
     }
     attach_filter(fd, &mut filter)
 }
@@ -241,6 +259,14 @@ impl Socket {
 
     pub fn read(&self, buf: &mut [u8], timeout: Duration) -> io::Result<Option<usize>> {
         Self::read_fd(&self.fd, buf, timeout)
+    }
+
+    pub(super) fn observe_empty(&self, mac: Mac) -> io::Result<()> {
+        let policy = self.interfaces.policy;
+        if policy.adapt.timing && policy.delivery == ControllerDelivery::HostManaged {
+            filtered_layout(&self.fd, mac, policy.monitor, true)?;
+        }
+        Ok(())
     }
 
     pub fn enable_timing(&mut self, mac: Mac) {
@@ -482,6 +508,43 @@ mod tests {
     use super::*;
     use crate::wire::{self, tests::AP};
     use std::os::unix::net::UnixDatagram;
+
+    #[test]
+    #[ignore = "requires Linux Unix datagrams and SO_ATTACH_FILTER"]
+    fn linux_wifi_filter_empty_status_is_exclusive_to_generic_calibration() -> io::Result<()> {
+        for (layout, enabled, expected) in [
+            (MonitorLayout::Reference, true, false),
+            (MonitorLayout::SlimReceiver, true, false),
+            (MonitorLayout::Extended, false, false),
+            (MonitorLayout::Extended, true, true),
+        ] {
+            let (tx, rx) = UnixDatagram::pair()?;
+            rx.set_nonblocking(true)?;
+            let fd = OwnedFd::from(rx);
+            filtered_layout(&fd, AP, layout, enabled)?;
+            let rx = UnixDatagram::from(fd);
+            for (sender, flags, subtype) in [
+                (AP, 0x80, 0xc8),
+                ([4; 6], 0x80, 0xc8),
+                (AP, 0, 0xc8),
+                (AP, 0x80, 0x48),
+            ] {
+                let mut data = vec![0, 0, 10, 0, 0, flags, 0, 0, 0, 0];
+                data.extend(wire::frame(0x0200 | subtype, sender, [2; 6], &[0, 0]));
+                tx.send(&data)?;
+                let mut bytes = [0; 128];
+                if expected && sender == AP && flags != 0 && subtype == 0xc8 {
+                    assert_eq!(rx.recv(&mut bytes)?, data.len());
+                } else {
+                    assert_eq!(
+                        rx.recv(&mut bytes).unwrap_err().kind(),
+                        io::ErrorKind::WouldBlock
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn poll_hangup_can_be_identified_without_matching_error_text() -> io::Result<()> {

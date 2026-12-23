@@ -147,8 +147,14 @@ impl<T: Air> Wifi<T> {
         self.pairing_support[band(self.channel())]
     }
 
+    fn adaptive_pairing(&self) -> bool {
+        self.adaptive
+            .as_ref()
+            .is_some_and(|a| a.permissions.pairing)
+    }
+
     pub(super) fn retry_missed(&self) -> bool {
-        self.io.policy().retry_missed(self.adaptive.is_some())
+        self.io.policy().retry_missed(self.adaptive_pairing())
     }
 
     fn preferred_reply(&self, peer: Mac) -> adaptive::Reply {
@@ -238,8 +244,8 @@ impl<T: Air> Wifi<T> {
         }
         // An explicit refusal did not transmit anything. A busy socket,
         // missing cookie or timeout is never a reason to duplicate a reply.
-        let other_players = self.adaptive.is_some() && !self.peers.is_empty();
-        if self.adaptive.is_some()
+        let other_players = self.adaptive_pairing() && !self.peers.is_empty();
+        if self.adaptive_pairing()
             && !tried_monitor
             && matches!(
                 self.pairing_support(),
@@ -351,7 +357,7 @@ impl<T: Air> Session<'_, Wifi<T>> {
         let current = now.max(Instant::now());
         if self.r.retry_missed()
             && self.pair.candidate == Some(peer)
-            && (self.r.adaptive.is_some() || self.r.delivery.missed_both())
+            && (self.r.adaptive_pairing() || self.r.delivery.missed_both())
             && self.r.delivery.window.is_none_or(|until| current >= until)
         {
             return Ok(());
@@ -497,7 +503,7 @@ impl<T: Air> Session<'_, Wifi<T>> {
         let elapsed = self.r.delivery.elapsed_ms(now);
         if acked {
             diagnose::status(ReplyKind::Pairing, true, cookie.is_some(), Some(tx));
-            if self.r.adaptive.is_some() {
+            if self.r.adaptive_pairing() {
                 // The invitation still has to finish and deliver input.
                 // Cancellation or a new window must discard this evidence.
                 self.r.delivery.confirmed = route.map(|r| (peer, self.r.channel(), r));
@@ -510,7 +516,7 @@ impl<T: Air> Session<'_, Wifi<T>> {
         } else if self.r.delivery.miss(tx.sequence, cookie.is_some(), now) {
             diagnose::status(ReplyKind::Pairing, false, cookie.is_some(), Some(tx));
             if self.r.delivery.sent == 1
-                && !(self.r.adaptive.is_some()
+                && !(self.r.adaptive_pairing()
                     && self
                         .r
                         .delivery

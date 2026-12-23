@@ -10,7 +10,9 @@ pub(super) fn policy(device: &Device, tx: TxCapabilities) -> Option<RadioPolicy>
     if device.bus == Some(Bus::Pci) && device.pci_id() == Some(("8086", "43f0")) {
         // Switching delivery after association was too late on this card.
         // Answer from the first poll, keeping the working driver rates.
+        policy.adapt = super::Permissions::PINNED;
         policy.driver_rate = true;
+        policy.lower_idle_station = false;
         // The first sync can be the only advance notice of the address.
         // The selected band must also support pairing::Support::Station.
         policy.prepare_first_pairing = tx.new_station;
@@ -18,6 +20,7 @@ pub(super) fn policy(device: &Device, tx: TxCapabilities) -> Option<RadioPolicy>
     } else if tx.new_station && tx.ap_uapsd {
         policy.delivery = ControllerDelivery::DriverUapsd;
         policy.driver_rate = true;
+        policy.lower_idle_station = false;
     }
     Some(policy)
 }
@@ -50,6 +53,7 @@ mod tests {
                         RadioPolicy {
                             delivery,
                             driver_rate: new_station && ap_uapsd,
+                            lower_idle_station: !(new_station && ap_uapsd),
                             ..RadioPolicy::CARD
                         }
                     );
@@ -75,6 +79,8 @@ fn only_the_observed_intel_pci_device_starts_with_host_replies_and_driver_rates(
             intel_43f0().card_policy(tx),
             RadioPolicy {
                 driver_rate: true,
+                lower_idle_station: false,
+                adapt: super::Permissions::PINNED,
                 prepare_first_pairing: tx.new_station,
                 retry_missed_pairing: true,
                 ..RadioPolicy::CARD
@@ -105,6 +111,7 @@ fn only_the_observed_intel_pci_device_starts_with_host_replies_and_driver_rates(
             RadioPolicy {
                 delivery: ControllerDelivery::DriverUapsd,
                 driver_rate: true,
+                lower_idle_station: false,
                 ..RadioPolicy::CARD
             }
         );

@@ -31,6 +31,7 @@ labels!(Variant {
     HostDelivery,
     FixedRate,
     DeferredStation,
+    EarlyStation,
     MonitorFirst,
     ApOnly,
     NoStation,
@@ -175,6 +176,8 @@ pub(in crate::session::wifi) struct Config {
     pub channel: u8,
     pub up: bool,
     pub driver_rate: bool,
+    #[serde(default)]
+    pub play: calibration::Play,
     pub driver_uapsd: bool,
     pub monitor_first: bool,
     pub monitor_retry: bool,
@@ -184,6 +187,10 @@ pub(in crate::session::wifi) struct Config {
 }
 
 impl Config {
+    pub(super) fn radio(&self) -> (bool, u8, bool) {
+        (self.go, self.channel, self.up)
+    }
+
     // Recompute the default role from the captured capabilities. A recorded
     // trial may have deliberately selected an alternate role.
     pub(super) fn baseline(self, caps: Selection, goal: Goal) -> Option<Self> {
@@ -231,6 +238,7 @@ impl Config {
             channel,
             up,
             driver_rate: caps.driver_rate,
+            play: calibration::Play::default(),
             driver_uapsd: caps.driver_uapsd,
             monitor_first: false,
             monitor_retry: caps.monitor_retry[band],
@@ -255,6 +263,15 @@ impl Config {
                 c.driver_rate = variant == HostDelivery;
             }
             DriverRate => c.driver_rate = true,
+            EarlyStation
+                if !caps.adaptive_setup
+                    || !c.temporary_station
+                    || goal != Goal::Pair
+                    || !caps.temporary_station[pairing::band(c.channel)] =>
+            {
+                return None;
+            }
+            EarlyStation => c.prepare_first_pairing = true,
             DeferredStation if !caps.prepare_first_pairing || !c.temporary_station => return None,
             MonitorFirst if c.monitor_retry => {
                 c.monitor_first = true;
@@ -270,7 +287,7 @@ impl Config {
             _ => (),
         }
         c.prepare_first_pairing &= goal == Goal::Pair
-            && caps.prepare_first_pairing
+            && (caps.prepare_first_pairing || caps.adaptive_setup)
             && c.temporary_station
             && variant != DeferredStation;
         Some(c)
@@ -434,6 +451,10 @@ pub(in crate::session::wifi) enum Evidence {
     },
     Removed {
         polls: u32,
+    },
+    Pacing {
+        sample: calibration::Sample,
+        selected: bool,
     },
     Sample {
         reports: u64,
@@ -667,6 +688,7 @@ pub(super) struct Assessment {
     pub goal: Goal,
     pub variant: Variant,
     pub config: Option<Config>,
+    pub pacing: Option<calibration::Sample>,
     pub start: u64,
     pub stage: Step,
     pub radio: bool,
@@ -686,6 +708,7 @@ pub(super) struct Assessment {
     uncertain: bool,
     refused: Option<i32>,
     sustained_polls: bool,
+    association_replied: bool,
     pub unstable: bool,
     pub poll_stall: Option<u32>,
     pub host_fallback: bool,
@@ -707,6 +730,7 @@ impl Assessment {
             goal,
             variant,
             config: None,
+            pacing: None,
             start,
             stage: Step::Planning,
             radio: false,
@@ -726,6 +750,7 @@ impl Assessment {
             uncertain: false,
             refused: None,
             sustained_polls: false,
+            association_replied: false,
             unstable: false,
             poll_stall: None,
             host_fallback: false,
@@ -763,6 +788,7 @@ impl Assessment {
                         self.associations += 1;
                         self.associated = Some(us);
                         self.refused = None;
+                        self.association_replied = false;
                         self.sustained_polls = false;
                         self.hello = false;
                         self.installed = false;
@@ -810,6 +836,10 @@ impl Assessment {
                 self.request = true;
                 self.requested.get_or_insert(us);
             }
+            Evidence::Enrollment {
+                state: Milestone::AssociationReply,
+                ..
+            } => self.association_replied = true,
             Evidence::Failure { reason } => self.last_failure = Some(*reason),
             Evidence::Submitted { accepted: true, .. } => {
                 self.submitted = true;
@@ -852,6 +882,18 @@ impl Assessment {
                     if self.enrollment.could_resync(us) {
                         self.poll_stall.get_or_insert(*count);
                     }
+                }
+            }
+            Evidence::Pacing {
+                sample,
+                selected: true,
+            } if sample.usable() => {
+                if let Some(config) = &mut self.config
+                    && !config.driver_uapsd
+                    && (self.goal != Goal::Reconnect || sample.play == config.play)
+                {
+                    config.play = sample.play;
+                    self.pacing = Some(*sample);
                 }
             }
             Evidence::Sample {
@@ -1043,6 +1085,12 @@ impl Assessment {
         }
     }
 
+    pub(super) fn input_ms(&self) -> u32 {
+        self.first.zip(self.associated).map_or(0, |(end, start)| {
+            (end.saturating_sub(start) / 1000).min(u64::from(u32::MAX)) as u32
+        })
+    }
+
     pub(super) fn progress(&self) -> u8 {
         if self.first.is_some() {
             6
@@ -1084,6 +1132,16 @@ impl Assessment {
             )
     }
 
+    // An idle USB station can block delivery even though the AP started.
+    // Only compare topology here. Zero polls say nothing about the rate.
+    fn dedicated_no_polls(&self) -> bool {
+        self.config.is_some_and(|c| !c.shared)
+            && self.association_replied
+            && self.polls == 0
+            && !self.hello
+            && !self.installed
+    }
+
     // The same stop conditions apply to pending comparisons and replay.
     pub(super) fn inconclusive_delivery(&self) -> bool {
         self.uncertain
@@ -1097,6 +1155,7 @@ impl Assessment {
                 && !self.hello
                 && !self.installed
                 && !self.sustained_polls
+                && !self.dedicated_no_polls()
                 && self.refused.is_none()
                 && !self.enrollment.missed_both())
     }
@@ -1124,13 +1183,20 @@ impl Assessment {
                 vec![]
             };
         }
-        let adaptive = plan.shared && caps.adaptive_setup;
+        let adaptive = caps.adaptive_setup;
         if adaptive && self.inconclusive_delivery() {
             return vec![];
         }
         let mut tests = Vec::new();
+        if adaptive && !plan.shared && self.dedicated_no_polls() && self.refused.is_none() {
+            if plan.up {
+                tests.push(StationDown);
+            }
+            tests.extend([OtherRole, OtherBand]);
+            return tests;
+        }
         if !self.radio {
-            if plan.shared
+            if (plan.shared || adaptive)
                 && !caps.require_go
                 && matches!(
                     self.stage,
@@ -1156,6 +1222,13 @@ impl Assessment {
             // while keeping the monitor retry and late station available.
             if plan.prepare_first_pairing && self.enrollment.station_attempted_at_sync {
                 tests.push(DeferredStation);
+            } else if adaptive
+                && !plan.prepare_first_pairing
+                && plan.temporary_station
+                && self.enrollment.missed_both()
+                && !self.enrollment.station_attempted_at_sync
+            {
+                tests.push(EarlyStation);
             }
             if self.request && plan.monitor_retry {
                 tests.push(MonitorFirst);
@@ -1194,7 +1267,11 @@ impl Assessment {
             tests.insert(0, StationDown);
         }
         if !plan.shared {
-            tests.push(OtherBand);
+            if adaptive && self.stage == Step::StartAp {
+                tests.insert(0, OtherBand);
+            } else {
+                tests.push(OtherBand);
+            }
         }
         if adaptive {
             // A role can beacon correctly but fail to deliver controller

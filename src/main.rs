@@ -71,6 +71,7 @@ const USAGE: &str = "Xax — Linux Xbox Wireless Adapter driver
   xax wifi mode [shared | dedicated]
   xax wifi diagnose [INTERFACE | --port PORT [--channel N]] [--output FILE]
                          [--report-only | --capture | --observer INTERFACE]
+  xax wifi calibrate INTERFACE [--output FILE]
   xax wifi replay FILE [--verbose | --compare OTHER]
   xax wifi probe|report|test-radio|test-wake|run INTERFACE [OPTIONS]
   xax serve SYSFS_DEVICE [--no-native-wake] [--direct-usb PID...]
@@ -358,6 +359,32 @@ fn check_inputs() -> io::Result<()> {
     Ok(())
 }
 
+// The active lock pins the original USB device directory, even if another
+// receiver has already appeared on the same port. A missing monitor alone
+// must still fail the unit so systemd can recover a live receiver.
+fn receiver_removed(error: &io::Error, active: &std::fs::File, sysfs: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+
+    if !session::wifi::receiver_offline(error) {
+        return false;
+    }
+    let Ok(original) = active.metadata() else {
+        return false;
+    };
+    // Driver teardown can precede removal of the parent USB device.
+    for attempt in 0..=10 {
+        if attempt != 0 {
+            thread::sleep(Duration::from_millis(20));
+        }
+        match sysfs.metadata() {
+            Ok(current) if (current.dev(), current.ino()) == (original.dev(), original.ino()) => {}
+            Ok(_) => return true,
+            Err(e) => return e.kind() == io::ErrorKind::NotFound,
+        }
+    }
+    false
+}
+
 fn serve(
     mut adapter: usb::Adapter,
     backend: &Backend,
@@ -396,6 +423,7 @@ fn serve(
             .then_some(&active);
             match session::wifi::receiver(&current, test_triggers, stop, resume_channel, wake) {
                 Ok(channel) => resume_channel = channel,
+                Err(e) if !test_triggers && receiver_removed(&e, &active, &sysfs) => return Ok(()),
                 Err(_) if current.radio_block().is_some() => {}
                 Err(e) => return Err(e),
             }
@@ -456,6 +484,7 @@ fn serve(
                 }
                 adapter = replacement.ok_or(e)?;
             }
+            Err(e) if !test_triggers && receiver_removed(&e, &active, &sysfs) => return Ok(()),
             Err(e) => return Err(e),
         }
     }
@@ -747,6 +776,46 @@ fn exit_status(result: io::Result<()>) -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn receiver_removal_requires_both_a_disconnect_and_a_lost_usb_device() -> io::Result<()> {
+        use nix::libc::{ENETDOWN, ENODEV, ENXIO, ESHUTDOWN};
+        use std::fs;
+
+        let port = env::temp_dir().join(format!("xax-unplug-{}", std::process::id()));
+        fs::create_dir(&port)?;
+        let active = fs::File::open(&port)?;
+        let offline = io::Error::from_raw_os_error(ENODEV);
+        // Losing a monitor on the same USB enumeration is a real failure.
+        assert!(!receiver_removed(&offline, &active, &port));
+        // The control endpoint may report ENODEV before sysfs catches up.
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                thread::sleep(Duration::from_millis(10));
+                fs::remove_dir(&port).unwrap();
+            });
+            assert!(receiver_removed(&offline, &active, &port));
+        });
+        for errno in [ENODEV, ESHUTDOWN, ENXIO, ENETDOWN] {
+            assert!(receiver_removed(
+                &io::Error::from_raw_os_error(errno),
+                &active,
+                &port
+            ));
+        }
+        for error in [
+            io::Error::other(usb::Replug),
+            io::ErrorKind::PermissionDenied.into(),
+            io::ErrorKind::NotFound.into(),
+            io::ErrorKind::InvalidData.into(),
+        ] {
+            assert!(!receiver_removed(&error, &active, &port));
+        }
+        // A fast replug belongs to a new session, even at the same path.
+        fs::create_dir(&port)?;
+        assert!(receiver_removed(&offline, &active, &port));
+        fs::remove_dir(port)
+    }
 
     #[test]
     fn wifi_run_never_accepts_usb_options() {

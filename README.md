@@ -326,6 +326,8 @@ xax wifi diagnose
 
 Leave the receiver plugged in to test it. For a computer card test, unplug Xbox receivers. Finish playing, leave controllers off until prompted, then choose **1** for a saved controller, **2** for pairing or **3** for a radio-only test. Pairing may replace the controller’s previous association. **Active testing can interrupt Wi-Fi.** Keep another way to reach the computer. Use `--report-only` for read-only checks without sudo.
 
+For a generic Wi-Fi card or USB Wi-Fi adapter, run **`xax wifi calibrate INTERFACE`** in a terminal with one controller. The [calibration guide](TEST.md#calibrate-a-computer-wi-fi-card) compares settings, checks a fresh reconnect and asks before saving a preference. Xbox receivers, MT7922 and Intel PCI `8086:43f0` keep their tested settings.
+
 For a failure during setup, run **`xax wifi diagnose --capture`** or press **c** in the test menu to include a [wireless capture](TEST.md#wireless-capture). Use `--port PORT` from `xax probe` to select a particular receiver. The guide offers a second card for simultaneous observation. If it cannot find one, confirm with **y** to continue locally. Receiver controller tests compare both permitted bands. Direct USB comparison is optional and only observes a session already running with your own firmware. Prefer an idle card. Taking over a connected card requires explicit confirmation and **disconnects Wi-Fi**, which can interrupt SSH or a VPN.
 
 Attach the **`xax-diagnostic-*.jsonl`** report to the issue, even after a failure. You can [review it offline](TEST.md#replay-a-submission) and optionally share the accompanying `.pcap` or `.pcapng` file. Xax prints the local paths and uploads nothing.

@@ -119,6 +119,7 @@ struct Progress {
     cache: BeaconCache,
     saw_monitor: bool,
     monitor_received: bool,
+    received: bool,
     timeout_left: usize,
     suspect: bool,
     frozen: Option<Sample>,
@@ -136,6 +137,7 @@ impl Progress {
         timed_out: bool,
         age_ms: impl Fn(&Mac) -> Option<u32>,
     ) -> bool {
+        self.received = false;
         let Some(now) = sample else {
             // One lost sample is neither reception nor evidence of a stall.
             // Discard stale evidence if telemetry stays unavailable.
@@ -196,6 +198,7 @@ impl Progress {
                 _ => BeaconCache::Unavailable,
             };
         }
+        self.received = !reset && now.rx > prev.rx;
         if reset || now.rx != prev.rx || now.beacons != prev.beacons {
             self.history.clear();
             self.suspect = false;
@@ -310,6 +313,10 @@ impl Watch {
             .ok()?;
         let data = station_dump(&self.nl, parent)?;
         Sample::parse(&data, parent, monitor)
+    }
+
+    pub(super) fn receiving(&self) -> bool {
+        self.progress.received
     }
 
     pub(super) fn suppress_return(&self) -> bool {

@@ -1,6 +1,144 @@
 use super::*;
 
 #[test]
+fn original_receiver_retries_a_lost_read_until_the_existing_stage_deadline() -> io::Result<()> {
+    let mut radio = Wifi::new(
+        AP,
+        vec![6],
+        Recording {
+            policy: receiver("02e6").receiver_policy(42, 42)?,
+            ..Recording::default()
+        },
+    );
+    let mut s = Session::new(&mut radio, false, Instant::now(), Bonds::fixture([FIRST]));
+    begin_security(&mut s, 1, FIRST)?;
+    let response = gip::packet(6, 0x30, 7, &[0, 0xc1, 0, 1, 0, 0]);
+    s.wifi_packet(&mut packet(FIRST, 0x1188, &response), Instant::now())?;
+    drain(&mut s, 1)?;
+    let ep = &s.clients.0[&1].endpoints[&0];
+    let deadline = ep.auth_deadline.unwrap();
+    let tx = ep.tx.as_ref().unwrap();
+    assert_eq!(tx.progress(), (0, 14));
+    let initial = tx.packet().to_vec();
+    let start = tx.last_sent();
+    // The original receiver lost every delivery ACK during the first second.
+    // Continue polling, including a transient rejection of one submission.
+    let mut retries = vec![];
+    for ms in (100..=2500).step_by(100) {
+        let at = start + Duration::from_millis(ms);
+        tick_security(&mut s, at)?;
+        if !s.r.peers[&1].pending.borrow().is_empty() {
+            retries.push(ms);
+            if ms == 1700 {
+                s.r.io.error.set(Some(nix::libc::ENOBUFS));
+                poll(&mut s, FIRST)?;
+                assert_eq!(s.r.peers[&1].pending.borrow().len(), 1);
+            }
+            s.wifi_packet(&mut packet(FIRST, 0x11c8, &[1, 0]), at)?;
+            assert_eq!(&s.r.io.frames.borrow().last().unwrap()[26..], initial);
+        }
+    }
+    assert_eq!(retries, [100, 200, 300, 500, 900, 1700, 2500]);
+    // The ACK races the last retry. It cancels the queued packet without
+    // advancing authentication, refreshing the deadline or exposing input.
+    let late = start + Duration::from_millis(3300);
+    tick_security(&mut s, late)?;
+    assert_eq!(s.r.peers[&1].pending.borrow().len(), 1);
+    let ack = gip::packet(1, SYSTEM, 2, &[0, 6, SYSTEM, 14, 0, 0, 0, 14, 0]);
+    s.wifi_packet(&mut packet(FIRST, 0x1188, &ack), late)?;
+    let ep = &s.clients.0[&1].endpoints[&0];
+    assert!(ep.tx.is_none() && s.r.peers[&1].pending.borrow().is_empty());
+    assert_eq!(ep.auth_deadline, Some(deadline));
+    assert_eq!(ep.security.as_ref().unwrap().waiting_for(), "device Hello");
+    assert!(!s.clients.0[&1].connected());
+    tick_security(&mut s, deadline)?;
+    s.tick()?;
+    assert!(s.r.peers.is_empty());
+    Ok(())
+}
+
+#[test]
+fn stalled_incoming_fragment_prioritizes_its_ack_and_retries_pause_only_on_live_reports()
+-> io::Result<()> {
+    for product in [0x02d1, 0x02ea] {
+        let mut radio = Wifi::new(AP, vec![6], Recording::default());
+        let mut s = Session::new(
+            &mut radio,
+            false,
+            Instant::now(),
+            Bonds::fixture([FIRST, SECOND]),
+        );
+        begin_pad_security(&mut s, 1, FIRST, product)?;
+        connect(&mut s, 2, SECOND, 2)?;
+        // Both reads were acknowledged. The first fragment of an 825-byte
+        // response arrived, then progress stopped at 58 bytes.
+        for (sequence, data) in [
+            (1, vec![0, 0xc1, 0, 1, 0, 0]),
+            (2, crate::security::tests::client_data(2, 1, &[7; 80])),
+        ] {
+            let reply = gip::packet(6, 0x30, sequence, &data);
+            s.wifi_packet(&mut packet(FIRST, 0x1188, &reply), Instant::now())?;
+            drain(&mut s, 1)?;
+            let ack = gip::packet(1, SYSTEM, sequence + 1, &[0, 6, SYSTEM, 14, 0, 0, 0, 14, 0]);
+            s.wifi_packet(&mut packet(FIRST, 0x1188, &ack), Instant::now())?;
+        }
+        let ep = &s.clients.0[&1].endpoints[&0];
+        assert!(ep.tx.is_none());
+        let deadline = ep.auth_deadline;
+        let mut response = gip::Reliable::start(6, SYSTEM, 3, vec![0; 825], Instant::now())?;
+        s.wifi_packet(
+            &mut packet(FIRST, 0x1188, response.packet()),
+            Instant::now(),
+        )?;
+        let initial = s.r.io.frames.borrow().last().unwrap()[26..].to_vec();
+        assert_eq!(
+            initial,
+            [1, SYSTEM, 3, 9, 0, 6, SYSTEM, 58, 0, 0, 0, 255, 2]
+        );
+        let now = Instant::now();
+        s.expire_wifi(now)?;
+        assert!(s.r.peers[&1].next_empty.is_none());
+        let late = now + Duration::from_millis(110);
+        tick_security(&mut s, late)?;
+        s.expire_wifi(late)?;
+        assert!(s.r.peers[&1].next_empty.is_some());
+        s.r.io.frames.borrow_mut().clear();
+        // Deliver the queued cumulative ACK before any recovery command.
+        for seq in 1..=4 {
+            let report = gip::packet(0x20, 0, seq, &[seq; 14]);
+            s.wifi_packet(&mut packet(FIRST, 0x1188, &report), late)?;
+            if seq == 1 {
+                assert!(!s.r.peers[&1].pause_retried);
+                assert_eq!(s.r.io.frames.borrow()[0][26..], initial);
+            }
+        }
+        let pauses =
+            s.r.io
+                .frames
+                .borrow()
+                .iter()
+                .filter(|f| matches!(f.get(26..), Some([5, SYSTEM, _, 1, 1])))
+                .count();
+        assert_eq!(pauses, usize::from(product == 0x02d1));
+        assert_eq!(
+            response.acknowledge(3, &initial[4..], late),
+            gip::TxAck::Send
+        );
+        s.wifi_packet(&mut packet(FIRST, 0x1188, response.packet()), late)?;
+        assert_eq!(
+            &s.r.io.frames.borrow().last().unwrap()[33..37],
+            &[116, 0, 0, 0]
+        );
+        let ep = &s.clients.0[&1].endpoints[&0];
+        assert_eq!(ep.auth_deadline, deadline);
+        assert!(!ep.authentication_retrying(late));
+        assert!(ep.pad.is_none() && s.r.peers[&1].key.is_none());
+        assert!(s.clients.0[&2].input_ready());
+    }
+    Ok(())
+}
+
+#[test]
 fn original_pad_pauses_reporting_before_security_even_when_sticks_are_moving() -> io::Result<()> {
     let mut radio = Wifi::new(AP, vec![11], Recording::default());
     let mut s = Session::new(&mut radio, false, Instant::now(), Bonds::fixture([FIRST]));
@@ -347,7 +485,10 @@ fn security_ack_delivers_the_next_fragment_without_an_extra_poll() -> io::Result
     // The real pad took another 650 ms to acknowledge the key. Do not
     // duplicate the completed transfer or infer authentication from the ACK.
     assert!(matches!(
-        tx.tick(tx.last_sent() + Duration::from_millis(650)),
+        tx.tick(
+            tx.last_sent() + Duration::from_millis(650),
+            ep.auth_deadline
+        ),
         gip::Retry::Wait
     ));
     assert!(s.r.peers[&1].key.is_none());

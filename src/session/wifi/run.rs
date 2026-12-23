@@ -3,6 +3,15 @@
 use super::*;
 use crate::session::ReconnectChannel;
 
+// Either the USB control thread or the monitor can observe removal first.
+// This only tells us to stop writing. The owner verifies the USB enumeration
+// separately before turning a session error into a successful service exit.
+pub(crate) fn receiver_offline(error: &io::Error) -> bool {
+    usb::disconnected(error)
+        || socket::capture_ended(error)
+        || error.raw_os_error() == Some(nix::libc::ENXIO)
+}
+
 pub(crate) fn receiver(
     adapter: &crate::usb::Adapter,
     test_triggers: bool,
@@ -89,6 +98,7 @@ fn confirmed_saved_channels_override_older_settings_even_without_a_writer() {
         go: true,
         down: false,
         tx: Tx::Fixed,
+        play: Default::default(),
         reply: Reply::Ap,
     };
     let mut scan = [36, 40, 1];
@@ -173,32 +183,45 @@ pub(super) fn run(
     }
     let mode = plan.mode;
     let tx = plan.tx;
-    let adapt = plan.setup.adaptive && !matches!(start, Start::TestWake | Start::Triggers);
+    let adapt = if matches!(start, Start::TestWake | Start::Triggers) || plan.wake.is_some() {
+        adaptive::Permissions::PINNED
+    } else {
+        plan.setup.adapt
+    };
+    let policy = plan.setup.policy;
     let cache = adapt
+        .learn
         .then(|| adaptive::Cache::open(&plan, native, &bonds))
         .flatten();
     let preferred = cache
         .as_ref()
         .map(|c| c.profiles(&bonds, tx))
         .unwrap_or_default();
+    let cooling = cache
+        .as_ref()
+        .map(|c| c.cooling(&bonds))
+        .unwrap_or_default();
     let profile = preferred
         .iter()
         .map(|&(_, p)| p)
         .find(|p| plan.scan.contains(&p.channel));
-    let first = startup_hint(mode, &mut plan.scan, &mut reconnect, profile);
+    let first = if adapt.channel {
+        startup_hint(mode, &mut plan.scan, &mut reconnect, profile)
+    } else {
+        profile.filter(|p| p.channel == plan.scan[0])
+    };
     // Release an idle desktop station before AP creation. Declare the
     // guards above the owner so teardown runs in the inverse order.
     let dedicated = matches!(mode, Mode::Dedicated(_));
     paused = (dedicated && pause)
         .then(|| nm::Pause::start(name, plan.parent, plan.phy))
         .transpose()?;
-    lowered = if dedicated && adapt && plan.wake.is_none() && first.is_none_or(|p| p.down) {
+    lowered = if adapt.station && first.map_or(policy.lower_idle_station, |p| p.down) {
         nm::Lowered::start(name, plan.parent, plan.phy)?
     } else {
         None
     };
-    let down =
-        dedicated && adapt && !interface::interface_up(&Path::new("/sys/class/net").join(name))?;
+    let down = adapt.station && !interface::interface_up(&Path::new("/sys/class/net").join(name))?;
     if cancelled() {
         return Ok(None);
     }
@@ -208,11 +231,15 @@ pub(super) fn run(
     }
     // A roam may have changed the channel. Only use a matching, currently
     // legal hint. Explicit channels and the station's primary always win.
-    if let Some((_, profile)) = preferred
-        .iter()
-        .find(|(_, p)| p.down == down && p.channel == plan.scan[0])
-        && plan.wake.is_none()
-        && profile.go != plan.is_go()
+    let stalled = cache.as_ref().and_then(|c| c.stalled_role(plan.scan[0]));
+    let preferred_go = stalled.map(|go| !go).or_else(|| {
+        preferred
+            .iter()
+            .find(|(_, p)| p.down == down && p.channel == plan.scan[0])
+            .map(|(_, p)| p.go)
+    });
+    if adapt.role
+        && preferred_go.is_some_and(|go| go != plan.is_go())
         && let Err(e) = plan.alternate_role()
     {
         if is_station_change(&e) {
@@ -243,7 +270,7 @@ pub(super) fn run(
     let yield_card = || -> io::Result<bool> {
         Ok(cancelled() || (supplement && crate::watch::dongle_present(&usb::adapters()?)))
     };
-    let (interfaces, scan, go) = if adapt && trigger.is_none() {
+    let (interfaces, scan, go) = if adapt.role || adapt.channel {
         if yield_card()? {
             return Ok(None);
         }
@@ -276,8 +303,11 @@ pub(super) fn run(
     if radio.io.policy().diagnostics && std::env::var("XAX_WIFI_TIMING").as_deref() == Ok("1") {
         radio.io.enable_timing(mac);
     }
-    if adapt {
-        radio.adaptive = Some(adaptive::Adaptive::new(mode, tx, go, down, preferred));
+    if adapt.delivery || adapt.pairing || adapt.timing || adapt.learn || adapt.channel {
+        radio.adaptive = Some(
+            adaptive::Adaptive::for_card(mode, policy, tx, go, down, preferred)
+                .with_cooling(cooling),
+        );
     }
     radio.shared = shared_radio;
     radio.pairing_support = pairing_support;
@@ -330,6 +360,7 @@ pub(super) fn run(
     })
     .flatten();
     let diagnostics = watcher.map(|w| &w.diagnostics).or(receiver_pause.as_ref());
+    let receiver = matches!(role, Role::Receiver(..));
     let result = channels.guard(role, saved, &mut shared, |guard| {
         if let Some(service) = watcher {
             service.live();
@@ -381,8 +412,12 @@ pub(super) fn run(
     if !sleeping {
         // A normal exit or handoff must not power down the controller.
         session.r.stopping = true;
-        for (&id, client) in &mut session.clients.0 {
-            client.stop_outputs(id, session.r);
+        // A disconnected receiver cannot deliver motor or LED commands.
+        // Still park the Linux devices below for the Wi-Fi handoff.
+        if !receiver || !result.as_ref().is_err_and(receiver_offline) {
+            for (&id, client) in &mut session.clients.0 {
+                client.stop_outputs(id, session.r);
+            }
         }
     }
     if trial.is_none() {

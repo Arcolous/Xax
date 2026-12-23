@@ -1,4 +1,5 @@
 //! Per-controller command queue, sequencing and delivery on wake windows.
+use super::calibration::{Meter, Play};
 use super::diagnose::SetupCommand;
 use super::{Air, ControllerDelivery, Mac, adaptive::Tx, ccmp, timing, tx_rejected, wire};
 use crate::gip::SYSTEM;
@@ -14,20 +15,25 @@ pub(super) struct Peer {
     pub(super) last_seen: Instant,
     pub(super) sequence: Cell<u16>,
     pub(super) polls: u32,
+    pub(super) repeats: u8,
     pub(super) before_hello: Option<(Instant, u32)>,
     pub(super) last_poll: Option<(u8, u16)>,
     pub(super) last_setup_seq: [Option<u16>; 16],
     pub(super) start_sent: bool,
+    pub(super) pause_retried: bool,
     pub(super) encryption_reply: Cell<EncryptionReply>,
     pub(super) defer_first_poll: Cell<bool>,
     pub(super) protected_setup: OnceCell<Box<timing::ProtectedSetup>>,
     pub(super) setup: bool,
     pub(super) next_empty: Option<Instant>,
+    pub(super) play: Play,
+    pub(super) meter: Option<Box<Meter>>,
     pub(super) delivery: ControllerDelivery,
     pub(super) tx: Option<Tx>,
     pub(super) identify_sent: Option<Tx>,
     identify_probe: Option<(u16, u8)>,
     pub(super) reported: bool,
+    pub(super) rated: Option<bool>,
     pub(super) skip_empty: bool,
     awaiting_trigger: bool,
     pub(super) null: [u8; 26],
@@ -139,20 +145,25 @@ impl Peer {
             last_seen: Instant::now(),
             sequence: Cell::new(0),
             polls: 0,
+            repeats: 0,
             before_hello: None,
             last_poll: None,
             last_setup_seq: [None; 16],
             start_sent: false,
+            pause_retried: false,
             encryption_reply: Cell::new(EncryptionReply::Unsent),
             defer_first_poll: Cell::new(false),
             protected_setup: OnceCell::new(),
             setup: true,
             next_empty: None,
+            play: Play::default(),
+            meter: None,
             delivery,
             tx: None,
             identify_sent: None,
             identify_probe: None,
             reported: false,
+            rated: None,
             // U-APSD already sends a QoS null when its queue is empty.
             skip_empty: delivery == ControllerDelivery::DriverUapsd,
             awaiting_trigger: false,
@@ -285,8 +296,16 @@ impl Peer {
     }
 
     pub(super) fn driver_rate(&self, io: &impl Air) -> bool {
-        self.tx
-            .map_or(io.policy().driver_rate, |tx| tx != Tx::Fixed)
+        self.choose_rate(self.tx, io)
+    }
+
+    fn choose_rate(&self, tx: Option<Tx>, io: &impl Air) -> bool {
+        if !self.setup
+            && let Some(rate) = self.play.driver_rate
+        {
+            return rate;
+        }
+        tx.map_or(io.policy().driver_rate, |tx| tx != Tx::Fixed)
     }
 
     // Empty replies and data use a single sequence space on the Xbox
@@ -318,6 +337,9 @@ impl Peer {
             return Ok(());
         }
         self.last_seen = now;
+        if let Some(meter) = &mut self.meter {
+            meter.wake(now);
+        }
         self.awaiting_trigger = false;
         let pending = self.pending.get_mut();
         // Never replay an expired pulse or audio period after a missed wake.
@@ -366,11 +388,12 @@ impl Peer {
             Some(cmd) => cmd.frame.as_mut_slice(),
             None => &mut null,
         };
-        let mut result = self.transmit_at(
-            io,
-            frame,
-            rate.map_or(io.policy().driver_rate, |t| t != Tx::Fixed),
-        );
+        let mut result = self.transmit_at(io, frame, self.choose_rate(rate, io));
+        if frame[0] == 0xc8
+            && let Some(meter) = &mut self.meter
+        {
+            meter.empty(u16::from_le_bytes([frame[22], frame[23]]), result.is_ok());
+        }
         // Only a definite rate refusal is safe to retry in this window.
         // A busy socket leaves both the queue and last working rate intact.
         if matches!(rate, Some(Tx::Fixed | Tx::DriverRate))
@@ -421,7 +444,13 @@ impl Peer {
                 // controller trigger before the AP can be torn down.
                 self.awaiting_trigger = self.delivery == ControllerDelivery::DriverUapsd;
                 if frame[0] == 0xc8 && self.next_empty.is_some() {
-                    self.next_empty = Some(now + EMPTY_INTERVAL);
+                    self.next_empty = Some(
+                        now + if self.setup {
+                            EMPTY_INTERVAL
+                        } else {
+                            self.play.interval()
+                        },
+                    );
                 }
                 if self.key.is_none()
                     && frame

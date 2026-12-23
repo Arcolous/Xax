@@ -916,6 +916,7 @@ impl Channels {
         ) {
             return Err(io::Error::other(super::ReceptionStalled));
         }
+        guard.station_rx.store(watch.receiving(), Ordering::Relaxed);
         if let Some(watch) = self.station.watch()
             && watch.live_channel().is_none()
             && {
@@ -1034,7 +1035,18 @@ impl Channels {
                 continue;
             }
             let sharing = self.station.sharing();
-            let station = check_reception()?;
+            let station = check_reception().inspect_err(|e| {
+                // The caller still stops the service. On a later explicit
+                // restart, prefer a different legal role on this channel.
+                if super::reception_stalled(e)
+                    && sharing
+                    && !guard.transitioned.load(Ordering::Relaxed)
+                    && let Some(cache) = saved.as_mut().and_then(|w| w.cache.as_mut())
+                {
+                    let channel = *self.channel.lock().unwrap();
+                    cache.stall(self.ap_role == P2P_GO, channel);
+                }
+            })?;
             if !sharing
                 && self.station.sharing()
                 && let Some(writer) = &mut saved
@@ -1076,6 +1088,8 @@ pub(super) struct Guard {
     pub button: AtomicBool,
     pub controller_timeout: AtomicBool,
     pub playing: AtomicBool,
+    pub station_rx: AtomicBool,
+    transitioned: AtomicBool,
     pub observations: Mutex<Vec<super::adaptive::Observation>>,
     pub confirmed_channel: AtomicU8,
     pub quality: AtomicU8,
@@ -1090,6 +1104,7 @@ impl Guard {
     }
 
     pub fn transition(&self, next: Transition) {
+        self.transitioned.store(true, Ordering::Relaxed);
         self.quality.store(0, Ordering::Relaxed);
         self.confirmed_channel.store(0, Ordering::Relaxed);
         *self.transition.lock().unwrap() = Some(next);

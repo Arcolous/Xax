@@ -10,6 +10,7 @@ Usage: xax wifi [status]
        xax wifi report INTERFACE
        xax wifi diagnose [INTERFACE | --port PORT [--channel N]] [--output FILE]
                          [--report-only | --capture | --observer INTERFACE]
+       xax wifi calibrate INTERFACE [--output FILE]
        xax wifi replay FILE [--verbose | --compare OTHER]
        xax wifi test-radio INTERFACE [--share | --dedicated [--channel N]]
        xax wifi test-wake INTERFACE [--share | --dedicated [--channel N] [--pause-nm]]
@@ -37,6 +38,7 @@ Manual sessions
   diagnose     Test a computer card or Xbox receiver and save a private log
                --capture adds a scrubbed wireless capture. See diagnose --help
                --report-only skips all radio changes and controller tests
+  calibrate    Compare setup and gameplay timing on a generic card, then reconnect
   replay       Re-evaluate a diagnostic file offline without using a radio
                --compare OTHER compares Wi-Fi and direct USB on common channels
   test-radio   Briefly start the radio with pairing closed
@@ -91,7 +93,9 @@ pub(crate) fn command(args: &[String]) -> io::Result<()> {
     let invalid = || io::Error::new(io::ErrorKind::InvalidInput, HELP);
     match args {
         [] => return toggle::overview(),
-        [cmd, rest @ ..] if cmd == "diagnose" => return diagnose::command(rest),
+        [cmd, rest @ ..] if matches!(cmd.as_str(), "diagnose" | "calibrate") => {
+            return diagnose::command(rest, cmd == "calibrate");
+        }
         [cmd, file] if cmd == "replay" && !file.starts_with('-') => {
             return diagnose::replay(Path::new(file), false);
         }
