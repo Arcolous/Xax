@@ -78,8 +78,16 @@ systemctl.write_text("""#!/bin/bash
 set -eu
 cd /etc/systemd/system/multi-user.target.wants
 case "$1" in
-  enable) ln -s ../xax-wifi@.service "$3" ;;
-  disable) unlink "$3" ;;
+  enable|disable)
+    instance=${3#xax-wifi@}
+    for dir in . "../sys-subsystem-net-devices-${instance%.service}.device.wants"; do
+      if [[ $1 == enable ]]; then
+        mkdir -p "$dir"
+        ln -s ../xax-wifi@.service "$dir/$3"
+      else
+        unlink "$dir/$3"
+      fi
+    done ;;
   is-active) echo active ;;
   try-restart) test -L "$2" ;;
   *) exit 1 ;;

@@ -429,7 +429,8 @@ pub(super) fn on(requested: Option<&str>) -> io::Result<()> {
         ));
     }
     interface::station_id(&name)?;
-    let unit = escape(&[TEMPLATE, &name])?;
+    let instance = escape(&[&name])?;
+    let unit = format!("xax-wifi@{instance}.service");
     if units.iter().any(|u| u != &unit) {
         return Err(io::Error::other(
             "another card is enabled. Run xax wifi off before changing cards",
@@ -440,6 +441,21 @@ pub(super) fn on(requested: Option<&str>) -> io::Result<()> {
         return Err(io::Error::other(
             "Wi-Fi hardware changed. Run xax wifi off before changing cards",
         ));
+    }
+    // systemd 249 can report success when only the first WantedBy link was
+    // created. Catch conflicts before saving the radio or starting the unit.
+    let links = [
+        "multi-user.target.wants",
+        &format!("sys-subsystem-net-devices-{instance}.device.wants"),
+    ]
+    .map(|dir| Path::new(SYSTEM).join(dir).join(&unit));
+    for link in &links {
+        if link.try_exists()? && !link.is_symlink() {
+            return Err(io::Error::other(format!(
+                "could not enable {unit}. {} already exists",
+                link.display()
+            )));
+        }
     }
     let warning = match preference()? {
         Preference::Shared => {
@@ -462,6 +478,14 @@ pub(super) fn on(requested: Option<&str>) -> io::Result<()> {
     })?;
     clear_stall(&name)?;
     change("enable", &unit, false)?;
+    for link in &links {
+        if !link.is_symlink() {
+            return Err(io::Error::other(format!(
+                "could not enable {unit}. Missing systemd link {}",
+                link.display()
+            )));
+        }
+    }
     drop(lock);
     status()
 }

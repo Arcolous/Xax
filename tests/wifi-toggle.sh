@@ -217,12 +217,25 @@ if xax wifi on; then exit 1; fi
 # Quiet enablement must still surface an actual device-link conflict.
 mkdir -p "${device_link%/*}"
 touch "$device_link"
-if xax wifi on wl-card 2>conflict; then exit 1; fi
+if xax wifi on wl-card 2>conflict; then cat conflict >&2; exit 1; fi
 grep -Fq 'could not enable' conflict
 test -f "$device_link"
 test ! -L "$device_link"
+test ! -e /var/lib/xax/wifi-radio
+boot_link="/etc/systemd/system/multi-user.target.wants/${device_link##*/}"
+test ! -L "$boot_link"
 unlink "$device_link"
+# Reproduce a successful systemctl exit with only the boot link on any
+# systemd version, then verify a retry repairs the missing device link.
+template=/etc/systemd/system/xax-wifi@.service
+sed -i 's/^WantedBy=.*/WantedBy=multi-user.target/' "$template"
+if xax wifi on wl-card 2>partial; then cat partial >&2; exit 1; fi
+grep -Fq "$device_link" partial
+test -L "$boot_link"
+test ! -L "$device_link"
+install -m0644 src/packaging/xax-wifi@.service "$template"
 xax wifi on wl-card 2>/dev/null | grep 'on for wl-card'
+test -L "$device_link"
 test "$(cat /sys/class/net/wl-card/carrier)" = 1
 # Removing the dongle makes the enabled service the default for commands.
 # No real sockets are needed to test discovery and the offline status.
