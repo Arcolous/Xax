@@ -27,7 +27,7 @@ use std::{
     process::{Command, Stdio},
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU32, Ordering},
         mpsc::{self, RecvTimeoutError, SyncSender},
     },
     time::{Duration, Instant},
@@ -244,14 +244,32 @@ impl View {
 struct Tray {
     view: Arc<View>,
     icons: icon::Pixmaps,
+    menu_icons: menu::Icons,
     led_on: bool,
     actions: SyncSender<Action>,
     online: Arc<AtomicBool>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Theme {
+    Default,
+    Dark,
+    Light,
+}
+
+impl Theme {
+    fn from_portal(scheme: u32) -> Self {
+        match scheme {
+            1 => Self::Dark,
+            2 => Self::Light,
+            _ => Self::Default,
+        }
+    }
+}
+
 // The appearance portal is optional. Subscribe before the initial read so a
 // change during login isn't lost, and keep it off the adapter polling loop.
-async fn watch_theme(light: Arc<AtomicBool>) -> tray_zbus::Result<()> {
+async fn watch_theme(scheme: Arc<AtomicU32>) -> tray_zbus::Result<()> {
     const NAMESPACE: &str = "org.freedesktop.appearance";
     const KEY: &str = "color-scheme";
     let bus = Connection::session().await?;
@@ -266,9 +284,7 @@ async fn watch_theme(light: Arc<AtomicBool>) -> tray_zbus::Result<()> {
         .receive_signal_with_args("SettingChanged", &[(0, NAMESPACE), (1, KEY)])
         .await?;
     let apply = |value: OwnedValue| {
-        // Only 2 requests a light desktop. The bright shell has a dark
-        // outline so it also works when the desktop has no preference.
-        light.store(u32::try_from(value).ok() == Some(2), Ordering::Relaxed);
+        scheme.store(u32::try_from(value).unwrap_or_default(), Ordering::Relaxed);
     };
     if let Ok(value) = settings.call("ReadOne", &(NAMESPACE, KEY)).await {
         apply(value);
@@ -297,10 +313,11 @@ fn run(hidden: &Path) -> io::Result<()> {
     let (actions, events) = mpsc::sync_channel(4);
     let online = Arc::new(AtomicBool::new(true));
     let mut view = Arc::new(View::default());
-    let mut light = false;
+    let mut theme = Theme::Default;
     let tray = Tray {
         view: view.clone(),
-        icons: icon::pixmaps(0, light),
+        icons: icon::pixmaps(0, theme == Theme::Light),
+        menu_icons: menu::Icons::new(theme),
         led_on: true,
         actions,
         online: online.clone(),
@@ -310,8 +327,8 @@ fn run(hidden: &Path) -> io::Result<()> {
         .worker_threads(1)
         .enable_all()
         .build()?;
-    let theme = Arc::new(AtomicBool::new(light));
-    runtime.spawn(watch_theme(theme.clone()));
+    let scheme = Arc::new(AtomicU32::new(0));
+    runtime.spawn(watch_theme(scheme.clone()));
     // The panel can appear after XDG autostart or restart during the session.
     let handle = runtime
         .block_on(tray.assume_sni_available(true).spawn())
@@ -355,17 +372,22 @@ fn run(hidden: &Path) -> io::Result<()> {
                 watching: watch.is_some(),
                 renaming: rename.is_some(),
             };
-            let next_light = theme.load(Ordering::Relaxed);
+            let next_theme = Theme::from_portal(scheme.load(Ordering::Relaxed));
             pairing = next.pairing();
-            if pairing || next != *view || next_light != light {
-                // Menu-only changes (e.g. signal strength) reuse the pixmaps.
-                let icons = (next.count() != view.count() || light != next_light)
-                    .then(|| icon::pixmaps(next.count(), next_light));
-                light = next_light;
+            let theme_changed = next_theme != theme;
+            if pairing || next != *view || theme_changed {
+                // Rasterize outside the D-Bus callbacks. Only the badge depends on the count.
+                let icons = (next.count() != view.count() || theme_changed)
+                    .then(|| icon::pixmaps(next.count(), next_theme == Theme::Light));
+                let menu_icons = theme_changed.then(|| menu::Icons::new(next_theme));
+                theme = next_theme;
                 view = Arc::new(next);
                 runtime.block_on(handle.update(|tray| {
                     if let Some(icons) = icons {
                         tray.icons = icons;
+                    }
+                    if let Some(menu_icons) = menu_icons {
+                        tray.menu_icons = menu_icons;
                     }
                     tray.led_on = !pairing;
                     tray.view = view.clone();

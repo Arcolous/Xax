@@ -133,7 +133,12 @@ def layout():
             yield path, (i, props)
         for child in children:
             yield from walk(child, path)
-    return dict(walk(menu.GetLayout(0, -1, [])[1], ()))
+    return dict(walk(menu.GetLayout(0, -1, [], byte_arrays=True)[1], ()))
+
+def menu_icon(rows, *path):
+    data = bytes(rows[path][1]["icon-data"])
+    assert data.startswith(b"\x89PNG\r\n\x1a\n"), path
+    return data
 
 def click(*path):
     i, props = layout()[path]
@@ -159,6 +164,7 @@ def led(images):
 wait_for(lambda: shell() == bytes.fromhex("ff253349"))
 empty_light = icon()
 assert led(empty_light) == bytes.fromhex("ff26d575")
+light_wifi = menu_icon(layout(), "Wi-Fi")
 # Panels rely on NewIcon even when they read the pixmap during an update.
 icon_changed = threading.Event()
 item.connect_to_signal("NewIcon", icon_changed.set, dbus_interface=sni)
@@ -167,6 +173,8 @@ wait_for(lambda: shell() == bytes.fromhex("fff0f6ff") and icon_changed.is_set())
 empty = icon()
 assert led(empty) == bytes.fromhex("ff53f594")
 assert all(empty[size] != empty_light[size] for size in empty)
+dark_wifi = menu_icon(layout(), "Wi-Fi")
+assert dark_wifi != light_wifi
 icon_changed.clear()
 assert ("Xax  ·  No adapter detected",) in layout()
 assert not tray()  # A second launch exits without registering another icon.
@@ -251,8 +259,10 @@ assert all(one[size] != empty[size] for size in one)
 portal.SettingChanged(appearance, "color-scheme", dbus.UInt32(2))
 wait_for(lambda: shell() == bytes.fromhex("ff253349"))
 assert icon() != empty_light
+assert menu_icon(layout(), "Wi-Fi") == light_wifi
 portal.SettingChanged(appearance, "color-scheme", dbus.UInt32(0))
 wait_for(lambda: icon() == one)
+assert menu_icon(layout(), "Wi-Fi") not in (light_wifi, dark_wifi)
 assert len(registrations) == 1
 for detail in ["Xbox Wireless Controller", "Signal  ·  ~-56 dBm", "Firmware  ·  5.20.7.0",
                "Profile  ·  2", "Accessory  ·  Headset"]:
@@ -314,6 +324,8 @@ with subprocess.Popen(["./xax", "tray", "--rename", "1-2", "020304050607"],
             child.kill()
 click(label, "Clear nickname")
 wait_for(lambda: requests[-1] == "rename 020304050607 --clear")
+# Clearing the previous error changes the layout and invalidates the old row IDs.
+wait_for(lambda: ("Nicknames cannot start with a dash",) not in layout())
 click(*offline, "Controller rumble")
 wait_for(lambda: requests[-1] == "rumble 080808080808 off")
 click(*offline, "Unpair…", "Unpair Living__Room")
@@ -348,7 +360,23 @@ audio["mutes"] = dict(instance=9, microphone=False, speaker=True, writable=True,
 mic = (label, "Headset", "Mute microphone")
 speaker = (label, "Headset", "Mute speakers")
 wait_for(lambda: mic in layout())
-assert layout()[mic][1]["toggle-state"] == 0 and layout()[speaker][1]["toggle-state"] == 1
+rows = layout()
+assert rows[mic][1]["toggle-state"] == 0 and rows[speaker][1]["toggle-state"] == 1
+# The desktop gets separate artwork and native toggle metadata. Dynamic
+# labels must retain the same symbol in the live and paired device menus.
+assert menu_icon(rows, label) == menu_icon(rows, "Paired devices", "[2] Blue__Pad")
+assert menu_icon(rows, "Global rumble") == menu_icon(rows, label, "Controller rumble")
+assert menu_icon(rows, label, "Headset") == menu_icon(rows, label, "Details", "Accessory  ·  Headset")
+paths = [
+    ("Xax  ·  1 controller connected",), ("USB  ·  1-2",), ("Start pairing",), (label,),
+    ("Paired devices",), ("Global rumble",), ("Wi-Fi",), ("Diagnostics",), ("Hide tray icon",),
+    (label, "Identify"), (label, "Test rumble"), (label, "Headset"), (label, "Details"),
+    (label, "Rename…"), (label, "Clear nickname"), (label, "Turn off controller"),
+    (label, "Unpair…"), mic, speaker, ("Diagnostics", "Live status…"),
+    ("Diagnostics", "Save read-only report…"),
+]
+assert len({menu_icon(rows, *path) for path in paths}) == len(paths)
+assert "icon-data" not in rows["Wi-Fi", "Dedicated"][1]
 click(*mic)
 wait_for(lambda: mixer == ["mixer microphone-mute 1 9"])
 audio["mutes"]["pending"] = True
@@ -360,8 +388,13 @@ wait_for(lambda: mixer[-1] == "mixer speaker-mute 0 9")
 audio["mutes"].update(writable=False, speaker=False)
 wait_for(lambda: (label, "Headset", "Read-only controls") in layout())
 assert not layout()[mic][1].get("enabled", True)
-state.update(controllers=[], headsets=[dict(audio, slot=3, index=0, control_id="123.3.0")])
+standalone = dict(saved, id=[9]*6, nickname=None, name="Stereo", state={"connected": 3})
+state.update(controllers=[], headsets=[dict(audio, slot=3, index=0, control_id="123.3.0")],
+             paired=[live, saved, pending_pad, standalone])
 wait_for(lambda: ("[3] Stereo", "Mute speakers") in layout())
+headset_rows = layout()
+assert menu_icon(headset_rows, "[3] Stereo") == menu_icon(headset_rows, "Paired devices", "[3] Stereo")
+assert menu_icon(headset_rows, "[3] Stereo") == menu_icon(rows, label, "Headset")
 assert icon() == empty and offline in layout()
 
 # Long Unicode and escaped names must not push the charge or state off the row.
