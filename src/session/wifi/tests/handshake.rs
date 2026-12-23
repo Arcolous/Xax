@@ -239,6 +239,69 @@ fn hello_fragment_retires_the_read_even_if_delivery_ack_was_lost() -> io::Result
 }
 
 #[test]
+fn split_channel_device_hello_needs_its_terminator_before_the_next_request() -> io::Result<()> {
+    let mut radio = Wifi::new(AP, vec![1], Recording::default());
+    let mut s = Session::new(&mut radio, false, Instant::now(), Bonds::fixture([FIRST]));
+    begin_security(&mut s, 1, FIRST)?;
+    let watch = nm::StationWatch::new(nm::Handoff::Separate(vec![1, 6])).with_station(Some(6));
+    let guard = interface::Guard::new(Some(Arc::new(watch)));
+    guard.transition(interface::Transition::Shared);
+    s.confirm_channel(&guard);
+    let start = Instant::now() + Duration::from_millis(56);
+    let at = |ms| start + Duration::from_millis(ms);
+    let wake = || packet(FIRST, 0x11c8, &[1, 0]);
+    for ms in [0, 8] {
+        s.wifi_packet(&mut wake(), at(ms))?;
+    }
+    // A complete, unfragmented reply has no terminator to wait for.
+    let response = gip::packet(6, 0x30, 7, &[0, 0xc1, 0, 1, 0, 0]);
+    s.wifi_packet(&mut packet(FIRST, 0x1188, &response), at(16))?;
+    assert_eq!(
+        &s.r.io.frames.borrow().last().unwrap()[26..29],
+        [1, SYSTEM, 7]
+    );
+    let deadline = s.clients.0[&1].endpoints[&0].auth_deadline;
+    // The short GET needs a separate response even after a transport
+    // ACK. Send it early enough to hear that response in the same burst.
+    s.r.io.frames.borrow_mut().clear();
+    for ms in [24, 32, 40, 48] {
+        s.wifi_packet(&mut wake(), at(ms))?;
+    }
+    assert!(s.r.io.frames.borrow().is_empty());
+    s.wifi_packet(&mut wake(), at(104))?;
+    assert_eq!(&s.r.io.frames.borrow()[0][26..30], [6, 0x30, 2, 14]);
+    for ms in [112, 120, 128] {
+        s.wifi_packet(&mut wake(), at(ms))?;
+    }
+    let hello = crate::security::tests::client_data(2, 1, &[7; 80]);
+    let mut first = vec![6, 0xf0, 8, 58, 90];
+    first.extend(&hello[..58]);
+    let mut last = vec![6, 0xb0, 8, 32, 58];
+    last.extend(&hello[58..]);
+    s.wifi_packet(&mut packet(FIRST, 0x1188, &first), at(136))?;
+    assert_eq!(
+        &s.r.io.frames.borrow().last().unwrap()[33..37],
+        [58, 0, 0, 0]
+    );
+    s.r.io.frames.borrow_mut().clear();
+    s.wifi_packet(&mut packet(FIRST, 0x1188, &last), at(144))?;
+    s.wifi_packet(&mut wake(), at(152))?;
+    assert!(s.r.io.frames.borrow().is_empty());
+    s.wifi_packet(&mut wake(), at(208))?;
+    assert_eq!(
+        &s.r.io.frames.borrow()[0][26..],
+        [1, SYSTEM, 8, 9, 0, 6, SYSTEM, 90, 0, 0, 0, 0, 0]
+    );
+    let ep = &s.clients.0[&1].endpoints[&0];
+    assert_eq!(ep.auth_deadline, deadline);
+    assert_eq!(ep.security_sequence, 2);
+    s.wifi_packet(&mut packet(FIRST, 0x1188, &[6, 0xa0, 8, 0, 90]), at(216))?;
+    assert_eq!(s.clients.0[&1].endpoints[&0].security_sequence, 3);
+    assert!(s.r.peers[&1].key.is_none());
+    Ok(())
+}
+
+#[test]
 fn device_ack_supersedes_a_queued_hello_retry_in_the_same_wake() -> io::Result<()> {
     let mut radio = Wifi::new(AP, vec![11], Recording::default());
     let mut s = Session::new(&mut radio, false, Instant::now(), Bonds::fixture([FIRST]));
@@ -597,7 +660,7 @@ fn delayed_poll_cannot_collect_multiple_copies_of_one_security_fragment() -> io:
     assert!(peer.tx_failure.get().is_none());
     assert_eq!(peer.pending.borrow().len(), 2);
     for message in [&fragment, &next] {
-        peer.respond(&radio.io, Instant::now(), false)?;
+        peer.respond(&radio.io, Instant::now(), false, false)?;
         assert_eq!(&radio.io.frames.borrow().last().unwrap()[26..], message);
     }
     // A genuine GIP retry after transmission still goes through.

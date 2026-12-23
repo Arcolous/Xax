@@ -68,6 +68,84 @@ fn sequence_wrap_and_confirmation_do_not_leak_cleartext_or_drop_protected_frames
 }
 
 #[test]
+fn split_channel_setup_uses_the_next_burst_without_waiting_forever() -> io::Result<()> {
+    for policy in [
+        intel_43f0().card_policy(FULL_TX),
+        intel_card().card_policy(FULL_TX),
+        RadioPolicy::CARD,
+    ] {
+        for gap in [true, false] {
+            let io = Recording {
+                policy,
+                ..Recording::default()
+            };
+            let mut peer = Peer::new(AP, FIRST, policy.delivery);
+            let start = peer.last_seen + Duration::from_millis(56);
+            let at = |ms| start + Duration::from_millis(ms);
+            for ms in [0, 8, 16, 24] {
+                peer.respond(&io, at(ms), false, true)?;
+            }
+            io.frames.borrow_mut().clear();
+            let ack = [1, SYSTEM, 3, 9, 0, 6, SYSTEM, 90, 0, 0, 0, 0, 0];
+            let complete = crate::session::security_complete(0, 4);
+            peer.terminator = Some((6, 3));
+            peer.queue(AP, false, &ack)?;
+            peer.queue(AP, false, &complete)?;
+            let seq = peer.sequence.get();
+            for ms in (32..if gap { 56 } else { 104 }).step_by(8) {
+                peer.respond(&io, at(ms), false, true)?;
+            }
+            assert_eq!(peer.sequence.get(), seq);
+            assert!(io.frames.borrow().is_empty());
+            // With or without another gap, drain in sequence. A busy
+            // submission cannot consume the ACK or release the next frame.
+            io.error.set(Some(nix::libc::ENOBUFS));
+            peer.respond(&io, at(104), false, true)?;
+            assert_eq!(peer.pending.borrow().len(), 2);
+            peer.respond(&io, at(112), false, true)?;
+            assert_eq!(&io.frames.borrow()[0][26..], &ack);
+            peer.respond(&io, at(120), false, true)?;
+            if gap {
+                assert_eq!(io.frames.borrow().len(), 1);
+                peer.respond(&io, at(176), false, true)?;
+            }
+            assert_eq!(&io.frames.borrow()[1][26..], complete);
+            assert!(peer.pending.borrow().is_empty());
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn split_channel_sends_host_fragments_immediately_but_finishes_early_in_a_burst() -> io::Result<()>
+{
+    let io = Recording::default();
+    let mut peer = Peer::new(AP, FIRST, ControllerDelivery::HostManaged);
+    let start = peer.last_seen + Duration::from_millis(56);
+    let at = |ms| start + Duration::from_millis(ms);
+    let mut tx = gip::Reliable::start(6, SYSTEM, 4, vec![0; 274], start)?;
+    for (ms, offset) in [0, 8, 16, 24, 32]
+        .into_iter()
+        .zip([58u16, 116, 174, 232, 274])
+    {
+        peer.queue(AP, false, tx.packet())?;
+        peer.respond(&io, at(ms), true, true)?;
+        assert_eq!(&io.frames.borrow().last().unwrap()[26..], tx.packet());
+        let [lo, hi] = offset.to_le_bytes();
+        tx.acknowledge(4, &[0, 6, SYSTEM, lo, hi, 0, 0, 58, 0], at(ms));
+    }
+    assert_eq!(tx.progress(), (274, 274));
+    peer.queue(AP, false, tx.packet())?;
+    for ms in [40, 48] {
+        peer.respond(&io, at(ms), true, true)?;
+    }
+    assert_eq!(io.frames.borrow().len(), 5);
+    peer.respond(&io, at(104), true, true)?;
+    assert_eq!(&io.frames.borrow()[5][26..], tx.packet());
+    Ok(())
+}
+
+#[test]
 fn retry_spaces_only_empty_setup_replies_on_host_managed_radios() -> io::Result<()> {
     for (policy, product) in [
         (receiver("02e6").receiver_policy(42, 42)?, 0x02d1),
@@ -533,7 +611,7 @@ fn pending_rumble_uses_the_latest_levels_and_never_replays_an_expired_pulse() ->
         s.r.peers
             .get_mut(&1)
             .unwrap()
-            .respond(&s.r.io, time, false)?;
+            .respond(&s.r.io, time, false, false)?;
         let mut sent = s.r.io.frames.borrow_mut().pop().unwrap();
         let (header, body) = sent.split_first_chunk_mut::<26>().unwrap();
         assert_eq!(
@@ -545,7 +623,7 @@ fn pending_rumble_uses_the_latest_levels_and_never_replays_an_expired_pulse() ->
     s.r.peers
         .get_mut(&1)
         .unwrap()
-        .respond(&s.r.io, later, false)?;
+        .respond(&s.r.io, later, false, false)?;
     assert!(s.r.peers[&1].pending.borrow().is_empty());
     assert!(s.r.io.frames.borrow().iter().all(|frame| frame[0] == 0xc8));
     Ok(())
@@ -625,7 +703,7 @@ fn fresh_audio_replaces_only_its_endpoint_and_yields_to_control() -> io::Result<
     let audio = |endpoint, seq| gip::packet(0x60, SYSTEM | endpoint, seq, &[seq; 256]);
     peer.queue(AP, true, &audio(1, 1))?;
     s.r.io.error.set(Some(nix::libc::ENOBUFS));
-    peer.respond(&s.r.io, now, false)?;
+    peer.respond(&s.r.io, now, false, false)?;
     let other = audio(2, 1);
     let stop = gip::packet(9, 0, 7, &crate::gamepad::stop_rumble());
     let latest = audio(1, 2);
@@ -633,7 +711,7 @@ fn fresh_audio_replaces_only_its_endpoint_and_yields_to_control() -> io::Result<
         peer.queue(AP, true, data)?;
     }
     for expected in [&other, &stop, &latest] {
-        peer.respond(&s.r.io, now, false)?;
+        peer.respond(&s.r.io, now, false, false)?;
         let mut sent = s.r.io.frames.borrow_mut().pop().unwrap();
         let (header, body) = sent.split_first_chunk_mut::<26>().unwrap();
         assert_eq!(

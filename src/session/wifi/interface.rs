@@ -10,6 +10,8 @@ pub(super) mod isolation;
 mod plan;
 pub(super) mod powersave;
 pub(super) mod report;
+#[cfg(test)]
+mod split_lab;
 mod survey;
 mod suspend;
 #[cfg(all(test, xax_wake_lab))]
@@ -115,17 +117,41 @@ pub(super) fn xbox_channel(mhz: u32) -> Option<u8> {
     CHANNELS.into_iter().find(|&ch| frequency(ch) == mhz)
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum ChannelAccess {
+    #[default]
+    Unavailable,
+    StationOnly,
+    Initiate,
+}
+
+fn channel_access(phy: &[u8], channel: u8) -> ChannelAccess {
+    // NL80211_BAND_ATTR_FREQS, then FREQUENCY_ATTR_FREQ / DISABLED / NO_IR / RADAR / NO_20MHZ.
+    // NO_IR can describe an existing station, never a new Xbox beacon.
+    let entry = values(phy, BANDS)
+        .flat_map(attributes)
+        .flat_map(|(_, band)| values(band, 1))
+        .flat_map(attributes)
+        .find(|(_, entry)| number(entry, 1) == Some(frequency(channel)));
+    match entry {
+        Some((_, e)) if [2, 5, 16].iter().all(|&flag| get(e, flag).is_none()) => {
+            // The opt-in hardware test can only remove beacon permission.
+            #[cfg(test)]
+            if channel >= 36 && split_lab::restricted(phy) {
+                return ChannelAccess::StationOnly;
+            }
+            if get(e, 3).is_some() {
+                ChannelAccess::StationOnly
+            } else {
+                ChannelAccess::Initiate
+            }
+        }
+        _ => ChannelAccess::Unavailable,
+    }
+}
+
 fn allowed(phy: &[u8], channel: u8) -> bool {
-    attributes(phy)
-        .filter(|&(kind, _)| kind == BANDS)
-        .flat_map(|(_, bands)| attributes(bands))
-        .any(|(_, band)| {
-            // NL80211_BAND_ATTR_FREQS, then FREQUENCY_ATTR_FREQ / DISABLED / NO_IR / RADAR / NO_20MHZ
-            attributes(get(band, 1).unwrap_or_default()).any(|(_, entry)| {
-                number(entry, 1) == Some(frequency(channel))
-                    && [2, 3, 5, 16].iter().all(|&flag| get(entry, flag).is_none())
-            })
-        })
+    channel_access(phy, channel) == ChannelAccess::Initiate
 }
 
 fn permitted_channels(phy: &[u8]) -> Vec<u8> {
@@ -211,20 +237,21 @@ impl Sharing {
     }
 }
 
+fn preferred_channel(available: &[u8], resume: Option<u8>) -> io::Result<u8> {
+    available
+        .iter()
+        .copied()
+        .min_by_key(|&ch| (Some(ch) != resume, ch < 36, ch))
+        .ok_or_else(|| io::Error::other("no permitted Xbox channel on this adapter"))
+}
+
 fn check_channel(mode: Mode, current: Option<u32>, available: &[u8]) -> io::Result<u8> {
-    let preferred = |resume: Option<u8>| {
-        available
-            .iter()
-            .copied()
-            .min_by_key(|&ch| (Some(ch) != resume, ch < 36, ch))
-            .ok_or_else(|| io::Error::other("no permitted Xbox channel on this adapter"))
-    };
     let channel = match (mode, current) {
-        (Mode::Receiver { resume, .. }, None) => preferred(resume),
+        (Mode::Receiver { resume, .. }, None) => preferred_channel(available, resume),
         (Mode::Receiver { .. }, Some(_)) => Err(io::Error::other(
             "Xbox adapter is being used for Wi-Fi. Leave the station disconnected",
         )),
-        (Mode::Dedicated(None) | Mode::Independent, None) => preferred(None),
+        (Mode::Dedicated(None) | Mode::Independent, None) => preferred_channel(available, None),
         (Mode::Dedicated(Some(ch)), None) if CHANNELS.contains(&ch) => Ok(ch),
         (Mode::Dedicated(_), None) => Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -242,7 +269,7 @@ fn check_channel(mode: Mode, current: Option<u32>, available: &[u8]) -> io::Resu
     }?;
     if !available.contains(&channel) {
         return Err(io::Error::other(format!(
-            "channel {channel} unavailable for initiating Xbox Wireless on this radio"
+            "Xbox Wireless cannot start on channel {channel}"
         )));
     }
     Ok(channel)
@@ -537,8 +564,8 @@ impl Mode {
     pub(super) fn scan_order(self, mut available: Vec<u8>, first: u8) -> Vec<u8> {
         prefer_channel(&mut available, first);
         if !self.automatic_channels() {
-            // New shared sessions always start on the station's primary.
-            // Only a live handoff may retain a different Xbox channel.
+            // A connected station never permits scanning, even when the
+            // group owner has a separate, fixed channel.
             available.truncate(1);
         }
         available
@@ -917,16 +944,16 @@ impl Channels {
             return Err(io::Error::other(super::ReceptionStalled));
         }
         guard.station_rx.store(watch.receiving(), Ordering::Relaxed);
-        if let Some(watch) = self.station.watch()
-            && watch.live_channel().is_none()
-            && {
-                let xbox = *self.channel.lock().unwrap();
-                watch.station_channel(xbox) != xbox
+        if let Some(watch) = self.station.watch() {
+            let xbox = *self.channel.lock().unwrap();
+            if watch.rejoin_when_idle(xbox, |wifi| {
+                // Leave pairing and setup alone. A failed read is no
+                // reason to tear down a working group owner.
+                !guard.playing.load(Ordering::Relaxed)
+                    && hardware(nl, self.phy).is_ok_and(|phy| allowed(&phy, wifi))
+            }) {
+                return Err(super::station_changed());
             }
-        {
-            // After the last player leaves, start the next session on
-            // Wi-Fi's own channel. Never start a new split-channel AP.
-            return Err(super::station_changed());
         }
         if let Some(connection) = shared {
             playing.update(guard.playing.load(Ordering::Relaxed), |active| {

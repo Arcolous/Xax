@@ -250,11 +250,20 @@ pub(super) enum Decision {
 pub(super) enum Sharing {
     #[default]
     Ready,
+    CarrierLost {
+        station: (u32, u64),
+        first: Instant,
+        last: Instant,
+    },
     Failed(Link, Option<(u32, u64)>, Option<Recheck>, WifiState),
 }
 
 impl Sharing {
     pub fn next(&mut self, station: &Path, name: &str) -> io::Result<Decision> {
+        self.next_at(station, name, Instant::now())
+    }
+
+    fn next_at(&mut self, station: &Path, name: &str, now: Instant) -> io::Result<Decision> {
         let link = interface::link(station)?;
         if !self.eligible(link, || interface::connection(station))? {
             if link == Link::Blocked {
@@ -264,7 +273,7 @@ impl Sharing {
                 let changed = match (previous, recheck) {
                     (Some((parent, _)), Some(check)) => {
                         let failed = check.failed;
-                        check.changed(Instant::now(), || failed.current(station, *parent))
+                        check.changed(now, || failed.current(station, *parent))
                     }
                     _ => false,
                 };
@@ -274,10 +283,53 @@ impl Sharing {
                 *self = Self::Ready;
             }
         }
-        Ok(match Self::select(link, device_state(name)?, started)? {
+        let state = device_state(name)?;
+        if link == Link::Disconnected
+            && self.reconnecting(state, now, || interface::connection(station))
+        {
+            return Ok(Decision::Wait(WifiState::Recovering));
+        }
+        Ok(match Self::select(link, state, started)? {
             Some(mode) => Decision::Start(mode),
             None => Decision::Wait(WifiState::WaitingForNetwork),
         })
+    }
+
+    // After beacon loss NetworkManager can still report ACTIVATED with
+    // carrier down, even across a service restart. Its first DISCONNECTED
+    // can be between scans. In the Intel trace activation began 29.9 s
+    // later. Keep the radio free for that retry without requesting scans.
+    fn reconnecting(
+        &mut self,
+        state: u32,
+        now: Instant,
+        connection: impl FnOnce() -> io::Result<(u32, u64)>,
+    ) -> bool {
+        const RETRY_WINDOW: Duration = Duration::from_secs(32);
+        if let Self::CarrierLost { first, last, .. } = self {
+            if state == 100 {
+                *last = now;
+                return false;
+            }
+            // Ignore a single out-of-sync reading and explicit deactivation.
+            // Idle polls and failed activations cannot extend this window.
+            if matches!(state, 30 | 40..=90 | 120)
+                && last.duration_since(*first) >= Duration::from_secs(1)
+                && now.duration_since(*last) < RETRY_WINDOW
+            {
+                return true;
+            }
+            *self = Self::Ready;
+        } else if state == 100
+            && let Ok(station) = connection()
+        {
+            *self = Self::CarrierLost {
+                station,
+                first: now,
+                last: now,
+            };
+        }
+        false
     }
 
     fn select(
@@ -300,6 +352,12 @@ impl Sharing {
         link: Link,
         connection: impl FnOnce() -> io::Result<(u32, u64)>,
     ) -> io::Result<bool> {
+        if let Self::CarrierLost { station, .. } = self {
+            if link != Link::Disconnected || connection().ok() != Some(*station) {
+                *self = Self::Ready;
+            }
+            return Ok(link != Link::Blocked);
+        }
         if link == Link::Blocked {
             if let Self::Failed(_, _, Some(recheck), _) = self {
                 recheck.candidate = None;
@@ -415,8 +473,8 @@ struct State {
     device: AtomicU8,
     live_channel: AtomicU8,
     handoff: Handoff,
-    // Zero means ordinary co-channel startup. During activation remember
-    // the selected station separately from the live controller channel.
+    // Zero means the station shares the Xbox channel. A separate station
+    // can be selected at startup or during a live controller handoff.
     station_channel: AtomicU8,
 }
 
@@ -517,6 +575,13 @@ impl StationWatch {
         }
     }
 
+    pub fn with_station(self, station: Option<u8>) -> Self {
+        if let Some(channel) = station {
+            self.state.station_channel.store(channel, Ordering::Release);
+        }
+        self
+    }
+
     pub fn controller(&self, channel: Option<u8>) {
         self.state
             .live_channel
@@ -539,6 +604,15 @@ impl StationWatch {
 
     pub fn allows(&self, xbox: u8, station: u8) -> bool {
         self.state.handoff.allows(xbox, station)
+    }
+
+    // A live handoff already checked both frequencies. A separate start
+    // captured NO_IR at startup, which can change without a station roam.
+    pub fn rejoin_when_idle(&self, xbox: u8, permitted: impl FnOnce(u8) -> bool) -> bool {
+        let station = self.station_channel(xbox);
+        station != xbox
+            && self.live_channel().is_none()
+            && (self.allows(xbox, station) || permitted(station))
     }
 
     // The kernel can report association before NetworkManager settles on
@@ -1084,6 +1158,7 @@ mod tests {
                     mhz: 5200,
                     narrow: false,
                     mask: 0,
+                    access: Default::default(),
                 }),
                 Retry::ChannelChange,
             ),
@@ -1150,6 +1225,7 @@ mod tests {
             mhz,
             narrow: false,
             mask: 0,
+            access: Default::default(),
         };
         for (failed, changed) in [
             (channel(2437), channel(5180)),
@@ -1179,6 +1255,70 @@ mod tests {
         }
         assert!(Admission::from_error(&io::Error::other(super::super::ReceptionStalled)).is_none());
         assert!(Admission::from_error(&io::ErrorKind::PermissionDenied.into()).is_none());
+    }
+
+    #[test]
+    fn separate_start_rejoins_only_when_idle_and_the_station_allows_beacons() -> io::Result<()> {
+        let watch = StationWatch::new(Handoff::Separate(vec![1, 6, 11])).with_station(Some(149));
+        assert_eq!(watch.phase(), Phase::Sharing);
+        assert_eq!(watch.expected(1, Some(2412))?, Some(5745));
+        assert!(!watch.allows(1, 149));
+        assert!(!watch.rejoin_when_idle(1, |_| false));
+        watch.controller(Some(1));
+        assert!(!watch.rejoin_when_idle(1, |_| panic!("controller is live")));
+        watch.controller(None);
+        assert!(!watch.rejoin_when_idle(1, |_| false));
+        assert!(watch.rejoin_when_idle(1, |station| station == 149));
+        assert!(!watch.rejoin_when_idle(149, |_| panic!("already sharing")));
+
+        let handoff = StationWatch::new(Handoff::Separate(vec![1, 6])).with_station(Some(6));
+        handoff.controller(Some(1));
+        assert!(!handoff.rejoin_when_idle(1, |_| panic!("controller is live")));
+        handoff.controller(None);
+        assert!(handoff.rejoin_when_idle(1, |_| panic!("already checked")));
+        Ok(())
+    }
+
+    #[test]
+    fn lost_carrier_allows_one_bounded_retry_on_the_same_station() -> io::Result<()> {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let station = || Ok((23, 95));
+        let mut sharing = Sharing::default();
+        // A single stale status during an ordinary disconnect is insufficient.
+        assert!(!sharing.reconnecting(100, at(0), station));
+        assert!(!sharing.reconnecting(30, at(500), station));
+        assert!(!sharing.reconnecting(30, at(1500), station));
+
+        let lost = || {
+            let mut sharing = Sharing::default();
+            assert!(!sharing.reconnecting(100, at(0), station));
+            assert!(!sharing.reconnecting(100, at(28_000), station));
+            sharing
+        };
+        let mut sharing = lost();
+        for (ms, state) in [(28_100, 120), (28_500, 30), (57_900, 40), (59_999, 30)] {
+            assert!(sharing.eligible(Link::Disconnected, station)?);
+            assert!(sharing.reconnecting(state, at(ms), station));
+        }
+        assert!(!sharing.reconnecting(30, at(60_000), station));
+        assert!(matches!(sharing, Sharing::Ready));
+        for state in [10, 20, 110] {
+            let mut sharing = lost();
+            assert!(!sharing.reconnecting(state, at(29_000), station));
+            assert!(!sharing.reconnecting(30, at(30_000), station));
+        }
+        for changed in [(24, 95), (23, 97)] {
+            let mut sharing = lost();
+            assert!(sharing.eligible(Link::Disconnected, || Ok(changed))?);
+            assert!(!sharing.reconnecting(30, at(29_000), station));
+        }
+        for link in [Link::Blocked, Link::Connected] {
+            let mut sharing = lost();
+            assert_eq!(sharing.eligible(link, station)?, link == Link::Connected);
+            assert!(matches!(sharing, Sharing::Ready));
+        }
+        Ok(())
     }
 
     #[test]
@@ -1463,6 +1603,36 @@ mod tests {
             next("1", "100", &mut sharing)?,
             Decision::Start(Mode::Share)
         );
+        // Rebuild during a live link loss. The restarted watcher first
+        // sees a disconnected kernel station and an active NM connection.
+        let mut restarted = Sharing::default();
+        fs::write(station.join("carrier_changes"), "7")?;
+        let start = Instant::now();
+        for (ms, carrier, state, expected) in [
+            (0, "0", "100", Decision::Wait(WifiState::WaitingForNetwork)),
+            (
+                27_500,
+                "0",
+                "100",
+                Decision::Wait(WifiState::WaitingForNetwork),
+            ),
+            (28_000, "0", "30", Decision::Wait(WifiState::Recovering)),
+            (57_900, "0", "40", Decision::Wait(WifiState::Recovering)),
+            (
+                58_200,
+                "1",
+                "70",
+                Decision::Wait(WifiState::WaitingForNetwork),
+            ),
+            (58_500, "1", "100", Decision::Start(Mode::Share)),
+        ] {
+            fs::write(station.join("carrier"), carrier)?;
+            fs::write("/tmp/nm-state", state)?;
+            assert_eq!(
+                restarted.next_at(station, name, start + Duration::from_millis(ms))?,
+                expected
+            );
+        }
         // A sibling can release the last slot without a single change to
         // this station's carrier, index or NetworkManager activation.
         fs::write(station.join("carrier_changes"), "9")?;

@@ -13,6 +13,8 @@ use std::{
 pub(super) struct Peer {
     pub(super) mac: Mac,
     pub(super) last_seen: Instant,
+    burst_start: Option<Instant>,
+    pub(super) terminator: Option<(u8, u8)>,
     pub(super) sequence: Cell<u16>,
     pub(super) polls: u32,
     pub(super) repeats: u8,
@@ -76,10 +78,26 @@ enum CommandKind {
         sequence: u8,
         partial: bool,
     },
+    SecurityRequest,
     Other,
 }
 
 impl Command {
+    // Each of these starts a new exchange or releases a one-shot
+    // response. Keep intermediate fragments and their ACKs moving.
+    fn needs_response(&self, terminator: Option<(u8, u8)>) -> bool {
+        match self.kind {
+            CommandKind::SetupAck {
+                command,
+                sequence,
+                partial: false,
+            } => terminator == Some((command, sequence)),
+            CommandKind::SecurityRequest => true,
+            CommandKind::Identify | CommandKind::IdentifyRetry(_) => self.frame[1] & 0x40 != 0,
+            _ => false,
+        }
+    }
+
     fn diagnostic_kind(&self) -> SetupCommand {
         match self.kind {
             CommandKind::PauseOrStart { pause: true } => SetupCommand::Pause,
@@ -143,6 +161,8 @@ impl Peer {
         Self {
             mac: peer,
             last_seen: Instant::now(),
+            burst_start: None,
+            terminator: None,
             sequence: Cell::new(0),
             polls: 0,
             repeats: 0,
@@ -332,9 +352,19 @@ impl Peer {
         io: &impl Air,
         now: Instant,
         multiple: bool,
+        split: bool,
     ) -> io::Result<()> {
         if self.tx_failure.get().is_some() {
             return Ok(());
+        }
+        if split && self.setup {
+            // On a time-shared GO we saw bursts of 8 ms wakes separated
+            // by 56 ms gaps. Anchor to actual traffic, not a beacon clock.
+            if now.saturating_duration_since(self.last_seen) >= Duration::from_millis(32) {
+                self.burst_start = Some(now);
+            }
+        } else {
+            self.burst_start = None;
         }
         self.last_seen = now;
         if let Some(meter) = &mut self.meter {
@@ -353,6 +383,18 @@ impl Peer {
             if matches!(stale.kind, CommandKind::Audio { .. }) {
                 self.dropped_audio_periods.update(|n| n + 1);
             }
+        }
+        // Leave room to hear a reply by using the first two wakes after
+        // a gap. If the gaps stop, release within one normal ACK interval.
+        // Never reorder the queue or extend a protocol deadline.
+        if self.burst_start.is_some_and(|start| {
+            let age = now.saturating_duration_since(start);
+            age > Duration::from_millis(12) && age < Duration::from_millis(100)
+        }) && pending
+            .front()
+            .is_some_and(|cmd| cmd.needs_response(self.terminator))
+        {
+            return Ok(());
         }
         let mut command = pending.pop_front();
         if command.is_none() && (self.skip_empty || self.next_empty.is_some_and(|due| now < due)) {
@@ -510,6 +552,11 @@ impl Peer {
         }
         let identify = matches!(data, [4, SYSTEM, _, 0]);
         let kind = match *data {
+            // Unfragmented request, host transfer terminator or Security
+            // Complete. A delivery ACK alone cannot replace the reply.
+            [6, 0x30 | 0xa0, _, _, ..] | [6, SYSTEM, _, 2, 1, 0] if !secure => {
+                CommandKind::SecurityRequest
+            }
             // A new render period supersedes the previous one for this
             // endpoint. Append it in packet-number order, even after a retry.
             [0x60, flags, _, _, ..] if secure && flags & !7 == SYSTEM => {

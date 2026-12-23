@@ -6,6 +6,7 @@ mod menu;
 use crate::{
     control_socket,
     session::{ControllerList, wifi},
+    status::{self, Retry, WifiState},
     usb,
 };
 use futures_lite::StreamExt;
@@ -107,7 +108,38 @@ pub fn command(args: &[String]) -> io::Result<()> {
 #[derive(PartialEq, Eq)]
 struct Adapter {
     port: String,
-    state: Result<ControllerList, String>,
+    state: Result<ControllerList, Unavailable>,
+}
+
+#[derive(PartialEq, Eq)]
+struct Unavailable {
+    reason: String,
+    retry: Option<Retry>,
+}
+
+fn unavailable(port: &str, error: io::Error) -> Unavailable {
+    let reason = match error.kind() {
+        io::ErrorKind::ConnectionRefused if wifi::port(port) => match status::read(port) {
+            Ok(s) => match s.wifi_service {
+                Some(WifiState::Failed { reason, retry }) => {
+                    return Unavailable {
+                        reason,
+                        retry: Some(retry),
+                    };
+                }
+                Some(state) => state.to_string(),
+                None => "Controls unavailable".into(),
+            },
+            Err(e) if e.kind() == io::ErrorKind::ConnectionRefused => "Driver offline".into(),
+            Err(e) => e.to_string(),
+        },
+        io::ErrorKind::ConnectionRefused => "Driver offline".into(),
+        _ => error.to_string(),
+    };
+    Unavailable {
+        reason,
+        retry: None,
+    }
 }
 
 fn scan() -> io::Result<Vec<Adapter>> {
@@ -117,22 +149,7 @@ fn scan() -> io::Result<Vec<Adapter>> {
     for port in wifi.into_iter().chain(adapters.into_iter().map(|a| a.port)) {
         let state = control_socket::request(control_socket::adapter(&port)?, "controllers")
             .and_then(|json| Ok(serde_json::from_str(&json)?))
-            .map_err(|e| match e.kind() {
-                io::ErrorKind::ConnectionRefused if wifi::port(&port) => {
-                    match crate::status::read(&port) {
-                        Ok(s) => s.wifi_service.map_or_else(
-                            || "Controls unavailable".to_owned(),
-                            |state| state.to_string(),
-                        ),
-                        Err(e) if e.kind() == io::ErrorKind::ConnectionRefused => {
-                            "Driver offline".to_owned()
-                        }
-                        Err(e) => e.to_string(),
-                    }
-                }
-                io::ErrorKind::ConnectionRefused => "Driver offline".to_owned(),
-                _ => e.to_string(),
-            });
+            .map_err(|e| unavailable(&port, e));
         result.push(Adapter { port, state });
     }
     Ok(result)

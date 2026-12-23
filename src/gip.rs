@@ -150,6 +150,13 @@ pub enum ReceiveTick {
 }
 
 impl Receiver {
+    // A zero remaining count also occurs on unfragmented messages. Only
+    // an outstanding transfer needs another frame to finish reassembly.
+    pub fn awaiting_terminator(&self) -> Option<(u8, u8)> {
+        let t = self.transfer.as_ref()?;
+        (t.id.flags == SYSTEM && t.data.len() == t.total).then_some((t.id.command, t.id.sequence))
+    }
+
     pub fn retrying(&self, command: u8) -> bool {
         self.transfer
             .as_ref()

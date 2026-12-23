@@ -417,6 +417,21 @@ view = json.loads(subprocess.check_output(["/tmp/build", "status", "--json"]))["
 assert view["wifi_service"] == pending and not view["online"] and "devices" not in view
 assert b"Channel unavailable" in subprocess.check_output(["/tmp/build", "probe"])
 assert b"Waiting for a compatible channel" in subprocess.check_output(["/tmp/build", "wifi", "status"])
+# A long driver reason must not set the width of the entire tray menu.
+pending.update(reason="channel 149 unavailable for initiating Xbox Wireless on this radio",
+               retry="link_change")
+retry = "Will retry when the Wi-Fi link changes"
+wait_for(lambda: (retry,) in layout())
+rows = [path[0] for path, (_, props) in layout().items()
+        if len(path) == 1 and not props.get("enabled", True)]
+assert all(len(row) <= 48 for row in rows), rows
+assert "Wi-Fi  ·  wl1" in rows and pending["reason"] + " " + retry in " ".join(rows), rows
+assert "off and on" not in " ".join(rows)
+assert setting("Enable Wi-Fi mode", 1)
+pending.update(reason="é" * 240, retry="next_check")
+wait_for(lambda: ("Retrying automatically",) in layout())
+rows = [path[0] for path in layout() if len(path) == 1 and path[0].startswith("é")]
+assert len(rows) <= 3 and rows[-1] == "é" * 47 + "…", rows
 click("Hide tray icon")
 assert process.wait(timeout=4) == 0
 assert "hidden" in tray("status")

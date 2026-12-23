@@ -21,6 +21,40 @@ fn info(label: impl Into<String>) -> Item {
     .into()
 }
 
+// Tray hosts size the menu to the longest label and may ignore newlines.
+// Bound both the width and the number of rows used by driver messages.
+fn notice(items: &mut Vec<Item>, radio: Option<&str>, message: &str) {
+    const WIDTH: usize = 48;
+    if let Some(radio) = radio {
+        let label = format!("{radio}  ·  {message}");
+        if label.chars().count() <= WIDTH {
+            items.push(info(label));
+            return;
+        }
+        items.push(info(radio));
+    }
+    let mut rest = message.trim();
+    for _ in 0..2 {
+        let Some((end, next)) = rest.char_indices().nth(WIDTH) else {
+            items.push(info(rest));
+            return;
+        };
+        let split = if next.is_whitespace() {
+            end
+        } else {
+            rest[..end].rfind(char::is_whitespace).unwrap_or(end)
+        };
+        items.push(info(rest[..split].trim_end()));
+        rest = rest[split..].trim_start();
+    }
+    let mut last: String = rest.chars().take(WIDTH).collect();
+    if last.len() < rest.len() {
+        last.pop();
+        last.push('…');
+    }
+    items.push(info(last));
+}
+
 fn submenu(label: String, items: Vec<Item>) -> Item {
     SubMenu {
         label: label.replace('_', "__"),
@@ -322,7 +356,7 @@ impl ksni::Tray for Tray {
     fn menu(&self) -> Vec<Item> {
         let mut items = vec![info(format!("Xax  ·  {}", self.tool_tip().description))];
         if let Some(error) = &self.view.error {
-            items.push(info(error));
+            notice(&mut items, None, error);
         }
         let mut global = None;
         for adapter in &self.view.adapters {
@@ -341,7 +375,12 @@ impl ksni::Tray for Tray {
                         items.push(controller(port, state, pad));
                     }
                 }
-                Err(error) => items.push(info(format!("{radio}  ·  {error}"))),
+                Err(error) => {
+                    notice(&mut items, Some(&radio), &error.reason);
+                    if let Some(retry) = error.retry {
+                        items.push(info(retry.to_string()));
+                    }
+                }
             }
         }
         items.push(Item::Separator);

@@ -182,13 +182,9 @@ pub enum Retry {
 impl std::fmt::Display for Retry {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
-            Self::ChannelChange => "Waiting for a compatible channel or a new connection",
-            Self::InterfaceChange => {
-                "Waiting for the radio to become available or a new connection"
-            }
-            Self::LinkChange => {
-                "Waiting for a Wi-Fi link change. Turn Xax Wi-Fi off and on to retry now"
-            }
+            Self::ChannelChange => "Waiting for a compatible channel",
+            Self::InterfaceChange => "Waiting for the radio to become available",
+            Self::LinkChange => "Will retry when the Wi-Fi link changes",
             Self::NextCheck => "Retrying automatically",
         })
     }

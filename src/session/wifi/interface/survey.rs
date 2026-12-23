@@ -14,6 +14,7 @@ pub(in crate::session::wifi) enum Admission {
         mhz: u32,
         narrow: bool,
         mask: u32,
+        access: [ChannelAccess; CHANNELS.len()],
     },
 }
 
@@ -45,7 +46,7 @@ impl Admission {
         )
     }
 
-    fn channel(phy: u32, station: &[u8]) -> io::Result<Self> {
+    fn channel(phy: u32, station: &[u8], hardware: &[u8]) -> io::Result<Self> {
         let link = station_link(station)?;
         let mhz = number(link, FREQ).filter(|&v| v != 0).ok_or_else(invalid)?;
         if get(link, WIDTH).is_some() && number(link, WIDTH).is_none() {
@@ -56,6 +57,9 @@ impl Admission {
             mhz,
             narrow: check_shared_width(link).is_err(),
             mask: combinations::radio_mask(station).ok_or_else(invalid)?,
+            // Drivers can update transmit permissions without a roam or
+            // carrier transition. Include possible fallback channels too.
+            access: CHANNELS.map(|ch| channel_access(hardware, ch)),
         })
     }
 
@@ -67,12 +71,13 @@ impl Admission {
                 busy: busy(path, phy, false)?,
             }),
             Self::Channel { phy, .. } => {
-                let station = query(&Nl80211::open()?, parent)?;
+                let nl = Nl80211::open()?;
+                let station = query(&nl, parent)?;
                 if number(&station, WIPHY) != Some(phy) || number(&station, IFTYPE) != Some(STATION)
                 {
                     return Err(invalid());
                 }
-                let sample = Self::channel(phy, &station)?;
+                let sample = Self::channel(phy, &station, &hardware(&nl, phy)?)?;
                 if matches!(sample, Self::Channel { narrow: true, .. }) {
                     return Ok(self);
                 }
@@ -147,9 +152,7 @@ impl Survey {
         }
         // A blocked or busy probe can finish before planning. In that case
         // still require hardware support here, including any legal destination.
-        if let (Mode::Share, Some(mhz)) = (mode, current)
-            && policy.adapt.for_mode(mode).role
-        {
+        if let (Mode::Share, Some(mhz)) = (mode, current) {
             if probe {
                 let support = survey.support(mode);
                 if support.unavailable().is_some() {
@@ -161,7 +164,7 @@ impl Survey {
         }
         if !probe && busy(&path, phy, false)? {
             let cause = io::Error::other("another interface is active on this radio");
-            return Err(if mode.is_shared() && policy.adapt.for_mode(mode).role {
+            return Err(if mode.is_shared() {
                 Admission::Occupied { phy, busy: true }.refusal(cause)
             } else {
                 cause
@@ -171,18 +174,18 @@ impl Survey {
     }
 
     pub(super) fn channel_refusal(&self, cause: io::Error) -> io::Error {
-        if self.policy.adapt.for_mode(Mode::Share).role
-            && !super::super::is_station_change(&cause)
+        if !super::super::is_station_change(&cause)
             && matches!(
                 cause.kind(),
                 io::ErrorKind::Other | io::ErrorKind::Unsupported | io::ErrorKind::NetworkDown
             )
-            // A different station mask may make a radio usable. Check the
-            // hardware here and reapply the actual mask on every plan.
+            // Rechecking a read-only refusal doesn't require permission to
+            // change roles. Ignore temporary channel limits only for this
+            // hardware check. Every new plan enforces the current limits.
             && capabilities::ModeSupport::for_policy(
-                Radio { station: &[], ..self.radio() }, Mode::Independent, self.policy
+                Radio { station: &[], channels: &CHANNELS, ..self.radio() }, Mode::Independent, self.policy
             ).check().is_ok()
-            && let Ok(channel) = Admission::channel(self.phy, &self.station)
+            && let Ok(channel) = Admission::channel(self.phy, &self.station, &self.hardware)
         {
             channel.refusal(cause)
         } else {
@@ -221,7 +224,7 @@ fn standby_uses_only_channel_attributes_that_affect_sharing() {
         for &mask in masks {
             station.number(combinations::VIF_RADIO_MASK, mask);
         }
-        Admission::channel(4, station.bytes())
+        Admission::channel(4, station.bytes(), &[])
     };
     let failed = sample(2437, 1, &[]).unwrap();
     assert_eq!(failed, sample(2437, 3, &[0]).unwrap());
@@ -230,6 +233,24 @@ fn standby_uses_only_channel_attributes_that_affect_sharing() {
     assert_ne!(failed, sample(5180, 1, &[]).unwrap());
     assert!(sample(0, 1, &[]).is_err());
     assert!(sample(2437, 1, &[1, 2]).is_err());
+}
+
+#[test]
+fn standby_detects_permission_changes_without_a_carrier_or_frequency_change() {
+    let mut station = Attributes::default();
+    station.number(FREQ, frequency(149));
+    let sample = |flags: &[u16], fallback| {
+        let mut phy = Attributes::default();
+        tests::add_channel(&mut phy, 149, flags);
+        if fallback {
+            tests::add_channel(&mut phy, 6, &[]);
+        }
+        Admission::channel(4, station.bytes(), phy.bytes()).unwrap()
+    };
+    let failed = sample(&[3], false);
+    assert_ne!(failed, sample(&[], false));
+    assert_ne!(failed, sample(&[3], true));
+    assert_eq!(failed, sample(&[3], false));
 }
 
 pub(in crate::session::wifi) fn probe(name: &str, mode: Mode) -> io::Result<()> {

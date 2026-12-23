@@ -186,6 +186,7 @@ struct Wifi<T> {
     response_window: Option<u8>,
     stopping: bool,
     shared: bool,
+    split: bool,
 }
 
 impl<T: Air> Wifi<T> {
@@ -232,6 +233,7 @@ impl<T: Air> Wifi<T> {
             response_window: None,
             stopping: false,
             shared: false,
+            split: false,
         }
     }
 
@@ -402,6 +404,14 @@ impl<T: Air> Session<'_, Wifi<T>> {
                 }
             }
         }
+        // Follow both startup and live handoffs. The receive loop calls
+        // this before its first packet and after each station transition.
+        let channel = self.r.channel();
+        self.r.split = self.r.shared
+            && guard
+                .watch
+                .as_ref()
+                .is_some_and(|w| w.station_channel(channel) != channel);
         self.confirm_settings(guard);
         if let Some(watch) = &guard.watch {
             let live = (!self.r.shared || self.passive.is_some())
@@ -478,7 +488,7 @@ impl<T: Air> Session<'_, Wifi<T>> {
             && client.fresh(pn)
             && let Some(peer) = self.r.peers.get_mut(&id)
         {
-            peer.respond(&self.r.io, now, false)?;
+            peer.respond(&self.r.io, now, false, false)?;
         }
         Ok(())
     }
@@ -556,7 +566,7 @@ impl<T: Air> Session<'_, Wifi<T>> {
                         station.queue(self.r.mac, protected, &ack)?;
                     }
                     let previous = (station.last_seen, station.sequence.get());
-                    station.respond(&self.r.io, now, multiple)?;
+                    station.respond(&self.r.io, now, multiple, self.r.split && !self.r.stopping)?;
                     // Only a saved pad with pairing closed can start a trial.
                     // U-APSD answers empty polls without a host submission.
                     if station.tx.is_some()
@@ -881,7 +891,7 @@ impl<T: Air> Wireless for Wifi<T> {
             if (peer.setup || data.first() == Some(&4)) && peer.setup_window(data) {
                 self.response_window = Some(id);
             } else {
-                peer.respond(&self.io, at, multiple)?;
+                peer.respond(&self.io, at, multiple, self.split && !self.stopping)?;
             }
         }
         Ok(())
@@ -1212,18 +1222,16 @@ impl<T: Air> Session<'_, Wifi<T>> {
             {
                 // Only the current sender's packet can still be useful. An
                 // ignored response leaves its pending retry intact.
-                let current = self
-                    .clients
-                    .0
-                    .get(&id)
-                    .and_then(|c| c.endpoints.get(&0))
+                let endpoint = self.clients.0.get(&id).and_then(|c| c.endpoints.get(&0));
+                station.terminator = endpoint.and_then(|ep| ep.rx.awaiting_terminator());
+                let current = endpoint
                     .and_then(|ep| ep.tx.as_ref())
                     .and_then(crate::gip::Reliable::pending_packet);
                 station.pending.get_mut().retain(|cmd| {
                     cmd.security_fragment()
                         .is_none_or(|fragment| Some(fragment) == current)
                 });
-                station.respond(&self.r.io, now, multiple)?;
+                station.respond(&self.r.io, now, multiple, self.r.split)?;
             }
         }
         Ok(())

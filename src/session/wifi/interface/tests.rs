@@ -452,24 +452,28 @@ fn shared_ap_cannot_start_on_an_incompatible_frequency() {
     assert!(check_channel(Mode::Dedicated(Some(52)), None, &CHANNELS).is_err());
 }
 
+pub(super) fn add_channel(phy: &mut Attributes, channel: u8, flags: &[u16]) {
+    let mut f = Attributes::default();
+    f.number(1, frequency(channel));
+    for &flag in flags {
+        f.put(flag, &[]);
+    }
+    for ty in [0, 1, 1] {
+        let mut nest = Attributes::default();
+        nest.put(ty, f.bytes());
+        f = nest;
+    }
+    phy.put(BANDS, f.bytes());
+}
+
 #[test]
 fn only_enabled_initiating_channels() {
     for flag in [None, Some(2), Some(3), Some(5), Some(16)] {
-        let mut f = Attributes::default();
-        f.number(1, 5180);
-        if let Some(flag) = flag {
-            f.put(flag, &[]);
-        }
-        for ty in [0, 1, 1, BANDS] {
-            let mut nest = Attributes::default();
-            nest.put(ty, f.bytes());
-            f = nest;
-        }
         let mut split = Attributes::default();
         split.put(BANDS, &[]);
-        split.put(BANDS, get(f.bytes(), BANDS).unwrap());
+        add_channel(&mut split, 36, flag.as_slice());
         assert_eq!(allowed(split.bytes(), 36), flag.is_none());
-        assert!(!allowed(f.bytes(), 40));
+        assert!(!allowed(split.bytes(), 40));
     }
 }
 

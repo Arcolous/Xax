@@ -422,6 +422,87 @@ fn receiver_light_tracks_pairing_and_the_last_connected_pad() -> io::Result<()> 
 }
 
 #[test]
+fn split_channel_saved_retry_keeps_the_other_controller_playing() -> io::Result<()> {
+    for policy in [
+        intel_43f0().card_policy(FULL_TX),
+        intel_card().card_policy(FULL_TX),
+        RadioPolicy::CARD,
+    ] {
+        let mut radio = Wifi::new(
+            AP,
+            vec![1],
+            Recording {
+                policy,
+                ..Recording::default()
+            },
+        );
+        let mut s = Session::new(
+            &mut radio,
+            false,
+            Instant::now(),
+            Bonds::fixture([FIRST, SECOND]),
+        );
+        s.pair.close();
+        let watch = Arc::new(
+            nm::StationWatch::new(nm::Handoff::Separate(vec![1, 6, 11])).with_station(Some(149)),
+        );
+        let guard = interface::Guard::new(Some(watch.clone()));
+        guard.transition(interface::Transition::Shared);
+        s.confirm_channel(&guard);
+        begin_security(&mut s, 1, FIRST)?;
+        connect(&mut s, 2, SECOND, 2)?;
+        s.confirm_channel(&guard);
+        assert_eq!(watch.live_channel(), Some(1));
+
+        // Only the first pad missed its security response. Request a
+        // fresh association while the second keeps its link and counters.
+        let ep = s
+            .clients
+            .0
+            .get_mut(&1)
+            .unwrap()
+            .endpoints
+            .get_mut(&0)
+            .unwrap();
+        ep.auth_deadline = Some(Instant::now());
+        s.r.io.frames.borrow_mut().clear();
+        s.tick()?;
+        assert_eq!(
+            *s.r.io.frames.borrow(),
+            [wire::frame(0xa0, AP, FIRST, &[1, 0])]
+        );
+        assert_eq!(s.snapshot(Instant::now()).connected, 1);
+        begin_protected_discovery(&mut s, 1, FIRST, 9)?;
+        let start = Instant::now() + Duration::from_millis(56);
+        let at = |ms| start + Duration::from_millis(ms);
+        let wake = || packet(FIRST, 0x11c8, &[1, 0]);
+        s.wifi_packet(&mut wake(), at(0))?; // Pause
+        // A busy submission costs the last early wake for Identify.
+        s.r.io.error.set(Some(nix::libc::ENOBUFS));
+        let input = |n| gip::packet(0x20, 0, n, &[0; 14]);
+        for ms in [8, 16, 24, 32, 40, 48] {
+            s.wifi_packet(&mut wake(), at(ms))?;
+            let pn = ms / 8 + 2;
+            s.wifi_packet(&mut encrypted(SECOND, 2, pn, &input(pn as u8)), at(ms))?;
+        }
+        assert_eq!(s.clients.0[&2].counters.unwrap()[0], 8);
+        assert_eq!(s.r.peers[&1].pending.borrow().len(), 2);
+        s.wifi_packet(&mut wake(), at(104))?;
+        assert_eq!(s.r.peers[&1].pending.borrow().len(), 1);
+        let metadata = gip::packet(4, SYSTEM, 2, &metadata::SAMPLE);
+        s.wifi_packet(&mut encrypted(FIRST, 9, 1, &metadata), at(112))?;
+        s.wifi_packet(&mut encrypted(FIRST, 9, 2, &input(1)), at(120))?;
+        s.confirm_channel(&guard);
+        assert_eq!(s.snapshot(at(120)).connected, 2);
+        assert!(s.pair.opened_at.is_none());
+        assert_eq!(watch.station_channel(1), 149);
+        assert_eq!(watch.live_channel(), Some(1));
+        assert!(s.r.io.changes.borrow().is_empty());
+    }
+    Ok(())
+}
+
+#[test]
 fn two_players_replay_rejection_silent_loss_and_reconnection() -> io::Result<()> {
     let mut radio = Wifi::new(AP, vec![36], Recording::default());
     let mut s = Session::new(

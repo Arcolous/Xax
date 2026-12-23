@@ -314,6 +314,7 @@ impl Fixture {
                 .ok()
                 .and_then(|start| match start {
                     SharedStart::Current(role) => Some(role),
+                    SharedStart::Separate { .. } => Some(P2P_GO),
                     SharedStart::Roam(choices) => choices.first().map(|c| c.role),
                 }),
             None => shared.check().ok().map(|_| shared.role),

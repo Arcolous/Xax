@@ -279,11 +279,21 @@ Two simulated radios exercise dedicated startup, cleanup after a monitor name co
 
 For a same-channel reconnect, record NetworkManager's selected frequency during activation as well as the final station frequency. An intermediate 6 GHz connection changes the test. Compare the Xbox AP and monitor indices, encrypted status, reconnect count and controller association logs. Record intervals between stick reports separately. A Linux input reader can stay open across a full radio restart.
 
+`bash tests/wifi-toggle.sh` also replays a service restart during a lost Wi-Fi connection. On Intel `8086:43f0`, the station lost carrier before the update started. NetworkManager still reported an active connection for about 30 seconds. Xax then started independently on channel 36 while NetworkManager was looking for the network on channel 149. The next activation began 29.9 seconds after NetworkManager reported disconnection, shortly after Xax was stopped. The replay checks that Xax leaves the radio free through that interval and chooses shared mode once activated. It cannot establish what caused the original beacon loss.
+
 On a connected NetworkManager station, run `XAX_TEST_WIFI=INTERFACE cargo test --offline --locked --bin xax -- --ignored linux_wifi_activation_priority --nocapture` to check the active access point frequency and confirm that a stale disconnected plan cannot start. This check reads the station state and subscribes to D-Bus signals without creating interfaces.
 
 With the selected card already sharing, run `XAX_TEST_WIFI=INTERFACE cargo test --offline --locked --bin xax -- --ignored linux_wifi_shared_reception --nocapture`. This reads nine seconds of station and Xax monitor counters and checks for advancing beacons or fresh observations of the associated access point. It does not request scans, transmit traffic or change the session. Test connectivity separately using the [Wi-Fi route checks](WIFI.md#checking-the-link).
 
 To check [background scan timing](WIFI.md#background-scans-during-play), start `iw event -t` before turning on a saved controller. Confirm the service logs “Deferred periodic Wi-Fi scans” during pairing or setup. Cancel pairing with no controllers connected and check for restoration, then repeat through encrypted input. Observe at least two previous scan intervals with a strong station signal and record scan start and finish times alongside `xax status 1` wake gaps and Wi-Fi-bound gateway replies. Leave the desktop network picker closed. After the last controller disconnects, check for “Restored Wi-Fi background scan timing” and the return of the original cadence. A weak signal or a separate scan request can still trigger a scan. No forced scan, roam or service restart is needed.
+
+### Two saved controllers on a separate channel
+
+With Wi-Fi on a supported 5 GHz channel, run `bash tests/wifi-split.sh INTERFACE --probe` as a regular user. This read-only check simulates a restriction on starting 5 GHz networks inside the test process. It checks whether Xax can keep the station connected and choose a permitted 2.4 GHz channel for the Xbox group owner. Linux channel permissions stay unchanged.
+
+To test the radio, start with the Xax Wi-Fi service running and both saved controllers powered on. Run `bash tests/wifi-split.sh INTERFACE --live`. The script uses sudo to stop that service temporarily and restores it on exit. This interrupts controller input, and sharing the radio can disrupt network traffic. Pairing stays closed. The test allows 60 seconds for both controllers to deliver encrypted input and stay connected together for three seconds. It checks the station channel and carrier change count afterward. Logs are saved in `target/wifi-split-*.log`.
+
+On Intel `8086:43f0` with Wi-Fi on channel 149 and Xbox Wireless on channel 1, one of two saved `045e:02d1` controllers stalled repeatedly during authentication. After [adjusting the timing of setup requests](WIFI.md#what-the-controller-expects), both delivered encrypted input. One needed an automatic retry. The trial took 20.47 seconds including the three-second check, with no carrier change. This short test covers reconnects. It does not measure sustained input or network performance.
 
 ### Original Xbox receiver and shared Intel handoff
 

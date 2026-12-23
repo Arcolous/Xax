@@ -39,6 +39,7 @@ pub(in crate::session::wifi) struct Plan {
     pub mode: Mode,
     pub wake: Option<wow::Trigger>,
     pub(super) ap_role: u32,
+    pub(super) separate_station: Option<u8>,
     handoff: nm::Handoff,
     pub tx: TxCapabilities,
 }
@@ -191,6 +192,7 @@ impl Survey {
         let history = get(station, SSID)
             .filter(|_| mode == Mode::Share && !probe)
             .and_then(|ssid| passive::History::open(mac, ssid));
+        let mut separate = None;
         let roam = if mode == Mode::Share {
             let mhz = current.ok_or_else(station_changed)?;
             match support
@@ -204,6 +206,14 @@ impl Survey {
                     if role != support.role {
                         println!("The Wi-Fi beacon interval rules out AP mode. Using P2P-GO.");
                     }
+                    None
+                }
+                SharedStart::Separate { station, xbox } => {
+                    ap_role = P2P_GO;
+                    separate = Some((station, xbox));
+                    session_info!(
+                        "Keeping Wi-Fi on channel {station}. Using channel {xbox} for Xbox Wireless."
+                    );
                     None
                 }
                 SharedStart::Roam(choices) => {
@@ -239,9 +249,10 @@ impl Survey {
         if ap_role == P2P_GO {
             session_info!("Using a Wi-Fi Direct group owner.");
         }
-        let scan = match &roam {
-            Some(target) => vec![target.channel],
-            None => {
+        let scan = match (&roam, separate) {
+            (Some(target), _) => vec![target.channel],
+            (_, Some((_, xbox))) => vec![xbox],
+            (None, None) => {
                 let channels = radio.available(mode, ap_role);
                 let channel = check_channel(mode, current, &channels).map_err(|e| {
                     if mode == Mode::Share {
@@ -263,12 +274,18 @@ impl Survey {
         } else {
             None
         };
+        // A split session's delivery and timing depend on both channels.
+        // The shared cache is keyed by a single channel.
+        let mut policy = self.policy;
+        if separate.is_some() {
+            policy.adapt.learn = false;
+        }
         Ok(Plan {
             nl: self.nl,
             name: name.to_owned(),
             history,
             phy,
-            setup: Setup::resolve(mode, self.policy, self.tx),
+            setup: Setup::resolve(mode, policy, self.tx),
             parent,
             roam,
             preference: roam::Preference::default(),
@@ -279,6 +296,7 @@ impl Survey {
             mode,
             wake: None,
             ap_role,
+            separate_station: separate.map(|(station, _)| station),
             handoff,
             tx: self.tx,
         })
@@ -457,6 +475,9 @@ impl Plan {
         if matches!(self.mode, Mode::Receiver { .. }) || self.wake.is_some() {
             return Err(invalid());
         }
+        if self.separate_station.is_some() {
+            return Err(io::ErrorKind::Unsupported.into());
+        }
         let next = if self.is_go() { AP } else { P2P_GO };
         if next == AP
             && matches!(
@@ -499,6 +520,9 @@ impl Plan {
 
     #[cfg(test)]
     pub(in crate::session::wifi) fn conventional_ap(&mut self) -> io::Result<()> {
+        if self.separate_station.is_some() {
+            return Err(io::ErrorKind::Unsupported.into());
+        }
         let phy = hardware(&self.nl, self.phy)?;
         let device = Path::new("/sys/class/ieee80211").join(format!("phy{}/device", self.phy));
         let policy = Device::read(&device).card_policy(capabilities::tx_capabilities(&phy));
@@ -725,9 +749,10 @@ impl Plan {
         let path = Path::new("/sys/class/net").join(&name);
         let link_before = connection(&path).ok();
         let scan = self.scan.clone();
+        let separate = self.separate_station.is_some();
         let first = match self.start() {
             Ok(io) => return Ok((io, scan, go)),
-            Err(e) if rejection(&e).is_some() => e,
+            Err(e) if !separate && rejection(&e).is_some() => e,
             Err(e) => return Err(e),
         };
         roam::wait_for_removal(phy)?;
@@ -748,6 +773,7 @@ impl Plan {
             || retry.setup.policy != policy
             || retry.tx != tx
             || retry.roam.is_some()
+            || retry.separate_station.is_some()
         {
             return Err(station_changed());
         }
@@ -801,7 +827,8 @@ impl Plan {
     pub fn start(mut self) -> io::Result<Interfaces> {
         let channel = self.scan[0];
         let monitor_name = format!("xax{}rx", self.phy);
-        let watch = nm::StationWatch::new(std::mem::take(&mut self.handoff));
+        let watch = nm::StationWatch::new(std::mem::take(&mut self.handoff))
+            .with_station(self.separate_station);
         if self.mode == Mode::Independent {
             watch.start(&self.name)?;
             watch.check()?;
@@ -814,8 +841,22 @@ impl Plan {
             if number(&station, WIPHY) != Some(self.phy) {
                 return Err(invalid());
             }
-            let expected = (self.mode == Mode::Share).then(|| frequency(channel));
+            let expected =
+                (self.mode == Mode::Share).then(|| frequency(watch.station_channel(channel)));
             check_station(&station, expected)?;
+            if let Some(wifi) = self.separate_station {
+                let data = hardware(&self.nl, self.phy)?;
+                let radio = Radio {
+                    data: &data,
+                    station: &station,
+                    channels: &permitted_channels(&data),
+                };
+                if !self.is_go()
+                    || radio.separate_channel(wifi, self.setup.policy.shared_role) != Some(channel)
+                {
+                    return Err(station_changed());
+                }
+            }
             if station_uses(&station, self.mac)? {
                 return Err(io::Error::other("Wi-Fi address conflict during startup"));
             }

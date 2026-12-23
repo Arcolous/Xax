@@ -42,7 +42,26 @@ fn basic_rates(data: &[u8]) -> [bool; 2] {
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum SharedStart {
     Current(u32),
+    Separate { station: u8, xbox: u8 },
     Roam(Vec<roam::Channel>),
+}
+
+impl Radio<'_> {
+    // An existing 5 GHz station can stay on a NO_IR channel. Only a GO
+    // with two independent channel contexts may start elsewhere. Apply
+    // the same hardware exclusions as a live two-channel handoff.
+    pub(super) fn separate_channel(self, station: u8, sharing: SharedRole) -> Option<u8> {
+        if station < 36
+            || channel_access(self.data, station) != ChannelAccess::StationOnly
+            || !matches!(self.handoff(P2P_GO, sharing), nm::Handoff::Separate(_))
+        {
+            return None;
+        }
+        ModeSupport::for_role(self, Mode::Share, P2P_GO)
+            .check()
+            .ok()?;
+        preferred_channel(self.channels, None).ok()
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -83,7 +102,7 @@ impl ModeSupport {
             return ap;
         }
         // Prefer an unrestricted second channel context when only a group
-        // owner has one. Connected startup still uses the station's primary.
+        // owner has one. Share the station's primary whenever permitted.
         let go = Self::for_role(radio, mode, P2P_GO);
         if go.unavailable().is_none() && (ap.unavailable().is_some() || radio.prefers_go(mode)) {
             go
@@ -146,6 +165,11 @@ impl ModeSupport {
         interval: impl FnOnce() -> Option<u16>,
     ) -> io::Result<SharedStart> {
         check_shared_width(station_link(radio.station)?)?;
+        if let Some(station) = xbox_channel(mhz)
+            && let Some(xbox) = radio.separate_channel(station, policy.shared_role)
+        {
+            return Ok(SharedStart::Separate { station, xbox });
+        }
         let low = matches!(mhz, 2400..=2500);
         let required = matches!(mhz, 5925..=7125)
             || (low && xbox_channel(mhz).is_none_or(|ch| !radio.channels.contains(&ch)));
@@ -506,7 +530,7 @@ impl Survey {
 
 #[cfg(test)]
 pub(super) mod tests {
-    use super::super::tests::{combination, profile, radio};
+    use super::super::tests::{add_channel, combination, profile, radio};
     use super::*;
     use crate::session::wifi::hardware::tests::mt7922_card;
     use wow::Trigger::{Disconnect, Magic};
@@ -777,6 +801,31 @@ pub(super) mod tests {
                 "{name}"
             );
             assert_eq!(view.concurrent(expected), expected == P2P_GO, "{name}");
+
+            // The station is already connected on 149. Linux only allows
+            // the card to initiate beacons on the 2.4 GHz channels.
+            add_channel(&mut phy, 149, &[3]);
+            add_channel(&mut phy, 1, &[]);
+            add_channel(&mut phy, 6, &[]);
+            let mut station = Attributes::default();
+            station.number(FREQ, frequency(149));
+            let view = Radio {
+                data: phy.bytes(),
+                station: station.bytes(),
+                channels: &permitted_channels(phy.bytes()),
+            };
+            let start = shared.shared_start(view, RadioPolicy::CARD, frequency(149), || Some(100));
+            assert_eq!(
+                matches!(
+                    start,
+                    Ok(SharedStart::Separate {
+                        station: 149,
+                        xbox: 1
+                    })
+                ),
+                expected == P2P_GO,
+                "{name}"
+            );
         }
         // ath11k QCA6390 / WCN6855 can lack monitor mode despite the
         // software monitor entry. Neither mode can receive controller data.
@@ -787,6 +836,58 @@ pub(super) mod tests {
                 Some("missing monitor mode")
             );
         }
+    }
+
+    #[test]
+    fn separate_start_respects_hardware_policy_and_never_beacons_on_no_ir() {
+        use crate::session::wifi::hardware::tests::{FULL_TX, intel_43f0};
+        let go = combination(&[(1, &[STATION]), (1, &[P2P_GO])], 2, 2);
+        let intel = intel_43f0().card_policy(FULL_TX);
+        let mt = mt7922_card().card_policy(FULL_TX);
+        let start = |policy, flags: &[u16], width, channels: &[u8]| {
+            let mut phy = advertise(radio(&[&go], true), &[STATION, P2P_GO, MONITOR], None);
+            add_channel(&mut phy, 149, flags);
+            for &channel in channels {
+                add_channel(&mut phy, channel, &[]);
+            }
+            let mut station = Attributes::default();
+            station.number(FREQ, frequency(149));
+            station.number(WIDTH, width);
+            let view = Radio {
+                data: phy.bytes(),
+                station: station.bytes(),
+                channels: &permitted_channels(phy.bytes()),
+            };
+            ModeSupport::for_policy(view, Mode::Share, policy).shared_start(
+                view,
+                policy,
+                frequency(149),
+                || None,
+            )
+        };
+        assert_eq!(
+            start(intel, &[3], 1, &[6, 36]).unwrap(),
+            SharedStart::Separate {
+                station: 149,
+                xbox: 36
+            }
+        );
+        assert_eq!(
+            start(intel, &[], 1, &[1]).unwrap(),
+            SharedStart::Current(P2P_GO)
+        );
+        assert!(start(intel, &[3], 6, &[1]).is_err());
+        assert!(start(intel, &[3], 1, &[]).is_err());
+        for flags in [&[3, 2], &[3, 5], &[3, 16]] {
+            assert!(!matches!(
+                start(intel, flags, 1, &[1]),
+                Ok(SharedStart::Separate { .. })
+            ));
+        }
+        assert!(!matches!(
+            start(mt, &[3], 1, &[1]),
+            Ok(SharedStart::Separate { .. })
+        ));
     }
 
     #[test]

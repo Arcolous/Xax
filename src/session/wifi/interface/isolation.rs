@@ -63,6 +63,7 @@ struct Trial<'a> {
     phy: u32,
     profile: Mac,
     channel: u8,
+    separate_station: Option<u8>,
     stop: &'a AtomicBool,
 }
 
@@ -85,6 +86,7 @@ impl Trial<'_> {
             || plan.phy != self.phy
             || plan.roam.is_some()
             || plan.scan[0] != self.channel
+            || plan.separate_station != self.separate_station
             || gateway(self.name)? != self.ip
         {
             return Err(super::super::station_changed());
@@ -105,7 +107,7 @@ impl Trial<'_> {
             station: Station::shared(
                 plan.name.clone(),
                 rx,
-                nm::StationWatch::new(nm::Handoff::Release),
+                nm::StationWatch::new(nm::Handoff::Release).with_station(self.separate_station),
             ),
             ap,
             mac: plan.mac,
@@ -114,7 +116,7 @@ impl Trial<'_> {
         let station = || {
             check_station(
                 &query(&plan.nl, plan.parent)?,
-                Some(frequency(self.channel)),
+                Some(frequency(self.separate_station.unwrap_or(self.channel))),
             )
         };
         self.check()?;
@@ -203,6 +205,7 @@ pub(in crate::session::wifi) fn compare(
         phy: plan.phy,
         profile: plan.mac,
         channel: plan.scan[0],
+        separate_station: plan.separate_station,
         stop,
     };
     for (phase, label) in [
@@ -253,6 +256,7 @@ fn shared_radio_roles() -> io::Result<()> {
         phy: plan.phy,
         profile: plan.mac,
         channel: plan.scan[0],
+        separate_station: plan.separate_station,
         stop: &stop,
     };
     for phase in [Phase::Station, Phase::Ap, Phase::Monitor, Phase::Both] {
