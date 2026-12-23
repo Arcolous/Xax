@@ -417,6 +417,13 @@ fn polling_counts_fresh_data_and_polls_once_per_controller() -> io::Result<()> {
         s.wifi_packet(&mut packet(SECOND, 0x19c8, &[1, 0]), at)?;
     }
     let view = s.snapshot(now + Duration::from_secs(1));
+    let tray = s.controllers(now + Duration::from_secs(1));
+    assert_eq!(tray.channel, Some(36));
+    assert_eq!(tray.controllers.len(), 2);
+    for (pad, reports) in tray.controllers.iter().zip([125, 0]) {
+        let rates = pad.rates.as_ref().unwrap();
+        assert_eq!((rates.wake_hz, rates.input_hz), (125, reports));
+    }
     let data = serde_json::to_vec(&view)?;
     let view: status::Snapshot = serde_json::from_slice(&data)?;
     for (device, reports) in view.devices.iter().zip([125., 0.]) {

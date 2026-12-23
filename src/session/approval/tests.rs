@@ -50,6 +50,17 @@ fn setup(s: &mut Session<Radio>, bond: Bond) -> io::Result<()> {
 fn request(s: &Session<Radio>, kind: Permission) -> String {
     let prompt = s.clients.0[&1].approval.as_ref().unwrap();
     assert_eq!(prompt.info.kind, kind);
+    let tray = s.controllers(Instant::now());
+    assert_eq!(tray.approvals.len(), 1);
+    let action = &tray.approvals[0];
+    assert_eq!(action.slot, 1);
+    assert_eq!(action.kind, kind);
+    assert_eq!(action.request, prompt.info.request);
+    assert_eq!(
+        (action.vendor, action.product),
+        (prompt.bond.vendor, prompt.bond.product)
+    );
+    assert!(s.controllers(prompt.until).approvals.is_empty());
     prompt.info.request.clone()
 }
 
@@ -242,6 +253,10 @@ fn supplemental_chatpad_decisions_are_connection_local() -> io::Result<()> {
         assert!(s.decide(&old, true, Instant::now()).is_err());
         assert!(s.clients.0[&1].endpoints[&2].hid.is_none());
         assert!(command(&mut s, "chatpad 1 on")?.contains("connection only"));
+        assert_eq!(
+            s.controllers(Instant::now()).paired.unwrap()[0].chatpad,
+            Some(true)
+        );
         assert!(s.clients.0[&1].endpoints[&2].hid.is_some());
         assert_eq!(std::fs::read(file)?, original);
         s.link_lost(1, "test disconnect")?;

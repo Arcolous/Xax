@@ -2,7 +2,7 @@
 
 ## Guided Wi-Fi diagnostics
 
-Choose **Wi-Fi → Run diagnostics…** in the Xax tray. The terminal starts as your desktop user, saves a report in your home folder and waits for Enter at the end. Wi-Fi mode can stay off.
+Choose **Diagnostics → Run diagnostics…** in the Xax tray. The terminal starts as your desktop user, saves a report in your home folder and waits for Enter at the end. **Diagnostics → Save read-only report…** skips the sudo prompt and all active tests. Wi-Fi mode can stay off.
 
 To save the file in the current folder, run `xax wifi diagnose` in a terminal as your normal user. From a local build, use `./target/release/xax wifi diagnose`. Choose the target by number, supply a computer interface name or use `--port PORT` with the USB port shown by `xax probe`. Xax asks before using sudo. Without a terminal it collects a read-only report. You can also request that explicitly with `--report-only`. Use `--output FILE` to choose a new file. Existing files are never overwritten.
 
@@ -227,7 +227,7 @@ cargo fmt --check
 | --- | --- | --- |
 | Virtual gamepad names, handoff, input isolation and Elite Series 2 split input | `cargo test --locked --bin xax -- --ignored linux_two_gamepads linux_gamepad_reader_survives_handoff linux_elite_series_2_split_input` | Access to `/dev/uinput` and input event devices |
 | Installer, removal and SteamOS migration | `bash tests/installation.sh` | Bubblewrap with user namespaces and rsync |
-| Tray icon sizes, live theme changes, pairing, controller actions, Wi-Fi settings, diagnostics launcher and visibility | `bash tests/tray.sh` | Bubblewrap with user and network namespaces, dbus-run-session, Python 3 with D-Bus and GLib bindings. Uses a private session with simulated adapters, a settings portal, a pseudo-terminal and a stand-in for pkexec. |
+| Tray layout, themes, approvals, saved devices, renaming, headset controls, Wi-Fi, live status and reports | `bash tests/tray.sh` | Bubblewrap with user and network namespaces, dbus-run-session, Python 3 with D-Bus and GLib bindings. Uses a private session with simulated devices, a settings portal, a pseudo-terminal and stand-ins for dialogs and pkexec. |
 | Fresh Wi-Fi pairing, lost replies, late association and encrypted reconnect | `cargo test --locked --bin xax -- pairing_retry pairing_station pairing_monitor duplicate_pairing_status explicit_delivery_failures missed_pairing_` | Simulated card and controllers with v1 and v2 authentication. Add `cargo test --locked --bin xax -- --ignored linux_wifi_filter` to check the packet filter on Linux. |
 | Missed Wi-Fi encryption replies during pairing and reconnect, plus shared reception stalls | `cargo test --locked --bin xax -- encryption_reply encryption_retry duplicate_confirmations late_encryption_failures interface::health::tests` | Simulated devices and counters, no radio required |
 | Receiver unplug, delayed setup and multiplayer isolation | `cargo test --locked --bin xax -- receiver_removal_requires security_request_retries retries_a_lost_read stalled_incoming_fragment idle_poll_ack retry_spaces_only receiver_setup_spacing late_confirmation_and_first_input` | Simulated USB replacement, partial transfers, missing terminators, late acknowledgments, busy transmit queues and protected input. No hardware required. |

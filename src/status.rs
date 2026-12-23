@@ -303,6 +303,14 @@ pub struct Options {
     json: bool,
 }
 
+pub(crate) fn version_mismatch(driver: &str) -> bool {
+    // Compare revisions only when both builds know their commit.
+    driver
+        .split_whitespace()
+        .zip(crate::VERSION.split_whitespace())
+        .any(|(running, cli)| running != cli)
+}
+
 impl Options {
     pub fn parse<'a>(mut args: impl Iterator<Item = &'a str>) -> Option<Self> {
         let mut options = Self::default();
@@ -357,13 +365,7 @@ impl Options {
             }
             let wifi_service = reply.as_mut().ok().and_then(|s| s.wifi_service.take());
             let driver_version = reply.as_mut().ok().and_then(|s| s.driver_version.take());
-            // Compare revisions only when both builds know their commit.
-            let version_mismatch = driver_version.as_deref().is_some_and(|driver| {
-                driver
-                    .split_whitespace()
-                    .zip(crate::VERSION.split_whitespace())
-                    .any(|(running, cli)| running != cli)
-            });
+            let version_mismatch = driver_version.as_deref().is_some_and(version_mismatch);
             let online = reply.is_ok() && wifi_service.is_none();
             report.adapters.push(Adapter {
                 name: adapter.map_or(

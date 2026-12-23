@@ -17,7 +17,9 @@ mod diagnostics;
 pub(crate) mod gamepads;
 mod snapshot;
 mod worker;
-pub(crate) use snapshot::{Controller, ControllerList};
+pub(crate) use snapshot::{
+    Controller, ControllerList, Headset, PairedDevice, PairedState, PendingApproval,
+};
 pub(crate) mod wifi;
 use crate::{
     bonds::{Bond, Bonds},
@@ -1343,13 +1345,14 @@ impl Endpoint {
                 .mixer
                 .info()
                 .map_err(error),
-            ["mixer", name, value] => {
-                let bytes = self
-                    .audio
-                    .as_mut()
-                    .ok_or(error("no headset mixer"))?
-                    .mixer_request(name, value, now)
-                    .map_err(error)?;
+            ["mixer", name, value] | ["mixer", name, value, _] => {
+                let audio = self.audio.as_mut().ok_or(error("no headset mixer"))?;
+                if let Some(instance) = args.get(3)
+                    && instance.parse().ok() != Some(audio.mixer.instance)
+                {
+                    return Err(error("Headset changed. Reopen the menu."));
+                }
+                let bytes = audio.mixer_request(name, value, now).map_err(error)?;
                 self.send(route, 8, SYSTEM, &bytes)?;
                 Ok("volume request sent".into())
             }
@@ -2215,36 +2218,24 @@ impl<'a, R: Wireless> Session<'a, R> {
                         devices.push(format!("Slot {slot}  {}", prompt.info.instructions("")));
                     }
                 }
-                for (mac, device) in self.bonds.paired() {
-                    let bond = device.bond;
-                    let mut model = device_name::hello(bond.vendor, bond.product, true);
-                    let state = match self.clients.existing_slot(*mac) {
-                        Some(id) if self.clients.0[&id].connected() => {
-                            if let Some(ep) = self.clients.0[&id].endpoints.get(&0)
-                                && !ep.name.is_empty()
-                            {
-                                model.clone_from(&ep.name);
-                            }
-                            format!("slot {id}")
-                        }
-                        Some(_) => "pending".into(),
-                        None => "offline".into(),
+                for device in self.paired_devices() {
+                    let state = match device.state {
+                        PairedState::Connected(id) => format!("slot {id}"),
+                        PairedState::Pending => "pending".into(),
+                        PairedState::Offline => "offline".into(),
                     };
-                    let name = device_name::display(&model, device.nickname.as_deref(), usize::MAX);
-                    let rumble = if device.rumble_disabled { "off" } else { "on" };
-                    let trust = if bond.issuer == crate::trust::Issuer::Unknown {
-                        let chatpad = if device.chatpad == Some(true) {
-                            "on"
-                        } else {
-                            "off"
-                        };
+                    let name =
+                        device_name::display(&device.name, device.nickname.as_deref(), usize::MAX);
+                    let rumble = if device.rumble { "on" } else { "off" };
+                    let trust = if let Some(enabled) = device.chatpad {
+                        let chatpad = if enabled { "on" } else { "off" };
                         format!("  ·  {UNCERTIFIED_DEVICE}  ·  Chatpad {chatpad}")
                     } else {
                         String::new()
                     };
                     devices.push(format!(
                         "{}  {state:8}  {name}  ·  Rumble {rumble}{trust}",
-                        crate::hex(mac)
+                        crate::hex(&device.id)
                     ));
                 }
                 Ok(if devices.is_empty() {
@@ -5460,7 +5451,14 @@ mod tests {
             writes.try_iter().for_each(drop);
             let reply = command(&mut s, "controllers")?;
             let list: ControllerList = serde_json::from_str(reply.strip_prefix("OK ").unwrap())?;
+            assert_eq!(list.driver_version.as_deref(), Some(crate::VERSION));
+            assert!(!reply.contains("fingerprint"));
             assert!(list.read_only && !list.global_rumble);
+            let saved = list.paired.unwrap();
+            assert_eq!(saved.len(), 4);
+            assert!(matches!(saved[0].state, PairedState::Pending));
+            assert!(matches!(saved[3].state, PairedState::Connected(4)));
+            assert!(saved.iter().all(|d| d.chatpad.is_none()));
             assert_eq!(list.controllers.len(), 1);
             let controller = &list.controllers[0];
             assert_eq!(controller.slot, 4);
@@ -5480,7 +5478,12 @@ mod tests {
                     .all(|d| d.get("id").is_none())
             );
             s.clients.0.remove(&4);
-            assert!(s.controllers(now).controllers.is_empty());
+            let list = s.controllers(now);
+            assert!(list.controllers.is_empty());
+            assert!(matches!(
+                list.paired.unwrap()[3].state,
+                PairedState::Offline
+            ));
             Ok(())
         })
     }
@@ -5782,6 +5785,10 @@ mod tests {
             let list = command(&mut s, "paired")?;
             assert!(list.contains("offline   José - Xbox One S Wireless Controller"));
             assert!(list.contains("Living Room - Xbox One S Wireless Controller"));
+            let tray = s.controllers(now).paired.unwrap();
+            assert_eq!(tray[1].nickname.as_deref(), Some("José"));
+            assert_eq!(tray[1].id, [4; 6]);
+            assert!(matches!(tray[1].state, PairedState::Offline));
             s.bonds = Bonds::load(&dir, ap)?;
             assert!(s.bonds.authorize([2; 6], bond, now)?);
             // Reconnect the first gamepad under its saved name. A live
@@ -6643,6 +6650,46 @@ mod tests {
             "microphone pipe stayed open"
         );
         assert_eq!(microphone.read(&mut received)?, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn headset_mutes_follow_device_reports_and_reject_replaced_mixers() -> io::Result<()> {
+        let now = Instant::now();
+        let headset = || crate::audio::Audio::new(&[9, 10], (0x1532, 0x0a25), now);
+        let mut ep = Endpoint {
+            audio: headset(),
+            ..Default::default()
+        };
+        let route = Route {
+            id: 3,
+            index: 2,
+            transmit: &|packet| {
+                let (frame, _) = Frame::decode(packet).unwrap();
+                assert_eq!(frame.command, 8);
+                assert_eq!(frame.flags, SYSTEM | 2);
+                assert_eq!(frame.payload[1], 7);
+                Ok(())
+            },
+        };
+        let mixer = &mut ep.audio.as_mut().unwrap().mixer;
+        assert!(mixer.mutes(now).is_none());
+        assert!(mixer.update(&[3, 0x86, 55, 50, 50, 25, 0, 0]));
+        let first = mixer.mutes(now).unwrap();
+        assert!(!first.microphone && first.speaker && first.writable && !first.pending);
+        let request = format!("mixer microphone-mute 1 {}", first.instance);
+        ep.accessory_command(&route, &request, now)?;
+        let mixer = &mut ep.audio.as_mut().unwrap().mixer;
+        let waiting = mixer.mutes(now).unwrap();
+        assert!(waiting.pending && !waiting.microphone);
+        assert!(mixer.update(&[3, 7, 55, 50, 50, 25, 0, 0]));
+        let done = mixer.mutes(now).unwrap();
+        assert!(done.microphone && done.speaker && !done.writable && !done.pending);
+        ep.audio = headset();
+        let mixer = &mut ep.audio.as_mut().unwrap().mixer;
+        assert!(mixer.update(&[3, 0x86, 55, 50, 50, 25, 0, 0]));
+        assert!(ep.accessory_command(&route, &request, now).is_err());
+        ep.accessory_command(&route, "mixer microphone-mute 1", now)?;
         Ok(())
     }
 

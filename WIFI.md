@@ -288,7 +288,7 @@ On the original adapter (`045e:02e6`) on channel 11, one controller running firm
 
 ## Build and check the radio
 
-For a new chip, choose **Wi-Fi → Run diagnostics…** in the Xax tray or start **`xax wifi diagnose`** in a terminal. It guides you through the applicable tests, compares supported alternatives when a step fails and saves a report for [offline replay](TEST.md#guided-wi-fi-diagnostics). The individual commands below remain useful for checking one step.
+For a new chip, choose **Diagnostics → Run diagnostics…** in the Xax tray or start **`xax wifi diagnose`** in a terminal. It guides you through the applicable tests, compares supported alternatives when a step fails and saves a report for [offline replay](TEST.md#guided-wi-fi-diagnostics). The individual commands below remain useful for checking one step.
 
 From the Xax checkout, use the existing [build prerequisites](README.md#manual-dependency-installation). When NetworkManager is running, the optional computer-card mode uses `nmcli` to reserve the temporary AP. The USB service uses the dongle’s own radio. The following commands explicitly select a computer card.
 

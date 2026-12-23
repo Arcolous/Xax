@@ -1,8 +1,9 @@
-use super::{Action, Tray, WifiChange, wifi};
+mod devices;
+
+use super::{Action, Launch, Tray, View, WifiChange, wifi};
 use crate::{
-    metadata::Layout,
-    session::{Controller, ControllerList},
-    status::PairingFeedback,
+    session::ControllerList,
+    status::{self, PairingFeedback, Permission},
 };
 use ksni::{
     Category, Icon, MenuItem, ToolTip,
@@ -12,9 +13,42 @@ use std::sync::atomic::Ordering;
 
 type Item = MenuItem<Tray>;
 
-fn info(label: impl Into<String>) -> Item {
+const WIDTH: usize = 48;
+
+// A menu expands to fit its longest row. Reserve space for meaningful
+// suffixes (charge, state, etc.) before clipping a user or hardware name.
+fn shorten(text: &str, width: usize) -> String {
+    if width == 0 {
+        return String::new();
+    }
+    let mut line = String::new();
+    let mut used = 0;
+    for c in text.chars() {
+        let cost = if c == '_' { 2 } else { 1 };
+        if used + cost > width {
+            if used == width {
+                line.pop();
+            }
+            line.push('…');
+            break;
+        }
+        used += cost;
+        line.push(if c.is_control() || matches!(c, '\u{2028}' | '\u{2029}') {
+            ' '
+        } else {
+            c
+        });
+    }
+    line
+}
+
+fn menu_label(text: &str) -> String {
+    shorten(text, WIDTH).replace('_', "__")
+}
+
+fn info(label: impl AsRef<str>) -> Item {
     StandardItem {
-        label: label.into().replace('_', "__"),
+        label: menu_label(label.as_ref()),
         enabled: false,
         ..Default::default()
     }
@@ -24,7 +58,6 @@ fn info(label: impl Into<String>) -> Item {
 // Tray hosts size the menu to the longest label and may ignore newlines.
 // Bound both the width and the number of rows used by driver messages.
 fn notice(items: &mut Vec<Item>, radio: Option<&str>, message: &str) {
-    const WIDTH: usize = 48;
     if let Some(radio) = radio {
         let label = format!("{radio}  ·  {message}");
         if label.chars().count() <= WIDTH {
@@ -47,29 +80,26 @@ fn notice(items: &mut Vec<Item>, radio: Option<&str>, message: &str) {
         items.push(info(rest[..split].trim_end()));
         rest = rest[split..].trim_start();
     }
-    let mut last: String = rest.chars().take(WIDTH).collect();
-    if last.len() < rest.len() {
-        last.pop();
-        last.push('…');
-    }
-    items.push(info(last));
+    items.push(info(rest));
 }
 
 fn submenu(label: String, items: Vec<Item>) -> Item {
     SubMenu {
-        label: label.replace('_', "__"),
+        label: menu_label(&label),
         submenu: items,
         ..Default::default()
     }
     .into()
 }
 
-fn button(label: impl Into<String>, action: Action, enabled: bool) -> Item {
+fn button(label: impl AsRef<str>, action: Action, enabled: bool) -> Item {
     StandardItem {
-        label: label.into().replace('_', "__"),
+        label: menu_label(label.as_ref()),
         enabled,
         activate: Box::new(move |tray: &mut Tray| {
-            let _ = tray.actions.try_send(action.clone());
+            if enabled {
+                let _ = tray.actions.try_send(action.clone());
+            }
         }),
         ..Default::default()
     }
@@ -94,22 +124,23 @@ fn rumble(port: &str, target: Option<&str>, checked: bool, editable: bool) -> It
 
 fn checkbox(label: &str, checked: bool, editable: bool, action: Action) -> Item {
     CheckmarkItem {
-        label: label.into(),
+        label: menu_label(label),
         checked,
         enabled: editable,
         activate: Box::new(move |tray: &mut Tray| {
-            let _ = tray.actions.try_send(action.clone());
+            if editable {
+                let _ = tray.actions.try_send(action.clone());
+            }
         }),
         ..Default::default()
     }
     .into()
 }
 
-fn wifi_menu(settings: Option<&wifi::Settings>, busy: bool, usb: bool, launching: bool) -> Item {
+fn wifi_menu(settings: Option<&wifi::Settings>, busy: bool, usb: bool) -> Item {
     use wifi::Preference::{Dedicated, Shared};
-    let diagnose = button("Run diagnostics…", Action::Diagnose, !busy && !launching);
     let Some(settings) = settings else {
-        return submenu("Wi-Fi".into(), vec![diagnose]);
+        return info("Wi-Fi settings unavailable");
     };
     let mut rows = Vec::new();
     if let Some(name) = &settings.card {
@@ -155,13 +186,13 @@ fn wifi_menu(settings: Option<&wifi::Settings>, busy: bool, usb: bool, launching
             options: ["Shared", "Dedicated"]
                 .into_iter()
                 .map(|label| RadioItem {
-                    label: label.into(),
+                    label: menu_label(label),
                     enabled: !busy,
                     ..Default::default()
                 })
                 .collect(),
             select: Box::new(move |tray: &mut Tray, index| {
-                if index != selected {
+                if !busy && index != selected {
                     let mode = if index == 0 { Shared } else { Dedicated };
                     let _ = tray.actions.try_send(Action::Wifi(WifiChange::Mode(mode)));
                 }
@@ -176,95 +207,44 @@ fn wifi_menu(settings: Option<&wifi::Settings>, busy: bool, usb: bool, launching
         }
         Dedicated => rows.push(info("Uses an idle card and may pause auto-connect")),
     }
-    rows.push(Item::Separator);
-    rows.push(diagnose);
     submenu("Wi-Fi".into(), rows)
 }
 
-fn details(pad: &Controller) -> Item {
-    let mut rows = vec![info(&pad.name)];
-    if let Some(dbm) = pad.signal_dbm {
-        rows.push(info(format!("Signal  ·  ~{dbm} dBm")));
-    }
-    if let Some(version) = &pad.firmware {
-        rows.push(info(format!("Firmware  ·  {version}")));
-    }
-    if let Some(profile) = pad.profile {
-        rows.push(info(match profile {
-            0 => "Profile  ·  Default".into(),
-            n => format!("Profile  ·  {n}"),
-        }));
-    }
-    for accessory in &pad.accessories {
-        rows.push(info(format!("Accessory  ·  {accessory}")));
-    }
-    submenu("Details".into(), rows)
-}
-
-fn controller(port: &str, state: &ControllerList, pad: &Controller) -> Item {
-    let id = crate::hex(&pad.id);
-    let name = pad.nickname.as_ref().unwrap_or(&pad.name);
-    let mut label = format!("[{}] {name}", pad.slot);
-    if let Some(battery) = &pad.battery {
-        label.push_str(&format!("  ·  ~{}%", battery.percent));
-        if battery.charging == Some(true) || battery.charge_error {
-            label.push_str(&format!(" ({})", battery.charge()));
+fn diagnostics(view: &View) -> Item {
+    let ready = !view.changing_wifi && !view.launching_diagnostics;
+    let mut rows = vec![
+        button(
+            "Live status…",
+            Action::Launch(Launch::Status),
+            !view.watching,
+        ),
+        button(
+            "Run diagnostics…",
+            Action::Launch(Launch::Diagnostics { report_only: false }),
+            ready,
+        ),
+        button(
+            "Save read-only report…",
+            Action::Launch(Launch::Diagnostics { report_only: true }),
+            ready,
+        ),
+        Item::Separator,
+        info(format!("Xax  ·  {}", crate::VERSION)),
+    ];
+    for adapter in &view.adapters {
+        if let Ok(state) = &adapter.state {
+            let version = state.driver_version.as_deref().unwrap_or("unknown");
+            rows.push(info(format!("Driver {}  ·  {version}", adapter.port)));
+            if state
+                .driver_version
+                .as_deref()
+                .is_some_and(status::version_mismatch)
+            {
+                rows.push(info("Version mismatch"));
+            }
         }
     }
-    if pad.checking {
-        label.push_str("  ·  Checking…");
-    } else if pad.rumble == Some(false) {
-        label.push_str("  ·  Rumble off");
-    }
-    let mut items = Vec::new();
-    if let Some(enabled) = pad.rumble {
-        items.push(rumble(port, Some(&id), enabled, !state.read_only));
-        if !state.global_rumble {
-            items.push(info("Global rumble is off"));
-        }
-    }
-    if pad.layout == Layout::Gamepad {
-        let can_rumble = state.global_rumble && pad.rumble == Some(true);
-        if pad.led || pad.rumble.is_some() {
-            items.push(button(
-                "Identify",
-                control(port, format!("identify {id}")),
-                !pad.checking && (pad.led || can_rumble),
-            ));
-        }
-        if pad.rumble.is_some() {
-            items.push(button(
-                "Test rumble",
-                control(port, format!("test-rumble {id}")),
-                !pad.checking && can_rumble,
-            ));
-        }
-    }
-    items.push(details(pad));
-    if pad.layout == Layout::Gamepad || !state.read_only {
-        items.push(Item::Separator);
-    }
-    if pad.layout == Layout::Gamepad {
-        items.push(button(
-            "Turn off controller",
-            control(port, format!("power-off {id}")),
-            !pad.checking,
-        ));
-    }
-    if !state.read_only {
-        items.push(submenu(
-            "Unpair…".into(),
-            vec![
-                info("You’ll need to pair again to reconnect."),
-                button(
-                    format!("Unpair {name}"),
-                    control(port, format!("unpair {id}")),
-                    true,
-                ),
-            ],
-        ));
-    }
-    submenu(label, items)
+    submenu("Diagnostics".into(), rows)
 }
 
 fn pairing(port: &str, state: &ControllerList, items: &mut Vec<Item>) {
@@ -288,9 +268,11 @@ fn pairing(port: &str, state: &ControllerList, items: &mut Vec<Item>) {
             )));
         } else if let Some(seconds) = state.restart_seconds {
             items.push(info(format!(
-                "Restart the same controller and hold sync again ({seconds}s)"
+                "Restart this controller, hold sync again ({seconds}s)"
             )));
-        } else if let Some(feedback) = &state.feedback {
+        } else if let Some(feedback) = &state.feedback
+            && !state.approvals.iter().any(|a| a.kind == Permission::Device)
+        {
             items.push(info(feedback.to_string()));
         }
     } else {
@@ -371,9 +353,7 @@ impl ksni::Tray for Tray {
                     global.get_or_insert((port, state.global_rumble));
                     items.push(info(radio));
                     pairing(port, state, &mut items);
-                    for pad in &state.controllers {
-                        items.push(controller(port, state, pad));
-                    }
+                    devices::append(&mut items, port, state, self.view.renaming);
                 }
                 Err(error) => {
                     notice(&mut items, Some(&radio), &error.reason);
@@ -396,8 +376,8 @@ impl ksni::Tray for Tray {
             self.view.wifi.as_ref(),
             self.view.changing_wifi,
             usb,
-            self.view.launching_diagnostics,
         ));
+        items.push(diagnostics(&self.view));
         items.push(button("Hide tray icon", Action::Hide, true));
         items
     }

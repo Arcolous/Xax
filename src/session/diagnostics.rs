@@ -104,6 +104,14 @@ impl Reception {
         self.signal.back().map(|&(_, dbm)| dbm)
     }
 
+    pub fn rates(&self, now: Instant) -> Option<super::snapshot::Rates> {
+        let (_, wake, input) = self.wifi.as_ref()?.rates(now, self.reports.count)?;
+        Some(super::snapshot::Rates {
+            wake_hz: wake.round() as u32,
+            input_hz: input.round() as u32,
+        })
+    }
+
     pub fn delivered(&mut self, now: Instant) {
         let reports = &mut self.reports;
         if let Some(last) = reports.last.replace(now) {

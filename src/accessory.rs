@@ -1,6 +1,7 @@
 //! Class controls use the values and channel limits advertised by each endpoint.
 use std::{
     fmt::Write,
+    sync::atomic::{AtomicU64, Ordering},
     time::{Duration, Instant},
 };
 
@@ -117,13 +118,47 @@ fn number(s: &str) -> Result<u8, &'static str> {
     s.parse().map_err(|_| "expected an unsigned byte")
 }
 
-#[derive(Default)]
+#[derive(PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct Mutes {
+    pub instance: u64,
+    pub microphone: bool,
+    pub speaker: bool,
+    pub writable: bool,
+    pub pending: bool,
+}
+
 pub struct Mixer {
+    // PID.slot.index can be reused after a disconnect. A late menu click
+    // must never unmute the replacement headset.
+    pub instance: u64,
     report: Option<[u8; 8]>,
     pending_until: Option<Instant>,
 }
+
+impl Default for Mixer {
+    fn default() -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        Self {
+            instance: NEXT.fetch_add(1, Ordering::Relaxed),
+            report: None,
+            pending_until: None,
+        }
+    }
+}
+
 const VOLUMES: [&str; 4] = ["speaker", "balance", "microphone", "sidetone"];
 impl Mixer {
+    pub fn mutes(&self, now: Instant) -> Option<Mutes> {
+        let flags = self.report?[1];
+        Some(Mutes {
+            instance: self.instance,
+            microphone: flags & 1 != 0,
+            speaker: flags & 2 != 0,
+            writable: flags & 128 != 0,
+            pending: self.pending_until.is_some_and(|due| now < due),
+        })
+    }
+
     pub fn update(&mut self, data: &[u8]) -> bool {
         let Ok(report) = <[u8; 8]>::try_from(data) else {
             return false;

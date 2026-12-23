@@ -11,7 +11,7 @@ See [hardware compatibility](#hardware-compatibility) for features and test cove
 - **Input and feedback** — Controller buttons, sticks, triggers and rumble, plus input from compatible accessories and force feedback on supported wheels.
 - **LEDs** — Adapter pairing and connection lights, controller startup indicators and adjustable lighting on compatible flight sticks.
 - **Battery** — Four estimated charge levels and charging status on devices that report them.
-- **Desktop tray** — See the connected controller count, pair controllers, check batteries, test rumble and change Wi-Fi settings.
+- **[Desktop tray](#desktop-tray)** — Pair and rename controllers, check batteries, test rumble, mute headsets and run diagnostics.
 - **Audio** — Microphone capture, playback and mixer controls for compatible headsets through PipeWire. Physical headset testing is pending.
 - **Power management** — Xax inhibits automatic sleep during controller use. Paired controllers can wake the PC from suspend on supported [Xbox adapters](WIFI.md#wireless-wake).
 - **Share button** — Use the physical Share button on supported controllers.
@@ -210,6 +210,22 @@ With multiple adapters, append `--port PORT` to these commands, for example `xax
 | Remove Xax | `./uninstall.sh` |
 
 
+### Desktop tray
+
+The Xax icon starts at desktop login. Its badge counts connected controllers. Choose **Hide tray icon** to hide it across logins and run `xax tray show` to restore it.
+
+- Select a controller to identify it, test rumble or turn it off. **Details** shows signal strength, channel and live input and wake rates when available. With more than four connected devices on one adapter, open **Connected devices** first.
+- Open **Paired devices** under the relevant adapter to manage saved devices even when they’re off. Offline names include the last four digits of the device ID. **Unpair…** asks for confirmation.
+- Choose **Rename…** on a connected or saved device to enter a nickname. Xax uses Zenity or KDialog when available and otherwise opens a terminal. **Clear nickname** restores the model name. The tray updates immediately and the Linux input name changes on reconnect.
+- For a headset attached to a controller, open **Headset** to mute the microphone or speakers. Standalone headsets have their own menu. Checkmarks reflect the headset’s last report. Some models only support the physical controls.
+- **Wi-Fi** controls the computer card and sharing mode. **Diagnostics** works with both USB receivers and Wi-Fi cards. It shows Xax and driver versions, opens **Live status…** in a terminal and offers [guided tests or a read-only report](#diagnose-a-wi-fi-card-or-xbox-receiver).
+
+### Uncertified devices
+
+If the tray shows **Review pairing**, approve only a device you trust and started pairing yourself. You can also use the desktop notification or the one-time `xax approve` or `xax deny` command shown by `xax status`.
+
+**Review Chatpad** requests separate permission to type and send keyboard shortcuts. Denying it leaves the controller usable. To change your choice on a user-approved device, open **Chatpad → Allow keyboard input**. In a read-only session the choice lasts only for that connection.
+
 ### Live device status
 
 Run `xax status` as your regular user. It reads the running driver's state without claiming the USB adapter. Each adapter shows its USB port or `wifi:INTERFACE`, active transport (`wifi` or `direct_usb` in JSON), pairing countdown, connected count and wireless slots. Devices still authenticating appear separately from the connected count. Accessories appear under their parent device. Each controller and accessory shows its own vendor and product ID (`VID:PID`) beside its name when available.
@@ -318,13 +334,15 @@ Remove any previous `XAX_AUDIO_UID` setting to resume automatic discovery. After
 
 ## Diagnose a Wi-Fi card or Xbox receiver
 
-Choose **Wi-Fi → Run diagnostics…** in the tray or run the following command as your regular user. Select a computer card or an Xbox receiver by number. Wi-Fi mode can stay off.
+Choose **Diagnostics → Run diagnostics…** in the tray or run the following command as your regular user. Select a computer card or an Xbox receiver by number. Wi-Fi mode can stay off.
 
 ```sh
 xax wifi diagnose
 ```
 
-Leave the receiver plugged in to test it. For a computer card test, unplug Xbox receivers. Finish playing, leave controllers off until prompted, then choose **1** for a saved controller, **2** for pairing or **3** for a radio-only test. Pairing may replace the controller’s previous association. **Active testing can interrupt Wi-Fi.** Keep another way to reach the computer. Use `--report-only` for read-only checks without sudo.
+Leave the receiver plugged in to test it. For a computer card test, unplug Xbox receivers. Finish playing, leave controllers off until prompted, then choose **1** for a saved controller, **2** for pairing or **3** for a radio-only test. Pairing may replace the controller’s previous association. **Active testing can interrupt Wi-Fi.** Keep another way to reach the computer.
+
+Choose **Diagnostics → Save read-only report…** or add `--report-only` to skip active tests and sudo. Both tray commands save their reports in your home folder.
 
 For a generic Wi-Fi card or USB Wi-Fi adapter, run **`xax wifi calibrate INTERFACE`** in a terminal with one controller. The [calibration guide](TEST.md#calibrate-a-computer-wi-fi-card) compares settings, checks a fresh reconnect and asks before saving a preference. Xbox receivers, MT7922 and Intel PCI `8086:43f0` keep their tested settings.
 

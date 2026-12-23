@@ -77,19 +77,29 @@ impl Meter {
         self.snapshot(self.last?, reports)
     }
 
-    pub fn snapshot(&self, now: Instant, reports: u64) -> Option<WifiPolling> {
+    // The tray only needs the live rates, not a sorted interval history.
+    pub fn rates(&self, now: Instant, reports: u64) -> Option<(Duration, f64, f64)> {
         let first = self.history.front()?;
         let window = now.checked_duration_since(first.at)?;
         if window < Duration::from_secs(1) || self.gaps.is_empty() {
             return None;
         }
+        Some((
+            window,
+            hz(self.wakes - first.wakes, window),
+            hz(reports.saturating_sub(first.reports), window),
+        ))
+    }
+
+    pub fn snapshot(&self, now: Instant, reports: u64) -> Option<WifiPolling> {
+        let (window, wake_hz, report_hz) = self.rates(now, reports)?;
         let mut sorted: Vec<_> = self.gaps.iter().copied().collect();
         sorted.sort_unstable();
         let intervals = sorted.len();
         Some(WifiPolling {
             window_ms: window.as_millis() as u64,
-            wake_hz: hz(self.wakes - first.wakes, window),
-            report_hz: hz(reports.saturating_sub(first.reports), window),
+            wake_hz,
+            report_hz,
             intervals,
             p50_us: sorted[(intervals - 1) / 2],
             p95_us: sorted[(95 * intervals).div_ceil(100) - 1],

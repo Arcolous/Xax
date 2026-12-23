@@ -275,16 +275,18 @@ fn choose(target: Option<Target>, interactive: bool) -> io::Result<Option<Target
 // The tray starts this small, unprivileged parent in a new terminal.
 // Keep the result visible even if the normal command execs sudo, fails
 // early, or handles Ctrl-C while restoring the radio.
-fn from_tray() -> io::Result<()> {
+fn from_tray(report_only: bool) -> io::Result<()> {
     let _interrupt = crate::stop_signals()?;
     let result = (|| {
         let home = std::env::home_dir()
             .filter(|p| p.is_absolute())
             .ok_or_else(|| io::Error::other("cannot find your home directory"))?;
-        Command::new(std::env::current_exe()?)
-            .args(["wifi", "diagnose"])
-            .current_dir(home)
-            .status()
+        let mut command = Command::new(std::env::current_exe()?);
+        command.args(["wifi", "diagnose"]);
+        if report_only {
+            command.arg("--report-only");
+        }
+        command.current_dir(home).status()
     })();
     if let Err(e) = &result {
         eprintln!("Could not start diagnostics ({e}). Run xax wifi diagnose manually.");
@@ -317,14 +319,21 @@ enum Guide {
 
 pub(super) fn command(args: &[String], calibrate: bool) -> io::Result<()> {
     let help = if calibrate { CALIBRATE_HELP } else { HELP };
-    if !calibrate && matches!(args, [arg] if arg == "--from-tray") {
-        return from_tray();
+    let invalid = || io::Error::new(io::ErrorKind::InvalidInput, help);
+    if !calibrate
+        && let [arg, rest @ ..] = args
+        && arg == "--from-tray"
+    {
+        return match rest {
+            [] => from_tray(false),
+            [flag] if flag == "--report-only" => from_tray(true),
+            _ => Err(invalid()),
+        };
     }
     if matches!(args,[arg] if matches!(arg.as_str(),"-h"|"--help")) {
         println!("{help}");
         return Ok(());
     }
-    let invalid = || io::Error::new(io::ErrorKind::InvalidInput, help);
     let (mut target, mut report, mut output) = (None, false, None::<PathBuf>);
     let mut capture = false;
     let mut observer = None;

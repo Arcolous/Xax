@@ -1,6 +1,6 @@
 use super::{Bonds, Client, Clients, Endpoint, Link, Pairing, Session};
 use crate::{
-    control_socket,
+    control_socket, device_name,
     metadata::Layout,
     status::{self, Capabilities, Device, Snapshot, State},
     wire::Mac,
@@ -12,6 +12,8 @@ use std::time::Instant;
 // Keep this reply small even with a full radio and long diagnostic histories.
 #[derive(PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct ControllerList {
+    pub driver_version: Option<String>,
+    pub channel: Option<u8>,
     pub read_only: bool,
     pub global_rumble: bool,
     pub pairing_seconds: u64,
@@ -20,6 +22,54 @@ pub(crate) struct ControllerList {
     pub resync_seconds: Option<u64>,
     pub feedback: Option<status::PairingFeedback>,
     pub controllers: Vec<Controller>,
+    // Older drivers only report connected controllers.
+    pub paired: Option<Vec<PairedDevice>>,
+    #[serde(default)]
+    pub approvals: Vec<PendingApproval>,
+    #[serde(default)]
+    pub headsets: Vec<Headset>,
+}
+
+#[derive(PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct PairedDevice {
+    pub id: Mac,
+    pub name: String,
+    pub nickname: Option<String>,
+    pub state: PairedState,
+    pub rumble: bool,
+    pub chatpad: Option<bool>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum PairedState {
+    Offline,
+    Pending,
+    Connected(u8),
+}
+
+#[derive(PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct PendingApproval {
+    pub slot: u8,
+    pub kind: status::Permission,
+    pub request: String,
+    pub vendor: u16,
+    pub product: u16,
+}
+
+#[derive(PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Headset {
+    pub slot: u8,
+    pub index: u8,
+    pub name: String,
+    pub control_id: String,
+    pub mutes: Option<crate::accessory::Mutes>,
+}
+
+#[derive(PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Rates {
+    pub wake_hz: u32,
+    pub input_hz: u32,
 }
 
 #[derive(PartialEq, Eq, Serialize, Deserialize)]
@@ -30,6 +80,7 @@ pub(crate) struct Controller {
     pub nickname: Option<String>,
     pub battery: Option<status::Battery>,
     pub signal_dbm: Option<i8>,
+    pub rates: Option<Rates>,
     pub firmware: Option<String>,
     pub profile: Option<u8>,
     pub accessories: Vec<String>,
@@ -158,7 +209,68 @@ impl Pairing {
 }
 
 impl<R: super::Wireless> Session<'_, R> {
+    // Share model selection and connection state with `xax paired`. Never
+    // serialize the bond itself (which includes the credential fingerprint).
+    pub(super) fn paired_devices(&self) -> impl Iterator<Item = PairedDevice> {
+        self.bonds.paired().iter().map(|(&id, saved)| {
+            let bond = saved.bond;
+            let mut name = device_name::hello(bond.vendor, bond.product, true);
+            let mut chatpad = saved.chatpad;
+            let state = match self.clients.existing_slot(id) {
+                Some(slot) if self.clients.0[&slot].connected() => {
+                    let client = &self.clients.0[&slot];
+                    if let Some(ep) = client.endpoints.get(&0)
+                        && !ep.name.is_empty()
+                    {
+                        name.clone_from(&ep.name);
+                    }
+                    if self.read_only {
+                        chatpad = client.chatpad;
+                    }
+                    PairedState::Connected(slot)
+                }
+                Some(_) => PairedState::Pending,
+                None => PairedState::Offline,
+            };
+            PairedDevice {
+                id,
+                name,
+                nickname: saved.nickname.clone(),
+                state,
+                rumble: !saved.rumble_disabled,
+                chatpad: (bond.issuer == crate::trust::Issuer::Unknown)
+                    .then_some(chatpad == Some(true)),
+            }
+        })
+    }
+
     pub(super) fn controllers(&self, now: Instant) -> ControllerList {
+        let mut approvals = Vec::new();
+        let mut headsets = Vec::new();
+        for (&slot, client) in &self.clients.0 {
+            if let Some(prompt) = &client.approval
+                && let Some(request) = prompt.pending(slot, now)
+            {
+                approvals.push(request);
+            }
+            // A wireless headset can be the primary device. It must not
+            // increment the controller badge or acquire gamepad actions.
+            if client.connected() {
+                for (&index, ep) in &client.endpoints {
+                    if let Some(audio) = &ep.audio
+                        && ep.control.is_some()
+                    {
+                        headsets.push(Headset {
+                            slot,
+                            index,
+                            name: ep.name.clone(),
+                            control_id: control_socket::id(slot, index),
+                            mutes: audio.mixer.mutes(now),
+                        });
+                    }
+                }
+            }
+        }
         let controllers = self
             .clients
             .0
@@ -182,6 +294,7 @@ impl<R: super::Wireless> Session<'_, R> {
                     nickname: saved.nickname.clone(),
                     battery: ep.battery.status(),
                     signal_dbm: client.rx_stats.dbm(),
+                    rates: client.rx_stats.rates(now),
                     firmware: ep.firmware(),
                     profile: pad.profile_slot(),
                     accessories: client
@@ -197,6 +310,8 @@ impl<R: super::Wireless> Session<'_, R> {
             })
             .collect();
         ControllerList {
+            driver_version: Some(crate::VERSION.into()),
+            channel: Some(self.r.channel()),
             read_only: self.read_only,
             global_rumble: self.bonds.global_rumble,
             pairing_seconds: self.pair.seconds(now),
@@ -204,6 +319,9 @@ impl<R: super::Wireless> Session<'_, R> {
             resync_seconds: self.pair.resync_seconds(now),
             feedback: self.pair.feedback.clone(),
             controllers,
+            paired: Some(self.paired_devices().collect()),
+            approvals,
+            headsets,
         }
     }
 

@@ -92,6 +92,16 @@ printf '%s\\n' "$@" > /tmp/terminal
 while [[ ! -e /tmp/close-terminal ]]; do sleep 0.1; done
 """)
 terminal.chmod(0o755)
+dialog = Path("/usr/local/bin/zenity")
+dialog.write_text("""#!/bin/bash
+set -eu
+printf '%s\\n' "$@" > /tmp/dialog
+while [[ ! -e /tmp/name ]]; do sleep 0.05; done
+[[ -s /tmp/name ]] || exit 1
+cat /tmp/name
+""")
+dialog.chmod(0o755)
+os.environ["XDG_CURRENT_DESKTOP"] = "GNOME"
 os.environ["PATH"] = "/usr/local/bin:/usr/bin"
 station = Path("/sys/class/net/wl0")
 (station / "phy80211/device").mkdir(parents=True)
@@ -117,7 +127,9 @@ def layout():
     def walk(node, path):
         i, props, children = node
         if i:
-            path += (str(props.get("label", "")),)
+            label = str(props.get("label", ""))
+            assert len(label) <= 48 and len(label.splitlines()) <= 1, label
+            path += (label,)
             yield path, (i, props)
         for child in children:
             yield from walk(child, path)
@@ -170,9 +182,9 @@ def driver(server, state, requests):
                 requests.append(command)
                 peer.sendall(b"OK done")
 
-def serve(port, state):
+def serve(port, state, prefix="xax.adapter."):
     server = socket.socket(socket.AF_UNIX)
-    server.bind("\0xax.adapter." + port)
+    server.bind("\0" + prefix + port)
     server.listen()
     requests = []
     threading.Thread(target=driver, args=(server, state, requests), daemon=True).start()
@@ -200,7 +212,7 @@ click("Stop pairing  ·  29s left")
 wait_for(lambda: requests[-1] == "pair --stop")
 state.update(pairing_seconds=0, feedback={"state": "verifying"}, restart_seconds=17)
 wait_for(lambda: ("Cancel pairing",) in layout())
-restart = ("Restart the same controller and hold sync again (17s)",)
+restart = ("Restart this controller, hold sync again (17s)",)
 resync = ("Hold sync again on the same controller (12s)",)
 assert restart in layout()
 state.update(restart_seconds=None, resync_seconds=12)
@@ -211,11 +223,25 @@ icon_changed.clear()
 click("Cancel pairing")
 wait_for(lambda: requests.count("pair --stop") == 2)
 
+# A first pairing needs a decision even though there is no ready pad yet.
+approval = dict(slot=2, kind="device", request="0123456789abcdef", vendor=0x1234, product=0xabcd)
+state.update(feedback={"state": "awaiting_approval"}, resync_seconds=None, approvals=[approval])
+review = "Review pairing  ·  [2]"
+wait_for(lambda: (review, "Approve device") in layout())
+assert (review, "Uncertified device  ·  1234:abcd") in layout()
+assert icon() == empty
+click(review, "Deny")
+wait_for(lambda: requests[-1] == "deny 0123456789abcdef")
+approval["request"] = "fedcba9876543210"
+wait_for(lambda: (review, "Request  ·  fedcba9876543210") in layout())
+click(review, "Approve device")
+wait_for(lambda: requests[-1] == "approve fedcba9876543210")
+
 pad = dict(id=[2, 3, 4, 5, 6, 7], slot=2, name="Xbox Wireless Controller", nickname="Blue_Pad",
            layout="Gamepad", led=True, rumble=True, checking=False, signal_dbm=-56,
            firmware="5.20.7.0", profile=2, accessories=["Headset"],
            battery=dict(percent=50, charging=True, estimated=True, rechargeable=True, charge_error=False))
-state.update(feedback=None, resync_seconds=None, controllers=[pad])
+state.update(feedback=None, approvals=[], controllers=[pad])
 label = "[2] Blue__Pad  ·  ~50% (charging)"
 wait_for(lambda: icon() != empty and icon_changed.is_set())
 wait_for(lambda: (label,) in layout())
@@ -231,6 +257,120 @@ assert len(registrations) == 1
 for detail in ["Xbox Wireless Controller", "Signal  ·  ~-56 dBm", "Firmware  ·  5.20.7.0",
                "Profile  ·  2", "Accessory  ·  Headset"]:
     assert (label, "Details", detail) in layout()
+assert (review,) not in layout()
+# Old driver replies without the new optional fields remain usable.
+assert (label, "Rename…") in layout() and ("Paired devices",) not in layout()
+assert ("Diagnostics", "Driver 1-2  ·  unknown") in layout()
+live = dict(id=pad["id"], nickname=pad["nickname"], name=pad["name"],
+            state={"connected": 2}, rumble=True, chatpad=False)
+saved = dict(live, id=[8]*6, nickname="Living_Room", state="offline", chatpad=None)
+pending_pad = dict(saved, id=[6]*6, nickname=None, state="pending")
+pad["rates"] = dict(wake_hz=125, input_hz=83)
+state.update(paired=[live, saved, pending_pad], driver_version="0.0.1", channel=36)
+offline = ("Paired devices", "Living__Room  ·  Offline  ·  0808")
+wait_for(lambda: offline in layout())
+assert (label, "Details", "Input 83 Hz  ·  Wake 125 Hz") in layout()
+assert (label, "Details", "Channel  ·  36") in layout()
+assert ("Diagnostics", "Driver 1-2  ·  0.0.1") in layout()
+assert ("Diagnostics", "Version mismatch") in layout()
+assert any(path[0] == "Diagnostics" and path[-1].startswith("Xax  ·  ") for path in layout())
+assert ("Paired devices", "[2] Blue__Pad") in layout()
+assert ("Paired devices", "Xbox Wireless Controller  ·  Pending  ·  0606") in layout()
+assert offline + ("Chatpad",) not in layout() and offline + ("Identify",) not in layout()
+assert icon() == one
+
+# The editor is unprivileged, passes user text literally and leaves polling active.
+click(*offline, "Rename…")
+wait_for(lambda: Path("dialog").exists() and not layout()[label, "Rename…"][1].get("enabled", True))
+assert "--entry-text=Living_Room" in Path("dialog").read_text().splitlines()
+pad["signal_dbm"] = -49
+wait_for(lambda: (label, "Details", "Signal  ·  ~-49 dBm") in layout())
+Path("name").write_text("José $(touch injected)\n")
+wait_for(lambda: requests[-1] == "rename 080808080808 José $(touch injected)")
+assert not Path("injected").exists()
+wait_for(lambda: layout()[label, "Rename…"][1].get("enabled", True))
+before = list(requests)
+for answer in ["", "--clear\n"]:
+    Path("name").unlink()
+    Path("dialog").unlink()
+    click(label, "Rename…")
+    wait_for(lambda: Path("dialog").exists() and not layout()[label, "Rename…"][1].get("enabled", True))
+    Path("name").write_text(answer)
+    wait_for(lambda: layout()[label, "Rename…"][1].get("enabled", True))
+    assert requests == before
+assert ("Nicknames cannot start with a dash",) in layout()
+# The terminal fallback handles Unicode input and the stable ID as well.
+master, slave = pty.openpty()
+with subprocess.Popen(["./xax", "tray", "--rename", "1-2", "020304050607"],
+                      stdin=slave, stdout=slave, stderr=slave) as child:
+    os.close(slave)
+    try:
+        os.write(master, "Café pad\n".encode())
+        assert child.wait(timeout=4) == 0
+        assert requests[-1] == "rename 020304050607 Café pad"
+    finally:
+        os.close(master)
+        if child.poll() is None:
+            child.kill()
+click(label, "Clear nickname")
+wait_for(lambda: requests[-1] == "rename 020304050607 --clear")
+click(*offline, "Controller rumble")
+wait_for(lambda: requests[-1] == "rumble 080808080808 off")
+click(*offline, "Unpair…", "Unpair Living__Room")
+wait_for(lambda: requests[-1] == "unpair 080808080808")
+
+# Keyboard approval is separate from device approval. Omit the ordinary
+# switch until the time-limited prompt has been answered.
+state["approvals"] = [dict(approval, kind="chatpad", request="0011223344556677")]
+review = "Review Chatpad  ·  [2]"
+wait_for(lambda: (review, "Allow keyboard input") in layout())
+assert (label, "Chatpad") not in layout()
+assert any("keyboard shortcuts" in path[-1] for path in layout() if path[0] == review)
+click(review, "Allow keyboard input")
+wait_for(lambda: requests[-1] == "approve 0011223344556677")
+state["approvals"] = []
+live["chatpad"] = True
+keyboard = (label, "Chatpad", "Allow keyboard input")
+wait_for(lambda: keyboard in layout() and layout()[keyboard][1]["toggle-state"] == 1)
+click(*keyboard)
+wait_for(lambda: requests[-1] == "chatpad 020304050607 off")
+live["chatpad"] = False
+wait_for(lambda: layout()[keyboard][1]["toggle-state"] == 0)
+click(*keyboard)
+wait_for(lambda: requests[-1] == "chatpad 020304050607 on")
+
+# Use the correct accessory address and wait for the headset's readback.
+audio = dict(slot=2, index=3, control_id="123.2.3", name="Stereo", mutes=None)
+mixer = serve(audio["control_id"], {}, "xax.gip.")
+state["headsets"] = [audio]
+wait_for(lambda: (label, "Headset", "Waiting for headset volume…") in layout())
+audio["mutes"] = dict(instance=9, microphone=False, speaker=True, writable=True, pending=False)
+mic = (label, "Headset", "Mute microphone")
+speaker = (label, "Headset", "Mute speakers")
+wait_for(lambda: mic in layout())
+assert layout()[mic][1]["toggle-state"] == 0 and layout()[speaker][1]["toggle-state"] == 1
+click(*mic)
+wait_for(lambda: mixer == ["mixer microphone-mute 1 9"])
+audio["mutes"]["pending"] = True
+wait_for(lambda: not layout()[speaker][1].get("enabled", True))
+audio["mutes"].update(pending=False, microphone=True)
+wait_for(lambda: layout()[mic][1]["toggle-state"] == 1)
+click(*speaker)
+wait_for(lambda: mixer[-1] == "mixer speaker-mute 0 9")
+audio["mutes"].update(writable=False, speaker=False)
+wait_for(lambda: (label, "Headset", "Read-only controls") in layout())
+assert not layout()[mic][1].get("enabled", True)
+state.update(controllers=[], headsets=[dict(audio, slot=3, index=0, control_id="123.3.0")])
+wait_for(lambda: ("[3] Stereo", "Mute speakers") in layout())
+assert icon() == empty and offline in layout()
+
+# Long Unicode and escaped names must not push the charge or state off the row.
+long_pad = dict(pad, nickname="é_" * 21, name="Model " * 30, accessories=["Headset\n" * 40])
+state.update(controllers=[long_pad], headsets=[], paired=[dict(saved, nickname="Z"*64)])
+wait_for(lambda: any(path[0].endswith("…  ·  ~50% (charging)") for path in layout()))
+assert any(path[-1].endswith("…  ·  Offline  ·  0808") for path in layout())
+state.update(controllers=[pad], paired=[live, saved])
+wait_for(lambda: (label,) in layout())
 for action, cmd in [("Identify", "identify"), ("Test rumble", "test-rumble"),
                     ("Turn off controller", "power-off")]:
     click(label, action)
@@ -292,7 +432,8 @@ for action in ["Identify", "Test rumble", "Turn off controller"]:
 state["controllers"] = [pad]
 
 # Reusing the same slot on another radio must route to its own port and ID.
-second = dict(state, controllers=[dict(pad, nickname="Other", id=[8]*6, battery=None)])
+second = dict(state, controllers=[dict(pad, nickname="Other", id=[8]*6, battery=None)],
+              paired=[dict(live, nickname="Other", id=[8]*6), pending_pad])
 shutil.copytree(adapter, usb / "1-3")
 wait_for(lambda: ("USB  ·  1-3  ·  Driver offline",) in layout())
 other = serve("1-3", second)
@@ -303,8 +444,12 @@ click("[2] Other", "Turn off controller")
 wait_for(lambda: other[-1] == "power-off 080808080808")
 assert requests[-1] == "unpair 020304050607"
 (usb / "1-3").rename("/sys/unplugged2")
-state["controllers"] = [dict(pad, slot=i, id=[i]*6) for i in range(1, 17)]
+state.update(controllers=[dict(pad, slot=i, id=[i]*6) for i in range(1, 17)],
+             paired=[dict(live, state={"connected": i}, id=[i]*6) for i in range(1, 17)])
 wait_for(lambda: ("Xax  ·  16 controllers connected",) in layout())
+assert ("Connected devices",) in layout()
+assert ("Paired devices", "Devices 13–16", "[16] Blue__Pad") in layout()
+assert len([p for p in layout() if len(p) == 1]) < 15
 full = icon()
 assert all(full[size] not in (one[size], empty[size]) for size in full)
 icon_changed.clear()
@@ -316,44 +461,64 @@ def setting(label, checked):
     return row and row[1].get("enabled", True) and row[1]["toggle-state"] == checked
 
 assert setting("Enable Wi-Fi mode", 0)
-click("Wi-Fi", "Run diagnostics…")
-wait_for(lambda: Path("terminal").exists() and Path("terminal").read_text().splitlines() ==
-         ["--", "/tmp/xax", "wifi", "diagnose", "--from-tray"])
-assert not Path("authorized").exists()
-wait_for(lambda: not layout()["Wi-Fi", "Run diagnostics…"][1].get("enabled", True))
-assert setting("Enable Wi-Fi mode", 0)
-# Run the captured command in a real pseudo-terminal with the fixture
-# card. Decline sudo and check that the location survives a setup error.
-home = Path("/tmp/test home")
-home.mkdir()
-master, slave = pty.openpty()
-with subprocess.Popen(Path("terminal").read_text().splitlines()[1:],
-                      env=dict(os.environ, HOME=str(home)), cwd="/",
-                      stdin=slave, stdout=slave, stderr=slave) as child:
-    os.close(slave)
-    try:
-        output = b""
-        def read_until(marker):
-            global output
-            while marker not in output:
-                assert select.select([master], [], [], 4)[0], output
-                output += os.read(master, 4096)
-        read_until(b"Continue to active test options?")
-        os.write(master, b"\n")
-        read_until(b"Press Enter to close this window.")
-        assert child.poll() is None
-        log, = home.glob("xax-diagnostic-*.jsonl")
-        assert str(log).encode() in output and log.stat().st_mode & 0o777 == 0o600
-        assert json.loads(log.read_text().splitlines()[-1])["data"]["event"] == "finished"
-        os.write(master, b"\n")
-        child.wait(timeout=4)
-    finally:
-        os.close(master)
-        if child.poll() is None:
-            child.kill()
-assert not Path("authorized").exists()
-Path("close-terminal").touch()
-wait_for(lambda: layout()["Wi-Fi", "Run diagnostics…"][1].get("enabled", True))
+assert ("Wi-Fi", "Run diagnostics…") not in layout()
+assert ("Diagnostics", "Live status…") in layout()
+
+def launch(label, args):
+    Path("terminal").unlink(missing_ok=True)
+    Path("close-terminal").unlink(missing_ok=True)
+    click("Diagnostics", label)
+    wait_for(lambda: Path("terminal").exists() and Path("terminal").read_text().splitlines() ==
+             ["--", "/tmp/xax", *args])
+    assert not Path("authorized").exists()
+    wait_for(lambda: not layout()["Diagnostics", label][1].get("enabled", True))
+    assert setting("Enable Wi-Fi mode", 0)
+
+def close_terminal(label):
+    Path("close-terminal").touch()
+    wait_for(lambda: layout()["Diagnostics", label][1].get("enabled", True))
+
+launch("Live status…", ["status", "--watch"])
+assert layout()["Diagnostics", "Run diagnostics…"][1].get("enabled", True)
+close_terminal("Live status…")
+
+# Run each captured command in a real pseudo-terminal. The report-only
+# path must never offer active tests, including with an interactive input.
+for report_only in [False, True]:
+    label = "Save read-only report…" if report_only else "Run diagnostics…"
+    launch(label, ["wifi", "diagnose", "--from-tray"] + (["--report-only"] if report_only else []))
+    home = Path("/tmp/test home") / str(report_only)
+    home.mkdir(parents=True)
+    master, slave = pty.openpty()
+    with subprocess.Popen(Path("terminal").read_text().splitlines()[1:],
+                          env=dict(os.environ, HOME=str(home)), cwd="/",
+                          stdin=slave, stdout=slave, stderr=slave) as child:
+        os.close(slave)
+        try:
+            output = b""
+            def read_until(marker):
+                global output
+                while marker not in output:
+                    assert select.select([master], [], [], 4)[0], output
+                    output += os.read(master, 4096)
+            if not report_only:
+                read_until(b"Continue to active test options?")
+                os.write(master, b"\n")
+            read_until(b"Press Enter to close this window.")
+            if report_only:
+                assert b"Continue to active test options?" not in output and b"sudo" not in output
+            assert child.poll() is None
+            log, = home.glob("xax-diagnostic-*.jsonl")
+            assert str(log).encode() in output and log.stat().st_mode & 0o777 == 0o600
+            assert json.loads(log.read_text().splitlines()[-1])["data"]["event"] == "finished"
+            os.write(master, b"\n")
+            child.wait(timeout=4)
+        finally:
+            os.close(master)
+            if child.poll() is None:
+                child.kill()
+    assert not Path("authorized").exists()
+    close_terminal(label)
 assert setting("Shared", 1) and setting("Dedicated", 0)
 assert layout()["Wi-Fi", "Dedicated"][1]["toggle-type"] == "radio"
 Path("cancel").touch()
@@ -389,6 +554,9 @@ card = serve("wifi:wl0", dict(second, read_only=True))
 wait_for(lambda: ("Read-only session",) in layout())
 assert ("Start pairing",) not in layout() and ("[2] Other", "Unpair…") not in layout()
 assert not layout()["[2] Other", "Controller rumble"][1].get("enabled", True)
+assert ("[2] Other", "Rename…") not in layout()
+assert ("Paired devices", "[2] Other", "Unpair…") not in layout()
+assert ("[2] Other", "Chatpad", "For this connection only") in layout()
 click("[2] Other", "Identify")
 wait_for(lambda: card == ["identify 080808080808"])
 (wants / "xax-wifi@wl0.service").rename(wants / "xax-wifi@wl1.service")

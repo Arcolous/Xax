@@ -1,6 +1,6 @@
 //! The tray runs as the logged-in user, separately from every radio session.
-mod diagnostics;
 mod icon;
+mod launch;
 mod menu;
 
 use crate::{
@@ -11,6 +11,7 @@ use crate::{
 };
 use futures_lite::StreamExt;
 use ksni::TrayMethods;
+use launch::Launch;
 use nix::unistd::Uid;
 use std::{
     env, fs, io,
@@ -65,6 +66,11 @@ pub fn command(args: &[String]) -> io::Result<()> {
     }
     if Uid::effective().is_root() {
         return Err(io::Error::other("run xax tray as your desktop user"));
+    }
+    if let [arg, port, id] = args
+        && arg == "--rename"
+    {
+        return launch::prompt_name(port, id);
     }
     let path = preference()?;
     match args {
@@ -158,8 +164,9 @@ fn scan() -> io::Result<Vec<Adapter>> {
 #[derive(Clone)]
 enum Action {
     Control { port: String, request: String },
+    Accessory { id: String, request: String },
     Wifi(WifiChange),
-    Diagnose,
+    Launch(Launch),
     Hide,
 }
 
@@ -213,6 +220,8 @@ struct View {
     wifi: Option<wifi::Settings>,
     changing_wifi: bool,
     launching_diagnostics: bool,
+    watching: bool,
+    renaming: bool,
     error: Option<String>,
 }
 
@@ -308,26 +317,20 @@ fn run(hidden: &Path) -> io::Result<()> {
         .block_on(tray.assume_sni_available(true).spawn())
         .map_err(io::Error::other)?;
     let mut failure: Option<(Instant, String)> = None;
-    let mut change: Option<std::thread::JoinHandle<io::Result<()>>> = None;
-    let mut terminal: Option<std::thread::JoinHandle<io::Result<()>>> = None;
+    type Worker = Option<std::thread::JoinHandle<io::Result<()>>>;
+    let mut change: Worker = None;
+    let mut diagnostics: Worker = None;
+    let mut watch: Worker = None;
+    let mut rename: Worker = None;
     while !stop.load(Ordering::Relaxed) && !hidden.try_exists()? && exe.metadata()?.nlink() != 0 {
-        if change.as_ref().is_some_and(|job| job.is_finished()) {
-            let result = change.take().unwrap().join().unwrap_or_else(|_| {
-                Err(io::Error::other(
-                    "Wi-Fi settings worker stopped unexpectedly",
-                ))
-            });
-            failure = result
-                .err()
-                .map(|e| (Instant::now() + Duration::from_secs(15), e.to_string()));
-        }
-        if terminal.as_ref().is_some_and(|job| job.is_finished())
-            && !matches!(terminal.take().unwrap().join(), Ok(Ok(())))
-        {
-            failure = Some((
-                Instant::now() + Duration::from_secs(15),
-                "Cannot open a terminal. Run xax wifi diagnose manually.".to_owned(),
-            ));
+        for worker in [&mut change, &mut diagnostics, &mut watch, &mut rename] {
+            if let Some(job) = worker.take_if(|job| job.is_finished())
+                && let Err(e) = job
+                    .join()
+                    .unwrap_or_else(|_| Err(io::Error::other("Tray worker stopped unexpectedly")))
+            {
+                failure = Some((Instant::now() + Duration::from_secs(15), e.to_string()));
+            }
         }
         let mut pairing = false;
         if online.load(Ordering::Relaxed) {
@@ -348,7 +351,9 @@ fn run(hidden: &Path) -> io::Result<()> {
                 adapters: adapters.unwrap_or_default(),
                 wifi: settings.ok(),
                 changing_wifi: change.is_some(),
-                launching_diagnostics: terminal.is_some(),
+                launching_diagnostics: diagnostics.is_some(),
+                watching: watch.is_some(),
+                renaming: rename.is_some(),
             };
             let next_light = theme.load(Ordering::Relaxed);
             pairing = next.pairing();
@@ -385,19 +390,30 @@ fn run(hidden: &Path) -> io::Result<()> {
             Ok(Action::Control { port, request }) => {
                 control_socket::request(control_socket::adapter(&port)?, &request).map(drop)
             }
+            Ok(Action::Accessory { id, request }) => control_socket::accessory(&id)
+                .and_then(|address| control_socket::request(address, &request))
+                .map(drop),
             Ok(Action::Wifi(request)) => {
                 // Keep polling controllers while the desktop prompts for
                 // authorization and systemd releases the previous session.
                 if change.is_none() {
+                    failure = None;
                     change = Some(std::thread::spawn(move || request.apply()));
                 }
                 continue;
             }
-            Ok(Action::Diagnose) => {
-                // A terminal can stay attached until its window closes.
-                // Reap it separately so the tray keeps polling controllers.
-                if terminal.is_none() && change.is_none() {
-                    terminal = Some(std::thread::spawn(diagnostics::launch));
+            Ok(Action::Launch(launch)) => {
+                // A terminal may stay attached until it closes. Keep status,
+                // diagnostics and dialogs independent of each other and polling.
+                let worker = match launch {
+                    Launch::Diagnostics { .. } if change.is_some() => continue,
+                    Launch::Diagnostics { .. } => &mut diagnostics,
+                    Launch::Status => &mut watch,
+                    Launch::Rename { .. } => &mut rename,
+                };
+                if worker.is_none() {
+                    failure = None;
+                    *worker = Some(std::thread::spawn(move || launch.run()));
                 }
                 continue;
             }

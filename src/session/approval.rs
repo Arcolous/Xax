@@ -27,6 +27,20 @@ pub(super) struct Prompt {
 }
 
 impl Prompt {
+    pub(super) fn pending(
+        &self,
+        slot: u8,
+        now: Instant,
+    ) -> Option<super::snapshot::PendingApproval> {
+        (now < self.until).then(|| super::snapshot::PendingApproval {
+            slot,
+            kind: self.info.kind,
+            request: self.info.request.clone(),
+            vendor: self.bond.vendor,
+            product: self.bond.product,
+        })
+    }
+
     fn new(kind: Permission, bond: Bond, until: Instant) -> io::Result<Self> {
         let mut nonce = [0; 8];
         openssl::rand::rand_bytes(&mut nonce)?;
