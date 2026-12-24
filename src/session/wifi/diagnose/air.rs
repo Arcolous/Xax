@@ -262,7 +262,8 @@ impl Batch {
             0x00 | 0x10 | 0x20 | 0x30 | 0x40 | 0x50 | 0x70 | 0x80 | 0xa0 | 0xb0 | 0xc0 | 0x08
             | 0x48 | 0x88 | 0xc8 => {
                 let h = frame.first_chunk::<24>()?;
-                if h[16..22] != mac || to_ap == (h[10..16] == mac) || h[1] & 3 == 3 {
+                if !frames::xbox_destination(h, mac) || to_ap == (h[10..16] == mac) || h[1] & 3 == 3
+                {
                     return None;
                 }
                 header[16..22].copy_from_slice(&AP);
@@ -920,6 +921,23 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn queued_controller_data_keeps_only_the_scrubbed_header() {
+        let mut batch = batch();
+        let mut data = packet();
+        data[28 + 16] &= !2;
+        batch.record(&data, REAL, Duration::ZERO).unwrap();
+        assert_eq!(batch.summary.protected_to_ap, 1);
+        let saved = &batch.bytes[16..];
+        let frame = &saved[saved[2] as usize..];
+        assert_eq!(frame.len(), 26);
+        assert_eq!(&frame[4..10], &AP);
+        assert_eq!(&frame[10..16], &PAD);
+        assert_eq!(&frame[16..22], &AP);
+        data[28 + 17] ^= 1;
+        assert!(batch.record(&data, REAL, Duration::ZERO).is_none());
     }
 
     #[test]

@@ -333,14 +333,23 @@ fn enrollment(
             s.wifi_packet(&mut packet(FIRST, 0, &[0; 14]), Instant::now())?;
             assert!(s.bonds.paired().is_empty());
         }
-        for data in [
-            hello(0, 0x045e, product, firmware),
-            identify.clone(),
-            gip::packet(3, SYSTEM, 3, &[0x80]),
-        ] {
+        let extended = original.is_none() && issuer == crate::trust::Issuer::Microsoft;
+        for data in [hello(0, 0x045e, product, firmware), identify.clone()] {
             s.wifi_packet(&mut packet(FIRST, 0x1188, &data), Instant::now())?;
             drain(&mut s, 1)?;
         }
+        let mut active = packet(FIRST, 0x1188, &gip::packet(3, SYSTEM, 3, &[0x80, 0, 0, 0]));
+        if extended && reconnect {
+            // With the sticks moving, queued status can follow the report
+            // on the second Xbox destination. Clear input is never trusted.
+            let early = gip::packet(0x20, 0, 4, &vec![1; usize::from(length)]);
+            s.wifi_packet(&mut packet(FIRST, 0x1188, &early), Instant::now())?;
+            let ep = &s.clients.0[&1].endpoints[&0];
+            assert!(ep.security.is_none() && !ep.input_seen && ep.pad.is_none());
+            active[8 + 16] &= !2;
+        }
+        s.wifi_packet(&mut active, Instant::now())?;
+        drain(&mut s, 1)?;
         // Use the existing synthetic device for certificate exchange, then
         // route its Finished proof and all protected reports through Wi-Fi.
         let ep = s
@@ -409,12 +418,29 @@ fn enrollment(
         }
         if let Some(mut stale) = previous.take() {
             s.wifi_packet(&mut stale, Instant::now())?;
-            assert!(s.clients.0[&1].awaiting_metadata());
+            assert!(s.clients.0[&1].awaiting_discovery());
         }
-        previous = Some(protected(FIRST, &key, 1, &identify));
-        s.wifi_packet(&mut protected(FIRST, &key, 1, &identify), Instant::now())?;
+        let reply = if extended {
+            capabilities_reply()
+        } else {
+            identify.clone()
+        };
+        previous = Some(protected(FIRST, &key, 1, &reply));
+        s.wifi_packet(&mut protected(FIRST, &key, 1, &reply), Instant::now())?;
         drain(&mut s, 1)?;
         assert_eq!(s.snapshot(Instant::now()).connected, 0);
+        if extended {
+            assert!(s.clients.0[&1].endpoints[&0].pad.is_none());
+            assert!(s.clients.0[&1].endpoints[&0].start_request.is_some());
+            let active = gip::packet(3, SYSTEM, 3, &[0x80, 0, 0, 0]);
+            s.wifi_packet(&mut protected(FIRST, &key, 2, &active), Instant::now())?;
+            drain(&mut s, 1)?;
+            let view = s.snapshot(Instant::now());
+            assert_eq!(view.connected, 1);
+            assert!(s.clients.0[&1].gamepad_ready());
+            assert!(!s.clients.0[&1].input_ready());
+            assert_eq!(s.pair.last_paired == Some(FIRST), !reconnect);
+        }
         let mut report = vec![0; usize::from(length)];
         report[0] = 0x10;
         let input = gip::packet(0x20, 0, 4, &report);
@@ -442,7 +468,12 @@ fn enrollment(
         }
         assert_eq!(s.bonds.paired()[&FIRST].bond.issuer, issuer);
         assert!(s.clients.0[&1].approval.is_none());
-        s.wifi_packet(&mut protected(FIRST, &key, 3, &input), Instant::now())?;
+        if !extended {
+            let active = gip::packet(3, SYSTEM, 3, &[0x80, 0, 0, 0]);
+            s.wifi_packet(&mut protected(FIRST, &key, 3, &active), Instant::now())?;
+            assert!(!s.clients.0[&1].connected());
+        }
+        s.wifi_packet(&mut protected(FIRST, &key, 4, &input), Instant::now())?;
         if s.r.diagnostic {
             assert_eq!(s.r.target, Some(FIRST));
             diagnose::tests::sample(&mut s, reconnect);
@@ -536,7 +567,7 @@ fn original_pad_completes_first_pairing_after_poll_recovery_then_reconnects_norm
 
 #[test]
 fn guided_pairing_and_reconnect_make_one_replayable_submission() -> io::Result<()> {
-    diagnose::tests::enrollment(diagnose::tests::Scenario::Generic, || {
+    diagnose::tests::enrollment(diagnose::tests::Scenario::ExtendedGamepad, || {
         enrollment(
             None,
             crate::trust::Issuer::Microsoft,

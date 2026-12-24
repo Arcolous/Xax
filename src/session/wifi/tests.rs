@@ -22,7 +22,7 @@ use crate::{
     gip, metadata,
     session::{
         Link, ReconnectChannel,
-        tests::{GamepadCase, expired_request, hello, v2_gamepads},
+        tests::{GamepadCase, capabilities_reply, expired_request, hello, v2_gamepads},
     },
     wire::tests::AP,
 };
@@ -292,6 +292,15 @@ fn encrypted(mac: Mac, key: u8, pn: u64, data: &[u8]) -> Vec<u8> {
     protected(mac, &[key; 16], pn, data)
 }
 
+fn queued_request(mac: Mac, key: u8, pn: u64, seq: u8) -> io::Result<Vec<u8>> {
+    let request = gip::packet(gip::KEEPALIVE, SYSTEM | gip::ACME, seq, &[0]);
+    let mut frame = packet(mac, 0x5188, &[]);
+    frame[8 + 16] &= !2;
+    let header = frame[8..].try_into().unwrap();
+    ccmp::Key::new(&[key; 16], pn)?.seal(&header, &request, &mut frame)?;
+    Ok(frame)
+}
+
 fn protected(mac: Mac, key: &[u8; 16], pn: u64, data: &[u8]) -> Vec<u8> {
     let mut packet = packet(mac, 0x4188, &[]);
     let header = packet[8..].try_into().unwrap();
@@ -336,7 +345,7 @@ fn begin_protected_discovery(
 ) -> io::Result<()> {
     let identity = hello(0, 0x045e, 0x02d1, [1, 0, 0, 0]);
     let identify = gip::packet(4, SYSTEM, 2, &metadata::SAMPLE);
-    begin_discovery_for(s, slot, mac, key, &identity, &identify)
+    begin_discovery_for(s, slot, mac, key, 1, &identity, &identify)
 }
 
 fn begin_discovery_for(
@@ -344,6 +353,7 @@ fn begin_discovery_for(
     slot: u8,
     mac: Mac,
     key: u8,
+    auth_version: u8,
     identity: &[u8],
     identify: &[u8],
 ) -> io::Result<()> {
@@ -355,14 +365,16 @@ fn begin_discovery_for(
     }
     // Model the post-Finished state as in the USB session tests.
     let client = s.clients.0.get_mut(&slot).unwrap();
-    client.endpoints.get_mut(&0).unwrap().record_input = true;
+    let primary = client.endpoints.get_mut(&0).unwrap();
+    primary.record_input = true;
+    primary.auth_version = Some(auth_version);
     client.link = Link::key_installed(3, Instant::now());
     s.r.install_key(slot, &[key; 16], 1)?;
     s.wifi_packet(
         &mut packet(mac, 0x70, &wire::ENCRYPT_CONFIRM),
         Instant::now(),
     )?;
-    assert!(s.clients.0[&slot].awaiting_metadata());
+    assert!(s.clients.0[&slot].awaiting_discovery());
     Ok(())
 }
 

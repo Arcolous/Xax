@@ -79,6 +79,7 @@ pub(super) fn observe(event: &Evidence) {
                     | Step::SecurityFinished
                     | Step::Confirmed
                     | Step::ProtectedMetadata
+                    | Step::ProtectedCapabilities
                     | Step::Input
             ) =>
         {

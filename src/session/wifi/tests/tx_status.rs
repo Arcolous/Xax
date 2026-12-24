@@ -51,7 +51,7 @@ fn check_encryption_retry(policy: RadioPolicy, padding: &[u8]) -> io::Result<()>
     );
     assert_eq!(pending(&s.r.peers[&1]), queued);
     assert_eq!(s.r.peers[&1].sequence.get(), sequence);
-    assert!(s.clients.0[&1].awaiting_metadata());
+    assert!(s.clients.0[&1].awaiting_discovery());
     assert!(!s.clients.0[&1].input_ready());
 
     drain(&mut s, 1)?;
@@ -86,7 +86,7 @@ fn missed_encryption_reply_is_isolated_to_the_starting_controller() -> io::Resul
         let identity = hello(0, 0x045e, product, firmware);
         let blob = metadata::gamepad_example((firmware[0], firmware[1]), length, false);
         let identify = gip::packet(4, SYSTEM, 2, &blob);
-        begin_discovery_for(&mut s, 2, SECOND, 9, &identity, &identify)?;
+        begin_discovery_for(&mut s, 2, SECOND, 9, 1, &identity, &identify)?;
         miss_then_ack(&mut s, SECOND)?;
         let other_input = gip::packet(0x20, 0, 2, &[0; 14]);
         s.wifi_packet(&mut encrypted(FIRST, 7, 3, &other_input), Instant::now())?;
@@ -140,7 +140,7 @@ fn missed_encryption_reply_preserves_class_configuration_and_input() -> io::Resu
         let messages = [&[(0x20, size, 16)][..], extra].concat();
         let blob = metadata::class_example(class, &[], &[], &messages);
         let identify = gip::packet(4, SYSTEM, 2, &blob);
-        begin_discovery_for(&mut s, 1, FIRST, 9, &identity, &identify)?;
+        begin_discovery_for(&mut s, 1, FIRST, 9, 2, &identity, &identify)?;
         miss_then_ack(&mut s, FIRST)?;
         drain(&mut s, 1)?;
         s.wifi_packet(&mut encrypted(FIRST, 9, 1, &identify), Instant::now())?;
@@ -231,7 +231,7 @@ fn check_late_failure(policy: RadioPolicy, padding: &[u8]) -> io::Result<()> {
     // Even a partial protected Identify proves the controller switched.
     let chunk = [4, 0xf0, 5, 2, 0xba, 1, 1, 2];
     s.wifi_packet(&mut encrypted(SECOND, 7, 1, &chunk), Instant::now())?;
-    assert!(s.clients.0[&2].awaiting_metadata());
+    assert!(s.clients.0[&2].awaiting_discovery());
     s.r.io.frames.borrow_mut().clear();
     for mac in [FIRST, SECOND] {
         let mut failed = encryption_status(mac, false);

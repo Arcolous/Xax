@@ -75,6 +75,7 @@ labels!(Step {
     Encryption,
     Confirmed,
     ProtectedMetadata,
+    ProtectedCapabilities,
     Input,
     Motion,
     Rumble,
@@ -100,6 +101,7 @@ labels!(Reason {
     NoInput,
     Configuration,
     MetadataTimeout,
+    CapabilitiesTimeout,
     MetadataRejected,
     LinuxInput,
     PermissionDenied,
@@ -142,6 +144,8 @@ labels!(SetupCommand {
     Identify,
     IdentifyRetry,
     MetadataAck,
+    GetCapabilities,
+    CapabilitiesAck,
     Other
 });
 labels!(SetupRx {
@@ -717,6 +721,7 @@ pub(super) struct Assessment {
     pub poll_stall: Option<u32>,
     pub host_fallback: bool,
     pub seen: Vec<Step>,
+    pub(super) discovery_step: Step,
     last_failure: Option<Reason>,
     requested: Option<u64>,
     associated: Option<u64>,
@@ -759,6 +764,7 @@ impl Assessment {
             poll_stall: None,
             host_fallback: false,
             seen: Vec::new(),
+            discovery_step: Step::ProtectedMetadata,
             last_failure: None,
             requested: None,
             associated: None,
@@ -770,6 +776,7 @@ impl Assessment {
             enrollment: enrollment::Trace::default(),
         }
     }
+
     pub fn observe(&mut self, us: u64, e: &Evidence) {
         if self.goal == Goal::Pair {
             self.enrollment.observe(us, e);
@@ -799,6 +806,7 @@ impl Assessment {
                         self.reply_submitted = false;
                         self.protected = None;
                         self.timeline = transport::SetupTimeline::default();
+                        self.discovery_step = Step::ProtectedMetadata;
                         self.last_failure = None;
                         self.first = None;
                         self.reports = 0;
@@ -816,6 +824,7 @@ impl Assessment {
                                     | Step::Encryption
                                     | Step::Confirmed
                                     | Step::ProtectedMetadata
+                                    | Step::ProtectedCapabilities
                                     | Step::Input
                             )
                         });
@@ -826,10 +835,13 @@ impl Assessment {
                     Step::Hello => self.hello = true,
                     Step::Encryption => self.installed = true,
                     Step::Confirmed => self.reply_submitted = self.installed,
+                    Step::ProtectedMetadata | Step::ProtectedCapabilities => {
+                        self.discovery_step = *step;
+                    }
                     Step::Input
                         if self.reply_submitted
                             && self.associated.is_some()
-                            && self.seen.contains(&Step::ProtectedMetadata) =>
+                            && self.seen.contains(&self.discovery_step) =>
                     {
                         self.first.get_or_insert(us);
                     }
@@ -844,7 +856,18 @@ impl Assessment {
                 state: Milestone::AssociationReply,
                 ..
             } => self.association_replied = true,
-            Evidence::Failure { reason } => self.last_failure = Some(*reason),
+            // A trial may end before the reply or timeout. The command
+            // identifies which step to check, but cannot pass that check.
+            Evidence::SetupTx {
+                command: SetupCommand::GetCapabilities,
+                ..
+            } => self.discovery_step = Step::ProtectedCapabilities,
+            Evidence::Failure { reason } => {
+                if *reason == Reason::CapabilitiesTimeout {
+                    self.discovery_step = Step::ProtectedCapabilities;
+                }
+                self.last_failure = Some(*reason);
+            }
             Evidence::Submitted { accepted: true, .. } => {
                 self.submitted = true;
                 self.refused = None;
@@ -1011,10 +1034,10 @@ impl Assessment {
             },
         ));
         let mut reached = self.radio && self.goal != Goal::Radio;
-        let metadata = self.seen.contains(&Step::ProtectedMetadata);
+        let discovered = self.seen.contains(&self.discovery_step);
         // Older reports can lack counters, and a live trial can end before
         // their summary. Require affirmative evidence from this association.
-        let protected_rx = metadata
+        let protected_rx = discovered
             || self.timeline.fresh.is_some()
             || self
                 .protected
@@ -1028,7 +1051,7 @@ impl Assessment {
             (Step::Metadata, self.seen.contains(&Step::Metadata)),
             (Step::Authentication, self.installed),
             (Step::Encryption, self.reply_submitted),
-            (Step::ProtectedMetadata, metadata),
+            (self.discovery_step, discovered),
             (Step::Input, self.first.is_some() && self.reports > 0),
         ] {
             checks.push((

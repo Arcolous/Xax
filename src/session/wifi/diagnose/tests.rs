@@ -90,6 +90,69 @@ fn a_submitted_reply_does_not_prove_protected_reception_or_survive_reassociation
 }
 
 #[test]
+fn unfinished_capability_query_is_scoped_to_its_association() {
+    let mut a = Assessment::new(Goal::Pair, Variant::Baseline, 0);
+    for event in [
+        Evidence::Step { step: Step::Beacon },
+        Evidence::Enrollment {
+            state: Milestone::Open,
+            errno: None,
+        },
+        Evidence::Request {
+            dbm: None,
+            retry: false,
+        },
+        Evidence::Submitted {
+            route: Route::Ap,
+            accepted: true,
+        },
+    ] {
+        a.observe(1, &event);
+    }
+    for event in [
+        Evidence::SetupTx {
+            command: SetupCommand::GetCapabilities,
+            sequence: 4,
+            submitted: true,
+            errno: None,
+        },
+        Evidence::Failure {
+            reason: Reason::CapabilitiesTimeout,
+        },
+    ] {
+        for step in [
+            Step::Association,
+            Step::Hello,
+            Step::Metadata,
+            Step::Encryption,
+            Step::Confirmed,
+        ] {
+            a.observe(2, &Evidence::Step { step });
+        }
+        assert_eq!(
+            a.result(3, End::Timeout).pairing.unwrap().finding,
+            Finding::NoProtectedMetadata
+        );
+        a.observe(4, &event);
+        let result = a.result(5, End::Timeout);
+        assert_eq!(
+            result.pairing.unwrap().finding,
+            Finding::NoProtectedCapabilities
+        );
+        assert!(
+            result
+                .checks
+                .contains(&(Step::ProtectedCapabilities, Grade::Fail))
+        );
+        assert!(
+            result
+                .checks
+                .contains(&(Step::Encryption, Grade::Inconclusive))
+        );
+    }
+}
+
+#[test]
 fn setup_milestones_keep_old_event_names_and_require_evidence_from_this_association() {
     assert_eq!(Step::Encryption.milestone(), "Link key installed");
     assert_eq!(Step::Confirmed.milestone(), "Encryption reply submitted");
@@ -109,6 +172,9 @@ fn setup_milestones_keep_old_event_names_and_require_evidence_from_this_associat
         },
         Evidence::Step {
             step: Step::ProtectedMetadata,
+        },
+        Evidence::Step {
+            step: Step::ProtectedCapabilities,
         },
     ]
     .into_iter()
@@ -267,6 +333,7 @@ pub(in crate::session::wifi) fn sample<T: Air>(session: &mut Session<Wifi<T>>, r
 #[derive(PartialEq)]
 pub(in crate::session::wifi) enum Scenario {
     Generic,
+    ExtendedGamepad,
     IntelFirstReply,
     IntelRecovery,
 }
@@ -275,7 +342,10 @@ pub(in crate::session::wifi) fn enrollment(
     scenario: Scenario,
     run: impl FnOnce() -> io::Result<()>,
 ) -> io::Result<()> {
-    let intel = scenario != Scenario::Generic;
+    let intel = matches!(
+        scenario,
+        Scenario::IntelFirstReply | Scenario::IntelRecovery
+    );
     let resync = scenario == Scenario::IntelRecovery;
     let first = scenario == Scenario::IntelFirstReply;
     let dir = nix::unistd::mkdtemp("/tmp/xax-guided-XXXXXX")?;
@@ -385,7 +455,11 @@ pub(in crate::session::wifi) fn enrollment(
             body.find("station_prepared").unwrap() < body.find(r#""event":"submitted""#).unwrap()
         );
     }
-    assert!(body.contains("protected_metadata"));
+    let extended = scenario == Scenario::ExtendedGamepad;
+    assert_eq!(body.contains("protected_metadata"), !extended);
+    assert_eq!(body.contains("protected_capabilities"), extended);
+    assert_eq!(body.contains("get_capabilities"), extended);
+    assert_eq!(body.contains("capabilities_ack"), extended);
     assert!(body.contains("association_to_input_ms"));
     assert_eq!(fs::read_dir(&dir)?.count(), 1);
     fs::remove_dir_all(dir)

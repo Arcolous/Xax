@@ -158,7 +158,7 @@ pub(super) struct SetupTimeline {
     monitor: Option<(u64, MonitorCopy, bool)>,
     rejected: Option<u64>,
     pub(super) fresh: Option<u64>,
-    metadata: Option<u64>,
+    discovery: Option<u64>,
     input: Option<u64>,
 }
 
@@ -191,9 +191,9 @@ impl SetupTimeline {
                 self.fresh.get_or_insert(elapsed);
             }
             Evidence::Step {
-                step: Step::ProtectedMetadata,
+                step: Step::ProtectedMetadata | Step::ProtectedCapabilities,
             } => {
-                self.metadata.get_or_insert(elapsed);
+                self.discovery.get_or_insert(elapsed);
             }
             Evidence::Step { step: Step::Input } => {
                 self.input.get_or_insert(elapsed);
@@ -220,7 +220,7 @@ impl SetupTimeline {
             self.rejected
                 .map(|us| (us, "First rejected protected frame")),
             self.fresh.map(|us| (us, "First fresh protected data")),
-            self.metadata.map(|us| (us, "Verified metadata")),
+            self.discovery.map(|us| (us, "Protected discovery")),
             self.input.map(|us| (us, "First input")),
         ];
         if times.iter().any(Option::is_some) {

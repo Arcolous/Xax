@@ -73,7 +73,7 @@ impl<R: super::Wireless> Session<'_, R> {
             GamepadAction::Identify => true,
             GamepadAction::TestRumble => false,
             GamepadAction::PowerOff => {
-                if !ep.input_seen {
+                if !ep.gamepad_ready() {
                     return Err(io::Error::other("controller is not ready"));
                 }
                 // Keep the bond and let the normal departure event retire the slot.

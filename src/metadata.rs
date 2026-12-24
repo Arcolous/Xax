@@ -48,6 +48,8 @@ pub struct Profile {
     pub audio_range: Option<(usize, usize)>,
     pub hid_range: Option<(usize, usize)>,
     pub security: bool,
+    #[serde(default)]
+    pub extended_commands: bool,
     pub guide: bool,
     pub led: bool,
     pub rumble: bool,
@@ -197,6 +199,8 @@ pub fn profile(
         paddles: None,
         guide: inbound.contains(&7),
         security: inbound.contains(&6) && outbound.contains(&6),
+        extended_commands: inbound.contains(&crate::gip::EXTENDED)
+            && outbound.contains(&crate::gip::EXTENDED),
         led: outbound.contains(&10),
         rumble: false,
         wheel_force: false,
@@ -597,11 +601,19 @@ pub(crate) fn example(
     types.extend(name.as_bytes());
     let firmware = [version.0.to_le_bytes(), version.1.to_le_bytes()];
     let mut device = vec![0; 22];
+    // The One S and Elite 2 recordings advertise extended commands
+    // in both directions. Include them even in the v1 gamepad tests
+    // so a command list alone cannot select the v2 exchange.
+    let command = if name == "Windows.Xbox.Input.Gamepad" {
+        0x1e
+    } else {
+        0x60
+    };
     for (index, (count, data)) in [
         (1, firmware.as_flattened()),
         (audio.len() / 2, audio),
-        (9, &[1, 2, 3, 4, 6, 7, 8, 11, 96]),
-        (6, &[1, 4, 5, 6, 8, 96]),
+        (9, &[1, 2, 3, 4, 6, 7, 8, 11, command]),
+        (6, &[1, 4, 5, 6, 8, command]),
         (1, &types),
         (interfaces.len(), interfaces.as_flattened()),
         (hid.len(), hid),

@@ -87,7 +87,7 @@ Devices without a **Hardware** result still need physical testing. See [hardware
 | Xbox One S (model 1708, `045e:02ea`) | Standard gamepad input | **Simulated + capture** — buttons, sticks, triggers and recorded connection data |
 | Xbox Elite Series 1 (`045e:02e3`) | Gamepad input and [independent paddles](#elite-paddles) | **Simulated** — encrypted input, paddles, Guide, battery, startup light, rumble commands and reconnects |
 | Xbox Elite Series 2 (`045e:0b00`) | Gamepad input, [independent paddles and profile slots](#elite-paddles) | **Simulated + capture** — input, paddles, profile changes and recorded connection data |
-| Xbox Wireless Controller for Series X\|S (`045e:0b12`) | Gamepad input and Share button | **Simulated** — input including Share with firmware versions 5.13 and 5.23 |
+| Xbox Wireless Controller for Series X\|S (`045e:0b12`) | Gamepad input and Share button | **Hardware** — encrypted input on firmware 5.9.2709.0 with the original adapter. **Simulated** — Share on 5.13 and 5.23 |
 | Xbox Adaptive Controller (`045e:0b0a`) | Recognized as a gamepad | **Shared** — adaptive controls remain unverified |
 | Third-party Xbox Wireless gamepads | Depends on the controls the device reports | **Shared** — standard gamepad input |
 
@@ -183,7 +183,7 @@ For USB, plug in the adapter. Xax starts a service for each supported adapter an
 
 See [pairing on a Wi-Fi card](WIFI.md#pair-and-check-input).
 
-Use `xax pair --wait` to keep the command open until the controller connects. It prints the device name and slot once setup is complete. For gamepads, Xax waits for the first valid main input report to reach Linux. A resting report counts, so you can leave the controls untouched. It exits with an error if pairing times out, fails or is cancelled. Only one command can wait per adapter. A second waiter replaces the first.
+Use `xax pair --wait` to keep the command open until the controller connects. It prints the device name and slot once setup is complete. Gamepads that complete the [encrypted capabilities exchange](WIFI.md#diagnose-a-receiver-connection) can connect while the sticks are still. Other gamepads finish setup with their first valid main input report. The command exits with an error if pairing times out, fails or is cancelled. Only one command can wait per adapter. A second waiter replaces the first.
 
 Plain `xax pair` returns immediately. Use `xax status --watch` to follow pairing started from the command line or the adapter button. The window closes when a device responds. Verification can take up to another 60 seconds. If the controller is saved but the wireless link drops during encryption setup, leave it on. Xax keeps waiting for that controller to reconnect within the original verification period.
 
@@ -244,7 +244,7 @@ When the automatic Wi-Fi service is waiting, `xax wifi status` and the tray show
 
 Slots (1–16) and control IDs can change on reconnect. A slot filter limits the device list while `connected` counts all ready devices on the adapter. Battery percentages are estimates. Audio status indicates whether Xax has opened the desktop streams.
 
-A gamepad shows `Starting` (`starting` in JSON) while Xax waits for its first main report after encrypted discovery. If the report is missing, Xax retries START up to three times at 500 ms intervals. After about two seconds, Xax disconnects that gamepad and records the reason in `xax status SLOT`. This timeout ends with the first report and never applies to idle play.
+A gamepad shows `Starting` (`starting` in JSON) while Xax waits for confirmation that it is active. After a successful encrypted capabilities exchange, a fresh encrypted Active status or a valid main report completes setup. A connected controller can show zero reports until you use a control. Xax retries an unanswered START up to three times at 500 ms intervals. After about two seconds without a response, Xax disconnects that gamepad and records the reason in `xax status SLOT`.
 
 Each connection starts with fresh signal and input readings. Unavailable values appear as `null` in JSON.
 

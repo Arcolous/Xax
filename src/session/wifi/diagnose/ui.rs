@@ -12,6 +12,7 @@ impl Step {
             Self::Encryption => "Link key installed".into(),
             Self::Confirmed => "Encryption reply submitted".into(),
             Self::ProtectedMetadata => "Protected metadata verified".into(),
+            Self::ProtectedCapabilities => "Protected gamepad capabilities verified".into(),
             _ => format!("{self:?}"),
         }
     }
@@ -22,6 +23,7 @@ impl Reason {
         match self {
             Self::Unresponsive => "No accepted poll or fresh protected data for 2 s".into(),
             Self::NoActiveStatus => "Active status timed out before authentication".into(),
+            Self::CapabilitiesTimeout => "Protected gamepad capabilities timed out".into(),
             _ => format!("{self:?}"),
         }
     }

@@ -4,7 +4,9 @@ use std::{
 };
 
 pub const SYSTEM: u8 = 0x20;
-const ACME: u8 = 0x10;
+pub const ACME: u8 = 0x10;
+pub const EXTENDED: u8 = 0x1e;
+pub const KEEPALIVE: u8 = 0x1f;
 const INITIAL: u8 = 0x40;
 const FRAGMENT: u8 = 0x80;
 const ACK_INTERVAL: Duration = Duration::from_millis(100);
@@ -64,6 +66,15 @@ impl<'a> Frame<'a> {
 
     pub fn valid_flags(self) -> bool {
         self.flags & 8 == 0 && (self.flags & INITIAL == 0 || self.tlo.is_some())
+    }
+
+    // MS-GIPUSB 3.1.5.5.10.1. The primary returns a single successful
+    // reply with a 256-bit command map including Get Capabilities itself.
+    pub fn is_capabilities_reply(self) -> bool {
+        self.command == EXTENDED
+            && self.flags & !ACME == SYSTEM
+            && self.payload.len() == 34
+            && matches!(self.payload, [0, 0, first, ..] if first & 1 != 0)
     }
 
     // Reassembly can acknowledge a fragment even without an explicit request.

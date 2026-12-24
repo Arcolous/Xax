@@ -317,6 +317,19 @@ pub(super) fn accepts_tx_layout(rt: &[u8], layout: MonitorLayout) -> bool {
     layout == MonitorLayout::Extended || (rt[4] & !4 == 0 && rt[5] == 0x80 && rt[7] & 0x80 == 0)
 }
 
+// For uplink QoS data the receiver/BSSID is address 1. The One S and
+// Elite 2 captures also use the receiver's universally administered
+// address as the destination (address 3) for queued GIP commands.
+// Keep the original header intact for CCMP authentication.
+pub(super) fn xbox_destination(header: &[u8; 24], mac: Mac) -> bool {
+    header[16..22] == mac
+        || (header[0] == 0x88
+            && header[1] & 3 == 1
+            && header[4..10] == mac
+            && header[16] == mac[0] & !2
+            && header[17..22] == mac[1..])
+}
+
 pub(super) fn parse(
     data: &mut [u8],
     mac: Mac,
@@ -377,7 +390,7 @@ pub(super) fn parse(
     let header = mpdu.first_chunk::<24>().ok_or(Rejection::ShortFrame)?;
     let peer: Mac = header[10..16].try_into().unwrap();
     if header[4..10] != mac
-        || header[16..22] != mac
+        || !xbox_destination(header, mac)
         || peer == mac
         || peer[0] & 1 != 0
         || peer == [0; 6]

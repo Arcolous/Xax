@@ -190,6 +190,7 @@ enum Prompt {
     Reconnect,
     Approval,
     Verify,
+    FirstInput,
     Response,
 }
 
@@ -231,6 +232,13 @@ impl Guidance {
                 status::RetryAction::Restart => Restart,
                 status::RetryAction::Resync => Resync,
             }
+        } else if session
+            .clients
+            .0
+            .values()
+            .any(|client| client.gamepad_ready() && !client.input_ready())
+        {
+            FirstInput
         } else if !session.clients.0.is_empty() {
             Verify
         } else if session.pair.candidate.is_some() {
@@ -280,7 +288,11 @@ impl Guidance {
                     "Use the desktop prompt or the command above in another\nterminal. Add --port {name} to the command."
                 ),
             ),
-            Verify => println!("  Checking the controller. Leave it on."),
+            Verify => println!("  Checking the controller. Leave it on and keep the sticks still."),
+            FirstInput => ui::action(
+                "Move a stick now",
+                "Connected. Checking encrypted input for this diagnostic.",
+            ),
             Response => println!("  Sync received. Waiting for the controller to connect."),
         }
     }

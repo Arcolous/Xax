@@ -1,6 +1,352 @@
 use super::*;
 
 #[test]
+fn extended_gamepad_requires_v2_and_both_command_lists() -> io::Result<()> {
+    for (version, missing) in [(1, None), (2, Some(2)), (2, Some(3))] {
+        let mut radio = Wifi::new(AP, vec![44], Recording::default());
+        let mut s = Session::new(&mut radio, false, Instant::now(), Bonds::fixture([FIRST]));
+        let identity = hello(0, 0x045e, 0x0b12, [5, 9, 2709, 0]);
+        let mut blob = metadata::series_example((5, 9), true);
+        if let Some(section) = missing {
+            // Replace the last command in just the inbound or outbound list.
+            let device = &mut blob[16..];
+            let offset = 2 + section * 2;
+            let start = usize::from(u16::from_le_bytes([device[offset], device[offset + 1]]));
+            let last = start + usize::from(device[start]);
+            assert_eq!(device[last], gip::EXTENDED);
+            device[last] = 0x60;
+        }
+        let identify = gip::packet(4, SYSTEM, 2, &blob);
+        begin_discovery_for(&mut s, 1, FIRST, 9, version, &identity, &identify)?;
+        s.r.io.frames.borrow_mut().clear();
+        drain(&mut s, 1)?;
+        let frames = s.r.io.frames.take();
+        assert_eq!(frames.len(), 3);
+        for (mut frame, expected) in frames.into_iter().zip([5, 4, 4]) {
+            let (header, body) = frame.split_first_chunk_mut::<26>().unwrap();
+            let (_, data) = ccmp::Key::new(&[9; 16], 1)?.open(header, body).unwrap();
+            assert_eq!(data[0], expected);
+            if expected == 5 {
+                assert_eq!(&data[3..], &[1, 1]); // Pause
+            }
+        }
+        let input = gip::packet(0x20, 0, 1, &[0; 44]);
+        s.wifi_packet(
+            &mut encrypted(FIRST, 9, 1, &capabilities_reply()),
+            Instant::now(),
+        )?;
+        s.wifi_packet(&mut encrypted(FIRST, 9, 2, &input), Instant::now())?;
+        assert!(s.clients.0[&1].awaiting_discovery());
+        assert!(s.clients.0[&1].endpoints[&0].pad.is_none());
+        s.wifi_packet(&mut encrypted(FIRST, 9, 3, &identify), Instant::now())?;
+        drain(&mut s, 1)?;
+        let status = gip::packet(3, SYSTEM, 3, &[0x80, 0, 0, 0]);
+        s.wifi_packet(&mut encrypted(FIRST, 9, 4, &status), Instant::now())?;
+        assert!(!s.clients.0[&1].connected());
+        s.wifi_packet(&mut encrypted(FIRST, 9, 5, &input), Instant::now())?;
+        assert!(s.clients.0[&1].input_ready());
+    }
+    Ok(())
+}
+
+#[test]
+fn extended_gamepad_connects_at_rest_and_acknowledges_idle_requests() -> io::Result<()> {
+    let mut radio = Wifi::new(AP, vec![44], Recording::default());
+    let mut s = Session::new(&mut radio, false, Instant::now(), Bonds::fixture([FIRST]));
+    let identity = hello(0, 0x045e, 0x0b12, [5, 9, 2709, 0]);
+    let identify = gip::packet(4, SYSTEM, 2, &metadata::series_example((5, 9), true));
+    begin_discovery_for(&mut s, 1, FIRST, 9, 2, &identity, &identify)?;
+    s.r.io.frames.borrow_mut().clear();
+    let command = |s: &Session<Wifi<Recording>>| -> io::Result<Vec<u8>> {
+        let mut frame = s.r.io.frames.borrow().last().unwrap().clone();
+        let (header, body) = frame.split_first_chunk_mut::<26>().unwrap();
+        Ok(ccmp::Key::new(&[9; 16], 1)?
+            .open(header, body)
+            .unwrap()
+            .1
+            .to_vec())
+    };
+    poll(&mut s, FIRST)?;
+    assert!(matches!(&command(&s)?[..], [0x1e, 0x30, _, 1, 0]));
+    assert!(s.r.peers[&1].pending.borrow().is_empty());
+
+    let caps = capabilities_reply();
+    let input = gip::packet(0x20, 0, 1, &[0; 44]);
+    let mut tampered = encrypted(FIRST, 9, 1, &caps);
+    *tampered.last_mut().unwrap() ^= 1;
+    s.wifi_packet(&mut tampered, Instant::now())?;
+    s.wifi_packet(&mut packet(FIRST, 0x1188, &caps), Instant::now())?;
+    let mut pn = 0;
+    for wrong in [
+        input.clone(),
+        identify,
+        gip::packet(3, SYSTEM, 1, &[0x80, 0, 0, 0]),
+        gip::packet(0x1f, 0x30, 3, &[0]),
+        gip::packet(0x1e, 0x31, 1, &caps[4..]),
+        gip::packet(0x1e, 0x30, 1, &[0, 2]),
+        gip::packet(0x1e, 0x30, 1, &[0; 34]),
+        gip::packet(0x1e, 0x30, 1, &caps[4..37]),
+        gip::packet(0x1e, 0x30, 1, &[1; 34]),
+    ] {
+        pn += 1;
+        s.wifi_packet(&mut encrypted(FIRST, 9, pn, &wrong), Instant::now())?;
+        let ep = &s.clients.0[&1].endpoints[&0];
+        assert!(ep.pad.is_none() && ep.request.is_some() && ep.start_request.is_none());
+        assert_eq!(s.clients.0[&1].endpoints.len(), 1);
+    }
+    s.wifi_packet(&mut encrypted(FIRST, 9, pn, &caps), Instant::now())?;
+    assert!(!s.clients.0[&1].endpoints[&0].starting_gamepad());
+    assert!(s.r.peers[&1].pending.borrow().is_empty());
+
+    // A delayed reply cancels an unsent retry. Its ACK uses this very wake.
+    let due = Instant::now() - Duration::from_millis(501);
+    s.clients
+        .0
+        .get_mut(&1)
+        .unwrap()
+        .endpoints
+        .get_mut(&0)
+        .unwrap()
+        .request = Some(gip::RequestTimer::new(due));
+    s.tick()?;
+    assert_eq!(s.r.peers[&1].pending.borrow().len(), 1);
+    pn += 1;
+    s.wifi_packet(&mut encrypted(FIRST, 9, pn, &caps), Instant::now())?;
+    assert_eq!(
+        command(&s)?,
+        [1, SYSTEM, 1, 9, 0, 0x1e, SYSTEM, 34, 0, 0, 0, 0, 0]
+    );
+    poll(&mut s, FIRST)?;
+    assert!(matches!(&command(&s)?[..], [5, SYSTEM, _, 1, 0]));
+
+    let active = gip::packet(3, SYSTEM, 2, &[0x80, 0, 0, 0]);
+    s.wifi_packet(&mut packet(FIRST, 0x1188, &active), Instant::now())?;
+    s.wifi_packet(&mut encrypted(FIRST, 9, pn, &active), Instant::now())?;
+    for data in [
+        gip::packet(3, SYSTEM, 2, &[0x80]),
+        gip::packet(3, SYSTEM, 2, &[0x80, 0, 0, 0, 0]),
+        gip::packet(3, SYSTEM | 1, 2, &[0x80, 0, 0, 0]),
+        gip::packet(3, SYSTEM, 2, &[0x40, 0, 0, 0]),
+        caps,
+        gip::packet(0x1f, 0x31, 3, &[0]),
+        gip::packet(0x1f, SYSTEM, 4, &[0]),
+        gip::packet(0x20, 1, 3, &[0; 44]),
+        gip::packet(0x20, 0, 4, &[0; 43]),
+        gip::packet(0x20, 0, 5, &[0; 45]),
+    ] {
+        pn += 1;
+        s.wifi_packet(&mut encrypted(FIRST, 9, pn, &data), Instant::now())?;
+        let ep = &s.clients.0[&1].endpoints[&0];
+        assert!(ep.starting_gamepad() && ep.pad.is_none());
+        assert!(!s.clients.0[&1].connected());
+    }
+    assert!(s.r.peers[&1].pending.borrow().is_empty());
+    pn += 1;
+    let request = gip::packet(gip::KEEPALIVE, SYSTEM | gip::ACME, 10, &[0]);
+    s.wifi_packet(&mut encrypted(FIRST, 9, pn, &request), Instant::now())?;
+    poll(&mut s, FIRST)?;
+    assert_eq!(
+        command(&s)?,
+        [1, SYSTEM, 10, 9, 0, 0x1f, SYSTEM, 1, 0, 0, 0, 0, 0]
+    );
+    assert!(!s.clients.0[&1].connected());
+    pn += 1;
+    s.wifi_packet(&mut encrypted(FIRST, 9, pn, &active), Instant::now())?;
+    drain(&mut s, 1)?;
+    s.expire_wifi(Instant::now())?;
+    assert!(!s.r.peers[&1].setup);
+    assert!(s.clients.0[&1].gamepad_ready() && !s.clients.0[&1].input_ready());
+    assert_eq!(s.snapshot(Instant::now()).connected, 1);
+    assert!(matches!(
+        s.paired_devices().next().unwrap().state,
+        crate::session::PairedState::Connected(1)
+    ));
+    assert_eq!(s.controllers(Instant::now()).controllers.len(), 1);
+    for data in [
+        active,
+        gip::packet(0x20, 0, 6, &[0; 43]),
+        gip::packet(0x20, 0, 7, &[0; 45]),
+    ] {
+        pn += 1;
+        s.wifi_packet(&mut encrypted(FIRST, 9, pn, &data), Instant::now())?;
+        assert!(s.r.peers[&1].pending.borrow().is_empty());
+        assert!(!s.clients.0[&1].input_ready());
+    }
+    // In the idle Series capture, a 0x1f request arrived about once
+    // per second. Its ACK must not count as input or open a second endpoint.
+    for sequence in 1..=12 {
+        let request = gip::packet(0x1f, 0x30, sequence, &[0]);
+        pn += 1;
+        s.wifi_packet(&mut encrypted(FIRST, 9, pn, &request), Instant::now())?;
+        poll(&mut s, FIRST)?;
+        assert_eq!(
+            command(&s)?,
+            [1, SYSTEM, sequence, 9, 0, 0x1f, SYSTEM, 1, 0, 0, 0, 0, 0]
+        );
+        s.wifi_packet(&mut encrypted(FIRST, 9, pn, &request), Instant::now())?;
+        assert!(s.r.peers[&1].pending.borrow().is_empty());
+        assert!(s.clients.0[&1].gamepad_ready() && !s.clients.0[&1].input_ready());
+        assert_eq!(s.clients.0[&1].endpoints.len(), 1);
+        assert_eq!(s.clients.0[&1].wireless(Instant::now()).input_reports, 0);
+    }
+    let ep = s
+        .clients
+        .0
+        .get_mut(&1)
+        .unwrap()
+        .endpoints
+        .get_mut(&0)
+        .unwrap();
+    assert!(ep.pad.as_mut().unwrap().take_events().is_empty());
+    s.wifi_packet(&mut encrypted(FIRST, 9, pn + 1, &input), Instant::now())?;
+    assert!(s.clients.0[&1].input_ready());
+    assert_eq!(s.clients.0[&1].wireless(Instant::now()).input_reports, 1);
+    Ok(())
+}
+
+#[test]
+fn extended_gamepad_acknowledges_queued_commands_during_rapid_input() -> io::Result<()> {
+    use evdev::{KeyCode, KeyEvent};
+    let mut radio = Wifi::new(AP, vec![44], Recording::default());
+    let mut s = Session::new(&mut radio, false, Instant::now(), Bonds::fixture([FIRST]));
+    let identity = hello(0, 0x045e, 0x0b12, [5, 9, 2709, 0]);
+    let identify = gip::packet(4, SYSTEM, 2, &metadata::series_example((5, 9), true));
+    begin_discovery_for(&mut s, 1, FIRST, 9, 2, &identity, &identify)?;
+    drain(&mut s, 1)?;
+    let start = Instant::now();
+    s.wifi_packet(&mut encrypted(FIRST, 9, 1, &capabilities_reply()), start)?;
+    drain(&mut s, 1)?;
+    let active = gip::packet(3, SYSTEM, 3, &[0x80, 0, 0, 0]);
+    s.wifi_packet(&mut encrypted(FIRST, 9, 2, &active), start)?;
+    drain(&mut s, 1)?;
+    s.expire_wifi(start)?;
+    let mut pn = 2;
+    for i in 1..=1500 {
+        let now = start + Duration::from_millis(8 * i);
+        let mut state = [0; 44];
+        // Cycle all buttons and both triggers while moving both sticks.
+        let pressed = i % 50 < 25;
+        if pressed {
+            state[..6].copy_from_slice(&[0xfc, 0xf5, 0xff, 3, 0xff, 3]);
+            state[18] = 1; // Share
+        }
+        let axis = (i as i16).wrapping_mul(971);
+        let axes = [axis, !axis, !axis, axis].map(i16::to_le_bytes);
+        state[6..14].copy_from_slice(axes.as_flattened());
+        let input = gip::packet(0x20, 0, (i % 255 + 1) as u8, &state);
+        pn += 1;
+        let mut report = encrypted(FIRST, 9, pn, &input);
+        if i % 25 == 0 {
+            report[8 + 1] |= 0x20; // More Data
+            s.r.io.frames.borrow_mut().clear();
+        }
+        s.wifi_packet(&mut report, now)?;
+        if i % 25 == 0 {
+            // Release queued commands even inside the 62 ms empty reply interval.
+            let replies = s.r.io.frames.take();
+            assert_eq!(replies.len(), 1);
+            assert_eq!(replies[0][0], 0xc8);
+            let seq = (i / 25) as u8;
+            let guide = gip::packet(7, SYSTEM, seq, &[u8::from(pressed), 0x5b]);
+            pn += 1;
+            s.wifi_packet(&mut encrypted(FIRST, 9, pn, &guide), now)?;
+            let ep = s
+                .clients
+                .0
+                .get_mut(&1)
+                .unwrap()
+                .endpoints
+                .get_mut(&0)
+                .unwrap();
+            let events = ep.pad.as_mut().unwrap().take_events();
+            for key in [
+                KeyCode::BTN_MODE,
+                KeyCode::KEY_RECORD,
+                KeyCode::BTN_THUMBL,
+                KeyCode::BTN_THUMBR,
+            ] {
+                assert!(events.contains(&*KeyEvent::new(key, i32::from(pressed))));
+            }
+            pn += 1;
+            let mut queued = queued_request(FIRST, 9, pn, seq)?;
+            s.wifi_packet(&mut queued, now)?;
+            assert!(s.r.io.frames.borrow().is_empty());
+            s.wifi_packet(
+                &mut packet(FIRST, 0x11c8, &[1, 0]),
+                now + Duration::from_millis(4),
+            )?;
+            let mut frames = s.r.io.frames.take();
+            assert_eq!(frames.len(), 1);
+            let (header, body) = frames[0].split_first_chunk_mut::<26>().unwrap();
+            let (_, ack) = ccmp::Key::new(&[9; 16], 1)?.open(header, body).unwrap();
+            assert_eq!(ack, [1, SYSTEM, seq, 9, 0, 0x1f, SYSTEM, 1, 0, 0, 0, 0, 0]);
+        }
+    }
+    let now = start + Duration::from_secs(12);
+    s.expire_wifi(now)?;
+    assert_eq!(s.clients.0[&1].wireless(now).input_reports, 1500);
+    assert!(s.clients.0[&1].input_ready());
+    Ok(())
+}
+
+#[test]
+fn extended_gamepad_retries_only_the_query_and_expires_in_isolation() -> io::Result<()> {
+    let mut radio = Wifi::new(AP, vec![161], Recording::default());
+    let mut s = Session::new(
+        &mut radio,
+        false,
+        Instant::now(),
+        Bonds::fixture([FIRST, SECOND]),
+    );
+    connect(&mut s, 1, FIRST, 1)?;
+    // An unlisted VID/PID with an authenticated v2 gamepad contract.
+    let identity = hello(0, 0x1234, 0x5678, [3, 1, 0, 0]);
+    let identify = gip::packet(4, SYSTEM, 2, &metadata::gamepad_example((3, 1), 14, false));
+    begin_discovery_for(&mut s, 2, SECOND, 9, 2, &identity, &identify)?;
+    s.r.io.frames.borrow_mut().clear();
+    for wake in [false, true, true] {
+        let due = Instant::now() - Duration::from_millis(501);
+        s.clients
+            .0
+            .get_mut(&2)
+            .unwrap()
+            .endpoints
+            .get_mut(&0)
+            .unwrap()
+            .request = Some(gip::RequestTimer::new(due));
+        s.tick()?;
+        assert_eq!(s.r.peers[&2].pending.borrow().len(), 1);
+        if wake {
+            poll(&mut s, SECOND)?;
+        }
+    }
+    let frames = s.r.io.frames.take();
+    assert_eq!(frames.len(), 2);
+    for mut frame in frames {
+        let (header, body) = frame.split_first_chunk_mut::<26>().unwrap();
+        let (_, data) = ccmp::Key::new(&[9; 16], 1)?.open(header, body).unwrap();
+        assert!(matches!(data, [0x1e, 0x30, _, 1, 0]));
+    }
+    s.clients
+        .0
+        .get_mut(&2)
+        .unwrap()
+        .endpoints
+        .get_mut(&0)
+        .unwrap()
+        .request = Some(expired_request());
+    s.tick()?;
+    assert!(
+        s.last_disconnect
+            .as_deref()
+            .unwrap()
+            .contains("timed out waiting for protected gamepad capabilities")
+    );
+    assert!(s.clients.0[&1].input_ready() && !s.clients.0.contains_key(&2));
+    Ok(())
+}
+
+#[test]
 fn diagnostic_setup_correlates_management_retries_and_command_writes_with_capture() -> io::Result<()>
 {
     use diagnose::SetupCommand;
@@ -176,7 +522,7 @@ fn diagnostic_setup_preserves_elite_protected_discovery_and_input() -> io::Resul
         let mut radio = discovery_radio(policy, trial, timing);
         let mut s = Session::new(&mut radio, false, Instant::now(), Bonds::fixture([FIRST]));
         let identify = gip::packet(4, SYSTEM, 2, &blob);
-        begin_discovery_for(&mut s, 1, FIRST, 9, &hello, &identify)?;
+        begin_discovery_for(&mut s, 1, FIRST, 9, 1, &hello, &identify)?;
         let before = s.r.peers[&1].polls;
         s.wifi_packet(&mut encryption_status(FIRST, true), Instant::now())?;
         s.r.io.error.set(Some(nix::libc::ENOBUFS));
@@ -265,7 +611,7 @@ fn begin_elite(s: &mut Session<Wifi<Recording>>, key: u8) -> io::Result<()> {
     let identity = hello(0, 0x045e, 0x02e3, [2, 3, 2388, 0]);
     let blob = metadata::gamepad_example((2, 3), 29, false);
     let identify = gip::packet(4, SYSTEM, 2, &blob);
-    begin_discovery_for(s, 1, FIRST, key, &identity, &identify)
+    begin_discovery_for(s, 1, FIRST, key, 1, &identity, &identify)
 }
 
 #[test]
@@ -553,7 +899,7 @@ fn protected_status_preserves_identify_and_metadata_uses_the_same_wake() -> io::
     let ack = vec![1, SYSTEM, 5, 9, 0, 4, SYSTEM, 2, 0, 0, 0, 184, 0];
     assert_eq!(open_last(&s), (pn + 2, ack));
     assert!(s.r.peers[&1].pending.borrow().is_empty());
-    assert!(s.clients.0[&1].awaiting_metadata());
+    assert!(s.clients.0[&1].awaiting_discovery());
     Ok(())
 }
 
@@ -824,9 +1170,9 @@ fn split_channel_leaves_a_wake_for_the_protected_metadata_terminator() -> io::Re
                 }
             );
         }
-        assert!(s.clients.0[&1].awaiting_metadata());
+        assert!(s.clients.0[&1].awaiting_discovery());
         s.wifi_packet(&mut encrypted(FIRST, 9, 5, tx.packet()), at(112))?;
-        assert!(!s.clients.0[&1].awaiting_metadata());
+        assert!(!s.clients.0[&1].awaiting_discovery());
         let report = gip::packet(0x20, 0, 1, &[0; 14]);
         s.wifi_packet(&mut encrypted(FIRST, 9, 6, &report), at(120))?;
         assert!(s.clients.0[&1].input_ready());

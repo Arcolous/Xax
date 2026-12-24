@@ -1,6 +1,52 @@
 use super::*;
 
 #[test]
+fn xbox_queued_data_uses_the_same_receiver_and_replay_checks() -> io::Result<()> {
+    let mut radio = Wifi::new(AP, vec![44], Recording::default());
+    let mut s = Session::new(&mut radio, false, Instant::now(), Bonds::fixture([FIRST]));
+    connect(&mut s, 1, FIRST, 1)?;
+    s.r.io.frames.borrow_mut().clear();
+    // Address 1 stays local. Only uplink QoS data uses the second
+    // destination seen on the One S and Elite Series 2.
+    for kind in [0, 0x70, 0x11c8, 0x0288] {
+        let mut other = packet(FIRST, kind, &[0; 14]);
+        other[8 + 16] &= !2;
+        assert!(matches!(
+            frames::parse(&mut other, AP, RadioPolicy::REFERENCE.monitor),
+            Err(Rejection::Address)
+        ));
+    }
+    for index in [4, 17, 21] {
+        let mut other = packet(FIRST, 0x1188, &[0; 14]);
+        other[8 + 16] &= !2;
+        other[8 + index] ^= 2;
+        assert!(matches!(
+            frames::parse(&mut other, AP, RadioPolicy::REFERENCE.monitor),
+            Err(Rejection::Address)
+        ));
+    }
+    let request = gip::packet(gip::KEEPALIVE, SYSTEM | gip::ACME, 17, &[0]);
+    let mut queued = queued_request(FIRST, 1, 3, 17)?;
+    let mut changed = queued.clone();
+    changed[8 + 16] |= 2;
+    s.wifi_packet(&mut changed, Instant::now())?;
+    assert!(s.r.io.frames.borrow().is_empty());
+    s.wifi_packet(&mut queued, Instant::now())?;
+    assert_eq!(s.r.peers[&1].pending.borrow().len(), 1);
+    s.r.io.frames.borrow_mut().clear();
+    poll(&mut s, FIRST)?;
+    let mut frames = s.r.io.frames.take();
+    assert_eq!(frames.len(), 1);
+    let (header, body) = frames[0].split_first_chunk_mut::<26>().unwrap();
+    let (_, ack) = ccmp::Key::new(&[1; 16], 1)?.open(header, body).unwrap();
+    assert_eq!(ack, [1, SYSTEM, 17, 9, 0, 0x1f, SYSTEM, 1, 0, 0, 0, 0, 0]);
+    s.wifi_packet(&mut encrypted(FIRST, 1, 3, &request), Instant::now())?;
+    assert!(s.r.io.frames.borrow().is_empty());
+    assert_eq!(s.clients.0[&1].wireless(Instant::now()).input_reports, 1);
+    Ok(())
+}
+
+#[test]
 fn monitor_rejections_have_one_reason_and_do_not_advance_the_session() -> io::Result<()> {
     let mut radio = Wifi::new(
         AP,

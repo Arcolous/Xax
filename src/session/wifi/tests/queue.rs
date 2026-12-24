@@ -302,7 +302,12 @@ fn shared_contention_spaces_empty_replies_without_delaying_setup() -> io::Result
         assert!(s.r.peers[&1].next_empty.is_none());
         let identity = hello(0, 0x045e, product, [major, minor, 0, 0]);
         let identify = gip::packet(4, SYSTEM, 2, &descriptor);
-        begin_discovery_for(&mut s, 2, SECOND, 2, &identity, &identify)?;
+        let (version, query, reply) = if product == 0x02d1 {
+            (1, gip::packet(4, SYSTEM, 7, &[]), identify.clone())
+        } else {
+            (2, gip::packet(0x1e, 0x30, 7, &[0]), capabilities_reply())
+        };
+        begin_discovery_for(&mut s, 2, SECOND, 2, version, &identity, &identify)?;
         drain(&mut s, 2)?;
         let start = Instant::now();
         s.expire_wifi(start)?;
@@ -315,12 +320,12 @@ fn shared_contention_spaces_empty_replies_without_delaying_setup() -> io::Result
         assert_eq!(s.r.io.frames.borrow().len(), 1);
         assert!(s.r.io.last_setup.get());
         // The empty-reply deadline must not hold back a protected command.
-        s.r.gip(2, SECOND, true, &gip::packet(4, SYSTEM, 7, &[]))?;
+        s.r.gip(2, SECOND, true, &query)?;
         s.wifi_packet(&mut wake(), start + Duration::from_millis(16))?;
         assert_eq!(s.r.io.frames.borrow().len(), 2);
         assert!(s.r.io.last_setup.get());
         s.wifi_packet(
-            &mut encrypted(SECOND, 2, 1, &identify),
+            &mut encrypted(SECOND, 2, 1, &reply),
             start + Duration::from_millis(24),
         )?;
         s.wifi_packet(&mut wake(), start + Duration::from_millis(32))?;
@@ -410,9 +415,12 @@ fn polling_counts_fresh_data_and_polls_once_per_controller() -> io::Result<()> {
     for n in 1..=125 {
         let at = now + Duration::from_millis(n * 8);
         let input = gip::packet(0x20, 0, n as u8, &[0; 14]);
-        for _ in 0..2 {
-            s.wifi_packet(&mut encrypted(FIRST, 1, n + 2, &input), at)?;
-        }
+        s.wifi_packet(&mut encrypted(FIRST, 1, n + 2, &input), at)?;
+        // A duplicate with More Data set cannot open a second window
+        // or bring forward the empty reply on the next ordinary poll.
+        let mut replay = encrypted(FIRST, 1, n + 2, &input);
+        replay[8 + 1] |= 0x20;
+        s.wifi_packet(&mut replay, at)?;
         s.wifi_packet(&mut packet(SECOND, 0x11c8, &[1, 0]), at)?;
         s.wifi_packet(&mut packet(SECOND, 0x19c8, &[1, 0]), at)?;
     }

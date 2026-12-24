@@ -645,7 +645,7 @@ impl<T: Air> Session<'_, Wifi<T>> {
                 station.encryption_reply.set(EncryptionReply::Closed);
                 // Even one accepted CCMP packet proves the pad switched.
                 // Retry only the management reply, leaving discovery intact.
-                if !acked && client.awaiting_metadata() && client.counters.is_none() {
+                if !acked && client.awaiting_discovery() && client.counters.is_none() {
                     let defer_log = self.r.io.policy().prioritize_input
                         || reply == Reply::PaddedEncryptionFailure;
                     if !defer_log {
@@ -686,6 +686,9 @@ impl<T: Air> Session<'_, Wifi<T>> {
                     self.r.io.rejected(Rejection::InvalidProtected);
                     return Ok(None);
                 };
+                // Consume this packet's More Data bit only after the normal
+                // per-TID replay check in Session::handle.
+                station.more_data = header[1] & 0x20 != 0;
                 Some(Event::Gip(slot, peer, true, data, signal, Some(pn)))
             }
             Kind::Data(header, body) if station.key.is_none() => {
@@ -927,6 +930,12 @@ impl<T: Air> Wireless for Wifi<T> {
             peer.defer_first_poll.set(false);
             if let Some(trace) = peer.protected_setup.get_mut() {
                 timing::ProtectedSetup::receive(&mut trace.fresh, SetupRx::Fresh, None);
+            }
+            // While sticks are moving, a report can signal queued system
+            // messages. Answer this wake promptly so the pad can release
+            // them. Their GIP ACKs go out on the next regular wake.
+            if peer.more_data && !peer.setup && peer.delivery == ControllerDelivery::HostManaged {
+                peer.next_empty = Some(at);
             }
             if (peer.setup || data.first() == Some(&4)) && peer.setup_window(data) {
                 self.response_window = Some(id);

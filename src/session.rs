@@ -355,6 +355,7 @@ enum Retirement {
     ActiveStatus,
     FirstInput,
     Configuration,
+    Capabilities,
     Metadata,
     RejectedMetadata(&'static str),
     InputFailed,
@@ -371,6 +372,7 @@ impl Retirement {
             Self::ActiveStatus => "timed out awaiting active status before authentication",
             Self::FirstInput => "timed out waiting for first gamepad input",
             Self::Configuration => "class configuration timed out",
+            Self::Capabilities => "timed out waiting for protected gamepad capabilities",
             Self::Metadata if protected => "timed out waiting for protected metadata",
             Self::Metadata => "timed out waiting for initial metadata",
             Self::RejectedMetadata(reason) => reason,
@@ -391,10 +393,14 @@ struct Endpoint {
     identity: Option<Identity>,
     request: Option<RequestTimer>,
     metadata_error: Option<metadata::Error>,
+    // A validated primary gamepad layout can cross the cipher switch.
+    // Keep the expected shape until the first real main report, even
+    // when protected active status has already confirmed START.
+    pending_gamepad: Option<metadata::Profile>,
     security: Option<Exchange>,
     auth_version: Option<u8>,
-    // Primary START expects active status before authentication and a
-    // gamepad's first main input report after encryption.
+    // Active status confirms START before authentication and on extended
+    // gamepads. Other protected gamepads confirm it with their first report.
     start_request: Option<RequestTimer>,
     security_sequence: u8,
     // Only messages that advanced this exchange (at most nine). The
@@ -505,7 +511,7 @@ impl Client {
     fn connected(&self) -> bool {
         self.link == Link::Encrypted
             && self.enrolling.is_none()
-            && !self.awaiting_metadata()
+            && !self.awaiting_discovery()
             && self
                 .endpoints
                 .get(&0)
@@ -514,6 +520,10 @@ impl Client {
 
     fn input_ready(&self) -> bool {
         self.connected() && self.endpoints.get(&0).is_some_and(|ep| ep.input_seen)
+    }
+
+    fn gamepad_ready(&self) -> bool {
+        self.connected() && self.endpoints.get(&0).is_some_and(Endpoint::gamepad_ready)
     }
 
     fn setup_retrying(&self, now: Instant) -> bool {
@@ -568,10 +578,10 @@ impl Client {
         }
     }
 
-    fn awaiting_metadata(&self) -> bool {
+    fn awaiting_discovery(&self) -> bool {
         self.endpoints
             .get(&0)
-            .is_some_and(|ep| ep.protected && ep.request.is_some())
+            .is_some_and(|ep| ep.protected && (ep.request.is_some() || ep.starting_gamepad()))
     }
 
     fn fresh(&mut self, pn: Option<wire::PacketNumber>) -> bool {
@@ -610,13 +620,11 @@ impl Client {
                     && (index != 0
                         || frame.flags & SYSTEM == 0
                         || frame.command != 4
-                        || !self.awaiting_metadata())
+                        || !self.awaiting_discovery())
                 {
                     continue;
                 }
-                if self.awaiting_metadata()
-                    && (index != 0 || frame.flags & SYSTEM == 0 || !matches!(frame.command, 3 | 4))
-                {
+                if self.awaiting_discovery() && !self.endpoints[&0].accepts_discovery(frame) {
                     continue;
                 }
                 if self.link != Link::Encrypted {
@@ -725,6 +733,41 @@ impl Client {
 }
 
 impl Endpoint {
+    fn starting_gamepad(&self) -> bool {
+        self.protected && self.pending_gamepad.is_some() && self.start_request.is_some()
+    }
+
+    fn gamepad_ready(&self) -> bool {
+        self.input_seen
+            || (self.pending_gamepad.is_some()
+                && self.pad.is_some()
+                && self.start_request.is_none())
+    }
+
+    fn accepts_discovery(&self, frame: Frame<'_>) -> bool {
+        if frame.endpoint() != 0 {
+            return false;
+        }
+        if frame.flags & SYSTEM != 0 && frame.command == 3 {
+            return true;
+        }
+        if self.pending_gamepad.is_none() {
+            return frame.flags & SYSTEM != 0 && frame.command == 4;
+        }
+        // The regular GIP receiver acknowledges repeated capability replies
+        // and the periodic 0x1f requests seen on idle Series gamepads.
+        frame.is_capabilities_reply()
+            || (self.starting_gamepad()
+                && matches!(
+                    (frame.command, frame.flags & !gip::ACME),
+                    (gip::KEEPALIVE, SYSTEM) | (0x20, 0)
+                ))
+    }
+
+    fn get_capabilities(&mut self, route: &Route) -> io::Result<()> {
+        self.send(route, gip::EXTENDED, SYSTEM | gip::ACME, &[0])
+    }
+
     fn set_nickname(&mut self, name: Option<&str>) {
         self.battery.set_nickname(name);
         if self.pad.is_none() {
@@ -942,6 +985,17 @@ impl Endpoint {
                     }
                 }
             }
+            (true, gip::EXTENDED)
+                if self.protected
+                    && self.pending_gamepad.is_some()
+                    && self.request.is_some()
+                    && frame.is_capabilities_reply() =>
+            {
+                self.request = None;
+                wifi::diagnose::protected_capabilities();
+                self.send(route, 5, SYSTEM, &[0])?;
+                self.start_request = Some(RequestTimer::new(now));
+            }
             (true, 4) if self.request.is_some() => {
                 let Some(identity) = self.identity else {
                     return Ok(());
@@ -986,6 +1040,12 @@ impl Endpoint {
                 }
                 if index == 0 {
                     wifi::diagnose::metadata(self.protected, data.len(), true);
+                    if !self.protected
+                        && profile.layout == metadata::Layout::Gamepad
+                        && profile.extended_commands
+                    {
+                        self.pending_gamepad = Some(profile);
+                    }
                 }
                 self.request = None;
                 self.metadata_error = None;
@@ -1038,6 +1098,13 @@ impl Endpoint {
                         self.reset(route, test);
                     }
                 } else if data[0] >> 6 == 2 {
+                    // Only a complete, unfragmented primary status can bring
+                    // up an idle gamepad after protected Get Capabilities.
+                    if self.starting_gamepad()
+                        && (data.len() != 4 || frame.flags & !gip::ACME != SYSTEM)
+                    {
+                        return Ok(());
+                    }
                     self.acknowledge_start(route)?;
                     self.battery.update(data[0], id, index, &self.name);
                 }
@@ -1105,6 +1172,19 @@ impl Endpoint {
                 }
             }
             (false, cmd @ (0x0c | 0x20 | 0x26)) => {
+                if cmd == 0x20
+                    && let Some(profile) = self.pending_gamepad
+                {
+                    if !self.protected
+                        || self.request.is_some()
+                        || frame.flags & !gip::ACME != 0
+                        || data.len() != profile.input_max
+                    {
+                        return Ok(());
+                    }
+                    // The first report can arrive before the active status.
+                    self.acknowledge_start(route)?;
+                }
                 if self.deliver_input(route, test, now, |pad| pad.input(cmd, &data))?
                     && cmd == 0x20
                     && let Some(pad) = &self.pad
@@ -1125,6 +1205,7 @@ impl Endpoint {
                             wifi::diagnose::delivered();
                         }
                         self.input_seen = true;
+                        self.pending_gamepad = None;
                         self.start_request = None;
                         self.reserved_until = None;
                         session_info!("{}: first input report delivered", route.label(&self.name));
@@ -1454,7 +1535,7 @@ impl Endpoint {
         controls: Option<Controls>,
         route: &Route,
     ) {
-        // Only protected metadata reaches this point for a primary device.
+        // Primary discovery has verified metadata or a protected gamepad startup.
         PausedPad::service(&mut self.returning, Instant::now());
         if let Some(paused) = self.returning.take()
             && paused.identity == identity
@@ -1541,7 +1622,16 @@ impl Endpoint {
     }
 
     fn acknowledge_start(&mut self, route: &Route) -> io::Result<()> {
-        if !self.protected && self.start_request.take().is_some() {
+        if self.starting_gamepad()
+            && let (Some(identity), Some(profile)) = (self.identity, self.pending_gamepad)
+        {
+            // Active gamepads can stay quiet until a control changes. Bind
+            // the neutral device now, without reporting any input to Linux.
+            self.battery.identify(identity);
+            self.start_input(route, identity, profile, &[])?;
+            self.start_request = None;
+            self.reserved_until = None;
+        } else if !self.protected && self.start_request.take().is_some() {
             let (auth, hello) = Exchange::begin()?;
             // START enables reports before authentication. On the original
             // Xbox One pad a moving stick can consume every wake and starve
@@ -1696,6 +1786,9 @@ impl Endpoint {
         if let Some(request) = &mut self.request {
             match request.tick_metadata(now, &self.rx) {
                 Retry::Wait => {}
+                Retry::Send if self.pending_gamepad.is_some() => {
+                    self.get_capabilities(route)?;
+                }
                 Retry::Send => {
                     if route.index == 0 && self.protected {
                         // Restart the protected command stream if the first
@@ -1704,6 +1797,9 @@ impl Endpoint {
                         self.send(route, 5, SYSTEM, &[0])?;
                     }
                     self.send(route, 4, SYSTEM, &[])?;
+                }
+                Retry::Expired if self.pending_gamepad.is_some() => {
+                    self.fail(route, test, Retirement::Capabilities);
                 }
                 Retry::Expired => {
                     let reason = match self.metadata_error {
@@ -1870,12 +1966,13 @@ impl PausedPad {
             return ep.returning.take().filter(|p| now < p.until);
         }
         let identity = ep.identity?;
+        let ready = ep.gamepad_ready();
         let mut pad = ep.pad.take()?;
         // Guide or paddle presses can precede the first main report.
         // Keep those devices, but don't reserve a new, silent gamepad.
         let until = match ep.reserved_until {
             Some(until) => until,
-            None if ep.input_seen || pad.last_activity().is_some() => now + grace,
+            None if ready || pad.last_activity().is_some() => now + grace,
             None => return None,
         };
         if now >= until || pad.profile.layout != metadata::Layout::Gamepad {
@@ -2129,7 +2226,7 @@ impl<'a, R: Wireless> Session<'a, R> {
             client.stop_outputs(slot, self.r);
             // A gamepad can keep trying its old association even while its
             // pairing light flashes. Only power down a verified primary pad.
-            if client.input_ready()
+            if client.gamepad_ready()
                 && let Some(ep) = client.endpoints.get_mut(&0)
                 && ep
                     .pad
@@ -2493,11 +2590,11 @@ impl<'a, R: Wireless> Session<'a, R> {
                 }
                 if secure {
                     client.observe_recovery();
-                    // Both startup and reconnect scans end on protected input.
+                    // Both startup and reconnect scans end when the pad is ready.
                     // A manual pairing window still belongs to the user.
                     if self.pair.next_scan.is_some()
                         && self.pair.opened_at.is_none()
-                        && client.input_ready()
+                        && client.gamepad_ready()
                     {
                         self.pair.close();
                     }
@@ -2598,18 +2695,25 @@ impl<'a, R: Wireless> Session<'a, R> {
                                 .filter(|peer| peer.slot == id)
                                 .and_then(|peer| peer.pad)
                         };
-                        session_info!(
-                            "{}: submitted encryption reply, awaiting protected metadata",
-                            client.label(id)
-                        );
                         if let Some(ep) = client.endpoints.get_mut(&0) {
                             let pause = ep.audio.is_none();
-                            // Drop every cleartext fragment, pending command and
-                            // provisional capability before accepting protected data.
+                            // Stay active on extended v2 gamepads. STOP can cause
+                            // disassociation and active firmware can ignore Identify.
+                            // Unknown issuers still require protected metadata, even
+                            // after a previous user approval.
+                            let pending_gamepad = ep.pending_gamepad.filter(|_| {
+                                ep.auth_version == Some(2)
+                                    && client.enrolling.is_none()
+                                    && self.bonds.credential(mac).is_some_and(|b| {
+                                        b.issuer == crate::trust::Issuer::Microsoft
+                                    })
+                            });
+                            // Drop all cleartext fragments and pending commands.
                             *ep = Endpoint {
                                 returning,
                                 identity: ep.identity,
                                 auth_version: ep.auth_version,
+                                pending_gamepad,
                                 system_sequence: ep.system_sequence,
                                 name: std::mem::take(&mut ep.name),
                                 protected: true,
@@ -2626,12 +2730,24 @@ impl<'a, R: Wireless> Session<'a, R> {
                                 index: 0,
                                 transmit: &|data| self.r.gip(id, mac, true, data),
                             };
-                            // A reconnect can leave reporting active. Pause it
-                            // before identifying, then START after validation.
-                            if pause {
-                                ep.send(&route, 5, SYSTEM, &[1])?;
+                            if pending_gamepad.is_some() {
+                                session_info!(
+                                    "{}: requesting protected gamepad capabilities",
+                                    route.label(&ep.name)
+                                );
+                                ep.get_capabilities(&route)?;
+                            } else {
+                                session_info!(
+                                    "{}: submitted encryption reply, awaiting protected metadata",
+                                    route.label(&ep.name)
+                                );
+                                // A reconnect can leave reporting active. Pause it
+                                // before identifying, then START after validation.
+                                if pause {
+                                    ep.send(&route, 5, SYSTEM, &[1])?;
+                                }
+                                ep.send(&route, 4, SYSTEM, &[])?;
                             }
-                            ep.send(&route, 4, SYSTEM, &[])?;
                         }
                     }
                 }
@@ -3487,7 +3603,7 @@ mod tests {
             s.handle(Some(Event::Encrypt(1, mac)), old)?;
             assert!(matches!(s.clients.0[&1].link, Link::KeyInstalled { .. }));
             s.handle(Some(Event::Encrypt(1, mac)), Instant::now())?;
-            assert!(s.clients.0[&1].awaiting_metadata());
+            assert!(s.clients.0[&1].awaiting_discovery());
             s.handle(Some(Event::Lost(1)), Instant::now())?;
             assert!(s.clients.0.is_empty());
             Ok(())
@@ -3910,7 +4026,7 @@ mod tests {
             assert_eq!(view.connected, 0);
             let identify = gip::packet(4, SYSTEM, 2, &metadata::SAMPLE);
             s.event(&pkt(0x88, &identify))?;
-            assert!(s.clients.0[&1].awaiting_metadata());
+            assert!(s.clients.0[&1].awaiting_discovery());
             s.event(&pkt(0x4188, &identify))?;
             let view = s.snapshot(Instant::now());
             assert_eq!(view.connected, 0);
@@ -4182,7 +4298,7 @@ mod tests {
         // All bytes arrived, but the controller still owes the GIP terminator.
         peer.endpoints.get_mut(&0).unwrap().request = Some(expired_request());
         peer.tick(1, &tx, &mut test, true)?;
-        assert!(peer.awaiting_metadata());
+        assert!(peer.awaiting_discovery());
         peer.receive(1, &[4, 0xa0, 23, 0, 0xb6, 1], &tx, &mut test)?;
         peer.receive(1, &gip::packet(0x20, 0, 1, &[0; 14]), &tx, &mut test)?;
         assert!(peer.connected() && peer.endpoints[&0].input_seen);
@@ -4214,7 +4330,13 @@ mod tests {
     // Product, firmware, report length and descriptor for both radio transports.
     pub(super) type GamepadCase = (u16, u16, u16, u16, Vec<u8>);
 
-    pub(super) fn v2_gamepads() -> [GamepadCase; 8] {
+    pub(super) fn capabilities_reply() -> Vec<u8> {
+        let mut data = [0; 34];
+        data[2] = 0x17;
+        gip::packet(0x1e, 0x30, 1, &data)
+    }
+
+    pub(super) fn v2_gamepads() -> [GamepadCase; 10] {
         [
             (
                 0x02ea,
@@ -4233,9 +4355,18 @@ mod tests {
             (0x0b00, 5, 10, 46, elite_metadata(10, 46)),
             (0x0b00, 5, 11, 46, elite_metadata(11, 46)),
             (0x0b00, 5, 23, 47, elite_metadata(23, 47)),
+            (0x0b12, 5, 9, 44, metadata::series_example((5, 9), true)),
             (0x0b12, 5, 13, 44, metadata::series_example((5, 13), true)),
             (0x0b12, 5, 23, 44, metadata::series_example((5, 23), true)),
             (0x0b12, 5, 23, 32, metadata::series_example((5, 23), false)),
+            // A synthetic, unlisted product must follow the same contract.
+            (
+                0x7ffe,
+                3,
+                1,
+                14,
+                metadata::gamepad_example((3, 1), 14, false),
+            ),
         ]
     }
 
@@ -4326,6 +4457,12 @@ mod tests {
                     }
                     assert!(command(&mut s, "unpair 1")?.starts_with("ERR "));
                     s.event(&pkt(0x70, &wire::ENCRYPT_CONFIRM))?;
+                    let commands: Vec<_> = writes
+                        .try_iter()
+                        .filter(|p| p.get(32..34) == Some(&[0x88, 0x42]))
+                        .collect();
+                    assert_eq!(commands.len(), 1);
+                    assert!(matches!(&commands[0][60..], [0x1e, 0x30, _, 1, 0, ..]));
                     s.event(&pkt(0x88, &identify))?;
                     assert!(command(&mut s, "paired")?.contains("pending"));
                     assert_eq!(
@@ -4334,16 +4471,33 @@ mod tests {
                     );
                     assert!(command(&mut s, "unpair 1")?.starts_with("ERR "));
                     assert_eq!(s.snapshot(Instant::now()).connected, 0);
-                    s.event(&protected_frame(&host, &device, ap, 1, &identify)?)?;
+                    s.event(&protected_frame(
+                        &host,
+                        &device,
+                        ap,
+                        1,
+                        &capabilities_reply(),
+                    )?)?;
+                    assert!(s.clients.0[&1].endpoints[&0].pad.is_none());
                     assert_eq!(s.snapshot(Instant::now()).connected, 0);
+                    assert!(command(&mut s, "paired")?.contains("pending"));
                     assert_eq!(
                         s.pair.feedback,
                         (!reconnect).then_some(PairingFeedback::Verifying)
                     );
+                    let active = gip::packet(3, SYSTEM, 3, &[0x80, 0, 0, 0]);
+                    s.event(&protected_frame(&host, &device, ap, 2, &active)?)?;
+                    assert!(s.clients.0[&1].gamepad_ready());
+                    assert!(!s.clients.0[&1].input_ready());
+                    assert!(command(&mut s, "paired")?.contains("slot 1"));
+                    let ready = s.snapshot(Instant::now());
+                    assert_eq!(ready.connected, 1);
+                    assert_eq!(ready.devices[0].wireless.as_ref().unwrap().input_reports, 0);
+                    assert_eq!(ready.pairing_feedback.is_some(), !reconnect);
                     let mut report = vec![0; usize::from(len)];
                     report[0] = 0x10;
                     let input = gip::packet(0x20, 0, 4, &report);
-                    s.event(&protected_frame(&host, &device, ap, 2, &input)?)?;
+                    s.event(&protected_frame(&host, &device, ap, 3, &input)?)?;
                     let view = s.snapshot(Instant::now());
                     assert_eq!(view.connected, 1);
                     assert_eq!(view.devices[0].authentication, Some(2));

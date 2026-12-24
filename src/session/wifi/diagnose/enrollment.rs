@@ -74,6 +74,7 @@ pub(in crate::session::wifi) enum Finding {
     Denied,
     NoEncryptionConfirmation,
     NoProtectedMetadata,
+    NoProtectedCapabilities,
     NoInput,
     Verified,
     Incomplete,
@@ -123,6 +124,9 @@ impl Finding {
             }
             NoProtectedMetadata => {
                 "Xax submitted the encryption reply. Protected device identification did not complete."
+            }
+            NoProtectedCapabilities => {
+                "Xax did not receive a valid encrypted Get Capabilities reply."
             }
             NoInput => "Xax did not receive usable encrypted input after identification.",
             Verified => "Pairing completed and Xax verified encrypted input.",
@@ -363,8 +367,11 @@ impl Trace {
         if !a.seen.contains(&Step::Confirmed) {
             return NoEncryptionConfirmation;
         }
-        if !a.seen.contains(&Step::ProtectedMetadata) {
-            return NoProtectedMetadata;
+        if !a.seen.contains(&a.discovery_step) {
+            return match a.discovery_step {
+                Step::ProtectedCapabilities => NoProtectedCapabilities,
+                _ => NoProtectedMetadata,
+            };
         }
         if a.first.is_none() || a.reports == 0 {
             return NoInput;

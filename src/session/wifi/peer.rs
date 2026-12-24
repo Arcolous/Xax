@@ -27,6 +27,7 @@ pub(super) struct Peer {
     pub(super) defer_first_poll: Cell<bool>,
     pub(super) protected_setup: OnceCell<Box<timing::ProtectedSetup>>,
     pub(super) setup: bool,
+    pub(super) more_data: bool,
     pub(super) next_empty: Option<Instant>,
     pub(super) play: Play,
     pub(super) meter: Option<Box<Meter>>,
@@ -65,6 +66,7 @@ enum CommandKind {
     },
     Identify,
     IdentifyRetry(u8),
+    GetCapabilities,
     Audio {
         endpoint: u8,
         expires: Instant,
@@ -92,7 +94,7 @@ impl Command {
                 sequence,
                 partial: false,
             } => terminator == Some((command, sequence)),
-            CommandKind::SecurityRequest => true,
+            CommandKind::SecurityRequest | CommandKind::GetCapabilities => true,
             CommandKind::Identify | CommandKind::IdentifyRetry(_) => self.frame[1] & 0x40 != 0,
             _ => false,
         }
@@ -104,6 +106,11 @@ impl Command {
             CommandKind::PauseOrStart { pause: false } => SetupCommand::Start,
             CommandKind::Identify => SetupCommand::Identify,
             CommandKind::IdentifyRetry(_) => SetupCommand::IdentifyRetry,
+            CommandKind::GetCapabilities => SetupCommand::GetCapabilities,
+            CommandKind::SetupAck {
+                command: crate::gip::EXTENDED,
+                ..
+            } => SetupCommand::CapabilitiesAck,
             CommandKind::SetupAck { command: 4, .. } => SetupCommand::MetadataAck,
             _ => SetupCommand::Other,
         }
@@ -175,6 +182,7 @@ impl Peer {
             defer_first_poll: Cell::new(false),
             protected_setup: OnceCell::new(),
             setup: true,
+            more_data: false,
             next_empty: None,
             play: Play::default(),
             meter: None,
@@ -269,7 +277,11 @@ impl Peer {
                 Command::retire_discovery(pending);
                 self.identify_probe = None;
             }
-            if (frame.command == 4 || (frame.command == 6 && self.key.is_none()))
+            let capabilities = self.key.is_some() && frame.is_capabilities_reply();
+            if capabilities {
+                pending.retain(|c| c.kind != CommandKind::GetCapabilities);
+            }
+            if (frame.command == 4 || capabilities || (frame.command == 6 && self.key.is_none()))
                 && frame.may_need_ack()
                 && pending
                     .front()
@@ -606,7 +618,7 @@ impl Peer {
                 sequence,
                 9,
                 0,
-                command @ (4 | 6),
+                command @ (4 | 6 | crate::gip::EXTENDED),
                 SYSTEM,
                 ..,
                 lo,
@@ -627,6 +639,16 @@ impl Peer {
                     sequence,
                     partial,
                 }
+            }
+            [crate::gip::EXTENDED, 0x30, _, 1, 0] if secure => {
+                // The timer can fire without a wake. Keep only one outstanding query.
+                if pending
+                    .iter()
+                    .any(|c| c.kind == CommandKind::GetCapabilities)
+                {
+                    return Ok(());
+                }
+                CommandKind::GetCapabilities
             }
             [5, SYSTEM, _, 1, state @ (0 | 1)] if secure => {
                 // Each protected metadata retry starts with Pause. Replace

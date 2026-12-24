@@ -11,7 +11,7 @@ struct Trials {
     failed_setup: u32,
     connections: u32,
     confirmed: u32,
-    metadata: u32,
+    discovered: u32,
     inputs: u32,
     first_us: Option<(u64, u64)>,
     reports: Option<u64>,
@@ -79,7 +79,7 @@ pub(super) struct Overview {
     rows: BTreeMap<(bool, u8), Trials>,
     current: Option<(bool, u8)>,
     confirmed: Option<u64>,
-    seen_metadata: bool,
+    discovered: bool,
     trials: Vec<(u64, u64)>,
     host: Vec<u64>,
     last_usb: Option<[u64; 5]>,
@@ -100,12 +100,14 @@ impl Overview {
             }
             Step::Confirmed => {
                 self.confirmed = Some(us);
-                self.seen_metadata = false;
+                self.discovered = false;
                 self.rows.entry(key).or_default().confirmed += 1;
             }
-            Step::ProtectedMetadata if self.confirmed.is_some() && !self.seen_metadata => {
-                self.rows.entry(key).or_default().metadata += 1;
-                self.seen_metadata = true;
+            Step::ProtectedMetadata | Step::ProtectedCapabilities
+                if self.confirmed.is_some() && !self.discovered =>
+            {
+                self.rows.entry(key).or_default().discovered += 1;
+                self.discovered = true;
             }
             Step::Input => {
                 if let Some(delay) = self.confirmed.take().and_then(|t| us.checked_sub(t)) {
@@ -275,8 +277,8 @@ impl Overview {
             let mode = if direct { "Direct USB" } else { "Linux Wi-Fi" };
             let time = row.time();
             println!(
-                "  {mode} channel {ch}  |  {} associations, {} initial encryption replies submitted, {} protected metadata, {} first inputs. Reply submission to input {time}.",
-                row.connections, row.confirmed, row.metadata, row.inputs
+                "  {mode} channel {ch}  |  {} associations, {} initial encryption replies submitted, {} protected discovery completions, {} first inputs. Reply submission to input {time}.",
+                row.connections, row.confirmed, row.discovered, row.inputs
             );
             if let Some(n) = row.reports {
                 println!("    Highest observed input report counter  {n}");

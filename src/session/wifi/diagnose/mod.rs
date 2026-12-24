@@ -66,6 +66,9 @@ pub(in crate::session) fn verified_finished() {
 pub(in crate::session) fn confirmed() {
     step(Step::Confirmed);
 }
+pub(in crate::session) fn protected_capabilities() {
+    step(Step::ProtectedCapabilities);
+}
 pub(in crate::session) fn delivered() {
     step(Step::Input);
 }
@@ -80,6 +83,7 @@ pub(in crate::session) fn failure(reason: crate::session::Retirement) {
         FirstInput => Reason::NoInput,
         Configuration => Reason::Configuration,
         Metadata => Reason::MetadataTimeout,
+        Capabilities => Reason::CapabilitiesTimeout,
         RejectedMetadata(_) => Reason::MetadataRejected,
         InputFailed => Reason::LinuxInput,
     };

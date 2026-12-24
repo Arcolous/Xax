@@ -30,11 +30,12 @@ print(paths[0])')
     if $check; then
         exec "$runner" pairing_retry pairing_station pairing_monitor duplicate_pairing_status \
             explicit_delivery_failures missed_pairing_ pairing_lab:: pairing_feedback \
-            intel_first_ intel_unconfirmed_ intel_early_ original_pad_completes_first_pairing \
+            intel_first_ intel_unconfirmed_ intel_early_ session::wifi::tests::enrollment:: \
+            extended_gamepad xbox_queued_data v2_enrollment_and_idle_reconnect \
             encryption_feedback feedback::tests:: timing::tests:: diagnostic_setup_ diagnose:: padded_identify generic_ht_vht \
             monitor_rejections rejected_data_does interface::report:: report_applies_each netlink::extack:: \
             session::wifi::hardware:: session::wifi::tests::uapsd:: intel_controller_delivery intel_report \
-            session::wifi::tests::adaptation:: session::wifi::adaptive:: generic_poll_recovery
+            session::wifi::tests::adaptation:: session::wifi::adaptive::
     fi
 fi
 if [[ ! -d /sys/class/net/$wifi/phy80211 || -e /run/xax-sleep ]]; then
