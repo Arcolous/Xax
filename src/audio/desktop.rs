@@ -1,16 +1,16 @@
 use super::{Format, RETRY};
-use nix::unistd::{Uid, User};
+use nix::{
+    fcntl::OFlag,
+    unistd::{Uid, User, fchown, pipe2},
+};
 use std::{
     env,
     ffi::OsString,
     fs::{self, File},
     io::{self, Error, ErrorKind, Read, Write},
-    os::{
-        fd::OwnedFd,
-        unix::{
-            fs::{FileTypeExt, MetadataExt},
-            process::CommandExt,
-        },
+    os::unix::{
+        fs::{FileTypeExt, MetadataExt},
+        process::CommandExt,
     },
     process::{Child, Command, Stdio},
     time::Instant,
@@ -51,7 +51,7 @@ impl Routing {
 }
 
 fn command(account: Option<&User>) -> Command {
-    let mut command = Command::new("pw-cat");
+    let mut command = Command::new("pw-cli");
     if let Some(user) = account {
         // CommandExt drops supplementary groups when setting the child UID.
         command
@@ -76,6 +76,7 @@ impl Drop for Process {
 
 #[derive(Default)]
 struct Streams {
+    ready: bool,
     capture: Option<File>,
     playback: Option<File>,
     processes: Vec<Process>,
@@ -88,60 +89,71 @@ impl Streams {
         formats: [u8; 2],
         address: &str,
         model: &str,
+        profile: &str,
+        levels: [u8; 2],
     ) -> io::Result<Self> {
         let mut streams = Self::default();
         for (index, code) in formats.into_iter().enumerate() {
             let Some(format) = Format::decode(code) else {
                 continue;
             };
-            let capture = index == 0;
-            let (direction, class) = if capture {
-                ("--playback", "Source")
+            // The synchronous PipeWire module consumes each graph buffer once.
+            // An asynchronous recording stream used as a sink can skip and
+            // repeat buffers when an effects graph relinks to it.
+            let (read, write) = pipe2(OFlag::O_CLOEXEC | OFlag::O_NONBLOCK)?;
+            let (mode, class, label, local, peer) = if index == 0 {
+                ("source", "Source", "Microphone", write, read)
             } else {
-                ("--record", "Sink")
+                ("sink", "Sink", "Headphones", read, write)
             };
-            let model = model.replace('\\', "\\\\").replace('"', "\\\"");
-            let properties = format!(
-                "{{ media.class = Audio/{class} node.name = xax.{address}.{class} node.description = \"{model} {address} {class}\" node.virtual = true priority.session = 0 }}"
+            // The module reopens the inherited anonymous pipe read/write.
+            // Give the desktop account access before dropping privileges.
+            if let Some(user) = account {
+                fchown(&peer, Some(user.uid), None)?;
+            }
+            let position = if format.channels == 1 {
+                "MONO"
+            } else {
+                "FL FR"
+            };
+            let description = serde_json::to_string(&format!("{model} {label}"))?;
+            let rate = format.rate;
+            let frames = format.period() / format.frame();
+            // WirePlumber restores volume by application ID and media class.
+            // Its initial volume is linear, while desktop percentages are cubic.
+            let volume = (f64::from(levels[index]) / 100.).powi(3);
+            let options = format!(
+                "{{ tunnel.mode = {mode} pipe.filename = /proc/self/fd/0 \
+                audio.format = S16LE audio.rate = {rate} audio.channels = {} \
+                audio.position = [ {position} ] stream.props = {{ \
+                node.name = xax.{address}.{class} node.description = {description} \
+                application.id = org.xax.headset.{profile} state.default-volume = {volume} \
+                node.latency = {frames}/{rate} device.form-factor = headset \
+                node.virtual = false priority.session = 0 }} }}",
+                format.channels
             );
-            let mut child = Process(
+            // pw-cli owns the module. Killing the child removes just this
+            // endpoint, with no server configuration or named FIFO to undo.
+            let child = Process(
                 command(account)
                     .args([
-                        direction,
-                        "--target=0",
-                        "--latency=8ms",
-                        "--raw",
-                        "--format=s16",
-                        &format!("--rate={}", format.rate),
-                        &format!("--channels={}", format.channels),
-                        &format!("--properties={properties}"),
-                        "-",
+                        "--monitor",
+                        "load-module",
+                        "libpipewire-module-pipe-tunnel",
+                        &options,
                     ])
-                    .stdin(if capture {
-                        Stdio::piped()
-                    } else {
-                        Stdio::null()
-                    })
-                    .stdout(if capture {
-                        Stdio::null()
-                    } else {
-                        Stdio::piped()
-                    })
+                    .stdin(peer)
+                    .stdout(Stdio::null())
+                    // Monitoring can report unrelated disappearing graph
+                    // objects. Report the helper's own exit in service().
+                    .stderr(Stdio::null())
                     .spawn()?,
             );
-            let (slot, fd) = if capture {
-                (
-                    &mut streams.capture,
-                    OwnedFd::from(child.0.stdin.take().unwrap()),
-                )
+            if index == 0 {
+                streams.capture = Some(local.into());
             } else {
-                (
-                    &mut streams.playback,
-                    OwnedFd::from(child.0.stdout.take().unwrap()),
-                )
-            };
-            crate::set_nonblocking(&fd)?;
-            *slot = Some(fd.into());
+                streams.playback = Some(local.into());
+            }
             streams.processes.push(child);
         }
         Ok(streams)
@@ -191,12 +203,13 @@ pub(super) struct Desktop {
     routing: Option<Routing>,
     address: String,
     model: String,
+    profile: String,
     streams: Option<Streams>,
     next_check: Instant,
 }
 
 impl Desktop {
-    pub(super) fn new(address: String, model: &str, now: Instant) -> Self {
+    pub(super) fn new(address: String, model: &str, profile: String, now: Instant) -> Self {
         let routing = Routing::resolve(Uid::effective().is_root(), |key| env::var_os(key))
             .inspect_err(|e| eprintln!("{address}: {e}"))
             .ok();
@@ -204,6 +217,7 @@ impl Desktop {
             routing,
             address,
             model: model.to_owned(),
+            profile,
             streams: None,
             next_check: now,
         }
@@ -213,6 +227,10 @@ impl Desktop {
         self.streams.as_ref().map_or((false, false), |s| {
             (s.capture.is_some(), s.playback.is_some())
         })
+    }
+
+    pub(super) fn ready(&self) -> bool {
+        self.streams.as_ref().is_some_and(|s| s.ready)
     }
 
     fn update_seat(&mut self, active_user: impl FnOnce() -> Option<Uid>) {
@@ -233,7 +251,7 @@ impl Desktop {
         });
     }
 
-    pub(super) fn service(&mut self, formats: [u8; 2], now: Instant) {
+    pub(super) fn service(&mut self, formats: [u8; 2], levels: [u8; 2], now: Instant) {
         if now < self.next_check {
             return;
         }
@@ -250,16 +268,30 @@ impl Desktop {
                 .iter_mut()
                 .all(|p| matches!(p.0.try_wait(), Ok(None)))
         {
+            // Wait for a successful health check before changing jack gain.
+            streams.ready = true;
             return;
         }
-        self.streams = None;
+        if self.streams.take().is_some() {
+            eprintln!(
+                "{}: PipeWire headset helper exited, reopening audio",
+                self.address
+            );
+        }
         if let Some(user) = account
             && !fs::symlink_metadata(format!("/run/user/{}/pipewire-0", user.uid))
                 .is_ok_and(|m| m.file_type().is_socket() && m.uid() == user.uid.as_raw())
         {
             return;
         }
-        match Streams::open(account, formats, &self.address, &self.model) {
+        match Streams::open(
+            account,
+            formats,
+            &self.address,
+            &self.model,
+            &self.profile,
+            levels,
+        ) {
             Ok(streams) => self.streams = Some(streams),
             Err(e) => eprintln!("{}: could not open headset audio: {e}", self.address),
         }
@@ -290,8 +322,9 @@ impl Desktop {
 
     #[cfg(test)]
     pub(super) fn from_pipes(capture: Option<File>, playback: Option<File>, now: Instant) -> Self {
-        let mut desktop = Self::new("test".into(), "Test headset", now);
+        let mut desktop = Self::new("test".into(), "Test headset", "test".into(), now);
         desktop.routing = Some(Routing::Current);
+        desktop.next_check = now + RETRY;
         desktop.streams = Some(Streams {
             capture,
             playback,
@@ -304,7 +337,7 @@ impl Desktop {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::audio::{Action, Audio, INTERVAL};
+    use crate::audio::{Action, Audio};
     use std::time::Duration;
 
     #[test]
@@ -347,7 +380,8 @@ mod tests {
 
     #[test]
     fn late_login_switch_and_logout_release_only_the_previous_streams() -> io::Result<()> {
-        let mut desktop = Desktop::new("test".into(), "Test headset", Instant::now());
+        let mut desktop =
+            Desktop::new("test".into(), "Test headset", "test".into(), Instant::now());
         desktop.routing = Some(Routing::ActiveSeat(None));
         desktop.update_seat(|| None);
         assert_eq!(desktop.routing, Some(Routing::ActiveSeat(None)));
@@ -392,22 +426,72 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires pw-cat, pw-link and a PipeWire server"]
+    #[ignore = "requires pw-cli, pw-dump and a PipeWire server"]
+    fn linux_headset_jack_publishes_synchronous_nodes_with_separate_levels() -> io::Result<()> {
+        let now = Instant::now();
+        let address = format!("jack-test-{}", std::process::id());
+        let mut audio = Audio::new(&[9, 16], (0x045e, 0x02f6), now).unwrap();
+        audio.tick(now)?;
+        audio.control(&[2, 9, 16], now);
+        audio.attach(address.clone(), "Test jack", 42, now);
+        audio.control(&[3, 132, 128 + 70, 178, 128 + 40, 178, 0, 0], now);
+        audio.tick(now)?;
+
+        // Check the published graph, including the scheduling property that
+        // caused repeated buffers after an effects processor relinked.
+        for _ in 0..50 {
+            let graph: Vec<serde_json::Value> =
+                serde_json::from_slice(&Command::new("pw-dump").output()?.stdout)?;
+            let mut profile = None;
+            for (class, rate, channels, volume) in
+                [("Source", 24000, 1, 0.064), ("Sink", 48000, 2, 0.343)]
+            {
+                let name = format!("xax.{address}.{class}");
+                let Some(props) = graph
+                    .iter()
+                    .map(|node| &node["info"]["props"])
+                    .find(|props| props["node.name"] == name)
+                else {
+                    break;
+                };
+                assert_ne!(props["node.async"], true);
+                assert_eq!(props["node.virtual"], false);
+                assert_eq!(props["media.class"], format!("Audio/{class}"));
+                assert_eq!(props["audio.rate"], rate);
+                assert_eq!(props["audio.channels"], channels);
+                let level = props["state.default-volume"].as_f64().unwrap();
+                assert!((level - volume).abs() < 1e-6);
+                let id = props["application.id"].as_str().unwrap();
+                assert!(id.starts_with("org.xax.headset."));
+                if let Some(microphone) = profile {
+                    assert_eq!(id, microphone);
+                    return Ok(());
+                }
+                profile = Some(id);
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        Err(Error::other("missing headset source or sink"))
+    }
+
+    #[test]
+    #[ignore = "requires pw-cli, pw-link and a PipeWire server"]
     fn linux_headset_pcm_round_trip() -> io::Result<()> {
-        for (format, channels) in [(9, &["MONO"][..]), (16, &["FL", "FR"][..])] {
+        for (capture, render) in [(9, 9), (16, 16), (9, 16)] {
             let now = Instant::now();
-            let address = format!("test-{}-{format}", std::process::id());
-            let mut audio = Audio::new(&[format, format], (0, 0), now).unwrap();
+            let address = format!("test-{}-{capture}-{render}", std::process::id());
+            let mut audio = Audio::new(&[capture, render], (0, 0), now).unwrap();
             audio.tick(now)?;
             assert!(matches!(
-                audio.control(&[2, format, format], now),
+                audio.control(&[2, capture, render], now),
                 Some(Action::Start)
             ));
-            audio.attach(address.clone(), "Test headset", now);
+            audio.attach(address.clone(), "Test headset", 1, now);
+            audio.control(&[3, 4, 100, 50, 100, 0, 0, 0], now);
             audio.tick(now)?;
-            loopback(&mut audio, &address, channels)?;
+            loopback(&mut audio, &address)?;
 
-            // Lose a pw-cat child while the headset stays connected. The next
+            // Lose a pw-cli child while the headset stays connected. The next
             // desktop health check must publish fresh ports for the same endpoint.
             let desktop = audio.desktop.as_mut().unwrap();
             let child = &mut desktop.streams.as_mut().unwrap().processes[0].0;
@@ -415,19 +499,28 @@ mod tests {
             child.wait()?;
             std::thread::sleep(RETRY);
             audio.tick(Instant::now())?;
-            loopback(&mut audio, &address, channels)?;
+            loopback(&mut audio, &address)?;
         }
         Ok(())
     }
 
-    fn loopback(audio: &mut Audio, address: &str, channels: &[&str]) -> io::Result<()> {
+    fn loopback(audio: &mut Audio, address: &str) -> io::Result<()> {
         let source = format!("xax.{address}.Source");
         let sink = format!("xax.{address}.Sink");
+        let [capture, render] = audio.selected.map(|code| Format::decode(code).unwrap());
+        let channels = |format: Format| {
+            if format.channels == 2 {
+                &["FL", "FR"][..]
+            } else {
+                &["MONO"][..]
+            }
+        };
         // Connect only the two test nodes. Audio must cross the PipeWire graph
         // from the simulated headset microphone back to its simulated speaker.
-        for channel in channels {
-            let src = format!("{source}:capture_{channel}");
-            let dst = format!("{sink}:playback_{channel}");
+        // The controller jack's mono mic is linked only to the left speaker.
+        for (input, output) in channels(capture).iter().zip(channels(render)) {
+            let src = format!("{source}:capture_{input}");
+            let dst = format!("{sink}:playback_{output}");
             let mut linked = false;
             for _ in 0..100 {
                 if Command::new("pw-link")
@@ -443,16 +536,26 @@ mod tests {
             }
             assert!(linked, "missing virtual headset link {src} to {dst}");
         }
-        let stereo = channels.len() == 2;
-        let period: u16 = if stereo { 1536 } else { 384 };
+        let period = render.period() as u16;
         let mut input = period.to_le_bytes().to_vec();
-        for n in 0..if stereo { 384 } else { 192 } {
+        let frames = if capture.rate != render.rate {
+            190
+        } else {
+            capture.period() / capture.frame()
+        };
+        for n in 0..frames {
             let left = if n % 16 < 8 { 8192i16 } else { -8192i16 };
             input.extend(left.to_le_bytes());
-            if stereo {
+            if capture.channels == 2 {
                 input.extend((-left / 2).to_le_bytes());
             }
         }
+        // Keep the jack streaming long enough to cross multiple graph
+        // cycles and exercise its shorter capture packets at 24 kHz.
+        let jack = capture.rate != render.rate;
+        let mut needed = if jack { 50 } else { 1 };
+        let mut next = Instant::now();
+        let interval = Duration::from_secs_f64(frames as f64 / f64::from(capture.rate));
         for _ in 0..200 {
             audio.capture(&input, Instant::now());
             if let Some(Action::Render(bytes)) = audio.tick(Instant::now())? {
@@ -468,18 +571,27 @@ mod tests {
                 // duplicated stereo channels. Allow for resampling in the graph.
                 let mut positive = 0;
                 let mut negative = 0;
-                for frame in values.chunks_exact(channels.len()) {
-                    if stereo && (2 * i32::from(frame[1]) + i32::from(frame[0])).abs() >= 128 {
+                for frame in values.chunks_exact(render.channels) {
+                    if capture.channels == 2
+                        && (2 * i32::from(frame[1]) + i32::from(frame[0])).abs() >= 128
+                    {
                         continue;
+                    }
+                    if jack {
+                        assert!(frame[1].unsigned_abs() < 128);
                     }
                     positive += usize::from(frame[0] > 2048);
                     negative += usize::from(frame[0] < -2048);
                 }
                 if positive >= 8 && negative >= 8 {
-                    return Ok(());
+                    needed -= 1;
+                    if needed == 0 {
+                        return Ok(());
+                    }
                 }
             }
-            std::thread::sleep(INTERVAL);
+            next += interval;
+            std::thread::sleep(next.saturating_duration_since(Instant::now()));
         }
         Err(Error::other(
             "no microphone PCM reached the virtual headset speaker",

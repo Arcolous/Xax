@@ -170,6 +170,34 @@ impl Mixer {
         self.pending_until = None;
         true
     }
+    // Only a controller jack has its two gains managed by the desktop.
+    // Leave physical headset knobs, mute bits, balance and sidetone alone.
+    pub fn desktop_levels(&self) -> [u8; 2] {
+        // A read-only gain still applies in hardware. Don't attenuate it
+        // again in software. With no report use the GIP startup defaults.
+        self.report.map_or([100, 50], |r| {
+            [r[4], r[2]].map(|level| if level & 128 != 0 { level & 127 } else { 100 })
+        })
+    }
+
+    pub fn desktop_gain(
+        &mut self,
+        microphone: bool,
+        speaker: bool,
+        now: Instant,
+    ) -> Option<[u8; 8]> {
+        let mut report = self.report?;
+        // Preserve zero (intentional silence) and every read-only field.
+        let mut changed = false;
+        for (index, active) in [(2, speaker), (4, microphone)] {
+            if active && report[index] & 128 != 0 && (1..100).contains(&(report[index] & 127)) {
+                report[index] = 100;
+                changed = true;
+            }
+        }
+        changed.then(|| self.request(report, now))
+    }
+
     pub fn info(&self) -> Result<String, &'static str> {
         let r = self.report.ok_or("waiting for the headset volume report")?;
         let mut s = format!(
@@ -224,12 +252,16 @@ impl Mixer {
             return Err("headset marks this field read-only");
         }
         r[index] = bits;
+        Ok(self.request(r, now))
+    }
+
+    fn request(&mut self, mut r: [u8; 8], now: Instant) -> [u8; 8] {
         for v in &mut r[1..6] {
             *v &= 127
         }
         r[6..].fill(0);
         self.pending_until = Some(now + Duration::from_secs(1));
-        Ok(r)
+        r
     }
 }
 #[cfg(test)]

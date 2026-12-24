@@ -432,6 +432,7 @@ fn diagnostic_snapshot() -> Snapshot {
         report_interval_us: Some(8125),
         max_report_interval_us: Some(20450),
         dropped_audio_periods: None,
+        audio_delivery: None,
         wifi_polling: None,
         driver_delay: Some(DriverDelay {
             samples: 80,
@@ -598,6 +599,11 @@ fn full_radio() -> Snapshot {
     wireless["packets"] = json!(12_345_678);
     wireless["input_reports"] = json!(7_654_321);
     wireless["dropped_audio_periods"] = json!(12_345_678);
+    wireless["audio_delivery"] = json!({
+        "submitted": 123_456_789, "with_rumble": 12_345_678,
+        "superseded": 10_000_000, "expired": 1_234_567,
+        "queue_full": 1_111_110, "oversized": 1
+    });
     let sample = wireless["signal_history"][0].take();
     let mut loss = wireless["recent_disconnects"][0].take();
     loss["reason"] = json!("Wi-Fi controller stopped responding");
@@ -681,6 +687,34 @@ fn watch_follows_automatic_wifi_and_dongles_without_changing_explicit_ports() ->
 }
 
 #[test]
+fn playback_status_distinguishes_clean_delivery_from_an_unused_headset() -> io::Result<()> {
+    let show = |delivery| -> io::Result<String> {
+        let mut out = Vec::new();
+        parse("2 --port wifi:wlp96s0")
+            .unwrap()
+            .write(&mut out, false, vec![], |_| {
+                let mut view = diagnostic_snapshot();
+                view.transport = Some(Transport::Wifi);
+                view.usb = None;
+                let w = view.devices[1].wireless.as_mut().unwrap();
+                w.dropped_audio_periods = Some(0);
+                w.audio_delivery = delivery;
+                Ok(view)
+            })?;
+        Ok(String::from_utf8(out).unwrap())
+    };
+    assert!(!show(None)?.contains("Dropped playback periods"));
+    let text = show(Some(AudioDelivery {
+        submitted: 499,
+        with_rumble: 123,
+        ..Default::default()
+    }))?;
+    assert!(text.contains("Dropped playback periods · 0 · 499 submitted · 123 with rumble"));
+    assert!(!text.contains("superseded"));
+    Ok(())
+}
+
+#[test]
 fn native_wifi_is_explicit_and_keeps_usb_status_separate() -> io::Result<()> {
     let usb = serde_json::to_value(diagnostic_snapshot())?;
     assert_eq!(usb["transport"], "direct_usb");
@@ -704,6 +738,13 @@ fn native_wifi_is_explicit_and_keeps_usb_status_separate() -> io::Result<()> {
             });
             let wireless = view.devices[1].wireless.as_mut().unwrap();
             wireless.dropped_audio_periods = Some(17);
+            wireless.audio_delivery = Some(AudioDelivery {
+                submitted: 125,
+                with_rumble: 42,
+                superseded: 12,
+                expired: 5,
+                ..Default::default()
+            });
             wireless.history.health_history[0].wake_hz = Some(121.5);
             wireless.history.health_history[0].max_wake_interval_us = Some(56000);
             wireless.wifi_polling = Some(WifiPolling {
@@ -737,6 +778,10 @@ fn native_wifi_is_explicit_and_keeps_usb_status_separate() -> io::Result<()> {
                 adapters[0]["devices"][0]["wireless"]["dropped_audio_periods"],
                 17
             );
+            assert_eq!(
+                adapters[0]["devices"][0]["wireless"]["audio_delivery"]["with_rumble"],
+                42
+            );
             assert_eq!(rate["wake_hz"], 124.8);
             assert_eq!(rate["report_hz"], 123.);
             let previous = &adapters[0]["devices"][0]["wireless"]["recent_disconnects"][0];
@@ -744,7 +789,10 @@ fn native_wifi_is_explicit_and_keeps_usb_status_separate() -> io::Result<()> {
         } else {
             let text = String::from_utf8(out).unwrap();
             assert!(text.contains("Xbox Wireless over Wi-Fi"));
-            assert!(text.contains("Dropped playback periods · 17"));
+            assert!(
+                text.contains("Dropped playback periods · 17 · 125 submitted · 42 with rumble")
+            );
+            assert!(text.contains("12 superseded · 5 expired"));
             assert!(
                 text.contains("Wake Hz") && text.contains("121.5   56.00"),
                 "{text}"

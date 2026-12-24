@@ -128,6 +128,23 @@ impl<'a> Radio<'a> {
         }
     }
 
+    // Select before starting the beacon. A stale hint must never introduce
+    // a channel outside this receiver's calibrated list.
+    pub(crate) fn start_channel(&mut self, channel: u8) -> io::Result<bool> {
+        if self.channel() != channel {
+            if !self.alternatives().any(|ch| ch == channel) {
+                return Ok(false);
+            }
+            self.tuning.select(self.bus, channel)?;
+        }
+        self.confirm_channel();
+        Ok(true)
+    }
+
+    pub(crate) fn confirm_channel(&mut self) {
+        self.tuning.prefer_current();
+    }
+
     pub fn suspend(&self, wake: bool) -> io::Result<()> {
         self.pairing(false)?;
         self.transition(if wake {

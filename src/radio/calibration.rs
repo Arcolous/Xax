@@ -129,6 +129,10 @@ impl Tuning {
         Ok(())
     }
 
+    pub fn prefer_current(&mut self) {
+        self.preferred = self.current();
+    }
+
     pub fn restore_preferred(&mut self, bus: Port) -> io::Result<()> {
         if self.current() != self.preferred {
             self.select(bus, self.preferred)?;

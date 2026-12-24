@@ -271,6 +271,11 @@ fn linux_wifi_hwsim_status() -> io::Result<()> {
     s.remove(1, "simulated disconnect")?;
     // A leaked entry makes the next NEW_STATION fail with EEXIST.
     assert!(s.r.associate(1, present)?);
+    // Exercise the kernel packet socket's size check on the real monitor.
+    s.r.install_key(1, &[1; 16], 1)?;
+    let peer = &s.r.peers[&1];
+    let stereo = gip::packet(0x60, SYSTEM | 1, 1, &[0; 385 * 4]);
+    peer.transmit(&s.r.io, &mut peer.encode(mac, true, &stereo)?)?;
     s.r.remove(1)?;
     drop(s);
     drop(radio);

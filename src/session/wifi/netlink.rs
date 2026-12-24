@@ -392,6 +392,12 @@ pub(super) fn suppress_ap_addrgen(index: u32) -> io::Result<()> {
     })
 }
 
+pub(super) fn set_monitor_mtu(index: u32, mtu: u32) -> io::Result<()> {
+    let mut attrs = Attributes::default();
+    attrs.number(libc::IFLA_MTU, mtu);
+    update_link(&link_info(index), &attrs)
+}
+
 pub(super) fn set_link(index: u32, up: bool, mac: Option<&crate::wire::Mac>) -> io::Result<()> {
     let mut info = link_info(index);
     if up {

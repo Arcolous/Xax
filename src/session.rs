@@ -1087,7 +1087,7 @@ impl Endpoint {
                     return Ok(());
                 }
                 self.battery.identify(identity);
-                self.activate(route, identity, profile, &data)?;
+                self.activate(route, identity, parent, profile, &data)?;
             }
             (true, 3) if matches!(data.len(), 1 | 4..) => {
                 if data[0] >> 6 == 0 {
@@ -1221,6 +1221,7 @@ impl Endpoint {
         &mut self,
         route: &Route,
         identity: Identity,
+        parent: Option<Identity>,
         profile: metadata::Profile,
         metadata: &[u8],
     ) -> io::Result<()> {
@@ -1264,7 +1265,7 @@ impl Endpoint {
         if index == 0 && !self.protected {
             return Ok(());
         }
-        self.start_input(route, identity, profile, descriptor)
+        self.start_input(route, identity, profile, descriptor, parent)
     }
 
     fn enable_paddles(&mut self, route: &Route, profile: metadata::Profile) -> io::Result<()> {
@@ -1280,6 +1281,7 @@ impl Endpoint {
         identity: Identity,
         profile: metadata::Profile,
         descriptor: &[u8],
+        parent: Option<Identity>,
     ) -> io::Result<()> {
         let (id, index) = (route.id, route.index);
         self.protected = true;
@@ -1288,7 +1290,13 @@ impl Endpoint {
             self.open_control(route);
         }
         if let Some(audio) = &mut self.audio {
-            audio.attach(route.address(), &self.name, Instant::now());
+            let name = format!("{} [{id}.{index}]", self.name);
+            audio.attach(
+                route.address(),
+                &name,
+                parent.unwrap_or(identity).device_id(),
+                Instant::now(),
+            );
         }
         if profile.layout == metadata::Layout::Chatpad {
             #[cfg(test)]
@@ -1610,6 +1618,7 @@ impl Endpoint {
                 }
                 self.send(route, 5, SYSTEM, &[0])
             }
+            Ok(Some(Action::Volume(levels))) => self.send(route, 8, SYSTEM, &levels),
             Ok(Some(Action::Render(pcm))) => self.send(route, 0x60, SYSTEM, &pcm),
             Ok(None) => Ok(()),
             Err(e) => {
@@ -1628,7 +1637,7 @@ impl Endpoint {
             // Active gamepads can stay quiet until a control changes. Bind
             // the neutral device now, without reporting any input to Linux.
             self.battery.identify(identity);
-            self.start_input(route, identity, profile, &[])?;
+            self.start_input(route, identity, profile, &[], None)?;
             self.start_request = None;
             self.reserved_until = None;
         } else if !self.protected && self.start_request.take().is_some() {
@@ -2075,23 +2084,32 @@ type Inbox = mpsc::Receiver<io::Result<Packet>>;
 const ASSOCIATION_INTERVAL: Duration = Duration::from_millis(250);
 
 struct Maintenance {
-    worker: worker::Worker<bool, io::Result<bool>, u64>,
+    worker: worker::Worker<(bool, Option<u8>), io::Result<bool>, u64>,
 }
 
 impl Maintenance {
-    fn start(bonds: &Bonds) -> io::Result<Self> {
+    fn start(bonds: &Bonds, mut saved: Option<channels::Channel>) -> io::Result<Self> {
         let marker = bonds.mute_marker();
         let mut inhibitor = crate::power::Inhibitor::default();
-        let worker = worker::Worker::start("xax-maintenance", move |active| {
+        let worker = worker::Worker::start("xax-maintenance", move |(active, confirmed)| {
             inhibitor.update(active, Instant::now());
+            if let (Some(saved), Some(channel)) = (&mut saved, confirmed) {
+                saved.remember(channel);
+            }
             marker.try_exists()
         })?;
         Ok(Self { worker })
     }
 
-    fn update<R: Wireless>(&mut self, session: &mut Session<R>, now: Instant) -> io::Result<()> {
+    fn update<R: Wireless>(
+        &mut self,
+        session: &mut Session<R>,
+        now: Instant,
+        confirmed: Option<u8>,
+    ) -> io::Result<()> {
         let active = session.sample_health(now);
-        self.worker.submit(active, session.bonds.rumble_revision)
+        self.worker
+            .submit((active, confirmed), session.bonds.rumble_revision)
     }
 
     fn poll(&mut self, bonds: &mut Bonds) -> io::Result<()> {
@@ -2926,6 +2944,27 @@ impl<'a, R: Wireless> Session<'a, R> {
 }
 
 impl Session<'_, Radio<'_>> {
+    fn start_usb(&mut self, hint: Option<u8>) -> io::Result<()> {
+        let confirmed = match hint {
+            Some(channel) if !self.bonds.paired().is_empty() => self.r.start_channel(channel)?,
+            _ => false,
+        };
+        self.set_pairing(false)?;
+        if confirmed {
+            self.pair
+                .reconnect_scan(Instant::now(), ReconnectChannel::Confirmed);
+        }
+        Ok(())
+    }
+
+    fn confirm_usb_channel(&mut self) -> Option<u8> {
+        if !self.clients.0.values().any(Client::input_ready) {
+            return None;
+        }
+        self.r.confirm_channel();
+        Some(self.r.channel())
+    }
+
     // Never wait to fill a batch. Give queued input a turn before polling
     // feedback for every pad, but yield to timers and audio even under load.
     fn dispatch(&mut self, first: Packet, rx: &Inbox, deadline: Instant) -> io::Result<()> {
@@ -3034,7 +3073,8 @@ pub fn run(
             .inspect_err(|e| eprintln!("Adapter controls unavailable on {port}: {e}"))
             .ok()
     });
-    session.set_pairing(false)?;
+    let saved = (!test_triggers).then(|| channels::Channel::load(&session.bonds, session.r.mac));
+    session.start_usb(saved.as_ref().and_then(|s| s.last))?;
     if port.is_some() {
         session.resume_gamepads(session.r.mac);
     }
@@ -3072,7 +3112,7 @@ pub fn run(
         }
         drop(tx);
         let result = (|| {
-            let mut maintenance = Maintenance::start(&session.bonds)?;
+            let mut maintenance = Maintenance::start(&session.bonds, saved)?;
             let mut check_sleep = Instant::now();
             while !stop.load(Ordering::Relaxed) {
                 if Instant::now() >= check_sleep {
@@ -3081,7 +3121,12 @@ pub fn run(
                         return Ok(SessionEnd::Suspend);
                     }
                     let now = Instant::now();
-                    maintenance.update(&mut session, now)?;
+                    let confirmed = if test_triggers {
+                        None
+                    } else {
+                        session.confirm_usb_channel()
+                    };
+                    maintenance.update(&mut session, now, confirmed)?;
                     check_sleep = now + crate::power::POLL;
                 }
                 let now = Instant::now();
@@ -3136,6 +3181,85 @@ pub fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn direct_usb_reuses_only_a_calibrated_channel_for_saved_controllers() -> io::Result<()> {
+        crate::radio::synthetic_slim::with_original_radio(|radio, writes| {
+            let mac = [2; 6];
+            for (paired, hint) in [(false, Some(44)), (true, None), (true, Some(52))] {
+                let now = Instant::now();
+                let bonds = Bonds::fixture(paired.then_some(mac));
+                let mut s = Session::new(radio, false, now, bonds);
+                s.start_usb(hint)?;
+                assert_eq!(s.r.channel(), 36);
+                assert_eq!(s.pair.next_scan, Some(now + Duration::from_secs(2)));
+                assert!(!s.pair.accepts(now));
+            }
+
+            let now = Instant::now();
+            let mut s = Session::new(radio, false, now, Bonds::fixture([mac]));
+            writes.try_iter().for_each(drop);
+            s.start_usb(Some(44))?;
+            assert_eq!(s.r.channel(), 44);
+            assert!(s.pair.next_scan.unwrap() >= now + Pairing::FIRST_DWELL);
+            assert!(!s.pair.accepts(now));
+            let packets: Vec<_> = writes.try_iter().collect();
+            let beacons: Vec<_> = packets
+                .iter()
+                .filter(|p| p[4..8] == 0x41c000u32.to_le_bytes())
+                .map(|p| (p[74], p[78]))
+                .collect();
+            assert_eq!(beacons, [(0, 44)]);
+            s.pair.next_scan = Some(Instant::now());
+            s.tick()?;
+            assert_eq!(s.r.channel(), 48);
+            assert_eq!(s.confirm_usb_channel(), None);
+            s.pair.until = Instant::now();
+            s.tick()?;
+            assert_eq!(s.r.channel(), 44);
+            assert!(!s.pair.accepts(Instant::now()));
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn direct_usb_saves_a_new_preference_only_after_encrypted_input() -> io::Result<()> {
+        crate::radio::synthetic_slim::with_original_radio(|radio, _| {
+            let mac = [2; 6];
+            let mut salt = [0; 8];
+            openssl::rand::rand_bytes(&mut salt)?;
+            let dir = std::env::temp_dir().join(format!("xax-usb-{}", crate::hex(&salt)));
+            let now = Instant::now();
+            let mut bonds = Bonds::load(&dir, radio.mac)?;
+            bonds.invite(mac, now);
+            assert!(bonds.authorize(mac, Bonds::fixture([mac]).credential(mac).unwrap(), now)?);
+            let saved = channels::Channel::load(&bonds, radio.mac);
+            let pkt = controller_packets(radio.mac);
+            let mut s = Session::new(radio, false, now, bonds);
+            s.start_usb(saved.last)?;
+            s.r.next_channel(false)?;
+            s.event(&pkt(0, &[]))?;
+            assert_eq!(s.confirm_usb_channel(), None);
+            let profile = metadata::profile(&metadata::SAMPLE, (0, 0), (1, 0)).unwrap();
+            let client = s.clients.0.get_mut(&1).unwrap();
+            client.link = Link::Encrypted;
+            client.endpoints.entry(0).or_default().pad = Some(Pad::recording(profile));
+            assert_eq!(s.confirm_usb_channel(), None);
+            s.event(&pkt(0x4188, &gip::packet(0x20, 0, 1, &[0; 14])))?;
+            let confirmed = s.confirm_usb_channel();
+            assert_eq!(confirmed, Some(40));
+            let mut maintenance = Maintenance::start(&s.bonds, Some(saved))?;
+            maintenance.update(&mut s, Instant::now(), confirmed)?;
+            drop(maintenance);
+            assert_eq!(channels::Channel::load(&s.bonds, s.r.mac).last, confirmed);
+            assert_eq!(Bonds::load(&dir, s.r.mac)?.paired().len(), 1);
+            s.clients.0.clear();
+            s.r.next_channel(false)?;
+            s.finish_scan()?;
+            assert_eq!(s.r.channel(), 40);
+            std::fs::remove_dir_all(dir)
+        })
+    }
 
     #[test]
     fn direct_usb_optimizes_after_repeated_authenticated_losses_and_keeps_pairing_closed()
@@ -6289,7 +6413,7 @@ mod tests {
         let announce = hello(0, 0x045e, 0x0b00, [5, 23, 0, 0]);
         let identity = Identity::parse(Frame::decode(&announce).unwrap().0.payload).unwrap();
         ep.record_input = true;
-        ep.start_input(&route, identity, profile, &[])?;
+        ep.start_input(&route, identity, profile, &[], None)?;
         assert!(ep.pad.is_some());
         // Measure from the sender's timestamp even if this thread was descheduled.
         let completed = ep.tx.as_ref().unwrap().last_sent();
@@ -6754,6 +6878,7 @@ mod tests {
         assert_eq!(&received[..], mic);
         speakers.write_all(&speaker)?;
         let ep = client.endpoints.get_mut(&index).unwrap();
+        let now = ep.audio.as_ref().unwrap().render_deadline().unwrap();
         ep.tick(&route, &mut test, now, true)?;
         let rendered = writes.borrow_mut().pop().unwrap();
         assert_eq!(&rendered[..6], &[0x60, flags, 1, 0x84, 0x8c, 0]);

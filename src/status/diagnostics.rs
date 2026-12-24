@@ -59,9 +59,28 @@ pub struct Wireless {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dropped_audio_periods: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_delivery: Option<AudioDelivery>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wifi_polling: Option<WifiPolling>,
     #[serde(flatten)]
     pub history: History,
+}
+
+// Submission to the Wi-Fi driver does not imply an over-the-air ACK.
+#[derive(Clone, Copy, Default, Serialize, Deserialize)]
+pub struct AudioDelivery {
+    pub submitted: u64,
+    pub with_rumble: u64,
+    pub superseded: u64,
+    pub expired: u64,
+    pub queue_full: u64,
+    pub oversized: u64,
+}
+
+impl AudioDelivery {
+    pub fn dropped(self) -> u64 {
+        self.superseded + self.expired + self.queue_full + self.oversized
+    }
 }
 
 #[derive(Clone, Copy, Serialize, Deserialize)]

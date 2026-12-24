@@ -12,7 +12,7 @@ See [hardware compatibility](#hardware-compatibility) for features and test cove
 - **LEDs** — Adapter pairing and connection lights, controller startup indicators and adjustable lighting on compatible flight sticks.
 - **Battery** — Four estimated charge levels and charging status on devices that report them.
 - **[Desktop tray](#desktop-tray)** — Pair and rename controllers, check batteries, test rumble, mute headsets and run diagnostics.
-- **Audio** — Microphone capture, playback and mixer controls for compatible headsets through PipeWire. Physical headset testing is pending.
+- **[Desktop audio](#desktop-audio)** — Microphone capture, playback and mixer controls for compatible headsets through PipeWire.
 - **Power management** — Xax inhibits automatic sleep during controller use. Paired controllers can wake the PC from suspend on supported [Xbox adapters](WIFI.md#wireless-wake).
 - **Share button** — Use the physical Share button on supported controllers.
 - **Computer Wi-Fi (experimental)** — [Use a compatible Wi-Fi card](WIFI.md#wi-fi-card-compatibility) for controllers. This is off by default. An Xbox adapter takes priority when plugged in.
@@ -105,6 +105,7 @@ Xax reports P1–P4 as Linux `BTN_GRIPR`, `BTN_GRIPR2`, `BTN_GRIPL` and `BTN_GRI
 | --- | --- | --- |
 | Xbox One Chatpad | Keyboard input with user approval | **Simulated** — key presses, approval and revocation |
 | Xbox One Chat Headset | Mono audio and volume reporting | **Simulated** — audio setup and volume reports |
+| Xbox Controller Headset (`045e:02f6`, 3.5 mm jack) | 48 kHz stereo playback, 24 kHz microphone and mixer controls | **Hardware** — hot-plug, stereo playback, desktop detection and mixer changes on Series X\|S. Microphone samples verified in simulation. |
 | Xbox One Stereo Headset Adapter with a headset | [Headset audio](#desktop-audio) and mixer controls | **Shared** — playback, microphone and mixer tests |
 | Racing wheel and pedals | Steering, pedals and [force feedback](#battery-and-accessory-controls) on compatible wheels | **Shared** — wheel input and force feedback tests |
 | Flight stick | Stick, throttle, buttons and [LED controls](#battery-and-accessory-controls) | **Shared** — axis and button tests |
@@ -135,7 +136,7 @@ sudo apt install build-essential pkg-config libssl-dev ca-certificates curl \
 ./install.sh --skip-deps
 ```
 
-On other distributions, install a C toolchain, `pkg-config`, OpenSSL development headers, CA certificates, `curl`, `flock`, systemd (including `libsystemd.so.0`) and udev. Install `pw-cat` for headset audio, `notify-send` with `--action` support for desktop approvals and [`pkexec`](https://polkit.pages.freedesktop.org/polkit/pkexec.1.html) for tray Wi-Fi settings. Then run `./install.sh`.
+On other distributions, install a C toolchain, `pkg-config`, OpenSSL development headers, CA certificates, `curl`, `flock`, systemd (including `libsystemd.so.0`) and udev. Headset audio requires `pw-cli` with `--monitor` and PipeWire’s `libpipewire-module-pipe-tunnel`. Install `notify-send` with `--action` support for desktop approvals and [`pkexec`](https://polkit.pages.freedesktop.org/polkit/pkexec.1.html) for tray Wi-Fi settings. Then run `./install.sh`.
 
 ### Choose a radio
 
@@ -251,7 +252,7 @@ Each connection starts with fresh signal and input readings. Unavailable values 
 - **Hz wake** measures the controller’s polling and data frames during use. **Hz input** measures input reports delivered to Linux, which can slow down when controls are at rest. Check PC wake support separately with `xax probe`.
 - **Last input** (`last_activity_seconds_ago`) counts seconds since the controller last registered activity. Held buttons and stick or trigger movement above the idle thresholds count. Resting reports and radio traffic leave the timer alone.
 - **Report gap** measures time between successful primary input reports. A controller that sends fewer reports at rest can show long gaps while idle.
-- **Audio** (`wireless.dropped_audio_periods`) counts 8 ms playback periods discarded on the current Linux Wi-Fi connection. Xax drops outdated audio and makes room for controller commands when the queue fills.
+- **Audio** shows how many 8 ms periods Xax submitted to the Linux Wi-Fi driver, how many carried rumble and how many Xax dropped. Detailed status separates replacements by newer traffic, expired periods, full queues and frame size limits. In `xax status --json`, see `wireless.dropped_audio_periods` and `wireless.audio_delivery`. These counters cannot confirm that the controller played a period. See [stereo playback on the MT7922](WIFI.md#stereo-on-the-mt7922) for a measured limitation on shared Wi-Fi.
 - **Driver delay** (`wireless.driver_delay`) measures the time from the USB reader or wireless socket returning a packet to Xax delivering the primary report to Linux. It includes time waiting in Xax’s queue. The median (p50), 95th percentile (p95) and maximum cover the last 256 reports per controller, or all reports so far if fewer. The display and JSON use microseconds. Wireless travel time and game rendering are outside this measurement.
 - **Session peaks** (`input_timing`) appear in detailed Linux Wi-Fi status. `max_queue_us` measures the longest interval from a monitor packet’s kernel timestamp to the read, when available. `max_work_us` measures the longest input loop iteration excluding the socket wait. Both values cover the whole radio session and use microseconds.
 - **Profile** (`profile`) shows the most recent valid Elite Series 2 slot. Zero means Default and 1–3 are custom profiles. The original Elite does not report a slot.

@@ -63,9 +63,9 @@ impl Default for Reception {
 }
 
 impl Reception {
-    pub fn sample_wifi(&mut self, now: Instant, dropped_audio_periods: u64) {
+    pub fn sample_wifi(&mut self, now: Instant, audio: status::AudioDelivery) {
         let meter = self.wifi.get_or_insert_default();
-        meter.dropped_audio_periods = dropped_audio_periods;
+        meter.audio = audio;
         meter.sample(now, self.reports.count);
     }
 
@@ -313,7 +313,13 @@ impl Client {
             report_interval_us: reports.interval,
             max_report_interval_us: reports.longest,
             driver_delay: self.rx_stats.driver_delay(),
-            dropped_audio_periods: self.rx_stats.wifi.as_ref().map(|m| m.dropped_audio_periods),
+            dropped_audio_periods: self.rx_stats.wifi.as_ref().map(|m| m.audio.dropped()),
+            audio_delivery: self
+                .rx_stats
+                .wifi
+                .as_ref()
+                .map(|m| m.audio)
+                .filter(|a| a.submitted != 0 || a.dropped() != 0),
             wifi_polling: self
                 .rx_stats
                 .wifi

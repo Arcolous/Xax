@@ -41,7 +41,8 @@ pub(super) struct Peer {
     awaiting_trigger: bool,
     pub(super) null: [u8; 26],
     pub(super) pending: RefCell<VecDeque<Command>>,
-    pub(super) dropped_audio_periods: Cell<u64>,
+    pub(super) audio: Cell<crate::status::AudioDelivery>,
+    audio_frame_limit: usize,
     pub(super) tx_failure: Cell<Option<&'static str>>,
     pub(super) key: Option<ccmp::Key>,
 }
@@ -54,11 +55,20 @@ pub(super) enum EncryptionReply {
 }
 
 pub(super) struct Command {
-    pub(super) frame: Vec<u8>,
+    pub(super) frame: Outbound,
     kind: CommandKind,
 }
 
-// Retire obsolete work without inspecting or reordering queued frames.
+// Discovery keeps its prebuilt frames and reserved packet numbers. During
+// playback we choose the contents of a wake at dispatch, then seal once.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) enum Outbound {
+    Ready(Vec<u8>),
+    Live { ap: Mac, data: Vec<u8> },
+}
+
+const PROTECTED_OVERHEAD: usize = 26 + 16; // QoS header, CCMP header and tag
+
 #[derive(PartialEq)]
 enum CommandKind {
     PauseOrStart {
@@ -85,6 +95,112 @@ enum CommandKind {
 }
 
 impl Command {
+    pub(super) fn protected(&self) -> bool {
+        match &self.frame {
+            Outbound::Ready(frame) => frame[1] & 0x40 != 0,
+            Outbound::Live { .. } => true,
+        }
+    }
+
+    fn wire_len(&self) -> usize {
+        match &self.frame {
+            Outbound::Ready(frame) => frame.len(),
+            Outbound::Live { data, .. } => PROTECTED_OVERHEAD + data.len(),
+        }
+    }
+
+    fn audio_endpoint(&self) -> Option<u8> {
+        match self.kind {
+            CommandKind::Audio { endpoint, .. } => Some(endpoint),
+            _ => None,
+        }
+    }
+
+    fn stereo(&self) -> bool {
+        let Outbound::Live { data, .. } = &self.frame else {
+            return false;
+        };
+        matches!(
+            self.kind,
+            CommandKind::Audio {
+                endpoint: 1..=7,
+                ..
+            }
+        ) && crate::gip::Frame::decode(data).is_some_and(|(frame, rest)| {
+            rest.is_empty() && crate::audio::is_48khz_stereo_period(frame.payload.len())
+        })
+    }
+
+    fn gamepad_rumble(&self) -> bool {
+        matches!(self.kind, CommandKind::Rumble { endpoint: 0, .. })
+            && matches!(self.frame, Outbound::Live { .. })
+    }
+
+    // A missed 8 ms wake can leave the third render just ahead of the
+    // next poll. Keep all three within the existing 24 ms deadline only
+    // for one stereo stream. A motor update can share the first wake.
+    fn stereo_run(&self, pending: &VecDeque<Self>, first: &Self, limit: usize) -> bool {
+        let mut periods = 0;
+        pending.iter().chain([self]).all(|cmd| {
+            if cmd.gamepad_rumble() {
+                return first.fits_with(cmd, limit);
+            }
+            periods += 1;
+            periods <= 3 && cmd.audio_endpoint() == first.audio_endpoint() && cmd.stereo()
+        })
+    }
+
+    // With unrelated commands queued, retain the newest period for
+    // each endpoint so a control reply never waits behind a stream.
+    fn displaced_period(&self, pending: &VecDeque<Self>, limit: usize) -> Option<usize> {
+        if pending.len() < 2 {
+            return None;
+        }
+        let mut oldest = [None::<usize>; 8];
+        for (i, cmd) in pending.iter().chain([self]).enumerate() {
+            let Some(ep) = cmd.audio_endpoint() else {
+                continue;
+            };
+            if let Some(previous) = oldest[ep as usize].replace(i) {
+                return (!self.stereo_run(pending, &pending[previous], limit)).then_some(previous);
+            }
+        }
+        None
+    }
+
+    fn fits_with(&self, other: &Self, limit: usize) -> bool {
+        self.wire_len() + other.wire_len() - PROTECTED_OVERHEAD <= limit
+    }
+
+    // A wake can carry both messages. The controller accepts motor levels
+    // after a complete stereo period. Motor-first playback crackles. Never
+    // reach past a control command, another endpoint or a setup exchange.
+    fn combined(&self, pending: &VecDeque<Self>, limit: usize) -> Option<(usize, Vec<u8>)> {
+        let next = pending.front()?;
+        let (index, audio, motor) = if self.gamepad_rumble() && next.stereo() {
+            (0, next, self)
+        } else if self.stereo() {
+            let (index, motor) = pending
+                .iter()
+                .enumerate()
+                .find(|(_, cmd)| cmd.audio_endpoint() != self.audio_endpoint() || !cmd.stereo())?;
+            if !motor.gamepad_rumble() {
+                return None;
+            }
+            (index, self, motor)
+        } else {
+            return None;
+        };
+        let (Outbound::Live { data: render, .. }, Outbound::Live { data: levels, .. }) =
+            (&audio.frame, &motor.frame)
+        else {
+            return None;
+        };
+        audio
+            .fits_with(motor, limit)
+            .then(|| (index, [render.as_slice(), levels].concat()))
+    }
+
     // Each of these starts a new exchange or releases a one-shot
     // response. Keep intermediate fragments and their ACKs moving.
     fn needs_response(&self, terminator: Option<(u8, u8)>) -> bool {
@@ -95,7 +211,7 @@ impl Command {
                 partial: false,
             } => terminator == Some((command, sequence)),
             CommandKind::SecurityRequest | CommandKind::GetCapabilities => true,
-            CommandKind::Identify | CommandKind::IdentifyRetry(_) => self.frame[1] & 0x40 != 0,
+            CommandKind::Identify | CommandKind::IdentifyRetry(_) => self.protected(),
             _ => false,
         }
     }
@@ -135,10 +251,13 @@ impl Command {
     }
 
     pub(super) fn security_fragment(&self) -> Option<&[u8]> {
-        let data = self.frame.get(26..)?;
+        let Outbound::Ready(frame) = &self.frame else {
+            return None;
+        };
+        let data = frame.get(26..)?;
         // Include the zero-length terminator of a fragmented host key.
         // Security Complete is a separate, non-reliable command (0x20).
-        (self.frame[1] & 0x40 == 0 && matches!(data, [6, 0x30 | 0xf0 | 0xb0 | 0xa0, _, _, ..]))
+        (!self.protected() && matches!(data, [6, 0x30 | 0xf0 | 0xb0 | 0xa0, _, _, ..]))
             .then_some(data)
     }
 }
@@ -197,7 +316,8 @@ impl Peer {
             awaiting_trigger: false,
             null: null.try_into().unwrap(),
             pending: RefCell::new(VecDeque::with_capacity(MAX_PENDING)),
-            dropped_audio_periods: Cell::new(0),
+            audio: Cell::default(),
+            audio_frame_limit: usize::MAX,
             tx_failure: Cell::new(None),
             key: None,
         }
@@ -322,7 +442,7 @@ impl Peer {
                 return;
             }
             self.pending.get_mut().pop_front_if(|cmd| {
-                cmd.kind == CommandKind::IdentifyRetry(request) && cmd.frame[1] & 0x40 == 0
+                cmd.kind == CommandKind::IdentifyRetry(request) && !cmd.protected()
             });
         }
     }
@@ -384,18 +504,21 @@ impl Peer {
         }
         self.awaiting_trigger = false;
         let pending = self.pending.get_mut();
-        // Never replay an expired pulse or audio period after a missed wake.
-        while let Some(stale) = pending.pop_front_if(|command| {
-            matches!(
-                command.kind,
-                CommandKind::Rumble { expires: Some(end), .. }
-                    | CommandKind::Audio { expires: end, .. } if now >= end
-            )
-        }) {
-            if matches!(stale.kind, CommandKind::Audio { .. }) {
-                self.dropped_audio_periods.update(|n| n + 1);
+        // Check both components before combining them. A stop has no expiry.
+        pending.retain(|command| match command.kind {
+            CommandKind::Rumble {
+                expires: Some(end), ..
+            } => now < end,
+            CommandKind::Audio { expires, .. } if now >= expires => {
+                self.audio.get_mut().expired += 1;
+                false
             }
-        }
+            CommandKind::Audio { .. } if command.wire_len() > self.audio_frame_limit => {
+                self.audio.get_mut().oversized += 1;
+                false
+            }
+            _ => true,
+        });
         // Leave room to hear a reply by using the first two wakes after
         // a gap. If the gaps stop, release within one normal ACK interval.
         // Never reorder the queue or extend a protocol deadline.
@@ -417,7 +540,7 @@ impl Peer {
         let identify = self.tx.is_some()
             && self.key.is_none()
             && command.as_ref().is_some_and(|cmd| {
-                cmd.frame[1] & 0x40 == 0
+                !cmd.protected()
                     && matches!(
                         cmd.kind,
                         CommandKind::Identify | CommandKind::IdentifyRetry(_)
@@ -435,11 +558,22 @@ impl Peer {
         }
         let mut null = self.null;
         let diagnostic = self.protected_setup.get().and_then(|_| {
-            let cmd = command.as_ref().filter(|c| c.frame[1] & 0x40 != 0)?;
+            let cmd = command.as_ref().filter(|c| c.protected())?;
             Some(cmd.diagnostic_kind())
         });
-        let frame = match &mut command {
-            Some(cmd) => cmd.frame.as_mut_slice(),
+        let combined = command
+            .as_ref()
+            .and_then(|cmd| cmd.combined(pending, self.audio_frame_limit));
+        let mut encoded;
+        let frame = match command.as_mut().map(|c| &mut c.frame) {
+            Some(Outbound::Ready(frame)) => frame.as_mut_slice(),
+            Some(Outbound::Live { ap, data }) => {
+                let body = combined
+                    .as_ref()
+                    .map_or(data.as_slice(), |(_, bytes)| bytes);
+                encoded = self.encode(*ap, true, body)?;
+                encoded.as_mut_slice()
+            }
             None => &mut null,
         };
         let mut result = self.transmit_at(io, frame, self.choose_rate(rate, io));
@@ -513,6 +647,39 @@ impl Peer {
                 {
                     self.start_sent = true;
                 }
+                if let Some((index, _)) = combined {
+                    self.pending.get_mut().remove(index);
+                    self.audio.get_mut().with_rumble += 1;
+                    self.audio.get_mut().submitted += 1;
+                } else if command
+                    .as_ref()
+                    .is_some_and(|c| c.audio_endpoint().is_some())
+                {
+                    self.audio.get_mut().submitted += 1;
+                }
+                Ok(())
+            }
+            // The monitor can fit the original periods but refuse the pair.
+            // Neither command left the socket. Keep both in their original order.
+            Err(e) if e.raw_os_error() == Some(nix::libc::EMSGSIZE) && combined.is_some() => {
+                self.audio_frame_limit = frame.len() - 1;
+                self.pending.get_mut().push_front(command.unwrap());
+                Ok(())
+            }
+            // A size refusal is permanent for this monitor. Discard just
+            // the oversized render periods without losing input or spending
+            // every subsequent wake on the same failed write.
+            Err(e)
+                if e.raw_os_error() == Some(nix::libc::EMSGSIZE)
+                    && let Some(cmd) = &command
+                    && matches!(cmd.kind, CommandKind::Audio { .. }) =>
+            {
+                self.audio_frame_limit = cmd.wire_len() - 1;
+                self.audio.get_mut().oversized += 1;
+                eprintln!(
+                    "Wi-Fi rejected a {}-byte headset audio frame: {e}",
+                    cmd.wire_len()
+                );
                 Ok(())
             }
             // Only a post-setup empty reply is optional. An explicit
@@ -549,16 +716,16 @@ impl Peer {
         if self.tx_failure.get().is_some() {
             return Ok(());
         }
-        let encode = || self.encode(ap, secure, data);
         let mut pending = self.pending.borrow_mut();
         // GIP's retry clock starts when it submits a fragment. If the pad
         // misses several wake windows, the original can still be queued.
         // Keep its place, and allow normal retries once it has left the queue.
         if !secure
             && matches!(data, [6, ..])
-            && pending
-                .iter()
-                .any(|cmd| cmd.frame[1] & 0x40 == 0 && cmd.frame.get(26..) == Some(data))
+            && pending.iter().any(|cmd| {
+                matches!(&cmd.frame, Outbound::Ready(frame)
+                    if !cmd.protected() && frame.get(26..) == Some(data))
+            })
         {
             return Ok(());
         }
@@ -569,22 +736,11 @@ impl Peer {
             [6, 0x30 | 0xa0, _, _, ..] | [6, SYSTEM, _, 2, 1, 0] if !secure => {
                 CommandKind::SecurityRequest
             }
-            // A new render period supersedes the previous one for this
-            // endpoint. Append it in packet-number order, even after a retry.
             [0x60, flags, _, _, ..] if secure && flags & !7 == SYSTEM => {
                 let endpoint = flags & 7;
-                if let Some(i) = pending.iter().position(|cmd| {
-                    matches!(cmd.kind, CommandKind::Audio { endpoint: other, .. } if other == endpoint)
-                }) {
-                    pending.remove(i);
-                    self.dropped_audio_periods.update(|n| n + 1);
-                }
                 CommandKind::Audio {
                     endpoint,
-                    // The receive loop can service a wake just before the
-                    // next render tick. Allow one interval of jitter. A new
-                    // render still replaces this period immediately.
-                    expires: Instant::now() + 2 * crate::audio::INTERVAL,
+                    expires: Instant::now() + 3 * crate::audio::INTERVAL,
                 }
             }
             // A full gamepad motor update replaces all earlier levels,
@@ -667,12 +823,47 @@ impl Peer {
             }
             _ => CommandKind::Other,
         };
+        // Once a stream message is waiting for a wake, commands behind it
+        // must also get their packet numbers at dispatch, in delivery order.
+        let live = secure
+            && !self.setup
+            && (matches!(kind, CommandKind::Audio { .. } | CommandKind::Rumble { .. })
+                || pending
+                    .iter()
+                    .any(|c| matches!(c.frame, Outbound::Live { .. })));
+        let build = || {
+            if live {
+                if self.key.is_none() {
+                    return Err(io::Error::other("missing Wi-Fi link key"));
+                }
+                Ok(Outbound::Live {
+                    ap,
+                    data: data.to_vec(),
+                })
+            } else {
+                self.encode(ap, secure, data).map(Outbound::Ready)
+            }
+        };
+        let command = Command {
+            frame: build()?,
+            kind,
+        };
+        while let Some(i) = command.displaced_period(&pending, self.audio_frame_limit) {
+            pending.remove(i);
+            self.audio.update(|mut a| {
+                a.superseded += 1;
+                a
+            });
+        }
         // Control commands can reclaim every slot, including both copies
         // of Identify. Never displace a control command to admit audio.
         let slots = 1 + usize::from(identify);
         while pending.len() + slots > MAX_PENDING {
-            if matches!(kind, CommandKind::Audio { .. }) {
-                self.dropped_audio_periods.update(|n| n + 1);
+            if command.audio_endpoint().is_some() {
+                self.audio.update(|mut a| {
+                    a.queue_full += 1;
+                    a
+                });
                 return Ok(());
             }
             let Some(i) = pending
@@ -686,15 +877,17 @@ impl Peer {
                 return Ok(());
             };
             pending.remove(i);
-            self.dropped_audio_periods.update(|n| n + 1);
+            self.audio.update(|mut a| {
+                a.queue_full += 1;
+                a
+            });
         }
 
         // Only primary Identify gets a second wake window. Seal both
         // copies in order with distinct packet numbers. A response
         // cancels the second copy without reclaiming its number.
-        let frame = encode()?;
-        let retry = identify.then(encode).transpose()?;
-        pending.push_back(Command { frame, kind });
+        let retry = identify.then(build).transpose()?;
+        pending.push_back(command);
         if let Some(frame) = retry {
             pending.push_back(Command {
                 frame,

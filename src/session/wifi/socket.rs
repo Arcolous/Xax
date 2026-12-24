@@ -36,6 +36,11 @@ pub(super) fn capture_ended(error: &io::Error) -> bool {
         || matches!(error.raw_os_error(), Some(libc::ENETDOWN | libc::ENODEV))
 }
 
+// AF_PACKET checks the injected datagram against the monitor's MTU.
+// An 8 ms stereo period at 48 kHz can request 1540 bytes of PCM alone,
+// before the GIP, CCMP, QoS and radiotap headers.
+const MONITOR_MTU: u32 = 2048;
+
 pub(super) struct Socket {
     fd: OwnedFd,
     tx: RefCell<Box<[u8; 4096]>>,
@@ -197,6 +202,11 @@ pub(super) fn attach_filter(fd: &OwnedFd, filter: &mut [libc::sock_filter]) -> i
 
 impl Socket {
     pub fn bind(interfaces: Interfaces, mac: Mac) -> io::Result<Self> {
+        // Only the temporary transmit monitor needs this. A driver with a
+        // fixed MTU can still carry input, controls and smaller audio formats.
+        if let Err(e) = super::netlink::set_monitor_mtu(interfaces.monitor, MONITOR_MTU) {
+            eprintln!("Could not set Xbox monitor MTU to {MONITOR_MTU} for headset audio: {e}");
+        }
         let fd = Self::monitor_fd(interfaces.monitor, mac, interfaces.policy.monitor)?;
         // Only Xax's monitor socket bypasses software queueing, including
         // the pairing retry. The station's network qdisc stays unchanged.
@@ -420,10 +430,14 @@ impl Socket {
 // Preserve sequence and ordering throughout. For U-APSD mac80211 uses
 // the rate fields to store the time a frame entered the power-save queue.
 // Leave rate selection to the driver when the controller wakes.
-fn radiotap(setup: bool, driver_rate: bool) -> &'static [u8] {
+fn radiotap(setup: bool, driver_rate: bool, frame_len: usize) -> &'static [u8] {
     match driver_rate {
         true => &[0, 0, 10, 0, 0, 0x80, 0, 0, 0x30, 0],
         false if setup => &[0, 0, 12, 0, 4, 0x80, 0, 0, 12, 0, 0x30, 0],
+        // Full 48 kHz stereo periods exceed 1500 bytes. At HT MCS 2
+        // they still take under 1 ms and require fewer retries than
+        // at the MCS 6 rate used for short controller commands.
+        false if frame_len > 1500 => &[0, 0, 13, 0, 0, 0x80, 8, 0, 0x30, 0, 7, 0, 2],
         false => &[0, 0, 13, 0, 0, 0x80, 8, 0, 0x30, 0, 7, 0, 6],
     }
 }
@@ -491,7 +505,7 @@ impl Air for Socket {
     }
 
     fn transmit(&self, frame: &[u8], setup: bool, driver_rate: bool) -> io::Result<()> {
-        let result = self.inject(radiotap(setup, driver_rate), frame, setup);
+        let result = self.inject(radiotap(setup, driver_rate, frame.len()), frame, setup);
         if setup
             && frame.first() == Some(&0x88)
             && frame.get(26..28) == Some(&[4, crate::gip::SYSTEM])
@@ -508,6 +522,30 @@ mod tests {
     use super::*;
     use crate::wire::{self, tests::AP};
     use std::os::unix::net::UnixDatagram;
+
+    #[test]
+    fn monitor_mtu_fits_the_largest_protected_headset_period() -> io::Result<()> {
+        use super::super::{Peer, ccmp};
+        use crate::gip::{SYSTEM, packet};
+
+        let mut peer = Peer::new(AP, [2; 6], ControllerDelivery::HostManaged);
+        peer.key = Some(ccmp::Key::new(&[1; 16], 1)?);
+        // 384 stereo frames, a clock correction frame and a motor update.
+        let mut audio = packet(0x60, SYSTEM | 1, 1, &[0; 385 * 4]);
+        audio.extend(packet(9, 0, 1, &crate::gamepad::stop_rumble()));
+        let frame = peer.encode(AP, true, &audio)?;
+        for driver_rate in [false, true] {
+            let rt = radiotap(false, driver_rate, frame.len());
+            let size = rt.len() + frame.len();
+            assert!(size > 1500 && size <= MONITOR_MTU as usize);
+            if driver_rate {
+                assert_eq!(rt, radiotap(false, true, 26));
+            } else {
+                assert_eq!(rt[12], 2);
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     #[ignore = "requires Linux Unix datagrams and SO_ATTACH_FILTER"]
@@ -588,19 +626,19 @@ mod tests {
         let play = wire::frame(0x4288, AP, peer, &[6; 55]);
         let null = wire::frame(0x02c8, AP, peer, &[0, 0]);
         let retry = wire::frame(0x70, AP, peer, &wire::PAIR_RESPONSE);
-        let full = vec![0xab; 4096 - radiotap(false, false).len()];
+        let full = vec![0xab; 4096 - radiotap(false, false, 4096).len()];
         for (rt, frame) in [
-            (radiotap(false, false), &full),
-            (radiotap(true, false), &setup),
-            (radiotap(false, false), &play),
-            (radiotap(false, false), &null),
+            (radiotap(false, false, full.len()), &full),
+            (radiotap(true, false, setup.len()), &setup),
+            (radiotap(false, false, play.len()), &play),
+            (radiotap(false, false, null.len()), &null),
             (PAIR_RADIOTAP, &retry),
         ] {
             send_monitor(&tx, &mut scratch, rt, frame)?;
             let n = rx.recv(&mut received)?;
             assert_eq!(&received[..n], [rt, frame].concat());
         }
-        assert!(send_monitor(&tx, &mut scratch, radiotap(false, false), &[0; 4084]).is_err());
+        assert!(send_monitor(&tx, &mut scratch, radiotap(false, false, 4084), &[0; 4084]).is_err());
         assert_eq!(
             rx.recv(&mut received).unwrap_err().kind(),
             io::ErrorKind::WouldBlock
@@ -625,12 +663,15 @@ mod tests {
     #[test]
     fn setup_selects_the_basic_rate_only_until_input_is_ready() {
         for setup in [true, false] {
-            assert_eq!(radiotap(setup, true), [0, 0, 10, 0, 0, 0x80, 0, 0, 0x30, 0]);
+            assert_eq!(
+                radiotap(setup, true, 26),
+                [0, 0, 10, 0, 0, 0x80, 0, 0, 0x30, 0]
+            );
         }
-        let startup = radiotap(true, false);
+        let startup = radiotap(true, false, 32);
         assert_eq!(startup.len(), usize::from(startup[2]));
         assert_eq!(&startup[4..], &[4, 0x80, 0, 0, 12, 0, 0x30, 0]);
-        let playing = radiotap(false, false);
+        let playing = radiotap(false, false, 56);
         assert_eq!(playing.len(), usize::from(playing[2]));
         assert_eq!(&playing[4..], &[0, 0x80, 8, 0, 0x30, 0, 7, 0, 6]);
     }

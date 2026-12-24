@@ -999,7 +999,7 @@ impl<T: Air> Wireless for Wifi<T> {
         station
             .pending
             .borrow_mut()
-            .retain(|cmd| cmd.frame[1] & 0x40 != 0);
+            .retain(peer::Command::protected);
         Ok(true)
     }
     fn gip(&self, id: u8, peer: Mac, secure: bool, data: &[u8]) -> io::Result<()> {
@@ -1347,9 +1347,7 @@ impl<T: Air> Session<'_, Wifi<T>> {
                 }
                 peer.setup = false;
                 peer.next_empty.get_or_insert(now);
-                client
-                    .rx_stats
-                    .sample_wifi(now, peer.dropped_audio_periods.get());
+                client.rx_stats.sample_wifi(now, peer.audio.get());
             } else if peer.delivery == ControllerDelivery::HostManaged
                 && peer.next_empty.is_none()
                 && ((competing && peer.start_sent) || client.setup_retrying(now))
@@ -1376,7 +1374,7 @@ impl Session<'_, Wifi<socket::Socket>> {
         status: &mut status::Server,
         mut observe: impl FnMut(&mut Self, Instant) -> io::Result<bool>,
     ) -> io::Result<()> {
-        let mut maintenance = super::Maintenance::start(&self.bonds)?;
+        let mut maintenance = super::Maintenance::start(&self.bonds, None)?;
         let mut next_power = Instant::now();
         let mut data = [0; 4096];
         while !stop.load(Ordering::Relaxed) && !guard.ended() {
@@ -1408,7 +1406,7 @@ impl Session<'_, Wifi<socket::Socket>> {
                     return Ok(());
                 }
                 if !prioritize_input {
-                    maintenance.update(self, now)?;
+                    maintenance.update(self, now, None)?;
                 }
                 self.confirm_channel(guard);
                 next_power = now + power::POLL;
@@ -1437,7 +1435,7 @@ impl Session<'_, Wifi<socket::Socket>> {
                 None => (),
             }
             if prioritize_input {
-                maintenance.update(self, Instant::now())?;
+                maintenance.update(self, Instant::now(), None)?;
             }
             maintenance.poll(&mut self.bonds)?;
             self.tick()?;

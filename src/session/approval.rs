@@ -101,7 +101,7 @@ impl Endpoint {
         };
         self.defer_activation = false;
         self.battery.identify(identity);
-        self.activate(route, identity, profile, &data)
+        self.activate(route, identity, None, profile, &data)
     }
 }
 

@@ -8,6 +8,15 @@ use std::{
 
 pub(crate) const INTERVAL: Duration = Duration::from_millis(8);
 const RETRY: Duration = Duration::from_secs(1);
+
+pub(crate) fn is_48khz_stereo_period(bytes: usize) -> bool {
+    Format {
+        rate: 48000,
+        channels: 2,
+    }
+    .accepts_render(bytes)
+}
+
 #[derive(Clone, Copy)]
 struct Format {
     rate: u32,
@@ -23,14 +32,28 @@ impl Format {
             channels: usize::from(n % 2) + 1,
         })
     }
+    fn frame(self) -> usize {
+        self.channels * 2
+    }
     fn period(self) -> usize {
-        self.rate as usize * self.channels * 2 * 8 / 1000
+        self.rate as usize * self.frame() * 8 / 1000
+    }
+    fn accepts_render(self, bytes: usize) -> bool {
+        bytes.abs_diff(self.period()) <= self.frame() && bytes.is_multiple_of(self.frame())
+    }
+    fn accepts_capture(self, bytes: usize) -> bool {
+        // The Series jack delivers 190 to 192 frames at 24 kHz while
+        // still requesting 384 stereo frames at 48 kHz. Check the two
+        // directions independently and never forward partial samples.
+        let shortest = (self.rate as usize * 190 / 24000) * self.frame();
+        bytes.is_multiple_of(self.frame()) && (shortest..=self.period()).contains(&bytes)
     }
 }
 
 pub enum Action {
     Configure(Vec<u8>),
     Start,
+    Volume([u8; 8]),
     Render(Vec<u8>),
 }
 pub struct Audio {
@@ -38,6 +61,8 @@ pub struct Audio {
     formats: Vec<[u8; 2]>,
     selected: [u8; 2],
     chat: bool,
+    jack: bool,
+    setup_gain: bool,
     awaiting_format: bool,
     attempts: u8,
     due: Instant,
@@ -64,6 +89,8 @@ impl Audio {
             formats,
             selected,
             chat,
+            jack: device == (0x045e, 0x02f6),
+            setup_gain: false,
             awaiting_format: false,
             attempts: 0,
             due: now,
@@ -109,9 +136,16 @@ impl Audio {
             data
         };
         if self.running && self.mixer.update(volume) {
-            self.started = true;
+            self.start_stream(now);
         }
         None
+    }
+
+    fn start_stream(&mut self, now: Instant) {
+        if !self.started {
+            self.started = true;
+            self.next_render = now;
+        }
     }
 
     pub fn mixer_request(
@@ -121,10 +155,18 @@ impl Audio {
         now: Instant,
     ) -> Result<[u8; 8], &'static str> {
         let stereo = Format::decode(self.selected[1]).is_some_and(|f| f.channels == 2);
-        self.mixer.set(name, value, stereo, now)
+        let request = self.mixer.set(name, value, stereo, now)?;
+        if matches!(name, "speaker" | "microphone") {
+            self.setup_gain = false;
+        }
+        Ok(request)
     }
-    pub fn attach(&mut self, address: String, model: &str, now: Instant) {
-        self.desktop = Some(Desktop::new(address, model, now));
+    pub fn attach(&mut self, address: String, model: &str, owner: u64, now: Instant) {
+        // Use a stable desktop profile without publishing a device serial.
+        let digest = openssl::sha::sha256(&owner.to_le_bytes());
+        let profile = crate::hex(&digest[..10]);
+        self.desktop = Some(Desktop::new(address, model, profile, now));
+        self.setup_gain = self.jack;
     }
 
     #[cfg(test)]
@@ -142,7 +184,9 @@ impl Audio {
             return;
         };
         let [capture, render] = self.selected.map(Format::decode);
-        if !self.running || samples.len() != capture.map_or(0, Format::period) {
+        if !self.running
+            || !capture.map_or(samples.is_empty(), |f| f.accepts_capture(samples.len()))
+        {
             return;
         }
         if let Some(desktop) = &mut self.desktop
@@ -152,13 +196,12 @@ impl Audio {
         }
         if let Some(format) = render {
             let bytes = usize::from(u16::from_le_bytes(*rate));
-            let frame = format.channels * 2;
-            if bytes.abs_diff(format.period()) <= frame && bytes.is_multiple_of(frame) {
+            if format.accepts_render(bytes) {
                 self.flow = bytes;
             }
         }
         // Capture confirms START even if the volume report hasn't arrived.
-        self.started = true;
+        self.start_stream(now);
     }
 
     pub fn status(&self) -> crate::status::Audio {
@@ -177,10 +220,25 @@ impl Audio {
     }
 
     pub fn tick(&mut self, now: Instant) -> io::Result<Option<Action>> {
-        if self.running
+        if self.started
             && let Some(desktop) = &mut self.desktop
         {
-            desktop.service(self.selected, now);
+            let levels = if self.jack {
+                self.mixer.desktop_levels()
+            } else {
+                [100; 2]
+            };
+            desktop.service(self.selected, levels, now);
+            if self.setup_gain
+                && desktop.ready()
+                && self.mixer.mutes(now).is_some_and(|m| !m.pending)
+            {
+                let (mic, speaker) = desktop.streams();
+                self.setup_gain = false;
+                if let Some(request) = self.mixer.desktop_gain(mic, speaker, now) {
+                    return Ok(Some(Action::Volume(request)));
+                }
+            }
         }
         if !self.started && now >= self.due {
             if self.running {
@@ -214,7 +272,10 @@ impl Audio {
             self.next_render + INTERVAL
         };
         let mut data = vec![0; self.flow];
-        let frame = Format::decode(self.selected[1]).unwrap().channels * 2;
+        let frame = Format::decode(self.selected[1]).unwrap().frame();
+        // START keeps both directions clocked until STOP or unplug. When
+        // PipeWire suspends its sink, the controller still needs each
+        // negotiated period. Omitting it can take the whole pad offline.
         self.desktop
             .as_mut()
             .unwrap()
@@ -276,6 +337,137 @@ mod tests {
     }
 
     #[test]
+    fn headset_desktop_manages_only_writable_jack_gains_once() -> io::Result<()> {
+        use nix::{fcntl::OFlag, unistd::pipe2};
+
+        for (product, speaker, mic, expected) in [
+            (0x02f6, 198, 168, Some([100, 100])),
+            (0x02f6, 70, 168, Some([70, 100])),
+            (0x02f6, 198, 40, Some([100, 40])),
+            (0x02f6, 128, 228, None),
+            (0x02f6, 70, 40, None),
+            (0x0b17, 198, 168, None),
+        ] {
+            let now = Instant::now();
+            let mut audio = Audio::new(&[9, 16], (0x045e, product), now).unwrap();
+            audio.tick(now)?;
+            audio.control(&[2, 9, 16], now);
+            audio.control(&[3, 135, speaker, 173, mic, 162, 0, 0], now);
+            if speaker == 198 && mic == 168 {
+                assert_eq!(audio.mixer.desktop_levels(), [40, 70]);
+            }
+            audio.attach("test".into(), "Test headset", 1, now);
+            let (_reader, capture) = pipe2(OFlag::O_NONBLOCK | OFlag::O_CLOEXEC)?;
+            let (playback, _writer) = pipe2(OFlag::O_NONBLOCK | OFlag::O_CLOEXEC)?;
+            audio.attach_test_pipes(Some(capture.into()), Some(playback.into()), now);
+            assert!(matches!(audio.tick(now)?, Some(Action::Render(_))));
+            let action = audio.tick(now + RETRY)?;
+            if let Some([out, input]) = expected {
+                let Some(Action::Volume(request)) = action else {
+                    panic!("missing jack levels")
+                };
+                assert_eq!(request, [3, 7, out, 45, input, 34, 0, 0]);
+            } else {
+                assert!(matches!(action, Some(Action::Render(_))));
+            }
+            audio.control(&[3, 135, 190, 173, 154, 162, 0, 0], now + RETRY);
+            assert!(matches!(
+                audio.tick(now + RETRY * 2)?,
+                Some(Action::Render(_))
+            ));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn suspended_stereo_sink_keeps_the_negotiated_stream_until_audio_resumes() -> io::Result<()> {
+        use nix::{fcntl::OFlag, unistd::pipe2};
+        use std::{fs::File, io::Write};
+
+        let now = Instant::now();
+        let mut audio = Audio::new(&[9, 16], (0x045e, 0x02f6), now).unwrap();
+        audio.tick(now)?;
+        audio.control(&[2, 9, 16], now);
+        let (read, write) = pipe2(OFlag::O_NONBLOCK | OFlag::O_CLOEXEC)?;
+        let mut speaker = File::from(write);
+        audio.attach_test_pipes(None, Some(read.into()), now);
+        let mut capture = [0; 382];
+        capture[..2].copy_from_slice(&1536u16.to_le_bytes());
+        // Simulate an idle desktop beyond the observed disconnect window.
+        for i in 0..4000 {
+            let at = now + INTERVAL * i;
+            audio.capture(&capture, at);
+            assert!(matches!(audio.tick(at)?, Some(Action::Render(v)) if v == [0; 1536]));
+            assert!(audio.tick(at)?.is_none());
+        }
+        let stereo = [1, 2, 3, 4].repeat(384);
+        speaker.write_all(&stereo)?;
+        assert!(
+            matches!(audio.tick(now + INTERVAL * 4000)?, Some(Action::Render(v)) if v == stereo)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn short_wireless_periods_keep_the_negotiated_sample_rates() -> io::Result<()> {
+        use nix::{fcntl::OFlag, unistd::pipe2};
+        use std::{
+            fs::File,
+            io::{Read, Write},
+        };
+
+        let now = Instant::now();
+        let mut audio = Audio::new(&[9, 16, 9, 9], (0x045e, 0x02f6), now).unwrap();
+        assert!(matches!(audio.tick(now)?, Some(Action::Configure(v)) if v == [2, 9, 16]));
+        assert!(matches!(
+            audio.control(&[2, 9, 16], now),
+            Some(Action::Start)
+        ));
+        let (capture_read, capture_write) = pipe2(OFlag::O_NONBLOCK | OFlag::O_CLOEXEC)?;
+        let (render_read, render_write) = pipe2(OFlag::O_NONBLOCK | OFlag::O_CLOEXEC)?;
+        let mut microphone = File::from(capture_read);
+        let mut headphones = File::from(render_write);
+        audio.attach_test_pipes(Some(capture_write.into()), Some(render_read.into()), now);
+
+        // Short mic packets can request a full period or a clock correction.
+        for (i, (frames, requested)) in [(190, 384), (190, 383), (192, 384), (190, 385)]
+            .into_iter()
+            .enumerate()
+        {
+            let at = now + INTERVAL * i as u32;
+            let pcm = vec![i as u8 + 1; frames * 2];
+            let speaker = vec![i as u8 + 5; requested * 4];
+            let mut packet = (speaker.len() as u16).to_le_bytes().to_vec();
+            packet.extend_from_slice(&pcm);
+            headphones.write_all(&speaker)?;
+            audio.capture(&packet, at);
+            let mut captured = [0; 400];
+            let n = microphone.read(&mut captured)?;
+            assert_eq!(&captured[..n], pcm);
+            assert!(matches!(audio.tick(at)?, Some(Action::Render(v)) if v == speaker));
+            assert!(audio.tick(at + Duration::from_millis(1))?.is_none());
+        }
+        // Truncation and partial samples must not clock the headset.
+        for len in [0, 2, 378, 379, 381, 400] {
+            let mut packet = 1536u16.to_le_bytes().to_vec();
+            packet.resize(2 + len, 0);
+            audio.capture(&packet, now + INTERVAL * 4);
+            assert_eq!(audio.flow, 1540);
+            assert_eq!(
+                microphone.read(&mut [0; 1]).unwrap_err().kind(),
+                io::ErrorKind::WouldBlock
+            );
+        }
+        for request in [0u16, 1, 1520, 1535, 1544, u16::MAX] {
+            let mut packet = request.to_le_bytes().to_vec();
+            packet.resize(382, 1);
+            audio.capture(&packet, now + INTERVAL * 4);
+            assert_eq!(audio.flow, 1540);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn capture_before_volume_leaves_mixer_unknown() -> io::Result<()> {
         let now = Instant::now();
         let mut audio = Audio::new(&[5, 5], (0, 0), now).unwrap();
@@ -283,7 +475,8 @@ mod tests {
         audio.control(&[2, 5, 5], now);
         audio.attach_test_pipes(None, None, now);
         audio.capture(&[0; 258], now);
-        assert!(matches!(audio.tick(now)?, Some(Action::Render(_))));
+        assert!(matches!(audio.tick(now)?, Some(Action::Render(v)) if v == [0; 256]));
+        assert_eq!(audio.render_deadline(), Some(now + INTERVAL));
         let waiting = "waiting for the headset volume report";
         assert_eq!(audio.mixer.info(), Err(waiting));
         assert_eq!(audio.mixer_request("speaker", "30", now), Err(waiting));
@@ -341,10 +534,18 @@ mod tests {
         writer.write_all(&[12; 254])?;
         assert!(matches!(speaker.tick(now)?, Some(Action::Render(v)) if v == [12;254]));
         assert!(speaker.status().playback && !speaker.status().microphone);
-        drop(writer);
-        assert!(matches!(speaker.tick(now+INTERVAL)?, Some(Action::Render(v)) if v == [0;254]));
-        assert!(!speaker.status().playback);
+        assert!(matches!(speaker.tick(now + INTERVAL)?, Some(Action::Render(v)) if v == [0;254]));
+        assert!(speaker.status().playback);
+        writer.write_all(&[0; 254])?;
         assert!(matches!(speaker.tick(now+INTERVAL*2)?, Some(Action::Render(v)) if v == [0;254]));
+        drop(writer);
+        assert!(
+            matches!(speaker.tick(now + INTERVAL * 3)?, Some(Action::Render(v)) if v == [0;254])
+        );
+        assert!(!speaker.status().playback);
+        assert!(
+            matches!(speaker.tick(now + INTERVAL * 4)?, Some(Action::Render(v)) if v == [0;254])
+        );
         Ok(())
     }
 }

@@ -405,11 +405,31 @@ impl Wireless {
                 rate.intervals
             )?;
         }
-        if let Some(dropped) = self.dropped_audio_periods.filter(|&n| n > 0) {
-            writeln!(
+        if let Some(dropped) = self
+            .dropped_audio_periods
+            .filter(|&n| n > 0 || self.audio_delivery.is_some())
+        {
+            write!(
                 out,
                 "      Audio        Dropped playback periods · {dropped}"
             )?;
+            if let Some(a) = &self.audio_delivery {
+                write!(
+                    out,
+                    " · {} submitted · {} with rumble",
+                    a.submitted, a.with_rumble
+                )?;
+            }
+            writeln!(out)?;
+            if dropped > 0
+                && let Some(a) = &self.audio_delivery
+            {
+                writeln!(
+                    out,
+                    "                   {} superseded · {} expired · {} queue full · {} oversized",
+                    a.superseded, a.expired, a.queue_full, a.oversized
+                )?;
+            }
         }
         if let Some(d) = &self.driver_delay {
             writeln!(

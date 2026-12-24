@@ -17,7 +17,7 @@ struct Sample {
 
 #[derive(Default)]
 pub(in crate::session) struct Meter {
-    pub dropped_audio_periods: u64,
+    pub audio: crate::status::AudioDelivery,
     wakes: u64,
     last: Option<Instant>,
     gaps: VecDeque<u64>,

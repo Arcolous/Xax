@@ -242,7 +242,7 @@ cargo fmt --check
 | Shared radio checks without hardware | `bash tests/wifi-isolate.sh --check` | Cached Rust dependencies and Python 3 |
 | Wi-Fi compatibility, MT7922 safeguards and simulated driver failures | `bash tests/wifi-hwsim.sh --check` | Cached Rust dependencies. No radio or elevated privileges required. |
 | Linux packet filters, exact monitor writes and kernel receive timestamps | `cargo test --offline --locked --bin xax -- --ignored linux_wifi_filter linux_wifi_observer` | Local Unix datagrams with `SO_ATTACH_FILTER` and `SO_TIMESTAMPNS`. No radio required. |
-| Headset playback, capture and mixing | `bash tests/headset-audio.sh` | PipeWire, pw-cat, pw-link, WirePlumber 0.5+ and dbus-daemon |
+| Headset playback, capture and mixing | `bash tests/headset-audio.sh` | PipeWire with the pipe-tunnel module, pw-cli with --monitor, pw-dump, pw-link, WirePlumber 0.5+ and dbus-daemon |
 
 ### Series controller startup
 

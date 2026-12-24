@@ -1,7 +1,7 @@
 //! Choose the first stop of a closed reconnect scan from observed link health.
 //! Never interrupt a controller or retune a computer's Wi-Fi connection.
 use super::{
-    Client, ReconnectChannel, Session, Wireless,
+    Bonds, Client, Mac, ReconnectChannel, Session, Wireless,
     diagnostics::{HEALTH_PERIOD, ms},
 };
 use crate::status::{
@@ -9,13 +9,70 @@ use crate::status::{
 };
 use std::{
     collections::BTreeMap,
-    io,
+    fs::File,
+    io::{self, Read, Write},
+    os::unix::fs::OpenOptionsExt,
+    path::{Path, PathBuf},
     time::{Duration, Instant},
 };
 
 const RECENT: Duration = Duration::from_secs(120);
 const COOLDOWN: Duration = Duration::from_secs(30);
 const LOCAL_DELAY_US: u64 = 10_000;
+
+// A tuning hint is disposable. Keep it separate from controller credentials
+// so an unreadable hint can never prevent authentication or change a bond.
+pub(super) struct Channel {
+    path: PathBuf,
+    pub last: Option<u8>,
+}
+
+impl Channel {
+    pub(super) fn load(bonds: &Bonds, radio: Mac) -> Self {
+        let path = bonds.channel_path(radio);
+        let last = Self::read(&path).unwrap_or_else(|e| {
+            if e.kind() != io::ErrorKind::NotFound {
+                eprintln!("Cannot read the saved radio channel: {e}");
+            }
+            None
+        });
+        Self { path, last }
+    }
+
+    fn read(path: &Path) -> io::Result<Option<u8>> {
+        let input = File::options()
+            .read(true)
+            .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
+            .open(path)?;
+        let meta = input.metadata()?;
+        if !meta.is_file() || !(1..=4).contains(&meta.len()) {
+            return Ok(None);
+        }
+        let mut text = String::new();
+        input.take(5).read_to_string(&mut text)?;
+        let number = text.strip_suffix('\n').unwrap_or(&text);
+        Ok(number
+            .parse::<u8>()
+            .ok()
+            .filter(|ch| ch.to_string() == number))
+    }
+
+    // Only background workers write hints, never the input loop.
+    pub fn remember(&mut self, channel: u8) {
+        if channel == 0 || self.last == Some(channel) {
+            return;
+        }
+        self.last = Some(channel);
+        if let Err(e) = self.store(channel) {
+            eprintln!("Cannot save radio channel {channel}: {e}");
+        }
+    }
+
+    fn store(&self, channel: u8) -> io::Result<()> {
+        crate::bonds::replace_state_file(&self.path, |file| writeln!(file, "{channel}"))?;
+        File::open(self.path.parent().unwrap())?.sync_all()
+    }
+}
 
 #[derive(Default)]
 pub(super) struct Optimizer {
