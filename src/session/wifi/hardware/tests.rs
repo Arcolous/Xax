@@ -5,6 +5,7 @@ pub const FULL_TX: TxCapabilities = TxCapabilities {
     new_station: true,
     ap_uapsd: true,
     basic_rates: [true; 2],
+    stereo_rates: [true; 2],
 };
 
 // Feed the production selector in the controller and sharing simulations.

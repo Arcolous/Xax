@@ -219,6 +219,10 @@ impl Audio {
         (self.started && self.flow != 0 && self.desktop.is_some()).then_some(self.next_render)
     }
 
+    pub(crate) fn rendering_stereo(&self) -> bool {
+        self.render_deadline().is_some() && is_48khz_stereo_period(self.flow)
+    }
+
     pub fn tick(&mut self, now: Instant) -> io::Result<Option<Action>> {
         if self.started
             && let Some(desktop) = &mut self.desktop

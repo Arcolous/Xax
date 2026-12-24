@@ -229,6 +229,7 @@ fn enrollment(
             basic_rates: [true; 2],
             new_station: intel || poll_stall || matches!(miss, Miss::Station | Miss::PowerOn),
             ap_uapsd: intel || miss == Miss::PowerOn,
+            ..TxCapabilities::default()
         };
         if let Some((_, go)) = shared_plan {
             radio.shared = true;

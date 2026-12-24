@@ -1286,6 +1286,23 @@ impl<T: Air> Session<'_, Wifi<T>> {
         Ok(())
     }
 
+    // The basic rate belongs to the whole Xbox AP. Keep discovery at
+    // 6 Mb/s, including when another player already has a headset.
+    fn stereo_active(&self) -> bool {
+        self.r.io.policy().fixed_stereo[pairing::band(self.r.channel())]
+            && self.pair.opened_at.is_none()
+            && self.pair.candidate.is_none()
+            && !self.r.peers.values().any(|peer| peer.setup)
+            && self.clients.0.values().any(|client| {
+                client.connected()
+                    && client.endpoints.values().any(|ep| {
+                        ep.audio
+                            .as_ref()
+                            .is_some_and(crate::audio::Audio::rendering_stereo)
+                    })
+            })
+    }
+
     // Signal a loss of established input to the shared-radio guard only
     // when reception times out. Failed setup and local teardown are unrelated.
     fn expire_wifi(&mut self, now: Instant) -> io::Result<bool> {
@@ -1440,6 +1457,7 @@ impl Session<'_, Wifi<socket::Socket>> {
             maintenance.poll(&mut self.bonds)?;
             self.tick()?;
             self.service(control.as_deref_mut(), Some(status), Instant::now())?;
+            self.r.io.set_stereo(self.stereo_active());
             // Process disconnects, expired invitations and control commands
             // before admitting a peer whose station ACK just arrived.
             if self.r.stations.installing() && !stop.load(Ordering::Relaxed) && !guard.ended() {

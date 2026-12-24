@@ -40,6 +40,9 @@ pub(super) struct TxCapabilities {
     pub new_station: bool,
     pub ap_uapsd: bool,
     pub basic_rates: [bool; 2],
+    // Private control protocol plus 24 Mb/s support, per Xbox band.
+    #[serde(default)]
+    pub stereo_rates: [bool; 2],
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -104,6 +107,7 @@ pub(super) struct RadioPolicy {
     pub reception: ReceptionCheck,
     pub delivery: ControllerDelivery,
     pub driver_rate: bool,
+    pub fixed_stereo: [bool; 2],
     pub prepare_first_pairing: bool,
     pub retry_missed_pairing: bool,
     pub feedback: Feedback,
@@ -126,6 +130,7 @@ impl RadioPolicy {
         reception: ReceptionCheck::Standard,
         delivery: ControllerDelivery::HostManaged,
         driver_rate: false,
+        fixed_stereo: [false; 2],
         prepare_first_pairing: false,
         retry_missed_pairing: false,
         feedback: Feedback::MonitorOnly,
@@ -142,6 +147,7 @@ impl RadioPolicy {
         reception: ReceptionCheck::Standard,
         delivery: ControllerDelivery::HostManaged,
         driver_rate: false,
+        fixed_stereo: [false; 2],
         prepare_first_pairing: false,
         retry_missed_pairing: false,
         feedback: Feedback::TryNl80211,

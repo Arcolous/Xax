@@ -432,6 +432,7 @@ pub(in crate::session::wifi) fn simulated() -> Fixture {
         new_station: true,
         ap_uapsd: true,
         basic_rates: [true, true],
+        ..TxCapabilities::default()
     };
     card.beacon_tu = Some(100);
     card

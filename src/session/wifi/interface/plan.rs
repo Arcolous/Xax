@@ -908,7 +908,7 @@ impl Plan {
         step(Step::StartAp);
         interfaces
             .channels
-            .start_ap(&interfaces.nl, channel, false)?;
+            .start_ap(&interfaces.nl, channel, false, interfaces.policy)?;
         interfaces.check()?;
         if diagnostics {
             interfaces.nl.setup_diagnostics(false);

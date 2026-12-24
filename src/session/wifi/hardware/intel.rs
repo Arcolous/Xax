@@ -42,6 +42,7 @@ mod tests {
                         new_station,
                         ap_uapsd,
                         basic_rates,
+                        ..TxCapabilities::default()
                     };
                     let delivery = if new_station && ap_uapsd {
                         ControllerDelivery::DriverUapsd

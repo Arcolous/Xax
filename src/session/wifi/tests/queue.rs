@@ -1,6 +1,75 @@
 use super::*;
 
 #[test]
+fn mt7922_stereo_follows_streams_and_yields_to_setup() -> io::Result<()> {
+    let mut radio = Wifi::new(AP, vec![44, 1], Recording::default());
+    radio.io.policy = mt7922_card().card_policy(TxCapabilities {
+        stereo_rates: [false, true],
+        ..FULL_TX
+    });
+    let mut s = Session::new(
+        &mut radio,
+        false,
+        Instant::now(),
+        Bonds::fixture([FIRST, SECOND]),
+    );
+    connect(&mut s, 1, FIRST, 1)?;
+    let now = Instant::now();
+    s.expire_wifi(now)?;
+    assert!(!s.stereo_active());
+    let headset = |format: u8| -> io::Result<crate::session::Endpoint> {
+        let mut audio = crate::audio::Audio::new(&[0, format], (0, 0), now).unwrap();
+        audio.tick(now)?;
+        audio.control(&[2, 0, format], now);
+        audio.attach_test_pipes(None, Some(std::fs::File::open("/dev/zero")?), now);
+        audio.capture(&1536u16.to_le_bytes(), now);
+        Ok(crate::session::Endpoint {
+            audio: Some(audio),
+            ..Default::default()
+        })
+    };
+    s.clients
+        .0
+        .get_mut(&1)
+        .unwrap()
+        .endpoints
+        .insert(1, headset(5)?);
+    assert!(!s.stereo_active());
+    s.clients
+        .0
+        .get_mut(&1)
+        .unwrap()
+        .endpoints
+        .insert(1, headset(16)?);
+    assert!(s.stereo_active());
+    s.r.selected = 1;
+    assert!(!s.stereo_active());
+    s.r.selected = 0;
+    s.pair.start(now);
+    assert!(!s.stereo_active());
+    s.pair.close();
+    assert!(s.stereo_active());
+    connect(&mut s, 2, SECOND, 2)?;
+    assert!(!s.stereo_active());
+    s.expire_wifi(Instant::now())?;
+    assert!(s.stereo_active());
+    s.clients
+        .0
+        .get_mut(&2)
+        .unwrap()
+        .endpoints
+        .insert(2, headset(16)?);
+    s.clients.0.get_mut(&1).unwrap().endpoints.remove(&1);
+    assert!(s.stereo_active());
+    s.r.io.policy = RadioPolicy::REFERENCE;
+    assert!(!s.stereo_active());
+    s.r.io.policy = mt7922_card().card_policy(FULL_TX);
+    s.clients.0.get_mut(&2).unwrap().endpoints.remove(&2);
+    assert!(!s.stereo_active());
+    Ok(())
+}
+
+#[test]
 fn only_a_fresh_uplink_services_its_own_protected_queue() -> io::Result<()> {
     let mut radio = Wifi::new(AP, vec![36], Recording::default());
     let mut s = Session::new(

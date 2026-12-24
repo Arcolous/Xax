@@ -76,6 +76,7 @@ const STA_FLAGS2: u16 = 67;
 const PRIVACY: u16 = 70;
 const TX_FRAME_TYPES: u16 = 99;
 const FRAME_TYPE: u16 = 101;
+const CONTROL_PORT_ETHERTYPE: u16 = 102;
 const WOWLAN_TRIGGERS_SUPPORTED: u16 = 118;
 const COMBINATIONS: u16 = 120;
 const SOFTWARE: u16 = 121;
@@ -94,6 +95,10 @@ const AP: u32 = 3;
 const MONITOR: u32 = 6;
 const P2P_GO: u32 = 9;
 pub(super) const XBOX_BEACON_TU: u16 = 100;
+// ETH_P_802_EX1, local to the private AP and its AF_PACKET metadata.
+pub(super) const GIP_PROTOCOL: u16 = 0x88b5;
+const SETUP_RATE: u8 = 12; // 6 Mb/s in 500 kb/s units
+const STEREO_RATE: u8 = 48; // 24 Mb/s
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub(super) enum Mode {
@@ -1268,7 +1273,7 @@ impl Interfaces {
             scan,
             |ch| {
                 self.channels.station.can_tune()?;
-                self.channels.start_ap(&self.nl, ch, pairing)
+                self.channels.start_ap(&self.nl, ch, pairing, self.policy)
             },
             || {
                 // STOP_AP already succeeded. Recheck the parent, monitor and
@@ -1296,7 +1301,14 @@ impl Interfaces {
 
     pub fn pairing(&self, enabled: bool) -> io::Result<()> {
         let channel = *self.channels.channel.lock().unwrap();
-        self.channels.beacon(&self.nl, channel, enabled, false)
+        self.nl
+            .apply(SET_BEACON, &self.channels.beacon(channel, enabled))
+    }
+
+    pub(super) fn stereo_rate(&self, active: bool) -> io::Result<()> {
+        let rate = if active { STEREO_RATE } else { SETUP_RATE };
+        self.nl
+            .apply_immediate(SET_BSS, &basic_rate(self.channels.ap, rate))
     }
 }
 
@@ -1366,6 +1378,13 @@ pub(super) fn restart_scan(
     })
 }
 
+fn basic_rate(ap: u32, rate: u8) -> Attributes {
+    let mut rates = Attributes::default();
+    rates.number(IFINDEX, ap);
+    rates.put(BASIC_RATES, &[rate]);
+    rates
+}
+
 impl Channels {
     fn stop_ap(&self, nl: &Nl80211) -> io::Result<()> {
         let mut attrs = Attributes::default();
@@ -1373,32 +1392,37 @@ impl Channels {
         nl.apply(STOP_AP, &attrs)
     }
 
-    fn start_ap(&self, nl: &Nl80211, channel: u8, pairing: bool) -> io::Result<()> {
+    fn start_ap(
+        &self,
+        nl: &Nl80211,
+        channel: u8,
+        pairing: bool,
+        policy: RadioPolicy,
+    ) -> io::Result<()> {
         self.check_watch()?;
-        self.beacon(nl, channel, pairing, true)
+        let mut attrs = self.beacon(channel, pairing);
+        attrs.number(BEACON_INTERVAL, XBOX_BEACON_TU.into());
+        attrs.number(DTIM_PERIOD, 1);
+        attrs.number(FREQ, frequency(channel));
+        attrs.number(WIDTH, 1); // 20 MHz
+        attrs.put(SSID, b"Xax");
+        attrs.number(HIDDEN_SSID, 1);
+        attrs.put(PRIVACY, &[]);
+        if policy.fixed_stereo[pairing::band(channel)] {
+            attrs.put(CONTROL_PORT_ETHERTYPE, &GIP_PROTOCOL.to_ne_bytes());
+        }
+        nl.apply(START_AP, &attrs)
             .map_err(|e| beacon_error(channel, e))?;
         // The receiver uses 6 Mb/s as the basic rate on both bands.
-        let mut rates = Attributes::default();
-        rates.number(IFINDEX, self.ap);
-        rates.put(BASIC_RATES, &[12]);
-        nl.apply(SET_BSS, &rates)
+        nl.apply(SET_BSS, &basic_rate(self.ap, SETUP_RATE))
             .map_err(|e| rate_error(channel, e, || self.stop_ap(nl)))
     }
 
-    fn beacon(&self, nl: &Nl80211, channel: u8, pairing: bool, start: bool) -> io::Result<()> {
+    fn beacon(&self, channel: u8, pairing: bool) -> Attributes {
         let mut attrs = Attributes::default();
         attrs.number(IFINDEX, self.ap);
         attrs.put(BEACON_HEAD, &wire::beacon_frame(self.mac, channel, pairing));
-        if start {
-            attrs.number(BEACON_INTERVAL, XBOX_BEACON_TU.into());
-            attrs.number(DTIM_PERIOD, 1);
-            attrs.number(FREQ, frequency(channel));
-            attrs.number(WIDTH, 1); // 20 MHz
-            attrs.put(SSID, b"Xax");
-            attrs.number(HIDDEN_SSID, 1);
-            attrs.put(PRIVACY, &[]);
-        }
-        nl.apply(if start { START_AP } else { SET_BEACON }, &attrs)
+        attrs
     }
 }
 

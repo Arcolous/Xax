@@ -10,17 +10,24 @@ pub(super) const RECEIVER_DRIVER: &str = "mt76x2u";
 const MT7921E: &str = "mt7921e";
 const MT7922_PRODUCTS: [&str; 2] = ["0616", "7922"];
 
-pub(super) fn policy(device: &Device, _: TxCapabilities) -> Option<RadioPolicy> {
+pub(super) fn policy(device: &Device, tx: TxCapabilities) -> Option<RadioPolicy> {
     if device.driver.as_deref() != Some(MT7921E) {
         return None;
     }
     // A conventional AP alongside the station can stall reception even
     // with no controller traffic. Preserve measured monitor timing too.
+    // The three PCI IDs using MT7922 firmware share the unicast rate
+    // limitation. Keep the sharing restrictions specific to 14c3.
     let base = match device.pci_id() {
         Some(("14c3", id)) if MT7922_PRODUCTS.contains(&id) => RadioPolicy {
             shared_role: SharedRole::RequireGroupOwner("MT7922"),
             reception: ReceptionCheck::BeforeSharing("MT7922"),
+            fixed_stereo: tx.stereo_rates,
             ..RadioPolicy::REFERENCE
+        },
+        Some(("0b48", "7922")) => RadioPolicy {
+            fixed_stereo: tx.stereo_rates,
+            ..RadioPolicy::CARD
         },
         _ => RadioPolicy::CARD,
     };
@@ -32,8 +39,8 @@ pub(super) fn policy(device: &Device, _: TxCapabilities) -> Option<RadioPolicy> 
 
 #[cfg(all(test, xax_wake_lab))]
 pub(in crate::session::wifi) fn require_mt7922(device: &Path) -> std::io::Result<()> {
-    // The dedicated wake experiment also admits 0B48:7922. Keep that
-    // extra ID out of the production shared-mode and monitor policies.
+    // The dedicated wake experiment also admits 0B48:7922. Its stereo
+    // capability does not change shared-mode or monitor layout policy.
     if !fs::read_link(device.join("driver"))?.ends_with(MT7921E)
         || !fs::read_to_string(device.join("uevent"))?
             .lines()
@@ -92,12 +99,25 @@ mod tests {
             ("0x14c3", "0x7961", false),
             ("0x1234", "0x0616", false),
             ("0x0b48", "0x7922", false),
+            ("0x0b48", "0x0616", false),
             ("0x14c3", "0616", false),
             ("0x14c3", "0x0616-extra", false),
         ] {
             fs::write(path.join("vendor"), format!("{vendor}\n"))?;
             fs::write(path.join("device"), format!("{card}\n"))?;
-            let policy = Device::read(&path).card_policy(TxCapabilities::default());
+            let device = Device::read(&path);
+            assert_eq!(
+                device.card_policy(TxCapabilities::default()).fixed_stereo,
+                [false; 2]
+            );
+            let policy = device.card_policy(TxCapabilities {
+                stereo_rates: [false, true],
+                ..TxCapabilities::default()
+            });
+            assert_eq!(
+                policy.fixed_stereo,
+                [false, guarded || (vendor, card) == ("0x0b48", "0x7922")]
+            );
             assert_eq!(
                 policy.shared_role == SharedRole::RequireGroupOwner("MT7922"),
                 guarded

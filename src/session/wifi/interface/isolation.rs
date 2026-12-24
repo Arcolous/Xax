@@ -122,7 +122,7 @@ impl Trial<'_> {
         self.check()?;
         station()?;
         if let Some(channels) = &channels {
-            channels.start_ap(&plan.nl, self.channel, false)?;
+            channels.start_ap(&plan.nl, self.channel, false, plan.setup.policy)?;
         }
         let start = Instant::now();
         let mut next = Duration::ZERO;

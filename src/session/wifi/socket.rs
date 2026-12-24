@@ -3,7 +3,7 @@
 use super::{
     Air, ControllerDelivery, feedback,
     hardware::{MonitorLayout, RadioPolicy},
-    interface::Interfaces,
+    interface::{GIP_PROTOCOL, Interfaces},
     timing::{ReceiveClock, Timing},
 };
 use crate::wire::Mac;
@@ -43,11 +43,60 @@ const MONITOR_MTU: u32 = 2048;
 
 pub(super) struct Socket {
     fd: OwnedFd,
+    stereo: Cell<StereoRate>,
     tx: RefCell<Box<[u8; 4096]>>,
     status_due: Cell<bool>,
     timing: Option<Box<RefCell<Timing>>>,
     clock: RefCell<ReceiveClock>,
     pub interfaces: Interfaces,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug, Default)]
+enum StereoRate {
+    #[default]
+    Idle,
+    Active,
+    Refused,
+}
+
+impl StereoRate {
+    fn update(self, active: bool, apply: impl FnOnce(bool) -> io::Result<()>) -> Self {
+        if matches!(
+            (self, active),
+            (Self::Idle, false) | (Self::Active | Self::Refused, true)
+        ) {
+            return self;
+        }
+        match apply(active) {
+            Ok(()) if active => Self::Active,
+            Ok(()) => Self::Idle,
+            Err(err) => {
+                // Leave input live. Never retry on every audio period.
+                eprintln!("Could not change Xbox headset transmit rate: {err}");
+                if active { Self::Refused } else { Self::Idle }
+            }
+        }
+    }
+
+    fn destination(self, monitor: u32, setup: bool, frame: &[u8]) -> Option<libc::sockaddr_ll> {
+        // mac80211 selects the AP basic rate for its control protocol.
+        // Only the socket metadata changes. The original protected QoS
+        // frame, including any coalesced rumble, stays byte-for-byte intact.
+        (self == Self::Active && !setup && frame.len() > 1500 && frame.starts_with(&[0x88, 0x42]))
+            .then(|| packet_address(monitor, GIP_PROTOCOL))
+    }
+}
+
+fn packet_address(monitor: u32, protocol: u16) -> libc::sockaddr_ll {
+    libc::sockaddr_ll {
+        sll_family: libc::AF_PACKET as u16,
+        sll_protocol: protocol.to_be(),
+        sll_ifindex: monitor as i32,
+        sll_hatype: 0,
+        sll_pkttype: 0,
+        sll_halen: 0,
+        sll_addr: [0; 8],
+    }
 }
 
 pub(super) enum Input {
@@ -224,6 +273,7 @@ impl Socket {
         Ok(Self {
             clock: RefCell::new(ReceiveClock::start(&fd)),
             fd,
+            stereo: Cell::default(),
             tx: RefCell::new(Box::new([0; 4096])),
             status_due: Cell::new(false),
             timing: None,
@@ -247,15 +297,7 @@ impl Socket {
             None,
         )?;
         filter(&fd)?;
-        let addr = libc::sockaddr_ll {
-            sll_family: libc::AF_PACKET as u16,
-            sll_protocol: (libc::ETH_P_ALL as u16).to_be(),
-            sll_ifindex: monitor as i32,
-            sll_hatype: 0,
-            sll_pkttype: 0,
-            sll_halen: 0,
-            sll_addr: [0; 8],
-        };
+        let addr = packet_address(monitor, libc::ETH_P_ALL as u16);
         // SAFETY: addr is an initialized sockaddr_ll with its exact ABI length.
         Errno::result(unsafe {
             libc::bind(
@@ -389,8 +431,20 @@ impl Socket {
         Self::received(clock.receive(fd, buf, None), buf.len())
     }
 
+    pub(super) fn set_stereo(&self, active: bool) {
+        self.stereo.set(
+            self.stereo
+                .get()
+                .update(active, |on| self.interfaces.stereo_rate(on)),
+        );
+    }
+
     fn inject(&self, rt: &[u8], frame: &[u8], setup: bool) -> io::Result<()> {
-        let result = send_monitor(&self.fd, &mut self.tx.borrow_mut(), rt, frame);
+        let target = self
+            .stereo
+            .get()
+            .destination(self.interfaces.monitor, setup, frame);
+        let result = send_monitor(&self.fd, &mut self.tx.borrow_mut(), rt, frame, target);
         if let Some(timing) = &self.timing {
             timing
                 .borrow_mut()
@@ -446,13 +500,35 @@ fn radiotap(setup: bool, driver_rate: bool, frame_len: usize) -> &'static [u8] {
 // ordering, but leave ACKs and the AP management sequence to mac80211.
 const PAIR_RADIOTAP: &[u8] = &[0, 0, 12, 0, 4, 0x80, 0, 0, 12, 0, 0x20, 0];
 
-fn send_monitor(fd: &OwnedFd, packet: &mut [u8; 4096], rt: &[u8], frame: &[u8]) -> io::Result<()> {
+fn send_monitor(
+    fd: &OwnedFd,
+    packet: &mut [u8; 4096],
+    rt: &[u8],
+    frame: &[u8],
+    target: Option<libc::sockaddr_ll>,
+) -> io::Result<()> {
     let Some(data) = packet.get_mut(..rt.len().saturating_add(frame.len())) else {
         return Err(io::Error::other("oversized Xbox frame"));
     };
     data[..rt.len()].copy_from_slice(rt);
     data[rt.len()..].copy_from_slice(frame);
-    if socket::send(fd.as_raw_fd(), data, MsgFlags::empty())? != data.len() {
+    let sent = if let Some(addr) = target {
+        // SAFETY: the data slice and initialized sockaddr_ll remain valid
+        // for the call. AF_PACKET/SOCK_RAW sends the supplied bytes verbatim.
+        Errno::result(unsafe {
+            libc::sendto(
+                fd.as_raw_fd(),
+                data.as_ptr().cast(),
+                data.len(),
+                0,
+                std::ptr::from_ref(&addr).cast(),
+                size_of_val(&addr) as _,
+            )
+        })? as usize
+    } else {
+        socket::send(fd.as_raw_fd(), data, MsgFlags::empty())?
+    };
+    if sent != data.len() {
         return Err(io::Error::other("short Xbox Wi-Fi write"));
     }
     Ok(())
@@ -470,11 +546,16 @@ impl Air for Socket {
     }
 
     fn beacon(&self, pairing: bool) -> io::Result<()> {
+        if pairing {
+            self.set_stereo(false);
+        }
         self.interfaces.pairing(pairing)
     }
 
     fn tune(&self, channel: u8, pairing: bool, scan: &[u8]) -> io::Result<super::interface::Tuned> {
-        self.interfaces.tune(channel, pairing, scan)
+        let tuned = self.interfaces.tune(channel, pairing, scan)?;
+        self.stereo.set(StereoRate::Idle);
+        Ok(tuned)
     }
 
     fn station_installer(&self) -> io::Result<super::stations::Installer> {
@@ -495,6 +576,7 @@ impl Air for Socket {
     }
 
     fn management(&self, frame: &[u8]) -> io::Result<u64> {
+        self.set_stereo(false);
         let result = self.interfaces.management(frame);
         if let Some(timing) = &self.timing {
             timing
@@ -524,6 +606,27 @@ mod tests {
     use std::os::unix::net::UnixDatagram;
 
     #[test]
+    fn stereo_rate_changes_once_per_transition_including_refusals() {
+        for refused in [true, false] {
+            let mut changes = Vec::new();
+            let mut rate = StereoRate::Idle;
+            for active in [false, true, true, true, false, false] {
+                rate = rate.update(active, |on| {
+                    changes.push(on);
+                    if refused && on {
+                        Err(io::ErrorKind::Unsupported.into())
+                    } else {
+                        Ok(())
+                    }
+                });
+                assert_eq!(rate == StereoRate::Active, active && !refused);
+            }
+            assert_eq!(changes, [true, false]);
+            assert_eq!(rate, StereoRate::Idle);
+        }
+    }
+
+    #[test]
     fn monitor_mtu_fits_the_largest_protected_headset_period() -> io::Result<()> {
         use super::super::{Peer, ccmp};
         use crate::gip::{SYSTEM, packet};
@@ -534,6 +637,23 @@ mod tests {
         let mut audio = packet(0x60, SYSTEM | 1, 1, &[0; 385 * 4]);
         audio.extend(packet(9, 0, 1, &crate::gamepad::stop_rumble()));
         let frame = peer.encode(AP, true, &audio)?;
+        let target = StereoRate::Active.destination(29, false, &frame).unwrap();
+        assert_eq!(target.sll_protocol, GIP_PROTOCOL.to_be());
+        assert_eq!(target.sll_ifindex, 29);
+        for mode in [StereoRate::Idle, StereoRate::Refused] {
+            assert!(mode.destination(29, false, &frame).is_none());
+        }
+        assert!(StereoRate::Active.destination(29, true, &frame).is_none());
+        assert!(
+            StereoRate::Active
+                .destination(29, false, &frame[..200])
+                .is_none()
+        );
+        assert!(
+            StereoRate::Active
+                .destination(29, false, &peer.encode(AP, false, &audio)?)
+                .is_none()
+        );
         for driver_rate in [false, true] {
             let rt = radiotap(false, driver_rate, frame.len());
             let size = rt.len() + frame.len();
@@ -634,11 +754,20 @@ mod tests {
             (radiotap(false, false, null.len()), &null),
             (PAIR_RADIOTAP, &retry),
         ] {
-            send_monitor(&tx, &mut scratch, rt, frame)?;
+            send_monitor(&tx, &mut scratch, rt, frame, None)?;
             let n = rx.recv(&mut received)?;
             assert_eq!(&received[..n], [rt, frame].concat());
         }
-        assert!(send_monitor(&tx, &mut scratch, radiotap(false, false, 4084), &[0; 4084]).is_err());
+        assert!(
+            send_monitor(
+                &tx,
+                &mut scratch,
+                radiotap(false, false, 4084),
+                &[0; 4084],
+                None
+            )
+            .is_err()
+        );
         assert_eq!(
             rx.recv(&mut received).unwrap_err().kind(),
             io::ErrorKind::WouldBlock
@@ -808,6 +937,7 @@ mod tests {
             &mut [0; 4096],
             PAIR_RADIOTAP,
             &reply,
+            None,
         )?;
         let mut buffer = [0; 128];
         let n = rx.recv(&mut buffer)?;

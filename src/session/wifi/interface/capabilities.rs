@@ -20,20 +20,26 @@ pub(super) fn tx_capabilities(data: &[u8]) -> TxCapabilities {
         // separate entry in the supported command dump.
         new_station: supports_command(data, NEW_STATION),
         ap_uapsd: get(data, SUPPORT_AP_UAPSD) == Some(&[]),
-        basic_rates: basic_rates(data),
+        basic_rates: supports_rate(data, SETUP_RATE),
+        stereo_rates: if get(data, CONTROL_PORT_ETHERTYPE) == Some(&[]) {
+            supports_rate(data, STEREO_RATE)
+        } else {
+            [false; 2]
+        },
     }
 }
 
 // Wiphy dumps can split a band's rates and frequencies across messages.
 // NL80211_BAND_ATTR_RATES / NL80211_BITRATE_ATTR_RATE uses 100 kb/s units.
 // There is no capability bit guaranteeing monitor TX for this subtype.
-fn basic_rates(data: &[u8]) -> [bool; 2] {
+fn supports_rate(data: &[u8], rate: u8) -> [bool; 2] {
     let mut rates = [false; 2]; // NL80211_BAND_2GHZ, NL80211_BAND_5GHZ
     for (band, info) in values(data, BANDS).flat_map(attributes) {
         if let Some(available) = rates.get_mut(usize::from(band))
             && let Some(list) = get(info, 2)
         {
-            *available |= attributes(list).any(|(_, entry)| number(entry, 1) == Some(60));
+            *available |=
+                attributes(list).any(|(_, entry)| number(entry, 1) == Some(u32::from(rate) * 5));
         }
     }
     rates
@@ -558,13 +564,22 @@ pub(super) mod tests {
             data.put(BANDS, bands.bytes());
         }
         let mut phy = Attributes::default();
-        assert_eq!(basic_rates(phy.bytes()), [false, false]);
+        assert_eq!(tx_capabilities(phy.bytes()).basic_rates, [false, false]);
         band(&mut phy, 0, 10);
         band(&mut phy, 3, 60); // 6 GHz is not an Xbox channel
-        assert_eq!(basic_rates(phy.bytes()), [false, false]);
+        assert_eq!(tx_capabilities(phy.bytes()).basic_rates, [false, false]);
         band(&mut phy, 1, 60);
         band(&mut phy, 1, 120);
+        band(&mut phy, 1, 240);
+        band(&mut phy, 3, 240);
+        assert_eq!(tx_capabilities(phy.bytes()).stereo_rates, [false; 2]);
+        let mut invalid = Attributes::default();
+        invalid.number(CONTROL_PORT_ETHERTYPE, 1);
+        let malformed = [phy.bytes(), invalid.bytes()].concat();
+        assert_eq!(tx_capabilities(&malformed).stereo_rates, [false; 2]);
+        phy.put(CONTROL_PORT_ETHERTYPE, &[]);
         let tx = tx_capabilities(phy.bytes());
+        assert_eq!(tx.stereo_rates, [false, true]);
         assert_eq!(
             Support::select(DEDICATED, tx)[pairing::band(6)],
             Support::ApOnly
@@ -574,7 +589,9 @@ pub(super) mod tests {
             Support::MonitorRetry
         );
         band(&mut phy, 0, 60);
+        band(&mut phy, 0, 240);
         let tx = tx_capabilities(phy.bytes());
+        assert_eq!(tx.stereo_rates, [true, true]);
         assert_eq!(
             Support::select(DEDICATED, tx)[pairing::band(6)],
             Support::MonitorRetry

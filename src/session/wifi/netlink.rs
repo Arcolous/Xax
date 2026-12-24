@@ -82,6 +82,7 @@ pub(super) const COOKIE: u16 = 88;
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum Reply {
     Ack,
+    ImmediateAck,
     Query,
     Frame,
     Dump,
@@ -140,7 +141,7 @@ impl Socket {
             | match reply {
                 Reply::Query | Reply::Frame => 0,
                 Reply::Dump => libc::NLM_F_DUMP,
-                Reply::Ack => libc::NLM_F_ACK,
+                Reply::Ack | Reply::ImmediateAck => libc::NLM_F_ACK,
             };
         bytes.extend((flags as u16).to_ne_bytes());
         bytes.extend(seq.to_ne_bytes());
@@ -148,14 +149,19 @@ impl Socket {
         bytes.extend(header);
         bytes.extend(attrs.bytes());
         let fd = self.fd.as_raw_fd();
-        // nl80211 returns the submission cookie in the FRAME request
-        // handler. Never wait for a lost cookie on the controller input loop.
-        let (flags, timeout) = if reply == Reply::Frame {
+        // The FRAME cookie and SET_BSS ACK are produced in the request
+        // handler. Never wait for a lost reply on the controller input loop.
+        let (flags, timeout) = if matches!(reply, Reply::Frame | Reply::ImmediateAck) {
             (MsgFlags::MSG_DONTWAIT, 0u16)
         } else {
             (MsgFlags::empty(), 1000u16)
         };
         socket::sendto(fd, bytes, &NetlinkAddr::new(0, 0), flags)?;
+        let reply = if reply == Reply::ImmediateAck {
+            Reply::Ack
+        } else {
+            reply
+        };
         let limit = if reply == Reply::Dump { 65536 } else { 8192 };
         if receive.len() < limit {
             receive.resize(limit, 0);
@@ -352,6 +358,12 @@ impl Nl80211 {
     pub fn apply(&self, cmd: u8, attrs: &Attributes) -> io::Result<()> {
         self.socket
             .request(self.family, &[cmd, 1, 0, 0], attrs, Reply::Ack)
+            .map(drop)
+    }
+
+    pub fn apply_immediate(&self, cmd: u8, attrs: &Attributes) -> io::Result<()> {
+        self.socket
+            .request(self.family, &[cmd, 1, 0, 0], attrs, Reply::ImmediateAck)
             .map(drop)
     }
 }
