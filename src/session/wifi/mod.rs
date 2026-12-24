@@ -142,6 +142,7 @@ trait Air {
     }
     fn management(&self, frame: &[u8]) -> io::Result<u64>;
     fn transmit(&self, frame: &[u8], setup: bool, driver_rate: bool) -> io::Result<()>;
+    fn transmit_null_once(&self, frame: &[u8; 26], setup: bool) -> io::Result<()>;
 }
 
 // Only a definite rejection by the kernel permits a different delivery
@@ -541,6 +542,25 @@ impl<T: Air> Session<'_, Wifi<T>> {
             }
             return Ok(None);
         };
+        // A saved identity lets the first polls use the same timing as
+        // the rest of discovery. Prefer the live Hello once it arrives.
+        // This affects only optional empty replies, never admission.
+        if station.setup
+            && self.r.io.policy().series_wake_replies
+            && station.delivery == ControllerDelivery::HostManaged
+        {
+            let device = self
+                .clients
+                .0
+                .get(&slot)
+                .and_then(|c| c.endpoints.get(&0)?.identity)
+                .map(|id| (id.vendor(), id.product()))
+                .or_else(|| self.bonds.credential(peer).map(|b| (b.vendor, b.product)));
+            station.series_wakes = device == Some((0x045e, 0x0b12));
+            if station.series_wakes {
+                station.next_empty = None;
+            }
+        }
         let event = match kind {
             // The first TID 7 frame precedes the discovery probe. The
             // adapter starts its replies at the regular TID 1 polls.
@@ -934,10 +954,20 @@ impl<T: Air> Wireless for Wifi<T> {
             // While sticks are moving, a report can signal queued system
             // messages. Answer this wake promptly so the pad can release
             // them. Their GIP ACKs go out on the next regular wake.
-            if peer.more_data && !peer.setup && peer.delivery == ControllerDelivery::HostManaged {
+            if peer.more_data
+                && !peer.setup
+                && !peer.series_wakes
+                && peer.delivery == ControllerDelivery::HostManaged
+            {
                 peer.next_empty = Some(at);
             }
-            if (peer.setup || data.first() == Some(&4)) && peer.setup_window(data) {
+            // During slow polling the next trigger can be 65 ms away.
+            // Let the session enqueue the requested ACK in this window.
+            let idle_request = peer.slow_series_wake(at)
+                && data
+                    .starts_with(&[crate::gip::KEEPALIVE, crate::gip::SYSTEM | crate::gip::ACME]);
+            if idle_request || ((peer.setup || data.first() == Some(&4)) && peer.setup_window(data))
+            {
                 self.response_window = Some(id);
             } else {
                 peer.respond(&self.io, at, multiple, self.split && !self.stopping)?;
@@ -1363,9 +1393,12 @@ impl<T: Air> Session<'_, Wifi<T>> {
                     peer.finish_setup(true);
                 }
                 peer.setup = false;
-                peer.next_empty.get_or_insert(now);
+                if !peer.series_wakes {
+                    peer.next_empty.get_or_insert(now);
+                }
                 client.rx_stats.sample_wifi(now, peer.audio.get());
             } else if peer.delivery == ControllerDelivery::HostManaged
+                && !peer.series_wakes
                 && peer.next_empty.is_none()
                 && ((competing && peer.start_sent) || client.setup_retrying(now))
             {
@@ -1431,7 +1464,7 @@ impl Session<'_, Wifi<socket::Socket>> {
             // Give one already queued packet its wake window before
             // sampling link health and scheduling the periodic checks.
             // Never wait for traffic when that work is due.
-            let timeout = if prioritize_input {
+            let mut timeout = if prioritize_input {
                 Duration::ZERO
             } else {
                 let timeout = self.poll_timeout(now);
@@ -1441,6 +1474,12 @@ impl Session<'_, Wifi<socket::Socket>> {
                     timeout
                 }
             };
+            if self.r.io.policy().series_wake_replies && !self.r.stopping {
+                let now = Instant::now();
+                for peer in self.r.peers.values_mut() {
+                    timeout = peer.wake_timeout(&self.r.io, now, timeout)?;
+                }
+            }
             let (waited, input) = self.r.io.read_input(&mut data, timeout)?;
             let dispatch = Instant::now();
             match input {

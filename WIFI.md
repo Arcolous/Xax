@@ -241,6 +241,16 @@ Xax accepts two alignment bytes after an empty QoS poll when the driver flags ra
 
 These short samples cannot establish long-session stability, a sustained 125 Hz rate or a button-to-input latency advantage over Bluetooth or the USB adapter. The status field `driver_delay` measures from the Xax socket read to input delivery. Controller scanning, radio transit and kernel queues precede that measurement.
 
+### Series X|S on the MT7922
+
+The 62 ms interval above worked for the original Xbox One pads. On shared channel 161 a Series X|S (`045e:0b12`, firmware 5.9.2709.0) repeatedly stopped transmitting for about 200 ms and requested reassociation. An independent receiver saw those requests even when the Series was the only controller. In a sweep with the stick moving, the receiver saw five long input gaps at 62 ms spacing, four at 30 ms, one at 14 ms and none with a reply on each wake. Each setting ran for seven seconds.
+
+On MediaTek PCI `14c3:0616` and `14c3:7922` using `mt7921e`, Xax answers each available Series wake. Commands take priority. Only the optional empty QoS reply requests a single transmission. Repeated copies of old empty replies could otherwise compete with the next setup command. The saved identity selects this behavior before Hello and the live controller identity takes precedence during discovery. Authentication and link timeouts stay unchanged.
+
+After about ten seconds at rest the Series can switch to 65 ms polls. Its first stick reports then arrived 64–65 ms apart with More Data set, even though the pad acknowledged replies. The MT7922 took about 5–6 ms to put a reply on air. After a slow wake Xax schedules one extra empty reply 60.3 ms later to reach the start of the next receive window. A fresh wake cancels the old prediction. The timer cannot transmit a queued command or keep a silent controller connected. A periodic `0x1f` request during slow polling can use the current wake for its acknowledgment.
+
+To check this behavior, leave the connected pad untouched for at least 20 seconds, then circle a stick continuously for 15 seconds. Repeat once. Check the first few reports as well as sustained input, reassociation and timeouts. A slow polling rate at rest is normal. During a separate burst of 140–168 ms gaps the controller kept transmitting while the card missed reports and beacons. That pattern warrants checking the shared radio for scans.
+
 ### Recovery and interference
 
 A single-controller trace caught a reassociation request and a 4.22 s gap. Xax now answers directed probes on the encrypted link and replies to reassociation requests for existing peers. These management frames do not restart authentication, reset packet counters or extend the link timeout. A follow-up test confirmed a successful reassociation. Earlier tests on channel 165 also saw disconnects after one of two controllers was switched off. That scenario still needs retesting.
@@ -253,7 +263,7 @@ Before empty replies were spaced, a two-stick test on channel 36 overlapped a Ne
 
 During rapid stick movement, a controller can send a queued status or acknowledgment request alongside the input stream. In the One S and Elite Series 2 recordings, some uplink QoS data frames use the Xbox receiver address with the locally administered bit cleared in address 3. The receiver address in address 1 stays unchanged. On a Series X|S controller, filtering those messages discarded acknowledgment requests during movement. Xax accepts this destination only for uplink QoS data and verifies protected frames with the original header and the same replay counters. Polls and management frames retain their usual address checks.
 
-During play on a host-managed link, Xax answers a fresh protected frame with the More Data flag promptly, even if the normal interval between empty replies has not elapsed. That gives the controller a chance to release queued messages during a stream of stick reports. Xax sends the acknowledgment for a periodic `0x1f` request on the next wake. Ordinary traffic keeps the configured interval. The driver still handles empty replies on U-APSD links.
+During play on a host-managed link, Xax answers a fresh protected frame with the More Data flag promptly, even if the normal interval between empty replies has not elapsed. That gives the controller a chance to release queued messages during a stream of stick reports. Xax normally sends the acknowledgment for a periodic `0x1f` request on the next wake. See the [Series X|S exception](#series-xs-on-the-mt7922) for slow polling. The driver still handles empty replies on U-APSD links.
 
 On channel 36, a capture of the original adapter and the same controller showed a wake interval of about 8 ms. The adapter answered the controller's Hello with an empty QoS frame numbered 63. It sent Identify on the next poll, about 120 µs after that poll, using frame number 64 and payload `04 20 01 00`. The controller began returning metadata on the next wake. These timings describe one setup exchange. They do not measure button latency.
 

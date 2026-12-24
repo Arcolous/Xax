@@ -34,6 +34,7 @@ struct Recording {
     cookie: Cell<u64>,
     last_setup: Cell<bool>,
     rates: RefCell<Vec<bool>>,
+    single_attempt_nulls: Cell<usize>,
     deliveries: RefCell<Vec<ControllerDelivery>>,
     beacons: RefCell<Vec<bool>>,
     changes: RefCell<Vec<(u8, bool)>>,
@@ -54,6 +55,7 @@ impl Default for Recording {
             cookie: Cell::default(),
             last_setup: Cell::default(),
             rates: RefCell::default(),
+            single_attempt_nulls: Cell::default(),
             deliveries: RefCell::default(),
             beacons: RefCell::default(),
             changes: RefCell::default(),
@@ -138,6 +140,13 @@ impl Air for Recording {
         self.transmit(frame, false, false)?;
         self.cookie.set(self.cookie.get() + 1);
         Ok(self.cookie.get())
+    }
+
+    fn transmit_null_once(&self, frame: &[u8; 26], setup: bool) -> io::Result<()> {
+        assert_eq!(frame[0], 0xc8);
+        self.single_attempt_nulls
+            .set(self.single_attempt_nulls.get() + 1);
+        self.transmit(frame, setup, false)
     }
 
     fn transmit(&self, frame: &[u8], setup: bool, driver_rate: bool) -> io::Result<()> {

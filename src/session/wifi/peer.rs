@@ -28,6 +28,8 @@ pub(super) struct Peer {
     pub(super) protected_setup: OnceCell<Box<timing::ProtectedSetup>>,
     pub(super) setup: bool,
     pub(super) more_data: bool,
+    pub(super) series_wakes: bool,
+    wake_reply: Option<Instant>,
     pub(super) next_empty: Option<Instant>,
     pub(super) play: Play,
     pub(super) meter: Option<Box<Meter>>,
@@ -273,6 +275,12 @@ pub(super) const COMMAND_TID: u8 = 6;
 // independent of setup TX rates, command delivery and hardware ACKs.
 pub(super) const EMPTY_INTERVAL: Duration = Duration::from_millis(62);
 
+// After about ten seconds at rest the Series switches from 8 ms to
+// 65 ms polls. Its first reports can still be 64 ms apart. The MT7922
+// took 5–6 ms to put an injected null on air. Sending at 59.5 ms often
+// put it just *before* the next uplink. Aim just after that uplink.
+const SERIES_IDLE_REPLY: Duration = Duration::from_micros(60_300);
+
 // A normal Hello in the 43f0 trace arrived after about 0.51 s. Require
 // sustained traffic as well as elapsed time, so neither a burst nor a
 // quiet link triggers recovery. Replay uses the same threshold.
@@ -302,6 +310,8 @@ impl Peer {
             protected_setup: OnceCell::new(),
             setup: true,
             more_data: false,
+            series_wakes: false,
+            wake_reply: None,
             next_empty: None,
             play: Play::default(),
             meter: None,
@@ -470,13 +480,57 @@ impl Peer {
     fn transmit_at(&self, io: &impl Air, frame: &mut [u8], driver_rate: bool) -> io::Result<()> {
         let seq = self.sequence.get();
         frame[22..24].copy_from_slice(&seq.to_le_bytes());
-        io.transmit(frame, self.setup, driver_rate)?;
+        if self.series_wakes
+            && frame[0] == 0xc8
+            && let Ok(null) = (&*frame).try_into()
+        {
+            io.transmit_null_once(null, self.setup)?;
+        } else {
+            io.transmit(frame, self.setup, driver_rate)?;
+        }
         self.sequence.set(seq.wrapping_add(0x10));
         Ok(())
     }
 
     pub(super) fn shutdown_pending(&self) -> bool {
         self.awaiting_trigger || !self.pending.borrow().is_empty()
+    }
+
+    pub(super) fn slow_series_wake(&self, now: Instant) -> bool {
+        self.series_wakes
+            && !self.setup
+            && (48..=80).contains(&now.saturating_duration_since(self.last_seen).as_millis())
+    }
+
+    // A timer is never a receive event. It cannot renew last_seen, grant
+    // a command window or cause another timer to be armed.
+    pub(super) fn wake_timeout(
+        &mut self,
+        io: &impl Air,
+        now: Instant,
+        timeout: Duration,
+    ) -> io::Result<Duration> {
+        let Some(due) = self.wake_reply else {
+            return Ok(timeout);
+        };
+        if now < due {
+            // poll(2) truncates fractional milliseconds.
+            return Ok(timeout.min((due - now).max(Duration::from_millis(1))));
+        }
+        self.wake_reply = None;
+        if now - due < Duration::from_millis(3)
+            && !self.skip_empty
+            && self.tx_failure.get().is_none()
+            && self.pending.get_mut().is_empty()
+        {
+            let mut null = self.null;
+            match self.transmit(io, &mut null) {
+                Err(e) if tx_rejected(&e) => (),
+                Err(e) if super::unsupported(&e) => self.skip_empty = true,
+                result => result?,
+            }
+        }
+        Ok(timeout)
     }
 
     pub(super) fn respond(
@@ -498,6 +552,9 @@ impl Peer {
         } else {
             self.burst_start = None;
         }
+        // A new wake supersedes any prediction for the previous one.
+        self.wake_reply =
+            (self.slow_series_wake(now) && !self.skip_empty).then(|| now + SERIES_IDLE_REPLY);
         self.last_seen = now;
         if let Some(meter) = &mut self.meter {
             meter.wake(now);
@@ -532,6 +589,9 @@ impl Peer {
             return Ok(());
         }
         let mut command = pending.pop_front();
+        // The Series re-associates during continuous input when the MT7922
+        // leaves seven out of eight wakes unanswered. An old null must
+        // never compete with the next wake's command.
         if command.is_none() && (self.skip_empty || self.next_empty.is_some_and(|due| now < due)) {
             return Ok(());
         }

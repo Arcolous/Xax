@@ -413,6 +413,53 @@ fn shared_contention_spaces_empty_replies_without_delaying_setup() -> io::Result
 }
 
 #[test]
+fn delayed_series_null_is_one_shot_and_never_spends_a_command() -> io::Result<()> {
+    let io = Recording::default();
+    let mut peer = Peer::new(AP, FIRST, ControllerDelivery::HostManaged);
+    peer.setup = false;
+    peer.series_wakes = true;
+    let ms = Duration::from_millis;
+    let mut at = peer.last_seen + ms(65);
+    peer.respond(&io, at, false, false)?;
+    assert_eq!(peer.wake_timeout(&io, at + ms(60), ms(5))?, ms(1));
+    assert_eq!(io.single_attempt_nulls.get(), 1);
+    peer.wake_timeout(&io, at + ms(61), ms(5))?;
+    peer.wake_timeout(&io, at + ms(62), ms(5))?;
+    assert_eq!(io.single_attempt_nulls.get(), 2);
+    assert_eq!(peer.last_seen, at);
+    assert_eq!(peer.sequence.get(), 0x20);
+
+    // An early regular wake cancels the prediction. A missed deadline
+    // also expires without sending or rescheduling anything.
+    at += ms(65);
+    peer.respond(&io, at, false, false)?;
+    peer.respond(&io, at + ms(8), false, false)?;
+    peer.wake_timeout(&io, at + ms(61), ms(5))?;
+    assert_eq!(io.single_attempt_nulls.get(), 4);
+    at += ms(73);
+    peer.respond(&io, at, false, false)?;
+    peer.wake_timeout(&io, at + ms(65), ms(5))?;
+    assert_eq!(io.single_attempt_nulls.get(), 5);
+
+    at += ms(65);
+    peer.respond(&io, at, false, false)?;
+    peer.queue(AP, false, &[5, SYSTEM, 7, 1, 1])?;
+    peer.wake_timeout(&io, at + ms(61), ms(5))?;
+    assert_eq!(io.single_attempt_nulls.get(), 6);
+    assert_eq!(peer.pending.borrow().len(), 1);
+    at += ms(65);
+    peer.respond(&io, at, false, false)?;
+    assert!(peer.pending.borrow().is_empty());
+    assert_eq!(io.frames.borrow().last().unwrap()[0], 0x88);
+    let sequence = peer.sequence.get();
+    io.error.set(Some(nix::libc::ENOBUFS));
+    peer.wake_timeout(&io, at + ms(61), ms(5))?;
+    assert_eq!(peer.sequence.get(), sequence);
+    assert_eq!(peer.last_seen, at);
+    Ok(())
+}
+
+#[test]
 fn only_empty_replies_are_spaced_after_discovery() -> io::Result<()> {
     let mut radio = Wifi::new(AP, vec![36], Recording::default());
     let mut s = Session::new(

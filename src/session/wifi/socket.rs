@@ -500,6 +500,16 @@ fn radiotap(setup: bool, driver_rate: bool, frame_len: usize) -> &'static [u8] {
 // ordering, but leave ACKs and the AP management sequence to mac80211.
 const PAIR_RADIOTAP: &[u8] = &[0, 0, 12, 0, 4, 0x80, 0, 0, 12, 0, 0x20, 0];
 
+// Preserve the fixed setup and play rates. TX_NOACK prevents the card
+// from retrying an empty reply after its controller wake has passed.
+fn single_attempt_null(setup: bool) -> &'static [u8] {
+    if setup {
+        &[0, 0, 12, 0, 4, 0x80, 0, 0, 12, 0, 0x38, 0]
+    } else {
+        &[0, 0, 13, 0, 0, 0x80, 8, 0, 0x38, 0, 7, 0, 6]
+    }
+}
+
 fn send_monitor(
     fd: &OwnedFd,
     packet: &mut [u8; 4096],
@@ -584,6 +594,10 @@ impl Air for Socket {
                 .management(frame, &result, Instant::now());
         }
         result
+    }
+
+    fn transmit_null_once(&self, frame: &[u8; 26], setup: bool) -> io::Result<()> {
+        self.inject(single_attempt_null(setup), frame, setup)
     }
 
     fn transmit(&self, frame: &[u8], setup: bool, driver_rate: bool) -> io::Result<()> {
@@ -787,6 +801,15 @@ mod tests {
         assert!(frames::parse(packet, AP, MonitorLayout::Reference).is_err());
         packet[10] = 8; // an explicit no-ACK request cannot confirm delivery
         assert!(frames::parse(packet, AP, MonitorLayout::Reference).is_err());
+    }
+
+    #[test]
+    fn single_attempt_null_changes_only_the_noack_flag() {
+        for (setup, flags) in [(true, 10), (false, 8)] {
+            let mut expected = radiotap(setup, false, 26).to_vec();
+            expected[flags] |= 0x08;
+            assert_eq!(single_attempt_null(setup), expected);
+        }
     }
 
     #[test]

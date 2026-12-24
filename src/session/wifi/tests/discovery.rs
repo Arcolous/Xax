@@ -205,6 +205,107 @@ fn extended_gamepad_connects_at_rest_and_acknowledges_idle_requests() -> io::Res
 }
 
 #[test]
+fn mt7922_answers_series_wakes_without_changing_other_controllers() -> io::Result<()> {
+    for (policy, series) in [
+        (mt7922_card().card_policy(FULL_TX), true),
+        (RadioPolicy::REFERENCE, false),
+    ] {
+        let mut radio = Wifi::new(
+            AP,
+            vec![161],
+            Recording {
+                policy,
+                ..Recording::default()
+            },
+        );
+        radio.shared = true;
+        let mut s = Session::new(
+            &mut radio,
+            false,
+            Instant::now(),
+            Bonds::fixture([FIRST, SECOND]),
+        );
+        connect(&mut s, 1, FIRST, 8)?;
+        let identity = hello(0, 0x045e, 0x0b12, [5, 9, 2709, 0]);
+        let identify = gip::packet(4, SYSTEM, 2, &metadata::series_example((5, 9), true));
+        begin_discovery_for(&mut s, 2, SECOND, 9, 2, &identity, &identify)?;
+        drain(&mut s, 2)?;
+        s.expire_wifi(Instant::now())?;
+        // A second player normally causes spacing even during setup.
+        let wake = |mac| packet(mac, 0x11c8, &[0, 0]);
+        s.r.io.frames.borrow_mut().clear();
+        let setup = Instant::now();
+        for i in 0..4 {
+            s.wifi_packet(&mut wake(SECOND), setup + Duration::from_millis(8 * i))?;
+        }
+        assert_eq!(s.r.io.frames.take().len(), if series { 4 } else { 1 });
+        let start = setup + Duration::from_millis(100);
+        s.wifi_packet(&mut encrypted(SECOND, 9, 1, &capabilities_reply()), start)?;
+        drain(&mut s, 2)?;
+        let active = gip::packet(3, SYSTEM, 3, &[0x80, 0, 0, 0]);
+        s.wifi_packet(&mut encrypted(SECOND, 9, 2, &active), start)?;
+        drain(&mut s, 2)?;
+        s.expire_wifi(start)?;
+        assert!(s.clients.0[&2].connected());
+        s.r.io.frames.borrow_mut().clear();
+        s.r.io.single_attempt_nulls.set(0);
+        for i in 0..8 {
+            let at = start + Duration::from_millis(100 + 8 * i);
+            s.wifi_packet(&mut wake(FIRST), at)?;
+            let data = gip::packet(0x20, 0, i as u8 + 1, &[0; 44]);
+            s.wifi_packet(&mut encrypted(SECOND, 9, i + 3, &data), at)?;
+            s.wifi_packet(&mut encrypted(SECOND, 9, i + 3, &data), at)?;
+        }
+        let frames = s.r.io.frames.take();
+        assert_eq!(frames.iter().filter(|f| f[4..10] == FIRST).count(), 1);
+        assert_eq!(
+            frames.iter().filter(|f| f[4..10] == SECOND).count(),
+            if series { 8 } else { 1 }
+        );
+        assert_eq!(
+            s.r.io.single_attempt_nulls.get(),
+            if series { 8 } else { 0 }
+        );
+
+        let idle = s.r.peers[&2].last_seen + Duration::from_millis(65);
+        s.wifi_packet(&mut queued_request(SECOND, 9, 11, 17)?, idle)?;
+        assert_eq!(s.r.peers[&2].pending.borrow().len(), usize::from(!series));
+        let mut frames = s.r.io.frames.take();
+        assert_eq!(frames.len(), 1);
+        if series {
+            let (header, body) = frames[0].split_first_chunk_mut::<26>().unwrap();
+            let (_, ack) = ccmp::Key::new(&[9; 16], 1)?.open(header, body).unwrap();
+            assert_eq!(
+                ack,
+                [
+                    1,
+                    SYSTEM,
+                    17,
+                    9,
+                    0,
+                    gip::KEEPALIVE,
+                    SYSTEM,
+                    1,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0
+                ]
+            );
+        }
+        let peer = s.r.peers.get_mut(&2).unwrap();
+        peer.wake_timeout(&s.r.io, idle + Duration::from_millis(61), Duration::ZERO)?;
+        assert_eq!(s.r.io.frames.take().len(), usize::from(series));
+        assert_eq!(peer.last_seen, idle);
+        assert_eq!(s.clients.0[&2].wireless(idle).input_reports, 8);
+        s.expire_wifi(idle + Duration::from_secs(2))?;
+        assert!(!s.r.peers.contains_key(&2));
+    }
+    Ok(())
+}
+
+#[test]
 fn extended_gamepad_acknowledges_queued_commands_during_rapid_input() -> io::Result<()> {
     use evdev::{KeyCode, KeyEvent};
     let mut radio = Wifi::new(AP, vec![44], Recording::default());
