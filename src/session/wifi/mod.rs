@@ -747,14 +747,14 @@ impl<T: Air> Session<'_, Wifi<T>> {
                         }
                         return Ok(None);
                     }
-                    // Only an empty host-managed window can carry an early
-                    // cumulative ACK. Leave driver queues and sleep alone.
+                    // Only an empty host-managed window can arm an idle
+                    // Identify retry or carry an early cumulative ACK.
                     if station.setup
                         && !self.r.stopping
                         && station.delivery == ControllerDelivery::HostManaged
                         && station.pending.get_mut().is_empty()
                         && let Some(client) = self.clients.matched(slot, peer, now)
-                        && let Some((protected, ack)) = client.setup_ack_on_poll(now)
+                        && let Some((protected, ack)) = client.empty_setup_poll(now)
                     {
                         station.queue(self.r.mac, protected, &ack)?;
                     }
@@ -839,8 +839,7 @@ impl<T: Air> Session<'_, Wifi<T>> {
                             index: 0,
                             transmit: &|data| self.r.gip(slot, peer, true, data),
                         };
-                        ep.send(&route, 5, crate::gip::SYSTEM, &[1])?;
-                        ep.send(&route, 4, crate::gip::SYSTEM, &[])?;
+                        ep.identify_while_idle(&route)?;
                     }
                     if defer_log {
                         let outcome = if accepted { "submitted" } else { "unconfirmed" };

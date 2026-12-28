@@ -6,6 +6,7 @@ mod enrollment;
 mod handshake;
 mod input;
 mod invitations;
+mod metadata_retry;
 mod monitor;
 mod queue;
 mod reconnect;

@@ -552,15 +552,26 @@ pub enum Retry {
 }
 
 impl RequestTimer {
+    const INTERVAL: Duration = Duration::from_millis(500);
+
     pub fn retrying(&self) -> bool {
         self.attempts > 1
+    }
+
+    pub fn last_attempt(&self) -> bool {
+        self.attempts == 4
     }
 
     pub fn new(now: Instant) -> Self {
         Self {
             attempts: 1,
-            due: now + Duration::from_millis(500),
+            due: now + Self::INTERVAL,
         }
+    }
+
+    // Wait for a response without replenishing the retry budget.
+    pub fn wait_for_reply(&mut self, now: Instant) {
+        self.due = now + Self::INTERVAL;
     }
 
     // Let fragment ACKs finish an Identify reply before restarting the
@@ -581,11 +592,11 @@ impl RequestTimer {
         if now < self.due {
             return Retry::Wait;
         }
-        if self.attempts == 4 {
+        if self.last_attempt() {
             return Retry::Expired;
         }
         self.attempts += 1;
-        self.due = now + Duration::from_millis(500);
+        self.wait_for_reply(now);
         Retry::Send
     }
 }

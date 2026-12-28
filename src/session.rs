@@ -383,6 +383,14 @@ impl Retirement {
     }
 }
 
+#[derive(Default, PartialEq)]
+enum IdleIdentify {
+    #[default]
+    Disabled,
+    AwaitingPoll,
+    Ready,
+}
+
 #[derive(Default)]
 struct Endpoint {
     retirement: Option<Retirement>,
@@ -394,6 +402,7 @@ struct Endpoint {
     rx: gip::Receiver,
     identity: Option<Identity>,
     request: Option<RequestTimer>,
+    idle_identify: IdleIdentify,
     metadata_error: Option<metadata::Error>,
     capabilities_error: Option<&'static str>,
     // Layout accepted for this endpoint's current discovery round.
@@ -556,7 +565,7 @@ impl Client {
         })
     }
 
-    fn setup_ack_on_poll(&mut self, now: Instant) -> Option<(bool, gip::Ack)> {
+    fn empty_setup_poll(&mut self, now: Instant) -> Option<(bool, gip::Ack)> {
         let protected = match self.link {
             Link::Open { deadline } if now < deadline => false,
             Link::Encrypted => true,
@@ -566,6 +575,13 @@ impl Client {
             .endpoints
             .get_mut(&0)
             .filter(|ep| ep.protected == protected)?;
+        // This is a fresh host-managed Wi-Fi poll with no commands queued.
+        // The last normal retry has therefore had both Identify windows.
+        if ep.idle_identify == IdleIdentify::AwaitingPoll
+            && ep.request.as_ref().is_some_and(RequestTimer::last_attempt)
+        {
+            ep.idle_identify = IdleIdentify::Ready;
+        }
         let ack = ep
             .rx
             .retry_on_poll(now, ep.request.is_some(), ep.auth_deadline)?;
@@ -781,6 +797,11 @@ impl Endpoint {
         self.send(route, gip::EXTENDED, SYSTEM | gip::ACME, &[0])
     }
 
+    fn identify_while_idle(&mut self, route: &Route) -> io::Result<()> {
+        self.send(route, 5, SYSTEM, &[1])?;
+        self.send(route, 4, SYSTEM, &[])
+    }
+
     fn set_nickname(&mut self, name: Option<&str>) {
         self.battery.set_nickname(name);
         if self.pad.is_none() {
@@ -856,6 +877,11 @@ impl Endpoint {
         reception: &mut diagnostics::Reception,
     ) -> io::Result<()> {
         let now = Instant::now();
+        // Once metadata arrives, preserve fragment recovery, validation
+        // errors and their deadlines, even if the transfer later stalls.
+        if frame.command == 4 && frame.flags & SYSTEM != 0 {
+            self.idle_identify = IdleIdentify::Disabled;
+        }
         let result = self.rx.receive(frame, now);
         if let Some(ack) = result.ack {
             (route.transmit)(&ack)?;
@@ -1863,6 +1889,17 @@ impl Endpoint {
                         .map_or(Retirement::Capabilities, Retirement::RejectedCapabilities);
                     self.fail(route, test, reason);
                 }
+                Retry::Expired if self.idle_identify == IdleIdentify::Ready => {
+                    // Preserve every normal restart. Try the initial idle
+                    // order once more, leaving START to verified metadata.
+                    self.idle_identify = IdleIdentify::Disabled;
+                    request.wait_for_reply(now);
+                    self.identify_while_idle(route)?;
+                    session_info!(
+                        "{}: retrying protected Identify while idle",
+                        route.label(&self.name)
+                    );
+                }
                 Retry::Expired => {
                     let reason = match self.metadata_error {
                         Some(error) => Retirement::RejectedMetadata(error.message()),
@@ -2784,6 +2821,11 @@ impl<'a, R: Wireless> Session<'a, R> {
                                 returning,
                                 identity: ep.identity,
                                 auth_version: ep.auth_version,
+                                idle_identify: if ep.gamepad_layout && ep.auth_version == Some(1) {
+                                    IdleIdentify::AwaitingPoll
+                                } else {
+                                    IdleIdentify::Disabled
+                                },
                                 gamepad_layout: pending_gamepad.is_some(),
                                 pending_gamepad,
                                 system_sequence: ep.system_sequence,
@@ -2816,9 +2858,10 @@ impl<'a, R: Wireless> Session<'a, R> {
                                 // A reconnect can leave reporting active. Pause it
                                 // before identifying, then START after validation.
                                 if pause {
-                                    ep.send(&route, 5, SYSTEM, &[1])?;
+                                    ep.identify_while_idle(&route)?;
+                                } else {
+                                    ep.send(&route, 4, SYSTEM, &[])?;
                                 }
-                                ep.send(&route, 4, SYSTEM, &[])?;
                             }
                         }
                     }
