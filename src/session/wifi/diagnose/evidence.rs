@@ -78,6 +78,8 @@ labels!(Step {
     ProtectedCapabilities,
     Input,
     Motion,
+    Idle,
+    Resume,
     Rumble,
     Triggers,
     Reconnect,
@@ -102,6 +104,7 @@ labels!(Reason {
     Configuration,
     MetadataTimeout,
     CapabilitiesTimeout,
+    CapabilitiesRejected,
     MetadataRejected,
     LinuxInput,
     PermissionDenied,
@@ -440,6 +443,10 @@ pub(in crate::session::wifi) enum Evidence {
         product: u16,
         firmware: [u16; 4],
     },
+    InputSize {
+        advertised: usize,
+        received: usize,
+    },
     Transfer {
         security: bool,
         sending: bool,
@@ -697,6 +704,7 @@ pub(super) struct Assessment {
     pub variant: Variant,
     pub config: Option<Config>,
     pub pacing: Option<calibration::Sample>,
+    measured_motion: bool,
     pub start: u64,
     pub stage: Step,
     pub radio: bool,
@@ -708,6 +716,7 @@ pub(super) struct Assessment {
     pub first: Option<u64>,
     pub reports: u64,
     pub active: bool,
+    pub input_size: Option<(usize, usize)>,
     pub polls: u32,
     pub associations: u32,
     pub ack: u32,
@@ -740,6 +749,7 @@ impl Assessment {
             variant,
             config: None,
             pacing: None,
+            measured_motion: false,
             start,
             stage: Step::Planning,
             radio: false,
@@ -751,6 +761,7 @@ impl Assessment {
             first: None,
             reports: 0,
             active: false,
+            input_size: None,
             polls: 0,
             associations: 0,
             ack: 0,
@@ -811,6 +822,9 @@ impl Assessment {
                         self.first = None;
                         self.reports = 0;
                         self.active = false;
+                        self.input_size = None;
+                        self.pacing = None;
+                        self.measured_motion = false;
                         self.polls = 0;
                         self.seen.retain(|s| {
                             !matches!(
@@ -826,6 +840,9 @@ impl Assessment {
                                     | Step::ProtectedMetadata
                                     | Step::ProtectedCapabilities
                                     | Step::Input
+                                    | Step::Motion
+                                    | Step::Idle
+                                    | Step::Resume
                             )
                         });
                         if let Some(at) = self.requested {
@@ -863,7 +880,10 @@ impl Assessment {
                 ..
             } => self.discovery_step = Step::ProtectedCapabilities,
             Evidence::Failure { reason } => {
-                if *reason == Reason::CapabilitiesTimeout {
+                if matches!(
+                    reason,
+                    Reason::CapabilitiesTimeout | Reason::CapabilitiesRejected
+                ) {
                     self.discovery_step = Step::ProtectedCapabilities;
                 }
                 self.last_failure = Some(*reason);
@@ -911,18 +931,24 @@ impl Assessment {
                     }
                 }
             }
-            Evidence::Pacing {
-                sample,
-                selected: true,
-            } if sample.usable() => {
+            Evidence::Pacing { sample, selected } if sample.usable() => {
                 if let Some(config) = &mut self.config
                     && !config.driver_uapsd
                     && (self.goal != Goal::Reconnect || sample.play == config.play)
                 {
-                    config.play = sample.play;
-                    self.pacing = Some(*sample);
+                    // A usable baseline can still win the comparison. Only
+                    // retain new settings after the separate verification.
+                    self.measured_motion = true;
+                    if *selected {
+                        config.play = sample.play;
+                        self.pacing = Some(*sample);
+                    }
                 }
             }
+            Evidence::InputSize {
+                advertised,
+                received,
+            } => self.input_size = Some((*advertised, *received)),
             Evidence::Sample {
                 reports,
                 active,
@@ -969,7 +995,15 @@ impl Assessment {
     }
 
     pub fn grade(&self, cause: End) -> Grade {
-        let input = self.first.is_some() && self.reports > 0 && self.reply_submitted;
+        // Older logs only prove first input. Calibration has its own
+        // measured, verified motion windows instead of an idle exercise.
+        let input = self.first.is_some()
+            && self.reports > 0
+            && self.reply_submitted
+            && (self.measured_motion
+                || [Step::Motion, Step::Idle, Step::Resume]
+                    .iter()
+                    .all(|step| self.seen.contains(step)));
         let complete = match self.goal {
             Goal::Radio => self.radio,
             Goal::Pair => self.request && self.submitted && self.enrollment.verified() && input,
@@ -978,8 +1012,10 @@ impl Assessment {
         match cause {
             End::Ineligible => Grade::Skipped,
             End::Interrupted | End::Changed | End::Approval => Grade::Inconclusive,
-            End::Done if self.lost || !complete => Grade::Inconclusive,
-            End::Done if !self.unstable && !self.changed => Grade::Pass,
+            End::Done if self.lost => Grade::Inconclusive,
+            End::Done if self.unstable || self.changed => Grade::Fail,
+            End::Done if !complete => Grade::Inconclusive,
+            End::Done => Grade::Pass,
             End::Timeout if self.associations == 0 && !self.request => Grade::Inconclusive,
             _ => Grade::Fail,
         }
@@ -1071,6 +1107,22 @@ impl Assessment {
                 },
             ));
             reached &= ok;
+        }
+        if self.first.is_some() && !self.measured_motion {
+            for step in [Step::Motion, Step::Idle, Step::Resume] {
+                let observed = self.seen.contains(&step);
+                checks.push((
+                    step,
+                    if !reached {
+                        Skipped
+                    } else if observed {
+                        Pass
+                    } else {
+                        Inconclusive
+                    },
+                ));
+                reached &= observed;
+            }
         }
         checks.push((
             Step::Coexistence,

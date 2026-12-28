@@ -1226,7 +1226,15 @@ fn timing_sweep_requires_input_and_a_fresh_reconnect_and_never_changes_setup() -
         connect(&mut s, 1, FIRST, 1)?;
         let start = Instant::now();
         s.expire_wifi(start)?;
-        let mut advance = diagnose::tests::pacing_progress(start, reconnect);
+        use diagnose::tests::Goal;
+        let mut advance = diagnose::tests::progress(
+            start,
+            if reconnect {
+                Goal::Reconnect
+            } else {
+                Goal::Saved
+            },
+        );
         let events = diagnose::tests::events(|| {
             assert!(!advance(&mut s, start));
             let mut now = start;

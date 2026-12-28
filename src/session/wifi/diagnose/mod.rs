@@ -4,6 +4,7 @@ mod air;
 mod correlate;
 mod enrollment;
 mod evidence;
+mod exercise;
 mod host;
 mod live;
 mod log;
@@ -72,6 +73,12 @@ pub(in crate::session) fn protected_capabilities() {
 pub(in crate::session) fn delivered() {
     step(Step::Input);
 }
+pub(in crate::session) fn input_size(advertised: usize, received: usize) {
+    mark(Evidence::InputSize {
+        advertised,
+        received,
+    });
+}
 pub(in crate::session) fn failure(reason: crate::session::Retirement) {
     use crate::session::Retirement::*;
     let reason = match reason {
@@ -84,6 +91,7 @@ pub(in crate::session) fn failure(reason: crate::session::Retirement) {
         Configuration => Reason::Configuration,
         Metadata => Reason::MetadataTimeout,
         Capabilities => Reason::CapabilitiesTimeout,
+        RejectedCapabilities(_) => Reason::CapabilitiesRejected,
         RejectedMetadata(_) => Reason::MetadataRejected,
         InputFailed => Reason::LinuxInput,
     };

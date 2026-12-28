@@ -133,7 +133,8 @@ fn missed_pairing_replies_on_original_xbox_one_then_v1_enrollment_and_reconnect(
         crate::trust::Issuer::Microsoft,
         original,
         Miss::Station,
-    )
+    )?;
+    Ok(())
 }
 
 #[test]
@@ -176,8 +177,9 @@ fn enrollment(
     issuer: crate::trust::Issuer,
     (product, major, minor, length, descriptor): GamepadCase,
     miss: Miss,
-) -> io::Result<()> {
+) -> io::Result<[Vec<Evidence>; 2]> {
     use crate::security::synthetic::prepare_with_issuer;
+    let mut trials = [Vec::new(), Vec::new()];
     use openssl::{
         ec::{EcGroup, EcKey},
         nid::Nid,
@@ -472,12 +474,40 @@ fn enrollment(
         if !extended {
             let active = gip::packet(3, SYSTEM, 3, &[0x80, 0, 0, 0]);
             s.wifi_packet(&mut protected(FIRST, &key, 3, &active), Instant::now())?;
-            assert!(!s.clients.0[&1].connected());
+            assert!(s.clients.0[&1].gamepad_ready());
+            assert!(!s.clients.0[&1].input_ready());
         }
         s.wifi_packet(&mut protected(FIRST, &key, 4, &input), Instant::now())?;
         if s.r.diagnostic {
+            use diagnose::tests::Goal;
             assert_eq!(s.r.target, Some(FIRST));
-            diagnose::tests::sample(&mut s, reconnect);
+            let start = Instant::now();
+            let goal = if reconnect {
+                Goal::Reconnect
+            } else {
+                Goal::Pair
+            };
+            let mut advance = diagnose::tests::progress(start, goal);
+            assert!(!advance(&mut s, start));
+            // Move, release, poll at rest, move again and release. No
+            // fabricated delivery counters or clock jumps between phases.
+            for tick in 1..=284 {
+                let now = start + Duration::from_millis(tick * 100);
+                let mut frame = if (123..=242).contains(&tick) {
+                    packet(FIRST, 0x11c8, &[1, 0])
+                } else {
+                    report.fill(0);
+                    if tick != 122 && tick != 284 {
+                        report[7] = if tick % 2 == 0 { 80 } else { 176 };
+                    }
+                    let input = gip::packet(0x20, 0, (tick % 255 + 1) as u8, &report);
+                    protected(FIRST, &key, 4 + tick, &input)
+                };
+                s.wifi_packet(&mut frame, now)?;
+                s.expire_wifi(now)?;
+                assert_eq!(advance(&mut s, now), tick == 284);
+            }
+            trials[usize::from(reconnect)] = diagnose::tests::drain_events()?;
         }
         if let Some((ch, go)) = shared_plan {
             let guard = interface::Guard::default();
@@ -526,7 +556,8 @@ fn enrollment(
         s.wifi_packet(&mut packet(FIRST, 0x70, &[0x70, 1]), Instant::now())?;
         assert!(s.bonds.invited(FIRST, Instant::now()));
     }
-    fs::remove_dir_all(dir)
+    fs::remove_dir_all(dir)?;
+    Ok(trials)
 }
 
 #[test]
@@ -564,6 +595,22 @@ fn original_pad_completes_first_pairing_after_poll_recovery_then_reconnects_norm
             Miss::PollStall,
         )
     })
+}
+
+#[test]
+#[ignore = "requires local One S and Elite Series 2 metadata excerpts"]
+fn recorded_v2_guided_motion_idle_and_return_on_pairing_and_reconnect() -> io::Result<()> {
+    for case in crate::session::tests::recorded_v2_gamepads()? {
+        diagnose::tests::enrollment(diagnose::tests::Scenario::ExtendedGamepad, || {
+            enrollment(
+                None,
+                crate::trust::Issuer::Microsoft,
+                case,
+                Miss::Diagnostic,
+            )
+        })?;
+    }
+    Ok(())
 }
 
 #[test]

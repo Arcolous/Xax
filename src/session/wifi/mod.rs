@@ -738,7 +738,7 @@ impl<T: Air> Session<'_, Wifi<T>> {
                     if station.defer_first_poll.take()
                         && let Some(client) = self.clients.0.get_mut(&slot)
                         && let Some(id) = client.endpoints.get(&0).and_then(|ep| ep.identity)
-                        && (id.vendor(), id.product()) == (0x045e, 0x02e3)
+                        && id.original_elite()
                     {
                         station.last_seen = now;
                         client.rx_stats.wake(now);
@@ -804,8 +804,11 @@ impl<T: Air> Session<'_, Wifi<T>> {
                 }
                 station.encryption_reply.set(EncryptionReply::Closed);
                 // Even one accepted CCMP packet proves the pad switched.
-                // Retry only the management reply, leaving discovery intact.
+                // Keep the existing discovery deadline and any queued work.
                 if !acked && client.awaiting_discovery() && client.counters.is_none() {
+                    let spent = self.r.io.policy().monitor == MonitorLayout::SlimReceiver
+                        && station.setup
+                        && station.pending.get_mut().is_empty();
                     let defer_log = self.r.io.policy().prioritize_input
                         || reply == Reply::PaddedEncryptionFailure;
                     if !defer_log {
@@ -818,6 +821,27 @@ impl<T: Air> Session<'_, Wifi<T>> {
                         .r
                         .encryption_reply(peer, Confirmation::NegativeAckRetry)?
                         .is_some();
+                    // A late miss can arrive after the slim receiver spent
+                    // every initial Elite discovery window. Repeat the same
+                    // protected request with fresh sequences on future polls.
+                    // Never reset the timer, replace a retry or retry START.
+                    if accepted
+                        && spent
+                        && let Some(ep) = client.endpoints.get_mut(&0)
+                        && ep.auth_version == Some(1)
+                        && ep
+                            .identity
+                            .is_some_and(crate::gip::Identity::original_elite)
+                        && ep.request.as_ref().is_some_and(|r| !r.retrying())
+                    {
+                        let route = super::Route {
+                            id: slot,
+                            index: 0,
+                            transmit: &|data| self.r.gip(slot, peer, true, data),
+                        };
+                        ep.send(&route, 5, crate::gip::SYSTEM, &[1])?;
+                        ep.send(&route, 4, crate::gip::SYSTEM, &[])?;
+                    }
                     if defer_log {
                         let outcome = if accepted { "submitted" } else { "unconfirmed" };
                         let padding = if reply == Reply::PaddedEncryptionFailure {
@@ -1498,10 +1522,10 @@ impl<T: Air> Session<'_, Wifi<T>> {
             // Sample only a single primary report after actual input delivery.
             let sample = if self.r.io.policy().wake_recovery
                 && let Event::Gip(id, _, true, data, _, _) = &event
-                && let Some(seq) = peer::primary_sequence(data)
                 && let Some(station) = self.r.peers.get(id)
                 && (station.learning || station.route.enabled)
                 && let Some(client) = self.clients.0.get(id)
+                && let Some(seq) = peer::sample_sequence(data, client)
             {
                 Some((*id, seq, station.last_seen, client.rx_stats.report_count()))
             } else {

@@ -95,6 +95,23 @@ pub(super) fn primary_sequence(data: &[u8]) -> Option<u8> {
     }
 }
 
+// A split paddle update can share the main report's wake. Count the
+// primary once, only after delivery. Keep the stricter standalone check
+// for deciding whether to defer an outgoing reply before delivery.
+pub(super) fn sample_sequence(data: &[u8], client: &crate::session::Client) -> Option<u8> {
+    use crate::metadata::{Paddles, SPLIT_PADDLE_BYTES};
+    if let Some(seq) = primary_sequence(data) {
+        return Some(seq);
+    }
+    let (main, extra) = data.split_last_chunk::<{ 4 + SPLIT_PADDLE_BYTES }>()?;
+    if !matches!(extra, [0x0c, 0, seq, len, ..] if *seq != 0 && usize::from(*len) == SPLIT_PADDLE_BYTES)
+        || client.endpoints.get(&0)?.pad.as_ref()?.profile.paddles != Some(Paddles::Separate)
+    {
+        return None;
+    }
+    primary_sequence(main)
+}
+
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum EncryptionReply {
     Unsent,

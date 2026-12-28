@@ -862,21 +862,6 @@ impl<'a> Suite<'a> {
                     break;
                 }
             }
-            if a.first.is_some() && goal != Goal::Reconnect {
-                log.check(
-                    Step::Motion,
-                    if a.active {
-                        Grade::Pass
-                    } else {
-                        Grade::Inconclusive
-                    },
-                    if a.active {
-                        Reason::Complete
-                    } else {
-                        Reason::NoSignal
-                    },
-                )?;
-            }
             if let Some(c) = &mut comparison {
                 if a.last_failure_is_terminal() || !a.radio || cause == End::Error {
                     return outcome.map(drop);
@@ -1212,6 +1197,9 @@ mod tests {
             Step::Confirmed,
             Step::ProtectedMetadata,
             Step::Input,
+            Step::Motion,
+            Step::Idle,
+            Step::Resume,
         ] {
             a.observe(4, &Evidence::Step { step });
         }
@@ -1532,6 +1520,9 @@ mod tests {
             Step::Confirmed,
             Step::ProtectedMetadata,
             Step::Input,
+            Step::Motion,
+            Step::Idle,
+            Step::Resume,
         ] {
             a.observe(2, &Evidence::Step { step });
         }

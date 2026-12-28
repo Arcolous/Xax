@@ -1,4 +1,6 @@
-use super::{Adapter, Battery, Endpoint, History, PairingFeedback, UNCERTIFIED_DEVICE, Wireless};
+use super::{
+    Adapter, Battery, Endpoint, History, PaddleInput, PairingFeedback, UNCERTIFIED_DEVICE, Wireless,
+};
 use std::fmt;
 use std::io::{self, Write};
 
@@ -316,7 +318,13 @@ impl Endpoint {
                 } else {
                     "off"
                 },
-                yes(c.paddles),
+                match c.paddle_input {
+                    Some(PaddleInput::Pending) => "pending",
+                    Some(PaddleInput::Acknowledged) => "acknowledged, awaiting input",
+                    Some(PaddleInput::Unconfirmed) => "unconfirmed",
+                    Some(PaddleInput::Observed) => "input received",
+                    None => yes(c.paddles),
+                },
                 yes(c.share)
             )?;
             if c.wheel_force {
@@ -380,6 +388,13 @@ impl Wireless {
             age(self.last_report_ms_ago),
             self.input_reports
         )?;
+        if let Some(size) = self.input_size_mismatch {
+            writeln!(
+                out,
+                "      Wrong size   {} reports rejected · last {} bytes · advertised {} bytes",
+                size.count, size.received, size.advertised
+            )?;
+        }
         if let (Some(last), Some(max)) = (self.report_interval_us, self.max_report_interval_us) {
             writeln!(
                 out,

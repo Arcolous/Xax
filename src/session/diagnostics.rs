@@ -21,6 +21,7 @@ struct Reports {
     first: Option<Instant>,
     last: Option<Instant>,
     count: u64,
+    mismatch: Option<status::InputSizeMismatch>,
     interval: Option<u64>,
     longest: Option<u64>,
 }
@@ -65,6 +66,22 @@ impl Default for Reception {
 impl Reception {
     pub fn report_count(&self) -> u64 {
         self.reports.count
+    }
+
+    pub fn rejected_size(&mut self, advertised: usize, received: usize) {
+        let mismatch = self.reports.mismatch.get_or_insert_with(|| {
+            // A persistent mismatch can arrive on every wake. Log only
+            // the first one, and keep a count and the latest sizes in status.
+            super::wifi::diagnose::input_size(advertised, received);
+            status::InputSizeMismatch {
+                count: 0,
+                advertised,
+                received,
+            }
+        });
+        mismatch.count += 1;
+        mismatch.received = received;
+        mismatch.advertised = advertised;
     }
 
     pub fn sample_wifi(&mut self, now: Instant, audio: status::AudioDelivery) {
@@ -313,6 +330,7 @@ impl Client {
                 })
                 .collect(),
             input_reports: reports.count,
+            input_size_mismatch: reports.mismatch,
             last_report_ms_ago: reports.last.map(|at| ms(now, at)),
             report_interval_us: reports.interval,
             max_report_interval_us: reports.longest,

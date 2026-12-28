@@ -63,6 +63,7 @@ pub struct Profile {
 
 pub const SHARE_BYTES: usize = 18;
 pub const DLI_BYTES: usize = 8;
+pub const SPLIT_PADDLE_BYTES: usize = 17;
 
 const SHARE: [u8; 16] = [
     0xfe, 0xd2, 0xdd, 0xec, 0x87, 0xd3, 0x94, 0x42, 0xbd, 0x96, 0x1a, 0x71, 0x2e, 0x3d, 0xc7, 0x7d,
@@ -264,7 +265,7 @@ pub fn profile(
         let len = usize::from(word(msg, 3).ok_or(Malformed)?);
         let flags = msg[7];
         match msg[2] {
-            0x0c if layout == Layout::Gamepad && flags & 0x10 != 0 && len == 17 => {
+            0x0c if layout == Layout::Gamepad && flags & 0x10 != 0 && len == SPLIT_PADDLE_BYTES => {
                 paddle_report = true
             }
             0x4d if flags & 8 != 0 && len >= 2 => paddle_enable = true,

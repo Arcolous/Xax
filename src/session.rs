@@ -31,7 +31,7 @@ use crate::{
     metadata,
     radio::{Radio, Wireless},
     security::{Exchange, LinkKey, Reply},
-    status::{PairingFeedback, RetryAction, UNCERTIFIED_DEVICE},
+    status::{PaddleInput, PairingFeedback, RetryAction, UNCERTIFIED_DEVICE},
     trigger_test::TriggerTest,
     usb::{InputEndpoint, Transfers},
     wire::{self, Event, Mac},
@@ -356,6 +356,7 @@ enum Retirement {
     FirstInput,
     Configuration,
     Capabilities,
+    RejectedCapabilities(&'static str),
     Metadata,
     RejectedMetadata(&'static str),
     InputFailed,
@@ -373,6 +374,7 @@ impl Retirement {
             Self::FirstInput => "timed out waiting for first gamepad input",
             Self::Configuration => "class configuration timed out",
             Self::Capabilities => "timed out waiting for protected gamepad capabilities",
+            Self::RejectedCapabilities(message) => message,
             Self::Metadata if protected => "timed out waiting for protected metadata",
             Self::Metadata => "timed out waiting for initial metadata",
             Self::RejectedMetadata(reason) => reason,
@@ -393,8 +395,8 @@ struct Endpoint {
     identity: Option<Identity>,
     request: Option<RequestTimer>,
     metadata_error: Option<metadata::Error>,
+    capabilities_error: Option<&'static str>,
     // Layout accepted for this endpoint's current discovery round.
-    // Used only for optional Wi-Fi reply timing, never for admission.
     gamepad_layout: bool,
     // Inactive accessory slots can still receive trailing capture frames.
     // Only a new Hello starts another discovery and clears this marker.
@@ -405,8 +407,7 @@ struct Endpoint {
     pending_gamepad: Option<metadata::Profile>,
     security: Option<Exchange>,
     auth_version: Option<u8>,
-    // Active status confirms START before authentication and on extended
-    // gamepads. Other protected gamepads confirm it with their first report.
+    // A complete protected Active status can precede input on a quiet pad.
     start_request: Option<RequestTimer>,
     security_sequence: u8,
     // Only messages that advanced this exchange (at most nine). The
@@ -414,6 +415,7 @@ struct Endpoint {
     security_rx: Vec<u8>,
     key: Option<(LinkKey, u8, Bond)>,
     tx: Option<gip::Reliable>,
+    paddle_input: Option<PaddleInput>,
     auth_deadline: Option<Instant>,
     system_sequence: u8,
     rumble_sequence: u8,
@@ -751,7 +753,8 @@ impl Endpoint {
 
     fn gamepad_ready(&self) -> bool {
         self.input_seen
-            || (self.pending_gamepad.is_some()
+            || (self.protected
+                && self.gamepad_layout
                 && self.pad.is_some()
                 && self.start_request.is_none())
     }
@@ -766,14 +769,12 @@ impl Endpoint {
         if self.pending_gamepad.is_none() {
             return frame.flags & SYSTEM != 0 && frame.command == 4;
         }
-        // The regular GIP receiver acknowledges repeated capability replies
-        // and the periodic 0x1f requests seen on idle Series gamepads.
+        // The idle request has its own ACK. It can precede the capabilities
+        // response, but cannot advance discovery or acknowledge START.
         frame.is_capabilities_reply()
-            || (self.starting_gamepad()
-                && matches!(
-                    (frame.command, frame.flags & !gip::ACME),
-                    (gip::KEEPALIVE, SYSTEM) | (0x20, 0)
-                ))
+            || (self.request.is_some() && frame.capabilities_error().is_some())
+            || (frame.command == gip::KEEPALIVE && frame.flags == SYSTEM | gip::ACME)
+            || (self.starting_gamepad() && frame.command == 0x20 && frame.flags & !gip::ACME == 0)
     }
 
     fn get_capabilities(&mut self, route: &Route) -> io::Result<()> {
@@ -909,6 +910,11 @@ impl Endpoint {
                         route.send_reliable(tx)?;
                     }
                     if action == gip::TxAck::Done {
+                        if tx.command() == ENABLE_PADDLES
+                            && self.paddle_input == Some(PaddleInput::Pending)
+                        {
+                            self.paddle_input = Some(PaddleInput::Acknowledged);
+                        }
                         self.tx = None;
                     }
                 }
@@ -998,11 +1004,15 @@ impl Endpoint {
                 }
             }
             (true, gip::EXTENDED)
-                if self.protected
-                    && self.pending_gamepad.is_some()
-                    && self.request.is_some()
-                    && frame.is_capabilities_reply() =>
+                if self.protected && self.pending_gamepad.is_some() && self.request.is_some() =>
             {
+                if !frame.is_capabilities_reply() {
+                    // Keep the original deadline. A NOT READY response can
+                    // be followed by a valid reply on the next attempt.
+                    self.capabilities_error = frame.capabilities_error();
+                    return Ok(());
+                }
+                self.capabilities_error = None;
                 self.request = None;
                 wifi::diagnose::protected_capabilities();
                 self.send(route, 5, SYSTEM, &[0])?;
@@ -1112,9 +1122,10 @@ impl Endpoint {
                         self.detached = index != 0;
                     }
                 } else if data[0] >> 6 == 2 {
-                    // Only a complete, unfragmented primary status can bring
-                    // up an idle gamepad after protected Get Capabilities.
-                    if self.starting_gamepad()
+                    // Both protected startup paths require a complete,
+                    // unfragmented primary status to accept an idle pad.
+                    if self.protected
+                        && self.start_request.is_some()
                         && (data.len() != 4 || frame.flags & !gip::ACME != SYSTEM)
                     {
                         return Ok(());
@@ -1189,20 +1200,33 @@ impl Endpoint {
                 if cmd == 0x20
                     && let Some(profile) = self.pending_gamepad
                 {
-                    if !self.protected
-                        || self.request.is_some()
-                        || frame.flags & !gip::ACME != 0
-                        || data.len() != profile.input_max
-                    {
+                    if !self.protected || self.request.is_some() || frame.flags & !gip::ACME != 0 {
+                        return Ok(());
+                    }
+                    if data.len() != profile.input_max {
+                        reception.rejected_size(profile.input_max, data.len());
                         return Ok(());
                     }
                     // The first report can arrive before the active status.
                     self.acknowledge_start(route)?;
                 }
-                if self.deliver_input(route, test, now, |pad| pad.input(cmd, &data))?
-                    && cmd == 0x20
+                let delivered =
+                    self.deliver_input(route, test, now, |pad| pad.input(cmd, &data))?;
+                if delivered && cmd == 0x0c {
+                    self.paddle_input = Some(PaddleInput::Observed);
+                }
+                if cmd == 0x20
                     && let Some(pad) = &self.pad
                 {
+                    if !delivered {
+                        if index == 0
+                            && pad.profile.layout == metadata::Layout::Gamepad
+                            && data.len() != pad.profile.input_max
+                        {
+                            reception.rejected_size(pad.profile.input_max, data.len());
+                        }
+                        return Ok(());
+                    }
                     if index == 0 {
                         reception.delivered(Instant::now());
                     }
@@ -1285,6 +1309,7 @@ impl Endpoint {
     fn enable_paddles(&mut self, route: &Route, profile: metadata::Profile) -> io::Result<()> {
         if profile.paddles == Some(metadata::Paddles::Separate) {
             self.tx = Some(route.start_reliable(ENABLE_PADDLES, 0, 1, vec![7, 0])?);
+            self.paddle_input = Some(PaddleInput::Pending);
         }
         Ok(())
     }
@@ -1654,6 +1679,14 @@ impl Endpoint {
             self.start_input(route, identity, profile, &[], None)?;
             self.start_request = None;
             self.reserved_until = None;
+        } else if self.protected
+            && self.gamepad_layout
+            && self.pad.is_some()
+            && self.start_request.take().is_some()
+        {
+            // Protected Identify already bound the pad. As with Get
+            // Capabilities, Active need not be followed by input at rest.
+            self.reserved_until = None;
         } else if !self.protected && self.start_request.take().is_some() {
             let (auth, hello) = Exchange::begin()?;
             // START enables reports before authentication. On the original
@@ -1752,6 +1785,9 @@ impl Endpoint {
                 Retry::Send => route.send_reliable(tx)?,
                 Retry::Expired => {
                     if tx.command() == ENABLE_PADDLES {
+                        if self.paddle_input == Some(PaddleInput::Pending) {
+                            self.paddle_input = Some(PaddleInput::Unconfirmed);
+                        }
                         eprintln!(
                             "{}: paddle request was not acknowledged",
                             route.label(&self.name)
@@ -1822,7 +1858,10 @@ impl Endpoint {
                     self.send(route, 4, SYSTEM, &[])?;
                 }
                 Retry::Expired if self.pending_gamepad.is_some() => {
-                    self.fail(route, test, Retirement::Capabilities);
+                    let reason = self
+                        .capabilities_error
+                        .map_or(Retirement::Capabilities, Retirement::RejectedCapabilities);
+                    self.fail(route, test, reason);
                 }
                 Retry::Expired => {
                     let reason = match self.metadata_error {
@@ -4517,6 +4556,10 @@ mod tests {
     #[test]
     #[ignore = "requires local One S and Elite Series 2 metadata excerpts"]
     fn recorded_v2_metadata_enrollment_and_idle_reconnect() -> io::Result<()> {
+        check_v2_sessions(&recorded_v2_gamepads()?)
+    }
+
+    pub(super) fn recorded_v2_gamepads() -> io::Result<[GamepadCase; 2]> {
         let one = std::fs::read(".xax-local/fixtures/gip-v2/one-s-3.1.bin")?;
         let elite = std::fs::read(".xax-local/fixtures/gip-v2/elite-2-4.8.bin")?;
         assert_eq!(
@@ -4527,7 +4570,7 @@ mod tests {
             crate::trust::fingerprint(&elite),
             "8b342e0d1703902fcbb9f6b401656859fe817d519c9351de258446bc32c3f3e6"
         );
-        check_v2_sessions(&[(0x02ea, 3, 1, 14, one), (0x0b00, 4, 8, 50, elite)])
+        Ok([(0x02ea, 3, 1, 14, one), (0x0b00, 4, 8, 50, elite)])
     }
 
     fn check_v2_sessions(cases: &[GamepadCase]) -> io::Result<()> {
@@ -6367,6 +6410,10 @@ mod tests {
                 assert!(session.clients.0[&1].endpoints[&0].tx.is_some());
                 session.event(&packet(0x4188, &ack))?;
                 assert!(session.clients.0[&1].endpoints[&0].tx.is_none());
+                assert_eq!(
+                    session.clients.0[&1].endpoints[&0].paddle_input,
+                    Some(PaddleInput::Acknowledged)
+                );
 
                 for slot in [0, 2] {
                     let mut data = [0; 17];
@@ -6393,6 +6440,15 @@ mod tests {
                     assert!(!session.clients.0[&1].connected());
                     let view = session.snapshot(Instant::now());
                     assert_eq!(view.devices[0].endpoint.profile, Some(slot));
+                    assert_eq!(
+                        view.devices[0]
+                            .endpoint
+                            .capabilities
+                            .as_ref()
+                            .unwrap()
+                            .paddle_input,
+                        Some(PaddleInput::Observed)
+                    );
                 }
                 session.event(&[0, 0, 0xe0, 8, 1, 0, 0, 0, 0])?;
                 assert!(session.clients.0.is_empty());
@@ -6461,6 +6517,7 @@ mod tests {
         assert_eq!(attempts.get(), 3);
         ep.tick(&route, &mut test, completed + Duration::from_secs(1), true)?;
         assert!(ep.tx.is_none());
+        assert_eq!(ep.paddle_input, Some(PaddleInput::Unconfirmed));
         assert_eq!(attempts.get(), 3);
         let main = gip::packet(0x20, 0, 1, &[0; 47]);
         ep.receive(
@@ -6472,6 +6529,19 @@ mod tests {
             &mut diagnostics::Reception::default(),
         )?;
         assert!(ep.input_seen);
+        assert_eq!(ep.paddle_input, Some(PaddleInput::Unconfirmed));
+        for len in [16, 17] {
+            let split = gip::packet(0x0c, 0, 2, &vec![0; len]);
+            ep.receive(
+                &route,
+                Frame::decode(&split).unwrap().0,
+                None,
+                false,
+                &mut test,
+                &mut diagnostics::Reception::default(),
+            )?;
+            assert_eq!(ep.paddle_input == Some(PaddleInput::Observed), len == 17);
+        }
 
         let disconnected = Route {
             transmit: &|_| Err(io::Error::from_raw_os_error(nix::libc::ENODEV)),

@@ -30,10 +30,21 @@ pub struct Audio {
     pub microphone: bool,
     pub playback: bool,
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PaddleInput {
+    Pending,
+    Acknowledged,
+    Unconfirmed,
+    Observed,
+}
+
 #[derive(Serialize, Deserialize)]
 pub struct Capabilities {
     pub rumble: bool,
     pub paddles: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paddle_input: Option<PaddleInput>,
     pub share: bool,
     pub wheel_force: bool,
     pub flight_leds: bool,

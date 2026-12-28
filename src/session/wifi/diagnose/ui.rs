@@ -13,6 +13,9 @@ impl Step {
             Self::Confirmed => "Encryption reply submitted".into(),
             Self::ProtectedMetadata => "Protected metadata verified".into(),
             Self::ProtectedCapabilities => "Protected gamepad capabilities verified".into(),
+            Self::Motion => "Sustained input".into(),
+            Self::Idle => "Rest after release".into(),
+            Self::Resume => "Input and release after rest".into(),
             _ => format!("{self:?}"),
         }
     }
@@ -24,6 +27,7 @@ impl Reason {
             Self::Unresponsive => "No accepted poll or fresh protected data for 2 s".into(),
             Self::NoActiveStatus => "Active status timed out before authentication".into(),
             Self::CapabilitiesTimeout => "Protected gamepad capabilities timed out".into(),
+            Self::CapabilitiesRejected => "Controller returned a Get Capabilities error".into(),
             _ => format!("{self:?}"),
         }
     }
@@ -308,6 +312,11 @@ pub fn result(a: &Assessment, end: End, r: &ResultSummary) {
         protected(*connected, counters);
     }
     a.timeline.show(false);
+    if let Some((advertised, received)) = a.input_size {
+        println!(
+            "  Rejected a {received}-byte input report. The controller advertised {advertised} bytes."
+        );
+    }
     if r.grade != Grade::Pass
         && let Some(reason) = r.last_failure
     {
@@ -334,6 +343,11 @@ pub fn result(a: &Assessment, end: End, r: &ResultSummary) {
             ms as f64 / 1000.,
             r.reports
         );
+        for (step, grade) in &r.checks {
+            if matches!(step, Step::Motion | Step::Idle | Step::Resume) {
+                println!("  {}  {grade:?}", step.milestone());
+            }
+        }
     } else if r.associations > 0 {
         println!("  Associations {}  |  Polls {}", r.associations, r.polls);
     }

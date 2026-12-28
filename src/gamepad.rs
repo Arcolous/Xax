@@ -58,7 +58,9 @@ fn decode_report(
     events.clear();
     if command == 0x0c {
         // The first 14 bytes are unmapped controls. Only 0x20 owns those axes and buttons.
-        if profile.paddles != Some(Paddles::Separate) || d.len() != 17 {
+        if profile.paddles != Some(Paddles::Separate)
+            || d.len() != crate::metadata::SPLIT_PADDLE_BYTES
+        {
             return None;
         }
         events.extend(series_2_events(d[14], d[15]));
@@ -252,6 +254,36 @@ impl MotorCycle {
     }
 }
 
+const STICK_DEADZONE: i32 = 8000;
+const TRIGGER_DEADZONE: i32 = 30;
+
+// Sampled only during guided diagnostics. Exclude independently delivered
+// Guide, Share, paddle and profile events from evidence of primary input.
+#[derive(Default)]
+pub(super) struct MainControls {
+    buttons: [bool; BUTTONS.len()],
+    hat: [i32; 2],
+    sticks: [i32; 4],
+    triggers: [i32; 2],
+}
+
+impl MainControls {
+    pub fn changed(&self, old: &Self) -> bool {
+        self.buttons != old.buttons
+            || self.hat != old.hat
+            || self
+                .sticks
+                .iter()
+                .zip(old.sticks)
+                .any(|(a, b)| (a - b).abs() > STICK_DEADZONE)
+            || self
+                .triggers
+                .iter()
+                .zip(old.triggers)
+                .any(|(a, b)| (a - b).abs() > TRIGGER_DEADZONE)
+    }
+}
+
 // Guide, Share and paddles can arrive independently of the main report.
 // Keep the latest decoded value of each control across uinput replacements.
 pub(super) struct InputState {
@@ -308,8 +340,10 @@ impl InputState {
                     moved
                 }
                 EventSummary::AbsoluteAxis(_, ABS_PROFILE, _) => false,
-                EventSummary::AbsoluteAxis(_, Axis::ABS_Z | Axis::ABS_RZ, value) => value > 30,
-                EventSummary::AbsoluteAxis(_, _, value) => value.abs() > 8000,
+                EventSummary::AbsoluteAxis(_, Axis::ABS_Z | Axis::ABS_RZ, value) => {
+                    value > TRIGGER_DEADZONE
+                }
+                EventSummary::AbsoluteAxis(_, _, value) => value.abs() > STICK_DEADZONE,
                 _ => false,
             };
         }
@@ -724,6 +758,15 @@ impl Pad {
 
     pub fn last_activity(&self) -> Option<Instant> {
         self.state.last
+    }
+    pub fn main_controls(&self) -> MainControls {
+        let value = |axis: Axis| self.state.axes[usize::from(axis.0)].unwrap_or_default();
+        MainControls {
+            buttons: BUTTONS.map(|(_, key)| self.state.held.contains(key)),
+            hat: [Axis::ABS_HAT0X, Axis::ABS_HAT0Y].map(value),
+            sticks: [Axis::ABS_X, Axis::ABS_Y, Axis::ABS_RX, Axis::ABS_RY].map(value),
+            triggers: [Axis::ABS_Z, Axis::ABS_RZ].map(value),
+        }
     }
     pub fn profile_slot(&self) -> Option<u8> {
         self.state.axes[usize::from(ABS_PROFILE.0)].map(|value| value as u8)

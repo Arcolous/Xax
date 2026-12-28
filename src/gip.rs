@@ -77,6 +77,21 @@ impl<'a> Frame<'a> {
             && matches!(self.payload, [0, 0, first, ..] if first & 1 != 0)
     }
 
+    // MS-GIPUSB 3.1.5.5.10.1 omits the bitmap on a nonzero status.
+    // A negative response never satisfies is_capabilities_reply().
+    pub fn capabilities_error(self) -> Option<&'static str> {
+        if self.command != EXTENDED || self.flags & !ACME != SYSTEM {
+            return None;
+        }
+        match self.payload {
+            [0, 1] => Some("protected gamepad capabilities not supported"),
+            [0, 2] => Some("controller not ready for protected gamepad capabilities"),
+            [0, 3] => Some("access denied to protected gamepad capabilities"),
+            [0, 4] => Some("protected gamepad capabilities command failed"),
+            _ => None,
+        }
+    }
+
     // Reassembly can acknowledge a fragment even without an explicit request.
     pub fn may_need_ack(self) -> bool {
         self.flags & ACME != 0 || self.tlo.is_some()
@@ -516,6 +531,9 @@ impl Identity {
     }
     pub fn original_xbox_one(self) -> bool {
         (self.vendor(), self.product()) == (0x045e, 0x02d1)
+    }
+    pub fn original_elite(self) -> bool {
+        (self.vendor(), self.product()) == (0x045e, 0x02e3)
     }
     pub fn firmware(self) -> [u16; 4] {
         std::array::from_fn(|n| u16::from_le_bytes([self.0[12 + 2 * n], self.0[13 + 2 * n]]))

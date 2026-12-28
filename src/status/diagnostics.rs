@@ -46,12 +46,21 @@ pub struct SignalSample {
     pub dbm: i8,
 }
 
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+pub struct InputSizeMismatch {
+    pub count: u64,
+    pub advertised: usize,
+    pub received: usize,
+}
+
 #[derive(Serialize, Deserialize)]
 pub struct Wireless {
     pub packets: u64,
     pub last_packet_ms_ago: Option<u64>,
     pub signal_history: Vec<SignalSample>,
     pub input_reports: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_size_mismatch: Option<InputSizeMismatch>,
     pub last_report_ms_ago: Option<u64>,
     pub report_interval_us: Option<u64>,
     pub max_report_interval_us: Option<u64>,

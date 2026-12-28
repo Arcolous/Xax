@@ -328,6 +328,55 @@ fn confirmation_requires_fresh_input_and_is_never_saved_as_an_offset() -> io::Re
 }
 
 #[test]
+fn elite_main_and_split_paddles_confirm_one_direct_reply_per_wake() -> io::Result<()> {
+    let mut r = radio(mt7922_card().card_policy(FULL_TX));
+    let mut s = Session::new(&mut r, false, Instant::now(), Bonds::fixture([FIRST]));
+    let (pid, major, minor, len, descriptor) = v2_gamepads()[4].clone();
+    let id = hello(0, 0x045e, pid, [major, minor, 0, 0]);
+    let identify = gip::packet(4, SYSTEM, 2, &descriptor);
+    begin_discovery_for(&mut s, 1, FIRST, 9, 2, &id, &identify)?;
+    drain(&mut s, 1)?;
+    let main = |seq| gip::packet(0x20, 0, seq, &vec![0; usize::from(len)]);
+    for (pn, msg) in [
+        (1, capabilities_reply()),
+        (2, gip::packet(3, SYSTEM, 2, &[0x80, 0, 0, 0])),
+        (3, main(1)),
+        (
+            4,
+            gip::packet(1, SYSTEM, 1, &[0, 0x4d, 0, 2, 0, 0, 0, 0, 0]),
+        ),
+    ] {
+        s.wifi_packet(&mut encrypted(FIRST, 9, pn, &msg), Instant::now())?;
+        drain(&mut s, 1)?;
+    }
+    s.expire_wifi(Instant::now())?;
+    let mut now = feedback(&mut s, 5500);
+    update(&mut s, now)?;
+    assert!(s.r.peers[&1].route.installed);
+    for suffix in [
+        gip::packet(0x0c, 0, 2, &[0; 16]),
+        gip::packet(0x0c, 1, 2, &[0; 17]),
+        main(3),
+    ] {
+        let mut data = main(2);
+        data.extend(suffix);
+        assert_eq!(peer::sample_sequence(&data, &s.clients.0[&1]), None);
+    }
+    for seq in 2..=66 {
+        now += Duration::from_millis(8);
+        let mut data = main(seq);
+        let mut paddles = [0; 17];
+        paddles[14] = seq % 16;
+        data.extend(gip::packet(0x0c, 0, seq, &paddles));
+        s.wifi_packet(&mut encrypted(FIRST, 9, u64::from(seq) + 3, &data), now)?;
+        s.update_reply_station(now, Duration::ZERO)?;
+        assert_eq!(s.r.peers[&1].route.confirmed, seq == 66);
+    }
+    assert_eq!(s.clients.0[&1].rx_stats.report_count(), 66);
+    s.r.close_reply_station()
+}
+
+#[test]
 fn repeated_idle_ack_does_not_hold_the_station_off_like_a_rumble_stream() -> io::Result<()> {
     let mut r = radio(RadioPolicy::CARD);
     let mut s = Session::new(&mut r, false, Instant::now(), Bonds::fixture([FIRST]));

@@ -1,4 +1,5 @@
 pub(in crate::session::wifi) use super::enrollment::Finding;
+pub(in crate::session::wifi) use super::evidence::{Goal, Grade};
 use super::{evidence::*, *};
 use interface::fixture::simulated;
 use std::fs;
@@ -23,12 +24,25 @@ pub(in crate::session::wifi) fn events(
 ) -> io::Result<Vec<Evidence>> {
     let _capture = Capture::start();
     run()?;
+    drain_events()
+}
+
+pub(in crate::session::wifi) fn drain_events() -> io::Result<Vec<Evidence>> {
     let mut events = vec![];
     Capture::drain(|_, event| {
         events.push(event);
         Ok(())
     })?;
     Ok(events)
+}
+
+pub(in crate::session::wifi) fn input_result(goal: Goal, events: &[Evidence]) -> ResultSummary {
+    let mut a = Assessment::new(goal, Variant::Baseline, 0);
+    for (i, event) in events.iter().enumerate() {
+        a.observe(i as u64, event);
+    }
+    assert!(!a.lost);
+    a.result(events.len() as u64, End::Done)
 }
 
 #[test]
@@ -313,23 +327,6 @@ fn submission_for(path: &Path, fixture: interface::fixture::Fixture) -> io::Resu
     Ok(log)
 }
 
-// The actual synthetic controller exercises both saved and newly paired paths.
-// Call this only after the simulation verified a fresh Linux input report.
-pub(in crate::session::wifi) fn sample<T: Air>(session: &mut Session<Wifi<T>>, reconnect: bool) {
-    let goal = if reconnect {
-        Goal::Reconnect
-    } else {
-        Goal::Pair
-    };
-    let now = Instant::now();
-    let mut progress = trial::Progress::new(goal, now);
-    assert_eq!(progress.observe(session, now, &mut true), None);
-    assert_eq!(
-        progress.observe(session, now + Duration::from_secs(13), &mut true),
-        Some(End::Done)
-    );
-}
-
 #[derive(PartialEq)]
 pub(in crate::session::wifi) enum Scenario {
     Generic,
@@ -340,7 +337,7 @@ pub(in crate::session::wifi) enum Scenario {
 
 pub(in crate::session::wifi) fn enrollment(
     scenario: Scenario,
-    run: impl FnOnce() -> io::Result<()>,
+    run: impl FnOnce() -> io::Result<[Vec<Evidence>; 2]>,
 ) -> io::Result<()> {
     let intel = matches!(
         scenario,
@@ -362,32 +359,19 @@ pub(in crate::session::wifi) fn enrollment(
     let caps = fixture.selection();
     let mut log = submission_for(&path, fixture)?;
     log.add(Evidence::Profile { empty: !first })?;
-    let mut events = Vec::new();
-    {
+    let trials = {
         let _capture = Capture::start();
-        run()?;
-        Capture::drain(|_, e| {
-            events.push(e);
-            Ok(())
-        })?;
-    }
-    let mut events = events.into_iter();
-    for goal in [Goal::Pair, Goal::Reconnect] {
+        run()?
+    };
+    for (goal, events) in [Goal::Pair, Goal::Reconnect].into_iter().zip(trials) {
         let config =
             Config::select(caps, goal, Variant::Baseline, false, false, channel, true).unwrap();
         assert_eq!(config.prepare_first_pairing, intel && goal == Goal::Pair);
         log.begin(goal, Variant::Baseline)?;
         log.add(Evidence::Plan { config })?;
         log.add(Evidence::Step { step: Step::Beacon })?;
-        let mut samples = 0;
-        for event in events.by_ref() {
-            if matches!(event, Evidence::Sample { .. }) {
-                samples += 1;
-            }
+        for event in events {
             log.add(event)?;
-            if samples == 2 {
-                break;
-            }
         }
         let a = log.end(End::Done)?;
         assert_eq!(a.grade(End::Done), Grade::Pass, "{goal:?} {:?}", a.seen);
@@ -629,7 +613,8 @@ fn replay_keeps_unconfirmed_delivery_distinct_from_encrypted_input() {
         },
     );
     let result = a.result(42100, End::Done);
-    assert_eq!(result.grade, Grade::Pass);
+    assert_eq!(result.grade, Grade::Inconclusive);
+    assert!(result.checks.contains(&(Step::Input, Grade::Pass)));
     assert!(result.checks.contains(&(Step::Transmission, Grade::Pass)));
     assert_eq!(result.first_input_ms, Some(40));
     assert_eq!(result.pairing_to_association_ms, Some(4));
@@ -1438,6 +1423,36 @@ fn replay_retains_only_verified_timing_and_requires_a_matching_reconnect() -> io
         sent: 41,
         ..Sample::default()
     };
+    // A measured baseline can be usable without a better timing to save.
+    log.begin(Goal::Saved, Variant::Baseline)?;
+    log.add(Evidence::Plan { config: config() })?;
+    for step in [
+        Step::Association,
+        Step::Encryption,
+        Step::Confirmed,
+        Step::ProtectedMetadata,
+        Step::Input,
+    ] {
+        log.add(Evidence::Step { step })?;
+    }
+    log.add(Evidence::Sample {
+        reports: 440,
+        active: true,
+        signal_dbm: None,
+        max_gap_us: None,
+        timing: serde_json::Value::Null,
+    })?;
+    log.add(Evidence::Pacing {
+        sample: Sample {
+            play: Play::default(),
+            ..sample
+        },
+        selected: false,
+    })?;
+    let baseline = log.end(End::Done)?;
+    assert_eq!(baseline.grade(End::Done), Grade::Pass);
+    assert!(baseline.pacing.is_none());
+    assert_eq!(baseline.config, Some(config()));
     log.begin(Goal::Saved, Variant::Baseline)?;
     log.add(Evidence::Plan { config: config() })?;
     log.add(Evidence::Pacing {
@@ -1481,19 +1496,12 @@ fn replay_retains_only_verified_timing_and_requires_a_matching_reconnect() -> io
     fs::remove_dir_all(dir)
 }
 
-// Drive the same calibration observation loop as a guided controller trial.
-pub(in crate::session::wifi) fn pacing_progress<T: Air>(
+// Drive the live trial observer with the recording transport.
+pub(in crate::session::wifi) fn progress<T: Air>(
     start: Instant,
-    reconnect: bool,
+    goal: Goal,
 ) -> impl FnMut(&mut Session<Wifi<T>>, Instant) -> bool {
-    let mut progress = trial::Progress::new(
-        if reconnect {
-            Goal::Reconnect
-        } else {
-            Goal::Saved
-        },
-        start,
-    );
+    let mut progress = trial::Progress::new(goal, start);
     move |s, now| match progress.observe(s, now, &mut true) {
         None => false,
         Some(End::Done) => true,

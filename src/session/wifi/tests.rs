@@ -4,6 +4,7 @@ mod channels;
 mod discovery;
 mod enrollment;
 mod handshake;
+mod input;
 mod invitations;
 mod monitor;
 mod queue;

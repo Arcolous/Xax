@@ -307,6 +307,7 @@ pub(super) struct Progress {
     approval: bool,
     sample_at: Instant,
     attempted: bool,
+    exercise: Option<exercise::Exercise>,
     sweep: Option<calibration::Sweep>,
 }
 
@@ -325,6 +326,7 @@ impl Progress {
             approval: false,
             sample_at: start,
             attempted: false,
+            exercise: None,
             sweep: None,
         }
     }
@@ -348,7 +350,7 @@ impl Progress {
             self.verifying = true;
             self.deadline = now + Duration::from_secs(60);
         }
-        if now >= self.deadline {
+        if now >= self.deadline && self.exercise.is_none() {
             return Some(if self.approval {
                 End::Approval
             } else {
@@ -373,6 +375,7 @@ impl Progress {
         {
             return self.input.map(|_| End::Disconnected);
         }
+        let first_sample = self.input.is_none();
         let (first, associated) = *self.input.get_or_insert((now, client.associated));
         if associated != client.associated {
             return Some(End::Disconnected);
@@ -381,8 +384,7 @@ impl Progress {
         let reconnect = self.goal == Goal::Reconnect;
         let measure =
             s.r.calibrate && (!reconnect || s.r.trial_play != calibration::Play::default());
-        let done = elapsed >= Duration::from_secs(if reconnect { 2 } else { 12 });
-        if now == first {
+        if first_sample {
             if measure && reconnect {
                 ui::action(
                     "Move both sticks for 4 seconds",
@@ -393,20 +395,25 @@ impl Progress {
                     "Move both sticks for up to 32 seconds",
                     "Keep moving until the comparison ends. Tap a few buttons and feel for the motor pulses.",
                 );
-            } else if reconnect {
-                println!("  Encrypted input received. Checking stability for 2 seconds.");
             } else {
+                self.exercise = Some(exercise::Exercise::default());
                 ui::action(
-                    "Move both sticks for 12 seconds",
-                    "Keep moving them and tap a few buttons.\nFeel for pulses in the grips and triggers.",
+                    "Move both sticks until prompted to stop",
+                    "Keep circling the sticks for at least 12 seconds. You can also tap buttons.",
                 );
             }
             self.deadline = now + Duration::from_secs(if measure { 40 } else { 20 });
         }
-        let measuring = measure && (done || reconnect);
+        let measuring = measure && (elapsed >= Duration::from_secs(12) || reconnect);
+        let done = self.exercise.as_mut().is_some_and(|exercise| {
+            now >= self.deadline
+                || client.endpoints[&0].pad.as_ref().is_some_and(|pad| {
+                    exercise.observe(now, client.rx_stats.report_count(), pad, &mut self.deadline)
+                })
+        });
         if due
-            || now == first
-            || (done && !measure)
+            || first_sample
+            || done
             || (measuring && self.sweep.as_ref().is_none_or(|s| s.due(now)))
         {
             let wireless = client.wireless(now);
@@ -503,7 +510,7 @@ impl Progress {
                 }
             }
         }
-        (done && !measure).then_some(End::Done)
+        done.then_some(End::Done)
     }
 }
 

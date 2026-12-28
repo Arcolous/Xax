@@ -112,6 +112,7 @@ impl Endpoint {
                 .map(|p| Capabilities {
                     rumble: p.rumble,
                     paddles: p.paddles.is_some(),
+                    paddle_input: self.paddle_input,
                     share: p.share || p.overflow_share,
                     wheel_force: p.wheel_force,
                     flight_leds: self.lights.is_some(),
