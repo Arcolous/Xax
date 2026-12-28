@@ -8,6 +8,7 @@ Usage: xax wifi [status]
        xax wifi mode [shared | dedicated]
        xax wifi probe INTERFACE [--share | --dedicated [--channel N]]
        xax wifi report INTERFACE
+       xax wifi export-timing INTERFACE [--output FILE]
        xax wifi diagnose [INTERFACE | --port PORT [--channel N]] [--output FILE]
                          [--report-only | --capture | --observer INTERFACE]
        xax wifi calibrate INTERFACE [--output FILE]
@@ -22,7 +23,9 @@ Automatic switching
   Run xax wifi for setup instructions or xax wifi status for a quick check.
   sudo xax wifi on enables the service across reboots. Dongles take priority.
   Shared mode is the default. An unblocked card works independently when
-  disconnected and shares Wi-Fi when connected. Auto-connect stays enabled.
+  disconnected and shares Wi-Fi when connected. With Ethernet active, Xax
+  may pause scans and auto-connect on an idle card during controller use.
+  Resume with sudo nmcli device set INTERFACE managed reset.
   Save a different mode with sudo xax wifi mode dedicated. The service waits
   for a disconnected card in dedicated mode. Disable with sudo xax wifi off.
   If reception stalls, Xax stops and leaves the station to the network manager.
@@ -35,6 +38,7 @@ Automatic switching
 Manual sessions
   probe        Check the card’s capabilities without changing its settings
   report       Print a shareable JSON capability report without scanning
+  export-timing  Export confirmed reply timings as JSON. Use sudo for saved profiles.
   diagnose     Test a computer card or Xbox receiver and save a private log
                --capture adds a scrubbed wireless capture. See diagnose --help
                --report-only skips all radio changes and controller tests
@@ -127,6 +131,14 @@ pub(crate) fn command(args: &[String]) -> io::Result<()> {
         [cmd, name] if cmd == "on" && interface::valid_name(name) => return toggle::on(Some(name)),
         [cmd, name] if cmd == "report" && interface::valid_name(name) => {
             return interface::report(name);
+        }
+        [cmd, name, rest @ ..] if cmd == "export-timing" && interface::valid_name(name) => {
+            let output = match rest {
+                [] => None,
+                [flag, path] if flag == "--output" && !path.starts_with('-') => Some(path.as_str()),
+                _ => return Err(invalid()),
+            };
+            return profiles::export(name, output);
         }
         [cmd, name] if cmd == "restore" && interface::valid_name(name) => {
             return nm::restore_service(name);

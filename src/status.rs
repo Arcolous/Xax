@@ -1,5 +1,7 @@
 //! Read-only snapshots. Only these public fields cross the session boundary.
 mod diagnostics;
+mod timing;
+pub use timing::*;
 mod display;
 pub use diagnostics::*;
 mod socket;
@@ -226,6 +228,10 @@ pub struct Snapshot {
     pub wifi_service: Option<WifiState>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub input_timing: Option<InputTiming>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timing_profile: Option<TimingProfile>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub live_controllers: std::collections::BTreeMap<u8, TimingProfile>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub transport: Option<Transport>,
     #[serde(default = "rumble_on")]

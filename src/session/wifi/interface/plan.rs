@@ -172,8 +172,7 @@ impl Survey {
         let mac = if matches!(mode, Mode::Receiver { .. }) {
             receiver_address(permanent.trim())?
         } else {
-            let digest = openssl::sha::sha256(permanent.trim().as_bytes());
-            [0x62, 0x45, 0xbd, digest[0], digest[1], digest[2]]
+            super::card_address(permanent.trim())
         };
         check_address(mode, station, mac, &path)?;
         if let ReceptionCheck::BeforeSharing(model) = self.policy.reception

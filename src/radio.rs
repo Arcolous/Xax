@@ -199,6 +199,12 @@ impl Radio<'_> {
 pub trait Wireless {
     fn bssid(&self) -> Mac;
     fn channel(&self) -> u8;
+    fn timing_profile(&self) -> Option<crate::status::TimingProfile> {
+        None
+    }
+    fn live_controllers(&self) -> std::collections::BTreeMap<u8, crate::status::TimingProfile> {
+        Default::default()
+    }
     // Only the transport knows the permitted channels and their scan order.
     fn alternatives(&self) -> impl Iterator<Item = u8>;
     fn tune(&mut self, channel: u8, pairing: bool) -> io::Result<()>;

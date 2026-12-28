@@ -393,6 +393,12 @@ struct Endpoint {
     identity: Option<Identity>,
     request: Option<RequestTimer>,
     metadata_error: Option<metadata::Error>,
+    // Layout accepted for this endpoint's current discovery round.
+    // Used only for optional Wi-Fi reply timing, never for admission.
+    gamepad_layout: bool,
+    // Inactive accessory slots can still receive trailing capture frames.
+    // Only a new Hello starts another discovery and clears this marker.
+    detached: bool,
     // A validated primary gamepad layout can cross the cipher switch.
     // Keep the expected shape until the first real main report, even
     // when protected active status has already confirmed START.
@@ -524,6 +530,12 @@ impl Client {
 
     fn gamepad_ready(&self) -> bool {
         self.connected() && self.endpoints.get(&0).is_some_and(Endpoint::gamepad_ready)
+    }
+
+    fn primary_gamepad(&self) -> bool {
+        self.endpoints
+            .get(&0)
+            .is_some_and(|ep| ep.identity.is_some() && ep.gamepad_layout)
     }
 
     fn setup_retrying(&self, now: Instant) -> bool {
@@ -1040,6 +1052,7 @@ impl Endpoint {
                 }
                 if index == 0 {
                     wifi::diagnose::metadata(self.protected, data.len(), true);
+                    self.gamepad_layout = profile.layout == metadata::Layout::Gamepad;
                     if !self.protected
                         && profile.layout == metadata::Layout::Gamepad
                         && profile.extended_commands
@@ -1096,6 +1109,7 @@ impl Endpoint {
                     } else {
                         println!("{}: powering off or resetting", route.label(&self.name));
                         self.reset(route, test);
+                        self.detached = index != 0;
                     }
                 } else if data[0] >> 6 == 2 {
                     // Only a complete, unfragmented primary status can bring
@@ -2731,6 +2745,7 @@ impl<'a, R: Wireless> Session<'a, R> {
                                 returning,
                                 identity: ep.identity,
                                 auth_version: ep.auth_version,
+                                gamepad_layout: pending_gamepad.is_some(),
                                 pending_gamepad,
                                 system_sequence: ep.system_sequence,
                                 name: std::mem::take(&mut ep.name),

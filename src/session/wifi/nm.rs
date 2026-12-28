@@ -1,11 +1,13 @@
 //! Reserve the temporary AP and optionally a disconnected station during a run.
 //! No saved connection or permanent managed setting is changed.
+mod scans;
 use super::{
     interface::{self, Admission, Link, Mode},
     netlink,
 };
 use crate::status::{Retry, WifiState};
 use futures_lite::{StreamExt, future};
+pub(super) use scans::OfflineScans;
 use std::{
     fs, io,
     io::Write,
@@ -14,7 +16,7 @@ use std::{
     process::Command,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicU8, Ordering},
+        atomic::{AtomicBool, AtomicU8, Ordering},
     },
     thread,
     time::{Duration, Instant},
@@ -471,6 +473,7 @@ impl Handoff {
 struct State {
     // NetworkManager device state during independent use and activation.
     device: AtomicU8,
+    pausing: AtomicBool,
     live_channel: AtomicU8,
     handoff: Handoff,
     // Zero means the station shares the Xbox channel. A separate station
@@ -532,6 +535,12 @@ impl State {
 
     async fn follow(&self, device: &Proxy<'static>, old: u32, new: u32) -> bool {
         let channel = self.live_channel.load(Ordering::Acquire);
+        if (old, new) == (30, 10) && self.pausing.swap(false, Ordering::AcqRel) {
+            return self
+                .device
+                .compare_exchange(30, 10, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok();
+        }
         if self.handoff == Handoff::Release
             || channel == 0
             || u32::from(self.device.load(Ordering::Acquire)) != old
@@ -1418,6 +1427,28 @@ mod tests {
         let advance = |watch: &StationWatch, new: u8, mhz: &str, expected: u8| {
             emit(watch, &new.to_string(), mhz, expected)
         };
+
+        // The disconnected scan pause owns exactly one managed -> idle
+        // transition. An ordinary activation must still be followed, even
+        // after the user manually releases the station while playing.
+        {
+            let held = StationWatch::new(Handoff::SameChannel);
+            start(&held, 30)?;
+            held.controller(None);
+            held.state.pausing.store(true, Ordering::Release);
+            advance(&held, 10, "-", 10)?;
+            assert!(!held.state.pausing.load(Ordering::Acquire));
+            assert_eq!(held.phase(), Phase::Idle);
+            held.controller(Some(161));
+            emit(&held, "20 30 40 50 70 100", "5805", 100)?;
+            held.resume()?;
+            assert_eq!(held.phase(), Phase::Sharing);
+        }
+        {
+            let external = StationWatch::new(Handoff::SameChannel);
+            start(&external, 30)?;
+            advance(&external, 10, "-", END)?;
+        }
 
         let watch = StationWatch::new(Handoff::SameChannel);
         for idle in [10, 30] {

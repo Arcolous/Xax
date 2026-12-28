@@ -1,0 +1,464 @@
+//! Exercise protected accessory packets on the same link as a real
+//! gamepad discovery. Only the AP, Linux input devices and PCM pipes
+//! are simulated.
+use super::*;
+use crate::session::Route;
+use reply_station::Access;
+use std::fs::File;
+
+fn deliver(
+    s: &mut Session<Wifi<Recording>>,
+    pn: &mut u64,
+    data: &[u8],
+    at: Instant,
+) -> io::Result<()> {
+    *pn += 1;
+    s.wifi_packet(&mut encrypted(FIRST, 9, *pn, data), at)
+}
+
+fn attach(
+    s: &mut Session<Wifi<Recording>>,
+    pn: &mut u64,
+    index: u8,
+    product: u16,
+    descriptor: &[u8],
+    now: Instant,
+) -> io::Result<()> {
+    deliver(s, pn, &hello(index, 0x045e, product, [1, 0, 0, 0]), now)?;
+    update(s, now)?;
+    assert!(s.clients.0[&1].reply_access() == Access::Busy);
+    assert!(!s.r.peers[&1].route.blocked);
+    assert!(!s.r.peers[&1].route.confirmed);
+    drain(s, 1)?;
+    s.clients
+        .0
+        .get_mut(&1)
+        .unwrap()
+        .endpoints
+        .get_mut(&index)
+        .unwrap()
+        .record_input = true;
+    deliver(
+        s,
+        pn,
+        &gip::packet(4, SYSTEM | index, 2, descriptor),
+        now + Duration::from_millis(8),
+    )?;
+    drain(s, 1)
+}
+
+fn chatpad() -> Vec<u8> {
+    let report = [
+        5, 1, 9, 6, 0xa1, 1, 5, 7, 9, 4, 0x15, 0, 0x25, 1, 0x75, 1, 0x95, 1, 0x81, 2, 0xc0,
+    ];
+    let mut hid = vec![9, 0x21, 0x11, 1, 0, 1, 0x22, report.len() as u8, 0];
+    hid.extend(report);
+    metadata::class_example("Windows.Xbox.Input.Chatpad", &hid, &[], &[])
+}
+
+fn audio_tick(s: &mut Session<Wifi<Recording>>, at: Instant) -> io::Result<()> {
+    let route = Route {
+        id: 1,
+        index: 1,
+        transmit: &|data| s.r.peers[&1].queue_at(AP, true, data, at),
+    };
+    let ep = s
+        .clients
+        .0
+        .get_mut(&1)
+        .unwrap()
+        .endpoints
+        .get_mut(&1)
+        .unwrap();
+    let action = ep.audio.as_mut().unwrap().tick(at);
+    ep.audio_action(&route, action)
+}
+
+fn microphone(seq: u8, output: u8) -> Vec<u8> {
+    let mut capture = vec![0; 386];
+    if output != 0 {
+        capture[..2].copy_from_slice(&1536u16.to_le_bytes());
+    }
+    gip::packet(0x60, SYSTEM | 1, seq, &capture)
+}
+
+fn start_headset(
+    s: &mut Session<Wifi<Recording>>,
+    pn: &mut u64,
+    output: u8,
+    now: Instant,
+) -> io::Result<()> {
+    let desc = metadata::class_example("Windows.Xbox.Input.Headset", &[], &[9, output], &[]);
+    attach(s, pn, 1, 0x02f6, &desc, now)?;
+    audio_tick(s, now)?;
+    drain(s, 1)?;
+    deliver(
+        s,
+        pn,
+        &gip::packet(8, SYSTEM | 1, 3, &[2, 9, output]),
+        now + Duration::from_millis(16),
+    )?;
+    drain(s, 1)?;
+    update(s, now + Duration::from_millis(32))?;
+    assert!(!s.r.peers[&1].route.blocked);
+    let ep = s
+        .clients
+        .0
+        .get_mut(&1)
+        .unwrap()
+        .endpoints
+        .get_mut(&1)
+        .unwrap();
+    let audio = ep.audio.as_mut().unwrap();
+    audio.attach_test_pipes(
+        Some(File::options().write(true).open("/dev/null")?),
+        Some(File::open("/dev/zero")?),
+        now,
+    );
+    deliver(
+        s,
+        pn,
+        &microphone(1, output),
+        now + Duration::from_millis(40),
+    )?;
+    update(s, now + Duration::from_millis(41))
+}
+
+#[test]
+fn chatpad_and_mic_do_not_train_or_confirm_the_primary_clock() -> io::Result<()> {
+    let mut r = radio(mt7922_card().card_policy(FULL_TX));
+    let mut s = Session::new(&mut r, false, Instant::now(), Bonds::fixture([FIRST]));
+    series(&mut s)?;
+    let mut pn = 3;
+    let start = feedback(&mut s, 5500);
+    let at = |ms| start + Duration::from_millis(ms);
+    update(&mut s, start)?;
+    assert!(s.r.peers[&1].route.installed);
+    attach(&mut s, &mut pn, 2, 0x02f3, &chatpad(), at(8))?;
+    update(&mut s, at(40))?;
+    assert!(s.r.peers[&1].route.installed);
+    let reader = s.clients.0[&1].endpoints[&2]
+        .recorded_hid
+        .as_ref()
+        .unwrap()
+        .try_clone()?;
+    start_headset(&mut s, &mut pn, 0, at(48))?;
+    assert!(s.clients.0[&1].reply_access() == Access::Input);
+    assert!(s.r.peers[&1].route.installed);
+    let mut buf = [0; 32];
+    for n in 2u8..=145 {
+        let t = 100 + u64::from(n) * 8;
+        let key = gip::packet(0x0b, SYSTEM | 2, n, &[n & 1]);
+        deliver(&mut s, &mut pn, &key, at(t))?;
+        let count = reader.recv(&mut buf)?;
+        assert_eq!(&buf[6..count], &[n & 1]);
+        deliver(&mut s, &mut pn, &microphone(n, 0), at(t + 2))?;
+        if n == 72 {
+            assert_eq!(s.r.peers[&1].recovery.cycle(), None);
+            assert!(!s.r.peers[&1].route.confirmed);
+            assert_eq!(s.clients.0[&1].rx_stats.report_count(), 1);
+        }
+        if n > 72 {
+            deliver(
+                &mut s,
+                &mut pn,
+                &gip::packet(0x20, 0, n, &[0; 44]),
+                at(t + 4),
+            )?;
+        }
+        s.expire_wifi(at(t + 5))?;
+        s.update_reply_station(at(t + 5), Duration::ZERO)?;
+    }
+    assert_eq!(
+        s.r.peers[&1].recovery.cycle(),
+        Some(Duration::from_millis(8))
+    );
+    assert!(s.r.peers[&1].route.confirmed);
+    assert_eq!(s.clients.0[&1].rx_stats.report_count(), 74);
+    s.r.close_reply_station()
+}
+
+#[test]
+fn stereo_keeps_the_command_path_until_unplug_and_does_not_block_the_other_player() -> io::Result<()>
+{
+    let mut r = radio(mt7922_card().card_policy(FULL_TX));
+    let mut s = Session::new(
+        &mut r,
+        false,
+        Instant::now(),
+        Bonds::fixture([FIRST, SECOND]),
+    );
+    let start = two_pads(&mut s, [5500; 2])?;
+    let at = |ms| start + Duration::from_millis(ms);
+    for _ in 0..2 {
+        update(&mut s, start)?;
+    }
+    let mut pn = 3;
+    start_headset(&mut s, &mut pn, 16, start)?;
+    assert!(s.clients.0[&1].reply_access() == Access::Playback);
+    let changes = s.r.io.async_stations.lock().unwrap().len();
+    for n in 0..100u8 {
+        let t = 64 + 8 * u64::from(n);
+        audio_tick(&mut s, at(t))?;
+        if n == 5 {
+            s.r.gip(
+                1,
+                FIRST,
+                true,
+                &gip::packet(9, 0, 2, &crate::gamepad::stop_rumble()),
+            )?;
+        }
+        update(&mut s, at(t))?;
+        deliver(
+            &mut s,
+            &mut pn,
+            &gip::packet(0x20, 0, n + 2, &[0; 44]),
+            at(t),
+        )?;
+        s.wifi_packet(
+            &mut encrypted(
+                SECOND,
+                2,
+                u64::from(n) + 3,
+                &gip::packet(0x20, 0, n + 2, &[0; 14]),
+            ),
+            at(t + 1),
+        )?;
+        s.expire_wifi(at(t + 2))?;
+        update(&mut s, at(t + 2))?;
+        assert!(!s.r.peers[&1].route.blocked);
+        assert!(s.r.peers[&2].route.installed);
+    }
+    assert_eq!(s.r.io.async_stations.lock().unwrap().len(), changes);
+    let audio = s.r.peers[&1].audio.get();
+    assert_eq!(
+        (audio.submitted, audio.dropped(), audio.with_rumble),
+        (100, 0, 1)
+    );
+    assert!(s.r.peers[&2].route.confirmed);
+    deliver(
+        &mut s,
+        &mut pn,
+        &gip::packet(3, SYSTEM | 1, 3, &[0]),
+        at(864),
+    )?;
+    update(&mut s, at(865))?;
+    assert!(!s.r.peers[&1].route.blocked);
+    // A final protected capture frame can follow the inactive status.
+    deliver(&mut s, &mut pn, &microphone(2, 16), at(872))?;
+    update(&mut s, at(873))?;
+    assert!(s.clients.0[&1].reply_access() == Access::Alone);
+    update(&mut s, at(1060))?;
+    assert!(s.r.peers[&1].route.installed);
+    assert!(!s.r.peers[&1].route.confirmed);
+    assert!(s.r.peers[&2].route.installed);
+    // A genuine replug into the same slot requires discovery again.
+    deliver(
+        &mut s,
+        &mut pn,
+        &hello(1, 0x045e, 0x02f6, [1, 0, 0, 0]),
+        at(1064),
+    )?;
+    update(&mut s, at(1065))?;
+    assert!(s.clients.0[&1].reply_access() == Access::Busy);
+    assert!(!s.r.peers[&1].route.blocked);
+    assert!(s.r.peers[&2].route.installed);
+    s.r.close_reply_station()
+}
+
+#[test]
+fn a_bound_chatpad_still_needs_late_completions_and_current_permission() -> io::Result<()> {
+    let mut r = radio(RadioPolicy::CARD);
+    let mut s = Session::new(&mut r, false, Instant::now(), Bonds::fixture([FIRST]));
+    series(&mut s)?;
+    let mut pn = 3;
+    let start = s.r.peers[&1].last_seen;
+    attach(&mut s, &mut pn, 2, 0x02f3, &chatpad(), start)?;
+    let now = feedback(&mut s, 230);
+    update(&mut s, now)?;
+    assert!(s.clients.0[&1].reply_access() == Access::Input);
+    assert!(!s.r.peers[&1].route.enabled);
+    let now = feedback(&mut s, 5500);
+    update(&mut s, now)?;
+    assert!(s.r.peers[&1].route.installed);
+    s.clients.0.get_mut(&1).unwrap().chatpad = Some(false);
+    update(&mut s, now)?;
+    assert!(!s.r.peers[&1].route.blocked);
+    let client = s.clients.0.get_mut(&1).unwrap();
+    client.chatpad = Some(true);
+    client.endpoints.get_mut(&2).unwrap().hid = None;
+    update(&mut s, now)?;
+    assert!(!s.r.peers[&1].route.enabled);
+    s.r.close_reply_station()
+}
+
+#[test]
+fn a_held_or_unbound_keyboard_does_not_qualify() -> io::Result<()> {
+    let mut r = radio(RadioPolicy::CARD);
+    let mut s = Session::new(&mut r, false, Instant::now(), Bonds::fixture([FIRST]));
+    series(&mut s)?;
+    s.clients.0.get_mut(&1).unwrap().chatpad = Some(false);
+    let now = feedback(&mut s, 5500);
+    let mut pn = 3;
+    attach(&mut s, &mut pn, 2, 0x02f3, &chatpad(), now)?;
+    update(&mut s, now + Duration::from_millis(50))?;
+    let ep = &s.clients.0[&1].endpoints[&2];
+    assert!(ep.held.is_some() && ep.hid.is_none());
+    assert!(!s.r.peers[&1].route.enabled);
+    Ok(())
+}
+
+#[test]
+fn playback_gap_allows_one_recheck_only_after_the_other_players_fresh_input() -> io::Result<()> {
+    for rejoin in [false, true] {
+        let mut r = radio(RadioPolicy::CARD);
+        let mut s = Session::new(
+            &mut r,
+            false,
+            Instant::now(),
+            Bonds::fixture([FIRST, SECOND]),
+        );
+        let start = two_pads(&mut s, [5500; 2])?;
+        let at = |n| start + Duration::from_millis(n);
+        for _ in 0..2 {
+            update(&mut s, start)?;
+        }
+        let mut pn = 3;
+        start_headset(&mut s, &mut pn, 16, start)?;
+        let nulls = s.r.io.single_attempt_nulls.get();
+        s.r.peers.get_mut(&1).unwrap().next_empty = Some(at(48));
+        s.wifi_packet(&mut packet(FIRST, 0x11c8, &[1, 0]), at(48))?;
+        // Playback retains normal host delivery, even on a controller
+        // that had previously qualified for direct empty replies.
+        assert_eq!(s.r.io.single_attempt_nulls.get(), nulls);
+        let p = s.r.peers.get_mut(&2).unwrap();
+        p.route.confirmed = true;
+        let t = if rejoin {
+            p.reassociation(at(80));
+            80
+        } else {
+            268
+        };
+        update(&mut s, at(t))?;
+        assert!(!s.r.peers[&2].route.blocked);
+        assert!(!s.r.peers[&2].route.confirmed);
+        s.wifi_packet(&mut packet(SECOND, 0x11c8, &[1, 0]), at(t + 1))?;
+        deliver(&mut s, &mut pn, &microphone(2, 16), at(t + 2))?;
+        update(&mut s, at(t + 3))?;
+        assert!(!s.r.peers[&2].route.enabled);
+        s.wifi_packet(
+            &mut encrypted(SECOND, 2, 4, &gip::packet(0x20, 0, 2, &[0; 14])),
+            at(t + 8),
+        )?;
+        update(&mut s, at(t + 9))?;
+        assert!(!s.r.peers[&2].route.enabled);
+        deliver(
+            &mut s,
+            &mut pn,
+            &gip::packet(3, SYSTEM | 1, 3, &[0]),
+            at(t + 10),
+        )?;
+        update(&mut s, at(t + 11))?;
+        s.wifi_packet(&mut packet(SECOND, 0x11c8, &[1, 0]), at(t + 12))?;
+        update(&mut s, at(t + 13))?;
+        assert!(!s.r.peers[&2].route.enabled);
+        s.wifi_packet(
+            &mut encrypted(SECOND, 2, 5, &gip::packet(0x20, 0, 3, &[0; 14])),
+            at(t + 16),
+        )?;
+        update(&mut s, at(t + 17))?;
+        assert!(s.r.peers[&2].route.installed);
+        assert!(!s.r.peers[&2].route.confirmed);
+        assert!(s.r.peers[&1].route.installed);
+        for seq in 4..=85 {
+            let time = at(t + 8 * (u64::from(seq) - 1));
+            let data = gip::packet(0x20, 0, seq, &[0; 14]);
+            s.wifi_packet(&mut encrypted(SECOND, 2, u64::from(seq) + 2, &data), time)?;
+            update(&mut s, time)?;
+        }
+        let p = s.r.peers.get_mut(&2).unwrap();
+        assert!(p.route.confirmed);
+        start_headset(&mut s, &mut pn, 16, at(t + 680))?;
+        s.r.peers.get_mut(&2).unwrap().reassociation(at(t + 768));
+        update(&mut s, at(t + 768))?;
+        assert!(s.r.peers[&2].route.failed);
+        assert!(!s.r.peers[&2].route.enabled);
+        s.r.close_reply_station()?;
+    }
+    Ok(())
+}
+
+#[test]
+fn chat_headset_keeps_format_retries_and_mixer_changes_on_the_host() -> io::Result<()> {
+    for timeout in [false, true] {
+        let mut r = radio(RadioPolicy::CARD);
+        let mut s = Session::new(&mut r, false, Instant::now(), Bonds::fixture([FIRST]));
+        series(&mut s)?;
+        let mut pn = 3;
+        let start = feedback(&mut s, 5500);
+        let at = |ms| start + Duration::from_millis(ms);
+        update(&mut s, start)?;
+        let desc = metadata::class_example("Windows.Xbox.Input.Headset", &[], &[9, 9], &[]);
+        attach(&mut s, &mut pn, 1, 0x0111, &desc, start)?;
+        let changes = s.r.io.async_stations.lock().unwrap().len();
+        let key = ccmp::Key::new(&[9; 16], 1)?;
+        // Drop the first format response or exhaust all four attempts.
+        for n in 0..if timeout { 5 } else { 2 } {
+            let t = at(32 + n * 1000);
+            audio_tick(&mut s, t)?;
+            update(&mut s, t)?;
+            assert!(!s.r.peers[&1].route.blocked);
+            s.r.io.frames.borrow_mut().clear();
+            drain(&mut s, 1)?;
+            let sent = s.r.io.frames.take();
+            assert_eq!(sent.len(), if n == 4 { 1 } else { 2 });
+            for (i, mut packet) in sent.into_iter().enumerate() {
+                let (header, body) = packet.split_first_chunk_mut::<26>().unwrap();
+                let (_, data) = key.open(header, body).unwrap();
+                let (frame, rest) = gip::Frame::decode(data).unwrap();
+                assert!(rest.is_empty());
+                assert_eq!(frame.flags, SYSTEM | 1);
+                if i == 0 {
+                    assert_eq!((frame.command, frame.payload), (5, &[1][..]));
+                } else {
+                    assert_eq!((frame.command, frame.payload), (8, &[1, 4][..]));
+                }
+            }
+        }
+        if timeout {
+            assert!(s.clients.0[&1].endpoints[&1].audio.is_none());
+            assert!(s.clients.0[&1].reply_access() == Access::Busy);
+        } else {
+            deliver(
+                &mut s,
+                &mut pn,
+                &gip::packet(8, SYSTEM | 1, 3, &[1, 4]),
+                at(1064),
+            )?;
+            drain(&mut s, 1)?;
+            for (seq, muted, level) in [(4, 0, 80), (5, 1, 70), (6, 0, 80)] {
+                let t = at(1100 + u64::from(seq) * 8);
+                let controls = gip::packet(8, SYSTEM | 1, seq, &[0, 4 | muted, 0, level, 80]);
+                deliver(&mut s, &mut pn, &controls, t)?;
+                update(&mut s, t)?;
+                let ep = &s.clients.0[&1].endpoints[&1];
+                let mixer = ep.audio.as_ref().unwrap().mixer.info().unwrap();
+                assert!(mixer.contains(&format!("speaker={level} (read-only)")));
+                assert!(mixer.contains(&format!("microphone-mute={muted}")));
+                assert!(s.clients.0[&1].reply_access() == Access::Playback);
+            }
+        }
+        assert!(s.clients.0[&1].input_ready());
+        assert_eq!(s.r.io.async_stations.lock().unwrap().len(), changes);
+        deliver(
+            &mut s,
+            &mut pn,
+            &gip::packet(3, SYSTEM | 1, 7, &[0]),
+            at(4200),
+        )?;
+        update(&mut s, at(4250))?;
+        assert!(s.r.peers[&1].route.installed);
+        s.r.close_reply_station()?;
+    }
+    Ok(())
+}

@@ -1,6 +1,6 @@
 //! Use a separate AP for hardware ACKs and timed beacons, and a passive
 //! monitor alongside it for Xbox management subtypes and QoS frames.
-//! Only a disconnected, dedicated station can be reserved for Xbox use.
+//! Only a disconnected station can be reserved for Xbox use.
 mod capabilities;
 mod combinations;
 mod evidence;
@@ -105,7 +105,7 @@ pub(super) enum Mode {
     Dedicated(Option<u8>),
     Receiver { ifindex: u32, resume: Option<u8> },
     Share,
-    // Disconnected phase of shared mode. The station stays managed.
+    // Disconnected phase of shared mode. Wi-Fi activation takes priority.
     Independent,
 }
 
@@ -294,6 +294,11 @@ pub(super) fn unicast_address(permanent: &str) -> io::Result<Mac> {
         return Err(invalid());
     }
     Ok(factory)
+}
+
+pub(super) fn card_address(permanent: &str) -> Mac {
+    let digest = openssl::sha::sha256(permanent.as_bytes());
+    [0x62, 0x45, 0xbd, digest[0], digest[1], digest[2]]
 }
 
 pub(super) fn receiver_address(permanent: &str) -> io::Result<Mac> {
@@ -706,13 +711,21 @@ pub(super) struct Channels {
 struct ScanTiming {
     requested: bool,
     attempts_left: u8,
+    rechecked: bool,
 }
 
 impl ScanTiming {
-    fn update(&mut self, active: bool, apply: impl FnOnce(bool) -> io::Result<()>) {
+    fn update(&mut self, active: bool, degraded: bool, apply: impl FnOnce(bool) -> io::Result<()>) {
         if active != self.requested {
             self.requested = active;
             self.attempts_left = 2;
+            self.rechecked = false;
+        } else if active && degraded && !self.rechecked && self.attempts_left == 0 {
+            // Activation can finish after both initial attempts. A poor
+            // controller link permits one recheck of the same station's
+            // default scan policy, never a roam or a scan request.
+            self.rechecked = true;
+            self.attempts_left = 1;
         }
         if self.attempts_left == 0 {
             return;
@@ -994,9 +1007,11 @@ impl Channels {
             }
         }
         if let Some(connection) = shared {
-            playing.update(guard.playing.load(Ordering::Relaxed), |active| {
-                connection.set_playing(active)
-            });
+            playing.update(
+                guard.playing.load(Ordering::Relaxed),
+                guard.passive_quality() == Some(crate::status::ChannelQuality::Degraded),
+                |active| connection.set_playing(active),
+            );
         }
         Ok(station)
     }
@@ -1052,6 +1067,10 @@ impl Channels {
     ) -> io::Result<()> {
         use super::Role;
         let mut discovery = crate::watch::Discovery::default();
+        let mut scans = nm::OfflineScans::default();
+        let defer_offline = matches!(role, Role::Supplement)
+            && saved.is_some()
+            && std::env::var("XAX_WIFI_ALLOW_SCANS").as_deref() != Ok("1");
         let mut check_at = Instant::now() + Duration::from_secs(1);
         loop {
             let interval = match role {
@@ -1065,6 +1084,14 @@ impl Channels {
                     && let Some(channel) = &mut writer.channel
                 {
                     channel.remember(guard.confirmed_channel.load(Ordering::Relaxed));
+                }
+                if let Some(store) = &writer.timings {
+                    let pending = guard.timings.lock().unwrap().take();
+                    if let Some(samples) = pending
+                        && let Err(error) = store.save(samples)
+                    {
+                        eprintln!("Could not save Wi-Fi reply timings ({error}).");
+                    }
                 }
                 if let Some(cache) = &mut writer.cache {
                     let observations = std::mem::take(&mut *guard.observations.lock().unwrap());
@@ -1089,6 +1116,21 @@ impl Channels {
                     return Ok(());
                 }
                 _ => {}
+            }
+            // Check an association on the next watcher tick, before
+            // scans can derail the handshake. A station reconnect has
+            // priority over Ethernet-backed scan deferral.
+            if defer_offline
+                && !guard.transitioned.load(Ordering::Relaxed)
+                && let Station::Shared { name, watch, .. } = &self.station
+            {
+                scans.update(
+                    watch,
+                    name,
+                    self.parent,
+                    self.phy,
+                    guard.offline_setup.load(Ordering::Relaxed),
+                );
             }
             if Instant::now() < check_at {
                 continue;
@@ -1153,9 +1195,11 @@ pub(super) struct Guard {
     pub button: AtomicBool,
     pub controller_timeout: AtomicBool,
     pub playing: AtomicBool,
+    pub offline_setup: AtomicBool,
     pub station_rx: AtomicBool,
     transitioned: AtomicBool,
     pub observations: Mutex<Vec<super::adaptive::Observation>>,
+    pub timings: Mutex<Option<Vec<super::profiles::Sample>>>,
     pub confirmed_channel: AtomicU8,
     pub quality: AtomicU8,
 }
@@ -1221,6 +1265,24 @@ impl Interfaces {
     #[cfg(test)]
     pub(super) fn station(&self, target: Mac, aid: Option<u16>) -> io::Result<()> {
         self.station_with(target, aid, self.policy.delivery)
+    }
+
+    pub(super) fn reply_worker(&self) -> io::Result<super::reply_station::Worker> {
+        let ap = self.channels.ap;
+        let nl = self.nl.independent()?;
+        super::reply_station::Worker::start(
+            "xax-replies",
+            move |(peer, aid): (Mac, Option<u16>)| {
+                nl.apply(
+                    if aid.is_some() {
+                        NEW_STATION
+                    } else {
+                        DEL_STATION
+                    },
+                    &station_attrs(ap, peer, aid, ControllerDelivery::DriverUapsd),
+                )
+            },
+        )
     }
 
     pub(super) fn station_installer(&self) -> io::Result<super::stations::Installer> {

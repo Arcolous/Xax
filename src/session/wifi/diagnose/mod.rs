@@ -23,7 +23,7 @@ pub(super) use evidence::{
     Confirmation, Evidence, ReplyKind, Route, SetupCommand, SetupRx, Step, mark, step,
 };
 use log::Log;
-pub(super) use log::{compare, replay};
+pub(super) use log::{compare, private_file, replay};
 use std::{
     io::{IsTerminal, Write},
     os::unix::process::CommandExt,
@@ -180,7 +180,8 @@ Active tests require administrator access and can interrupt Wi-Fi.
 Keep another connection available.
 After a successful shared or dedicated reconnect, you may be offered the option
 to remember the verified settings for this controller.
-Without a terminal or with --report-only, only inspect capabilities.
+Without a terminal or with --report-only, inspect capabilities and confirmed
+reply timings without changing the radio. Use sudo to include saved timings.
 Xax creates a private JSONL report locally and never uploads it.
 Review it with xax wifi replay FILE. Add --verbose for the full trace,
 or --compare OTHER for a second report.";
@@ -584,10 +585,15 @@ fn guide(
         }
     };
     let name = name.as_str();
-    let fixture = log.checked(
+    let mut fixture = log.checked(
         Step::Discovery,
         interface::fixture::capture(name, receiver_index),
     )?;
+    if receiver_index.is_none() {
+        let timings = super::profiles::Export::collect(name, fixture.tx);
+        timings.describe();
+        fixture.report["timing_profiles"] = serde_json::to_value(timings)?;
+    }
     let selected = fixture.selection();
     println!(
         "  Card {name}  |  Driver {}",

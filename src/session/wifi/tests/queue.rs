@@ -413,12 +413,53 @@ fn shared_contention_spaces_empty_replies_without_delaying_setup() -> io::Result
 }
 
 #[test]
+fn joining_player_cancels_pending_recovery_before_the_next_tick() -> io::Result<()> {
+    let mut radio = Wifi::new(
+        AP,
+        vec![161],
+        Recording {
+            policy: mt7922_card().card_policy(FULL_TX),
+            ..Recording::default()
+        },
+    );
+    assert!(radio.associate(1, FIRST)?);
+    let p = radio.peers.get_mut(&1).unwrap();
+    p.setup = false;
+    p.update_recovery(1, p.last_seen, true);
+    let ms = Duration::from_millis;
+    let mut now = p.last_seen;
+    for _ in 0..4 {
+        p.recovery.wake(ms(8));
+    }
+    for seq in [1, 9, 17, 25] {
+        let previous = now;
+        now += ms(65);
+        p.more_data = true;
+        p.respond(&radio.io, now, false, false)?;
+        p.observe_input(1, now, previous, seq);
+    }
+    assert!(p.precise_wake());
+    assert!(radio.associate(2, SECOND)?);
+    let before = radio.io.single_attempt_nulls.get();
+    let p = radio.peers.get_mut(&1).unwrap();
+    assert!(!p.learning && !p.precise_wake());
+    p.wake_timeout(&radio.io, now + ms(61), ms(5))?;
+    assert_eq!(radio.io.single_attempt_nulls.get(), before);
+    assert!(p.next_empty.is_some());
+    assert_eq!(p.last_seen, now);
+    Ok(())
+}
+
+#[test]
 fn delayed_series_null_is_one_shot_and_never_spends_a_command() -> io::Result<()> {
     let io = Recording::default();
     let mut peer = Peer::new(AP, FIRST, ControllerDelivery::HostManaged);
     peer.setup = false;
-    peer.series_wakes = true;
+    peer.series_default = true;
     let ms = Duration::from_millis;
+    for _ in 0..4 {
+        peer.recovery.wake(ms(8));
+    }
     let mut at = peer.last_seen + ms(65);
     peer.respond(&io, at, false, false)?;
     assert_eq!(peer.wake_timeout(&io, at + ms(60), ms(5))?, ms(1));
@@ -1246,26 +1287,63 @@ fn stalled_output_retires_only_that_peer_and_reassociation_starts_empty() -> io:
 #[test]
 #[ignore = "release-mode CPU timing, excludes radio, kernel and real uinput"]
 fn wifi_processing_latency() -> io::Result<()> {
-    let mut radio = Wifi::new(AP, vec![36], Recording::default());
+    // Counterbalance order between the two timing modes.
+    use recovery::Mode::{Cold, Fixed};
+    for mode in [Fixed, Cold, Cold, Fixed] {
+        measure_input_processing(mode)?;
+    }
+    Ok(())
+}
+
+fn measure_input_processing(mode: recovery::Mode) -> io::Result<()> {
+    let mut radio = Wifi::new(
+        AP,
+        vec![36],
+        Recording {
+            policy: RadioPolicy::CARD,
+            ..Recording::default()
+        },
+    );
+    radio.wake_timing = mode;
     let mut s = Session::new(&mut radio, false, Instant::now(), Bonds::fixture([FIRST]));
     connect(&mut s, 1, FIRST, 1)?;
     s.expire_wifi(Instant::now())?; // include live polling measurements
+    let learning = s.r.peers[&1].learning;
+    assert_eq!(learning, mode != recovery::Mode::Fixed);
+    let mut received = Instant::now();
     let mut samples = Vec::with_capacity(20_000);
     for pn in 3..=20_002 {
         let mut payload = [0; 14];
         payload[0] = ((pn & 1) as u8) << 4;
-        let mut packet = encrypted(FIRST, 1, pn, &gip::packet(0x20, 0, pn as u8, &payload));
+        let seq = ((pn - 1) % 255 + 1) as u8;
+        let mut packet = encrypted(FIRST, 1, pn, &gip::packet(0x20, 0, seq, &payload));
+        received += Duration::from_millis(8);
         let start = Instant::now();
-        s.wifi_packet(&mut packet, start)?;
+        s.wifi_packet(&mut packet, received)?;
         samples.push(start.elapsed().as_nanos());
+        // Real uinput writes consume their events immediately. Bound the
+        // simulated sinks outside the sample to avoid timing large copies
+        // of earlier packets when their backing vectors grow.
+        if pn % 128 == 0 {
+            s.clients
+                .0
+                .get_mut(&1)
+                .unwrap()
+                .endpoints
+                .get_mut(&0)
+                .unwrap()
+                .pad
+                .as_mut()
+                .unwrap()
+                .take_events();
+            s.r.io.frames.borrow_mut().clear();
+            s.r.io.rates.borrow_mut().clear();
+        }
     }
-    assert_eq!(
-        s.clients.0[&1].wireless(Instant::now()).input_reports,
-        20_001
-    );
+    assert_eq!(s.clients.0[&1].wireless(received).input_reports, 20_001);
     samples.sort_unstable();
     println!(
-        "Protected frame to recorded input, 20,000 samples, ns: p50 {} p95 {} p99 {} max {}",
+        "Protected frame to recorded input, learning {learning}, 20,000 samples, ns: p50 {} p95 {} p99 {} max {}",
         samples[9999], samples[18999], samples[19799], samples[19999]
     );
     Ok(())
@@ -1428,4 +1506,126 @@ fn slow_maintenance_never_queues_checks_or_overrides_a_newer_mute() -> io::Resul
     assert!(!s.bonds.global_rumble);
     assert!(requests.try_recv().is_err());
     std::fs::remove_dir_all(dir)
+}
+
+#[test]
+fn a_noack_refusal_keeps_driver_rate_and_retries_only_a_definite_rejection() -> io::Result<()> {
+    let io = Recording {
+        policy: intel_43f0().card_policy(FULL_TX),
+        ..Recording::default()
+    };
+    let mut p = Peer::new(AP, FIRST, ControllerDelivery::HostManaged);
+    p.setup_recovery = true;
+    io.error.set(Some(nix::libc::EBUSY));
+    p.respond(&io, p.last_seen + Duration::from_millis(8), false, false)?;
+    assert_eq!(p.sequence.get(), 0);
+    assert!(io.frames.borrow().is_empty());
+    io.error.set(Some(nix::libc::EOPNOTSUPP));
+    for _ in 0..2 {
+        p.respond(&io, p.last_seen + Duration::from_millis(8), false, false)?;
+    }
+    assert_eq!(io.single_attempt_nulls.get(), 2);
+    assert_eq!(io.rates.take(), vec![true; 4]);
+    assert_eq!(io.frames.take().len(), 2);
+    assert_eq!(p.sequence.get(), 0x20);
+    assert!(!p.skip_empty);
+    Ok(())
+}
+
+#[test]
+fn presets_off_restores_only_after_verified_gamepad_input_and_unloads_on_handoff() -> io::Result<()>
+{
+    use crate::status::{ReplyTiming, TimingMode, Timings};
+    let mut radio = Wifi::new(
+        AP,
+        vec![161],
+        Recording {
+            policy: RadioPolicy::CARD,
+            ..Recording::default()
+        },
+    );
+    radio.wake_timing = recovery::Mode::Cold;
+    radio.profiles = Some(profiles::Profiles::new(
+        Mode::Independent,
+        true,
+        false,
+        vec![],
+    ));
+    let guard = interface::Guard::default();
+    let mut s = Session::new(
+        &mut radio,
+        false,
+        Instant::now(),
+        Bonds::fixture([FIRST, SECOND]),
+    );
+    s.pair.close();
+    connect(&mut s, 1, FIRST, 1)?;
+    s.expire_wifi(Instant::now())?;
+    s.confirm_channel(&guard);
+    let link = s.r.peers.get_mut(&1).unwrap();
+    assert!(!link.series_default);
+    let replies = Timings {
+        active: Some(ReplyTiming {
+            report_us: 8000,
+            interval_us: 8000,
+            delay_us: 3700,
+        }),
+        idle: Some(ReplyTiming {
+            report_us: 8000,
+            interval_us: 65000,
+            delay_us: 61000,
+        }),
+    };
+    link.recovery.restore(replies);
+    s.confirm_channel(&guard);
+    let saved = guard.timings.lock().unwrap().take().unwrap();
+    assert_eq!(
+        s.snapshot(Instant::now()).timing_profile.unwrap().replies,
+        replies
+    );
+    s.remove(1, "test reconnect")?;
+    s.r.profiles = Some(profiles::Profiles::new(
+        Mode::Independent,
+        true,
+        false,
+        saved,
+    ));
+    s.read_only = true;
+    identify(&mut s, 1, FIRST, 2)?;
+    s.expire_wifi(Instant::now())?;
+    s.confirm_channel(&guard);
+    assert!(s.r.timing_profile().is_none());
+    assert!(!s.r.peers[&1].every_wake());
+    let input = gip::packet(0x20, 0, 1, &[0; 14]);
+    s.wifi_packet(&mut encrypted(FIRST, 2, 2, &input), Instant::now())?;
+    s.expire_wifi(Instant::now())?;
+    s.confirm_channel(&guard);
+    let restored = s.r.timing_profile().unwrap();
+    assert_eq!(restored.context.mode, TimingMode::Independent);
+    assert_eq!(restored.replies, replies);
+    assert!(guard.timings.lock().unwrap().is_none());
+    s.r.release_pairing_peer(Some(FIRST))?;
+    assert_eq!(
+        s.r.profiles
+            .as_ref()
+            .unwrap()
+            .get(FIRST, None, restored.context),
+        Some(replies)
+    );
+    guard.transition(interface::Transition::Shared);
+    s.confirm_channel(&guard);
+    s.expire_wifi(Instant::now())?;
+    s.confirm_channel(&guard);
+    assert!(s.r.timing_profile().is_none());
+    assert!(!s.r.peers[&1].every_wake());
+    assert!(s.r.peers[&1].recovery.delay().is_none());
+    s.r.forget(FIRST);
+    assert!(
+        s.r.profiles
+            .as_ref()
+            .unwrap()
+            .get(FIRST, None, restored.context)
+            .is_none()
+    );
+    Ok(())
 }

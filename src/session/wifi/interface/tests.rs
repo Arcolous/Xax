@@ -6,14 +6,38 @@ fn scan_timing_retries_each_transition_once_and_handles_cancellation() {
     let mut timing = ScanTiming::default();
     let mut attempts = Vec::new();
     for active in [false, true, true, true, false, false, false, true, false] {
-        timing.update(active, |requested| {
+        timing.update(active, false, |requested| {
             attempts.push(requested);
             Err(io::ErrorKind::TimedOut.into())
         });
     }
     assert_eq!(attempts, [true, true, false, false, true, false]);
-    timing.update(false, |_| Ok(()));
-    timing.update(false, |_| panic!("restoration already succeeded"));
+    timing.update(false, false, |_| Ok(()));
+    timing.update(false, true, |_| panic!("restoration already succeeded"));
+}
+
+#[test]
+fn sustained_shared_lag_allows_one_scan_policy_recheck_per_play_session() {
+    let mut timing = ScanTiming::default();
+    for _ in 0..2 {
+        let mut requests = Vec::new();
+        for (active, degraded) in [
+            (true, false),
+            (true, false),
+            (true, true),
+            (true, true),
+            (true, false),
+            (true, true),
+            (false, true),
+            (false, true),
+        ] {
+            timing.update(active, degraded, |requested| {
+                requests.push(requested);
+                Ok(())
+            });
+        }
+        assert_eq!(requests, [true, true, false]);
+    }
 }
 
 #[test]

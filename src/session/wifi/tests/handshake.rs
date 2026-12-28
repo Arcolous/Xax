@@ -1,6 +1,74 @@
 use super::*;
 
 #[test]
+fn delayed_confirmation_limits_null_retries_for_one_saved_peer_only() -> io::Result<()> {
+    let mut radio = Wifi::new(
+        AP,
+        vec![161],
+        Recording {
+            policy: mt7922_card().card_policy(FULL_TX),
+            ..Recording::default()
+        },
+    );
+    let mut s = Session::new(
+        &mut radio,
+        false,
+        Instant::now(),
+        Bonds::fixture([FIRST, SECOND]),
+    );
+    let now = Instant::now();
+    let at = |n| now + Duration::from_millis(n);
+    let wake = |mac| packet(mac, 0x11c8, &[1, 0]);
+    s.wifi_packet(&mut packet(FIRST, 0, &[0; 14]), now)?;
+    for i in 1..=32 {
+        s.wifi_packet(&mut wake(FIRST), at(i * 8))?;
+    }
+    s.expire_wifi(at(300))?;
+    assert!(!s.r.peers[&1].setup_recovery);
+    let link = Link::key_installed(3, at(300));
+    s.clients.0.get_mut(&1).unwrap().link = link;
+    s.r.install_key(1, &[7; 16], 1)?;
+    s.expire_wifi(at(1299))?;
+    assert!(!s.r.peers[&1].setup_recovery);
+    s.expire_wifi(at(1300))?;
+    assert!(!s.r.peers[&1].setup_recovery);
+    s.wifi_packet(&mut wake(FIRST), at(1300))?;
+    s.expire_wifi(at(1300))?;
+    assert!(s.r.peers[&1].setup_recovery);
+    assert!(s.clients.0[&1].link == link);
+    for n in 1..=3 {
+        s.wifi_packet(&mut wake(FIRST), at(1301 + n * 8))?;
+    }
+    assert_eq!(s.r.io.single_attempt_nulls.get(), 2);
+    let p = s.r.peers.get_mut(&1).unwrap();
+    let timeout = Duration::from_millis(5);
+    assert_eq!(
+        p.wake_timeout(&s.r.io, at(1328), timeout)?,
+        Duration::from_micros(1000)
+    );
+    // A real command arriving during the fractional wait preempts the
+    // predicted null and still requires the controller's next poll.
+    p.queue(AP, false, &[5, SYSTEM, 1, 1, 1])?;
+    p.wake_timeout(&s.r.io, at(1330), timeout)?;
+    assert_eq!(p.pending.borrow().len(), 1);
+    assert_eq!(p.last_seen, at(1325));
+    assert_eq!(s.r.io.single_attempt_nulls.get(), 2);
+    s.wifi_packet(&mut wake(FIRST), at(1333))?;
+    assert_eq!(s.r.io.frames.borrow().last().unwrap()[0], 0x88);
+    assert!(s.clients.0[&1].link == link);
+    s.remove(1, "test timeout")?;
+    // The slot can be reused. A different pad must not spend this retry.
+    for (mac, expected) in [(SECOND, false), (FIRST, true), (FIRST, false)] {
+        s.wifi_packet(&mut packet(mac, 0, &[0; 14]), at(2000))?;
+        s.wifi_packet(&mut wake(mac), at(2010))?;
+        assert_eq!(s.r.peers[&1].setup_recovery, expected);
+        s.remove(1, "test timeout")?;
+    }
+    assert!(s.r.setup_retry.is_empty());
+    Ok(())
+}
+
+#[test]
 fn original_receiver_retries_a_lost_read_until_the_existing_stage_deadline() -> io::Result<()> {
     let mut radio = Wifi::new(
         AP,
@@ -666,5 +734,117 @@ fn delayed_poll_cannot_collect_multiple_copies_of_one_security_fragment() -> io:
     // A genuine GIP retry after transmission still goes through.
     radio.gip(1, FIRST, false, &fragment)?;
     assert_eq!(radio.peers[&1].pending.borrow().len(), 1);
+    Ok(())
+}
+
+#[test]
+fn a_saved_pad_retry_with_live_polls_can_adjust_before_confirmation() -> io::Result<()> {
+    let mut radio = Wifi::new(
+        AP,
+        vec![6],
+        Recording {
+            policy: RadioPolicy::CARD,
+            ..Recording::default()
+        },
+    );
+    let mut s = Session::new(&mut radio, false, Instant::now(), Bonds::fixture([FIRST]));
+    begin_pad_security(&mut s, 1, FIRST, 0x02d1)?;
+    let before = Instant::now();
+    let ms = Duration::from_millis;
+    let at = before + ms(110);
+    tick_security(&mut s, at)?;
+    let deadline = s.clients.0[&1].endpoints[&0].auth_deadline;
+    for i in 1..=40 {
+        let now = at + ms(i * 8);
+        s.wifi_packet(&mut packet(FIRST, 0x11c8, &[1, 0]), now)?;
+        s.expire_wifi(now)?;
+    }
+    assert!(s.r.peers[&1].setup_recovery);
+    assert!(s.r.io.single_attempt_nulls.get() > 0);
+    assert_eq!(s.clients.0[&1].endpoints[&0].auth_deadline, deadline);
+    assert!(!s.clients.0[&1].connected());
+    Ok(())
+}
+
+#[test]
+fn saved_initial_metadata_retry_can_prepare_the_next_attempt() -> io::Result<()> {
+    let mut radio = Wifi::new(
+        AP,
+        vec![161],
+        Recording {
+            policy: RadioPolicy::CARD,
+            ..Recording::default()
+        },
+    );
+    let at = Instant::now();
+    let ms = Duration::from_millis;
+    let mut s = Session::new(&mut radio, false, at, Bonds::fixture([FIRST]));
+    s.wifi_packet(&mut packet(FIRST, 0, &[0; 14]), at)?;
+    let identity = hello(0, 0x045e, 0x0b12, [5, 9, 2709, 0]);
+    s.wifi_packet(&mut packet(FIRST, 0x1188, &identity), at)?;
+    for i in 1..=32 {
+        s.wifi_packet(&mut packet(FIRST, 0x11c8, &[1, 0]), at + ms(8 * i))?;
+    }
+    s.expire_wifi(at + ms(260))?;
+    assert!(!s.r.peers[&1].setup_recovery);
+    let ep = s
+        .clients
+        .0
+        .get_mut(&1)
+        .unwrap()
+        .endpoints
+        .get_mut(&0)
+        .unwrap();
+    let timer = ep.request.as_mut().unwrap();
+    assert!(matches!(timer.tick(at + ms(600)), gip::Retry::Send));
+    s.expire_wifi(at + ms(600))?;
+    assert!(!s.r.peers[&1].setup_recovery, "stale poll");
+    s.wifi_packet(&mut packet(FIRST, 0x11c8, &[1, 0]), at + ms(608))?;
+    s.expire_wifi(at + ms(608))?;
+    assert!(s.r.peers[&1].setup_recovery);
+    assert!(!s.clients.0[&1].connected());
+    s.remove(1, "metadata timeout")?;
+    s.wifi_packet(&mut packet(FIRST, 0, &[0; 14]), at + ms(3000))?;
+    s.wifi_packet(&mut packet(FIRST, 0x11c8, &[1, 0]), at + ms(3008))?;
+    assert!(s.r.peers[&1].setup_recovery);
+    assert!(s.r.setup_retry.is_empty());
+    Ok(())
+}
+
+#[test]
+fn measured_late_completions_can_align_before_confirmation_retry() -> io::Result<()> {
+    for (delay, early) in [(3, false), (5, true)] {
+        let mut radio = Wifi::new(
+            AP,
+            vec![161],
+            Recording {
+                policy: RadioPolicy::CARD,
+                ..Recording::default()
+            },
+        );
+        let now = Instant::now();
+        let mut s = Session::new(&mut radio, false, now, Bonds::fixture([FIRST]));
+        let ms = Duration::from_millis;
+        s.wifi_packet(&mut packet(FIRST, 0, &[0; 14]), now)?;
+        for i in 1..=32 {
+            let at = now + ms(i * 8);
+            s.wifi_packet(&mut packet(FIRST, 0x11c8, &[1, 0]), at)?;
+            if let Some(null) = s.r.io.frames.take().last().filter(|f| f[0] == 0xc8) {
+                let mut status = vec![0, 0, 11, 0, 0, 0x80, 2, 0, 0, 0, 0];
+                status.extend_from_slice(null);
+                s.wifi_packet(&mut status, at + ms(delay))?;
+            }
+        }
+        let at = now + ms(262);
+        s.expire_wifi(at)?;
+        assert!(!s.r.peers[&1].setup_recovery);
+        let link = Link::key_installed(3, at);
+        s.clients.0.get_mut(&1).unwrap().link = link;
+        s.r.install_key(1, &[7; 16], 1)?;
+        s.expire_wifi(at)?;
+        assert_eq!(s.r.peers[&1].setup_recovery, early);
+        assert!(s.clients.0[&1].link == link);
+        assert!(!s.clients.0[&1].connected());
+    }
     Ok(())
 }

@@ -22,6 +22,9 @@ mod pairing_lab;
 mod passive;
 mod peer;
 pub(super) mod polling;
+mod profiles;
+mod recovery;
+mod reply_station;
 mod roam;
 mod run;
 mod saved;
@@ -130,6 +133,7 @@ trait Air {
     fn beacon(&self, pairing: bool) -> io::Result<()>;
     fn tune(&self, channel: u8, pairing: bool, scan: &[u8]) -> io::Result<interface::Tuned>;
     fn retry_pairing(&self, frame: &[u8]) -> io::Result<()>;
+    fn reply_worker(&self) -> io::Result<reply_station::Worker>;
     fn station_installer(&self) -> io::Result<stations::Installer>;
     fn station_with(
         &self,
@@ -142,7 +146,12 @@ trait Air {
     }
     fn management(&self, frame: &[u8]) -> io::Result<u64>;
     fn transmit(&self, frame: &[u8], setup: bool, driver_rate: bool) -> io::Result<()>;
-    fn transmit_null_once(&self, frame: &[u8; 26], setup: bool) -> io::Result<()>;
+    fn transmit_null_once(
+        &self,
+        frame: &[u8; 26],
+        setup: bool,
+        driver_rate: bool,
+    ) -> io::Result<()>;
 }
 
 // Only a definite rejection by the kernel permits a different delivery
@@ -160,6 +169,13 @@ fn tx_rejected(error: &io::Error) -> bool {
         error.kind(),
         io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
     ) || matches!(error.raw_os_error(), Some(EBUSY | ENOBUFS))
+}
+
+#[derive(Clone, Copy)]
+struct SetupRetry {
+    channel: u8,
+    until: Instant,
+    late: bool,
 }
 
 struct Wifi<T> {
@@ -181,6 +197,11 @@ struct Wifi<T> {
     // A guided diagnostic may admit only its original test controller.
     diagnostic: bool,
     calibrate: bool,
+    wake_timing: recovery::Mode,
+    profiles: Option<profiles::Profiles>,
+    // One retry per saved peer on this radio after a failure to confirm
+    // encryption. Never persisted or used for admission.
+    setup_retry: BTreeMap<Mac, SetupRetry>,
     trial_play: calibration::Play,
     defer_elite_poll: bool,
     target: Option<Mac>,
@@ -228,6 +249,9 @@ impl<T: Air> Wifi<T> {
             trial_start: None,
             diagnostic: false,
             calibrate: false,
+            wake_timing: recovery::Mode::Automatic,
+            profiles: None,
+            setup_retry: BTreeMap::new(),
             trial_play: calibration::Play::default(),
             defer_elite_poll: std::env::var("XAX_WIFI_DEFER_ELITE").as_deref() == Ok("1"),
             target: None,
@@ -246,6 +270,7 @@ impl<T: Air> Wifi<T> {
             return Err(io::Error::other("unavailable Xbox channel"));
         }
         // Never carry a late station ACK or pairing hint across an AP stop.
+        self.close_reply_station()?;
         self.stations.cancel_install(&self.io)?;
         self.stations.release_hint(&self.io)?;
         let retry = scanning && !self.shared && !self.diagnostic && self.adaptive.is_some();
@@ -353,7 +378,11 @@ impl<T: Air> Session<'_, Wifi<T>> {
                 };
                 // Resolve timing only after the first encrypted input. A
                 // setup fallback can change the rate after association.
-                peer.play = adaptive.play(peer.mac, channel, tx);
+                peer.play = if self.r.wake_timing == recovery::Mode::Cold {
+                    calibration::Play::default()
+                } else {
+                    adaptive.play(peer.mac, channel, tx)
+                };
                 let elapsed = self.clients.0[&id].last_association.elapsed().as_millis();
                 let observation = adaptive.success(
                     peer.mac,
@@ -406,6 +435,70 @@ impl<T: Air> Session<'_, Wifi<T>> {
         }
     }
 
+    fn confirm_timings(&mut self, guard: &interface::Guard) {
+        let channel = self.r.channel();
+        let eligible = self.can_recover_replies();
+        let solo = self.r.peers.len() == 1;
+        let Some(profiles) = &mut self.r.profiles else {
+            return;
+        };
+        for (&id, peer) in &mut self.r.peers {
+            if !eligible || !(peer.route.confirmed || (solo && peer.learning)) {
+                continue;
+            }
+            let Some(client) = self.clients.0.get(&id).filter(|client| {
+                client.mac == peer.mac && client.input_ready() && client.retirement().is_none()
+            }) else {
+                continue;
+            };
+            let (Some(identity), Some(bond)) = (
+                client.endpoints.get(&0).and_then(|ep| ep.identity),
+                self.bonds.paired().get(&peer.mac),
+            ) else {
+                continue;
+            };
+            let context = status::TimingContext {
+                mode: profiles.mode,
+                channel,
+                group_owner: profiles.group_owner,
+                station_lowered: profiles.station_lowered,
+                driver_rate: peer.driver_rate(&self.r.io),
+                vendor: identity.vendor(),
+                product: identity.product(),
+                firmware: identity.firmware(),
+            };
+            if peer.route.confirmed {
+                // Direct delivery has no host delay. Publish it live and
+                // retain the verified fallback offsets already on disk.
+                peer.timing_context = Some(context);
+            } else {
+                if peer.timing_context != Some(context) {
+                    if peer.timing_context.is_some() {
+                        peer.stop_recovery(id, Instant::now());
+                        continue;
+                    }
+                    peer.timing_context = Some(context);
+                    if let Some(replies) = profiles.get(peer.mac, bond.enrolled_at, context) {
+                        peer.restore_timings(id, replies);
+                    }
+                }
+                let replies = peer.recovery.timings();
+                profiles.update(
+                    peer.mac,
+                    bond.enrolled_at,
+                    status::TimingProfile {
+                        context,
+                        replies,
+                        direct_report_us: None,
+                    },
+                );
+            }
+        }
+        if !self.read_only {
+            profiles.flush(guard);
+        }
+    }
+
     fn confirm_channel(&mut self, guard: &interface::Guard) {
         if let Some(next) = guard.take_transition() {
             // The station context changed. Never attribute live handoff
@@ -415,6 +508,16 @@ impl<T: Air> Session<'_, Wifi<T>> {
                 self.r.delivery.confirmed = None;
                 for peer in self.r.peers.values_mut() {
                     peer.before_hello = None;
+                }
+            }
+            if let Some(profiles) = &mut self.r.profiles {
+                profiles.mode = match &next {
+                    interface::Transition::Independent(_) => status::TimingMode::Independent,
+                    interface::Transition::Shared => status::TimingMode::Shared,
+                };
+                for (&slot, peer) in &mut self.r.peers {
+                    peer.route.clear_accessory_hint();
+                    peer.stop_recovery(slot, Instant::now());
                 }
             }
             // The AP stayed up. Keep the peers, keys and sequence numbers.
@@ -447,10 +550,25 @@ impl<T: Air> Session<'_, Wifi<T>> {
                 .as_ref()
                 .is_some_and(|w| w.station_channel(channel) != channel);
         self.confirm_settings(guard);
+        self.confirm_timings(guard);
         if let Some(watch) = &guard.watch {
             let live = (!self.r.shared || self.passive.is_some())
                 && self.clients.0.values().any(super::Client::connected);
             watch.controller(live.then(|| self.r.channel()));
+            // During a scan a saved controller can reach association but
+            // never finish discovery. Do not grant handoff privileges to
+            // that station until setup actually succeeds.
+            guard.offline_setup.store(
+                !self.read_only
+                    && !self.r.shared
+                    && !self.r.stopping
+                    && self
+                        .r
+                        .peers
+                        .values()
+                        .any(|p| p.setup && self.bonds.paired().contains_key(&p.mac)),
+                Ordering::Relaxed,
+            );
         }
         if let Some(passive) = &self.passive {
             guard.playing.store(
@@ -480,6 +598,7 @@ impl<T: Air> Session<'_, Wifi<T>> {
     // The stock radio has no firmware queue for sleeping pads. Supersede
     // outstanding work and deliver shutdown in each pad's own wake windows.
     fn prepare_sleep(&mut self) -> io::Result<()> {
+        self.r.close_reply_station()?;
         self.r.stations.cancel_install(&self.r.io)?;
         // The wake listener can take over only a closed beacon. Cancel
         // pairing before draining outputs so no invitation survives sleep.
@@ -536,6 +655,9 @@ impl<T: Air> Session<'_, Wifi<T>> {
         now: Instant,
     ) -> io::Result<Option<Event<'a>>> {
         let multiple = !self.r.stopping && self.r.peers.len() > 1;
+        let retry = self.r.setup_retry.get(&peer).copied().filter(|r| {
+            now < r.until && r.channel == self.r.channel() && self.can_recover_replies()
+        });
         let Some((&slot, station)) = self.r.peers.iter_mut().find(|(_, p)| p.mac == peer) else {
             if matches!(kind, Kind::Poll { .. } | Kind::Data(..)) {
                 self.r.io.rejected(Rejection::UnknownPeer);
@@ -547,6 +669,7 @@ impl<T: Air> Session<'_, Wifi<T>> {
         // This affects only optional empty replies, never admission.
         if station.setup
             && self.r.io.policy().series_wake_replies
+            && self.r.wake_timing != recovery::Mode::Cold
             && station.delivery == ControllerDelivery::HostManaged
         {
             let device = self
@@ -556,10 +679,27 @@ impl<T: Air> Session<'_, Wifi<T>> {
                 .and_then(|c| c.endpoints.get(&0)?.identity)
                 .map(|id| (id.vendor(), id.product()))
                 .or_else(|| self.bonds.credential(peer).map(|b| (b.vendor, b.product)));
-            station.series_wakes = device == Some((0x045e, 0x0b12));
-            if station.series_wakes {
+            station.series_default = device == Some((0x045e, 0x0b12));
+            if station.series_default {
                 station.next_empty = None;
             }
+        }
+        if let Some(retry) = retry
+            && station.setup
+            && !station.setup_recovery
+            && station.delivery == ControllerDelivery::HostManaged
+            && self.bonds.paired().contains_key(&peer)
+        {
+            station.setup_recovery = true;
+            // Single-attempt empties on the retry provide no TX status.
+            // Carry only the measured symptom, never a schedule or key.
+            station.route.retry_late = retry.late;
+            station.recovery.retried_setup();
+            station.next_empty = None;
+            self.r.setup_retry.remove(&peer);
+            session_info!(
+                "Slot {slot} · Adaptive timing · retry setup with single-attempt empty replies"
+            );
         }
         let event = match kind {
             // The first TID 7 frame precedes the discovery probe. The
@@ -776,6 +916,30 @@ impl<T: Air> Wireless for Wifi<T> {
     fn channel(&self) -> u8 {
         self.scan[self.selected]
     }
+    fn timing_profile(&self) -> Option<status::TimingProfile> {
+        if self.split || self.peers.len() != 1 {
+            return None;
+        }
+        let peer = self.peers.values().next()?;
+        if peer.route.enabled {
+            return peer.direct_profile();
+        }
+        let replies = peer.recovery.timings();
+        (peer.learning && replies != status::Timings::default()).then_some(status::TimingProfile {
+            context: peer.timing_context?,
+            replies,
+            direct_report_us: None,
+        })
+    }
+    fn live_controllers(&self) -> BTreeMap<u8, status::TimingProfile> {
+        if self.split || self.peers.len() < 2 {
+            return BTreeMap::new();
+        }
+        self.peers
+            .iter()
+            .filter_map(|(&slot, peer)| Some((slot, peer.direct_profile()?)))
+            .collect()
+    }
     fn usb_stats(&self) -> Option<crate::usb::Stats> {
         None
     }
@@ -872,7 +1036,23 @@ impl<T: Air> Wireless for Wifi<T> {
         }
         let mut station = Peer::new(self.mac, peer, delivery);
         station.tx = tx;
+        // The old slot may be gone before its worker ACK arrives. No
+        // commands on a new association until that same MAC is released.
+        station.route.blocked = self.stations.replies.blocks(peer);
         self.peers.insert(id, station);
+        // Do not leave even a short prediction armed until the next
+        // housekeeping pass once a second controller has joined.
+        if self.io.policy().wake_recovery && self.peers.len() > 1 {
+            let now = Instant::now();
+            if !self.stations.replies.supported {
+                self.setup_retry.clear();
+            }
+            for (&slot, peer) in &mut self.peers {
+                if !self.stations.replies.supported || peer.learning {
+                    peer.stop_recovery(slot, now);
+                }
+            }
+        }
         Ok(true)
     }
     fn disassociate(&self, peer: Mac) -> io::Result<()> {
@@ -892,6 +1072,10 @@ impl<T: Air> Wireless for Wifi<T> {
         Ok(())
     }
     fn forget(&mut self, peer: Mac) {
+        if let Some(profiles) = &mut self.profiles {
+            profiles.forget(peer);
+        }
+        self.setup_retry.remove(&peer);
         self.stations.invalidate(peer);
         if self
             .delivery
@@ -922,6 +1106,11 @@ impl<T: Air> Wireless for Wifi<T> {
         let Some(mut peer) = self.peers.remove(&id) else {
             return Ok(());
         };
+        // With other players present the normal worker loop will drain
+        // only the missing entry, without blocking the remaining polls.
+        if self.peers.is_empty() {
+            self.close_reply_station()?;
+        }
         peer.finish_setup(false);
         mark(Evidence::Removed { polls: peer.polls });
         self.stations.release_peer(&self.io, peer.mac)?;
@@ -956,21 +1145,21 @@ impl<T: Air> Wireless for Wifi<T> {
             // them. Their GIP ACKs go out on the next regular wake.
             if peer.more_data
                 && !peer.setup
-                && !peer.series_wakes
+                && !peer.every_wake()
                 && peer.delivery == ControllerDelivery::HostManaged
             {
                 peer.next_empty = Some(at);
             }
             // During slow polling the next trigger can be 65 ms away.
             // Let the session enqueue the requested ACK in this window.
-            let idle_request = peer.slow_series_wake(at)
+            let idle_request = peer.slow_wake(at)
                 && data
                     .starts_with(&[crate::gip::KEEPALIVE, crate::gip::SYSTEM | crate::gip::ACME]);
             if idle_request || ((peer.setup || data.first() == Some(&4)) && peer.setup_window(data))
             {
                 self.response_window = Some(id);
             } else {
-                peer.respond(&self.io, at, multiple, self.split && !self.stopping)?;
+                peer.respond_to(&self.io, at, multiple, self.split && !self.stopping, data)?;
             }
         }
         Ok(())
@@ -1039,6 +1228,9 @@ impl<T: Air> Wireless for Wifi<T> {
             .filter(|p| p.mac == peer)
             .ok_or_else(|| io::Error::other("unknown Wi-Fi controller"))?;
         if self.stopping {
+            if station.route.blocked {
+                return Err(io::Error::other("Wi-Fi command path unavailable"));
+            }
             return station.transmit(&self.io, &mut station.encode(self.mac, secure, data)?);
         }
         station.queue(self.mac, secure, data)
@@ -1056,6 +1248,17 @@ impl<T: Air> Session<'_, Wifi<T>> {
                     && let Some(meter) = &mut peer.meter
                     && meter.status(bytes, self.r.mac, peer.mac).is_some()
                 {
+                    return Ok(());
+                }
+                if reason == Rejection::TxCopy
+                    && self.can_recover_replies()
+                    && let Some((recipient, seq, ack, retries)) =
+                        calibration::empty_status(bytes, self.r.mac)
+                    && let Some(peer) = self.r.peers.values_mut().find(|p| p.mac == recipient)
+                    && !peer.skip_empty
+                {
+                    peer.recovery
+                        .status(seq, ack && retries.unwrap_or(0) == 0, now);
                     return Ok(());
                 }
                 self.r.io.rejected(reason);
@@ -1256,6 +1459,11 @@ impl<T: Air> Session<'_, Wifi<T>> {
             // counters, input device or the deadline for fresh traffic.
             Kind::Reassociate if self.clients.existing_slot(peer).is_some() => {
                 self.r.reply(peer, 0x30, &wire::ASSOC_RESPONSE)?;
+                if self.can_recover_replies()
+                    && let Some(station) = self.r.peers.values_mut().find(|p| p.mac == peer)
+                {
+                    station.reassociation(now);
+                }
                 None
             }
             Kind::Probe
@@ -1286,7 +1494,27 @@ impl<T: Air> Session<'_, Wifi<T>> {
                 && self
                     .start_resync(peer, now, pairing::ResyncTrigger::LinkLost)
                     .is_some();
+            // A protected frame can still be stale, malformed or a duplicate.
+            // Sample only a single primary report after actual input delivery.
+            let sample = if self.r.io.policy().wake_recovery
+                && let Event::Gip(id, _, true, data, _, _) = &event
+                && let Some(seq) = peer::primary_sequence(data)
+                && let Some(station) = self.r.peers.get(id)
+                && (station.learning || station.route.enabled)
+                && let Some(client) = self.clients.0.get(id)
+            {
+                Some((*id, seq, station.last_seen, client.rx_stats.report_count()))
+            } else {
+                None
+            };
             self.handle(Some(event), now)?;
+            if let Some((id, seq, previous, count)) = sample
+                && let Some(client) = self.clients.0.get(&id)
+                && client.rx_stats.report_count() > count
+                && let Some(station) = self.r.peers.get_mut(&id)
+            {
+                station.observe_input(id, now, previous, seq);
+            }
             if resync && self.pair.candidate == Some(peer) {
                 self.prepare_pairing_retry(peer, now)?;
             }
@@ -1333,6 +1561,18 @@ impl<T: Air> Session<'_, Wifi<T>> {
             })
     }
 
+    fn can_recover_replies(&self) -> bool {
+        self.r.io.policy().wake_recovery
+            && self.r.wake_timing != recovery::Mode::Fixed
+            && !self.r.stopping
+            && !self.r.diagnostic
+            && !self.r.calibrate
+            && !self.r.split
+            && (self.r.peers.len() == 1 || self.r.stations.replies.supported)
+            && self.pair.opened_at.is_none()
+            && self.pair.candidate.is_none()
+    }
+
     // Signal a loss of established input to the shared-radio guard only
     // when reception times out. Failed setup and local teardown are unrelated.
     fn expire_wifi(&mut self, now: Instant) -> io::Result<bool> {
@@ -1343,12 +1583,20 @@ impl<T: Air> Session<'_, Wifi<T>> {
         let mut timed_out = false;
         let mut still_connected = false;
         let competing = self.r.shared && self.r.peers.len() > 1;
+        let recover = self.can_recover_replies();
+        let direct_only = recover && self.r.peers.len() > 1;
+        let channel = recover.then(|| self.r.channel());
+        self.r.setup_retry.retain(|_, retry| now < retry.until);
         for slot in 1..=super::MAX_SLOTS {
             let (Some(peer), Some(client)) =
                 (self.r.peers.get_mut(&slot), self.clients.0.get_mut(&slot))
             else {
                 continue;
             };
+            if peer.setup_recovery && !recover {
+                peer.stop_recovery(slot, now);
+                self.r.setup_retry.remove(&peer.mac);
+            }
             if let Some(reason) = peer.tx_failure.get() {
                 diagnose::transmit_failed();
                 self.link_lost(slot, reason)?;
@@ -1381,6 +1629,24 @@ impl<T: Air> Session<'_, Wifi<T>> {
                 && now.saturating_duration_since(peer.last_seen) >= Duration::from_secs(2)
             {
                 timed_out |= client.connected() && client.retirement().is_none();
+                // The first setup attempt after losing established input
+                // can stall before confirmation. Preserve the symptom
+                // and single-attempt reply policy, never the old clock.
+                if let Some(channel) = channel
+                    && (peer.learning || peer.route.enabled)
+                    && client.input_ready()
+                    && client.retirement().is_none()
+                    && self.bonds.paired().contains_key(&peer.mac)
+                {
+                    self.r.setup_retry.insert(
+                        peer.mac,
+                        SetupRetry {
+                            channel,
+                            until: now + Duration::from_secs(30),
+                            late: peer.recovery.late_replies() && !peer.route.failed,
+                        },
+                    );
+                }
                 diagnose::unresponsive();
                 self.signal_lost(
                     slot,
@@ -1391,17 +1657,96 @@ impl<T: Air> Session<'_, Wifi<T>> {
                 still_connected = true;
                 if peer.setup {
                     peer.finish_setup(true);
+                    self.r.setup_retry.remove(&peer.mac);
                 }
                 peer.setup = false;
-                if !peer.series_wakes {
+                // Association already cancelled single-player predictions.
+                // Stopping them again here would also erase the controller's
+                // one-use late-reply evidence before the first route check.
+                if self.r.io.policy().wake_recovery && !direct_only {
+                    let gamepad = client.endpoints.get(&0).and_then(|ep| ep.pad.as_ref());
+                    let solo = client.endpoints.len() == 1
+                        || (self.r.stations.replies.supported
+                            && client.reply_access() == reply_station::Access::Alone);
+                    peer.update_recovery(
+                        slot,
+                        now,
+                        recover
+                            && solo
+                            && gamepad.is_some_and(|pad| {
+                                pad.profile.layout == crate::metadata::Layout::Gamepad
+                            }),
+                    );
+                }
+                if !peer.every_wake() {
                     peer.next_empty.get_or_insert(now);
                 }
                 client.rx_stats.sample_wifi(now, peer.audio.get());
-            } else if peer.delivery == ControllerDelivery::HostManaged
-                && !peer.series_wakes
-                && peer.next_empty.is_none()
-                && ((competing && peer.start_sent) || client.setup_retrying(now))
-            {
+            } else if peer.delivery == ControllerDelivery::HostManaged {
+                let retrying = client.setup_retrying(now);
+                let confirming = matches!(client.link, super::Link::KeyInstalled { .. });
+                // A missing initial Identify response precedes the
+                // protected setup retry timers. The request itself must
+                // have retried, with the saved controller still polling.
+                let identify_retry = matches!(client.link, super::Link::Open { .. })
+                    && client.endpoints.get(&0).is_some_and(|ep| {
+                        !ep.protected
+                            && ep
+                                .request
+                                .as_ref()
+                                .is_some_and(crate::gip::RequestTimer::retrying)
+                    });
+                // With consistently late empty completions we can align
+                // before the first confirmation timeout. Otherwise still
+                // require a real retry. Only optional replies can move.
+                let late = self.r.stations.replies.supported
+                    && peer.recovery.late_replies()
+                    && client.endpoints.len() == 1
+                    && client.primary_gamepad();
+                if let Some(channel) = channel
+                    && !peer.setup_recovery
+                    && (late || peer.polls >= 32)
+                    && now.saturating_duration_since(peer.last_seen) < Duration::from_millis(100)
+                    && (late
+                        || identify_retry
+                        || (confirming && (retrying || peer.recovery.late_replies()))
+                        || client
+                            .endpoints
+                            .get(&0)
+                            .is_some_and(|ep| ep.authentication_retrying(now)))
+                    && self.bonds.paired().contains_key(&peer.mac)
+                {
+                    peer.setup_recovery = true;
+                    if retrying || identify_retry {
+                        peer.recovery.retried_setup();
+                    }
+                    peer.next_empty = None;
+                    self.r.setup_retry.insert(
+                        peer.mac,
+                        SetupRetry {
+                            channel,
+                            until: now + Duration::from_secs(30),
+                            late: peer.recovery.late_replies() && !peer.route.failed,
+                        },
+                    );
+                    session_info!(
+                        "Slot {slot} · Adaptive timing · single-attempt empty replies during setup · {}",
+                        if identify_retry {
+                            "initial metadata retry"
+                        } else if retrying {
+                            "retry"
+                        } else {
+                            "late TX completions"
+                        }
+                    );
+                }
+                if peer.series_default
+                    || peer.setup_recovery
+                    || peer.next_empty.is_some()
+                    || !(retrying || (competing && peer.start_sent))
+                {
+                    continue;
+                }
                 // A delayed setup can compete with this pad's own empty
                 // replies, even with only one controller. Keep the setup
                 // rate and every command window until input is ready.
@@ -1474,13 +1819,21 @@ impl Session<'_, Wifi<socket::Socket>> {
                     timeout
                 }
             };
-            if self.r.io.policy().series_wake_replies && !self.r.stopping {
+            if self.r.stations.replies.supported && !self.r.stopping {
+                timeout = self.update_reply_station(Instant::now(), timeout)?;
+            }
+            let mut precise = false;
+            if self.r.io.policy().wake_recovery && !self.r.stopping {
                 let now = Instant::now();
                 for peer in self.r.peers.values_mut() {
-                    timeout = peer.wake_timeout(&self.r.io, now, timeout)?;
+                    let next = peer.wake_timeout(&self.r.io, now, timeout)?;
+                    if next < timeout {
+                        precise = peer.precise_wake();
+                        timeout = next;
+                    }
                 }
             }
-            let (waited, input) = self.r.io.read_input(&mut data, timeout)?;
+            let (waited, input) = self.r.io.read_input(&mut data, timeout, precise)?;
             let dispatch = Instant::now();
             match input {
                 Some(socket::Input::Monitor(n)) => {

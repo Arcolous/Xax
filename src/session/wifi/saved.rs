@@ -8,6 +8,7 @@ pub(super) struct Writer {
     pub radio: Mac,
     pub channel: Option<Channel>,
     pub cache: Option<super::adaptive::Cache>,
+    pub timings: Option<super::profiles::Store>,
     pub history: Option<passive::History>,
 }
 

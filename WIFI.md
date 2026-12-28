@@ -51,7 +51,7 @@ USB receivers and disconnected Wi-Fi cards scan the permitted Xbox channels on 5
 
 **Connected sharing uses one fixed Xbox channel.** New sessions use the station’s primary channel when permitted. A [restricted 5 GHz channel](#internet-on-the-same-radio) can require a separate channel. An [existing controller session](#shared-mode-without-a-connection) can keep its channel when Wi-Fi connects. Xax never moves the internet connection to search for controllers. For a fixed channel on a dedicated card, use `--channel N`. Both choices disable active channel scanning and switching. Shared mode uses [passive optimization](#passive-optimization-in-shared-mode). The one-cycle `test-wake` diagnostic also uses one channel.
 
-With automatic selection, the Linux Wi-Fi backend saves a channel for each physical radio after receiving encrypted gamepad input. A receiver gives its channel from suspend priority over its saved channel. A disconnected card checks its own saved channel first, then the borrowed profile’s channel. In disconnected shared mode, Xax first chooses a role that supports the saved channel. Within that role a permitted 5 GHz channel takes priority over a saved 2.4 GHz channel, which stays next in the scan order. Without a usable hint, Xax starts on the lowest available 5 GHz channel or uses 2.4 GHz when 5 GHz is unavailable. The card never overwrites the dongle’s preference. A read-only `--saved` run keeps changes in memory for that session.
+With automatic selection, the Linux Wi-Fi backend saves a channel for each physical radio after receiving encrypted gamepad input. A receiver gives its channel from suspend priority over its saved channel. A disconnected card checks its own saved channel first, then the borrowed profile’s channel. In disconnected shared mode, Xax first chooses a role that supports the saved channel. Within that role a permitted 5 GHz channel takes priority over a saved 2.4 GHz channel, which stays next in the scan order. If the first choice is unconfirmed, a 5 GHz channel with proven active timing on that role can go first. Without a usable hint, Xax starts on the lowest available 5 GHz channel or uses 2.4 GHz when 5 GHz is unavailable. The card never overwrites the dongle’s preference. A read-only `--saved` run keeps changes in memory for that session.
 
 With paired controllers, the Linux Wi-Fi backend waits 15 seconds on a saved or resume channel and five seconds on an unconfirmed starting channel. If no controller connects, it listens for one second per empty channel and at least two seconds after answering a saved controller’s probe. Pairing stays closed. The scan ends when the gamepad is ready or after one minute. A disconnected card with no saved controllers waits for a pairing request.
 
@@ -80,7 +80,7 @@ The driver, firmware, kernel and advertised transmit capabilities must still mat
 
 ### Optional gameplay calibration
 
-Run `xax wifi calibrate INTERFACE` with a single controller to [compare timing and check a reconnect](TEST.md#calibrate-a-computer-wi-fi-card). Normal sessions never run timing experiments. A saved setting applies only to the matching controller and radio configuration after setup. Each other controller keeps its own rate and timer. Commands can still use the next wake window immediately. Driver-managed U-APSD keeps its own timing.
+Run `xax wifi calibrate INTERFACE` with a single controller to [compare timing and check a reconnect](TEST.md#calibrate-a-computer-wi-fi-card). Normal sessions never run the guided sweep. A saved setting applies only to the matching controller and radio configuration after setup. Each other controller keeps its own rate and timer. Commands use the next available wake window after any [temporary reply station](#direct-empty-replies) has been released. Driver-managed U-APSD keeps its own timing. [Automatic timing recovery](#automatic-timing-recovery) can adjust optional empty replies during play on host-managed cards.
 
 ## Automatic channel optimization
 
@@ -96,7 +96,7 @@ Use `xax status SLOT` to see the last automatic change and [connection health hi
 
 ## Passive optimization in shared mode
 
-While connected, shared mode learns from existing controller traffic without sending probes, requesting scans, changing the router’s channel or asking Wi-Fi to roam. The measurements are informational for the entire session, even after repeated losses. If Wi-Fi and the controllers use separate channels, measurements stay in memory because the radio divides its time between them.
+While connected, shared mode learns from existing controller traffic without sending probes, requesting scans, changing the router’s channel or asking Wi-Fi to roam. A degraded rating allows one extra check of the [background scan policy](#background-scans-during-play) during play. The rating never triggers a channel change or a roam. If Wi-Fi and the controllers use separate channels, measurements stay in memory because the radio divides its time between them.
 
 Run `xax status SLOT` to see the current rating, windows with long wake gaps and established link losses. The JSON field is `passive_channel`. Xax starts each session in **learning**. After encrypted input, three consecutive clean five-second windows on the same controller establish **stable**. Two consecutive windows with [long wake gaps](#automatic-channel-optimization) or two qualifying last-controller timeouts within two minutes establish **degraded**. A window with no measurable wake intervals or at least 10 ms of driver delay breaks the streak. A new stable rating requires two minutes clear of a loss or degraded reading. Normal inactivity, failed setup and pairing don’t count as losses.
 
@@ -175,7 +175,7 @@ On an upgrade from an installation that recorded only the interface name, keep t
 
 **This service is experimental.** The card needs AP and monitor support and a permitted Xbox channel. Use the [tray Wi-Fi menu](README.md#desktop-tray) or `sudo xax wifi mode shared` and `sudo xax wifi mode dedicated` to choose how it runs. Check the saved mode with `xax wifi mode`. Changing the mode restarts only a running card service. A service stopped by the reception guard stays stopped.
 
-- **Shared (default)** [serves controllers independently](#shared-mode-without-a-connection) while disconnected. Wi-Fi auto-connect stays enabled. Xax [prefers 5 GHz](#internet-on-the-same-radio) on the same network and supports a compatible 2.4 GHz fallback. On 6 GHz it requests a temporary roam to 5 GHz. **Sharing can interrupt Wi-Fi even after Xax stops.** Keep another way to access the computer.
+- **Shared (default)** [serves controllers independently](#shared-mode-without-a-connection) while disconnected. With Ethernet active, Xax can [defer scans and auto-connect](#background-scans-during-play) on a disconnected station during play. Xax [prefers 5 GHz](#internet-on-the-same-radio) on the same network and supports a compatible 2.4 GHz fallback. On 6 GHz it requests a temporary roam to 5 GHz. **Sharing can interrupt Wi-Fi even after Xax stops.** Keep another way to access the computer.
 - **Dedicated** waits for a disconnected card. Xax [scans and optimizes Xbox channels](#automatic-channel-scanning) automatically. NetworkManager and `nmcli` 1.58 or newer [pause scans and automatic connections](#reduce-background-scans-on-an-idle-radio) on this card until it is released. On older versions scans can disrupt play.
 
 Check for `shared` or `dedicated` with `xax wifi status`. With no USB receiver, `xax probe`, `xax status` and controller commands select the enabled card. Pairing stays closed until you request it.
@@ -247,9 +247,119 @@ The 62 ms interval above worked for the original Xbox One pads. On shared channe
 
 On MediaTek PCI `14c3:0616` and `14c3:7922` using `mt7921e`, Xax answers each available Series wake. Commands take priority. Only the optional empty QoS reply requests a single transmission. Repeated copies of old empty replies could otherwise compete with the next setup command. The saved identity selects this behavior before Hello and the live controller identity takes precedence during discovery. Authentication and link timeouts stay unchanged.
 
-After about ten seconds at rest the Series can switch to 65 ms polls. Its first stick reports then arrived 64–65 ms apart with More Data set, even though the pad acknowledged replies. The MT7922 took about 5–6 ms to put a reply on air. After a slow wake Xax schedules one extra empty reply 60.3 ms later to reach the start of the next receive window. A fresh wake cancels the old prediction. The timer cannot transmit a queued command or keep a silent controller connected. A periodic `0x1f` request during slow polling can use the current wake for its acknowledgment.
+After about ten seconds at rest the Series can switch to 65 ms polls. Its first stick reports sometimes arrived 64–65 ms apart with More Data set. The MT7922 took about 5–6 ms to put an empty reply on air. On channels 161, 44 and 1 a receiver measured medians of 5.340, 5.145 and 5.188 ms with no controller present. Adding a closed WME station on the private Xbox AP reduced those medians to 0.221, 0.223 and 0.230 ms. With a real Series connected, the receiver also showed that the same station could hold back setup commands and protected acknowledgments.
+
+In a 72-second check on channel 161, automatic shared mode ran on the disconnected MT7922 with Ethernet up, controller presets off and the timing store bypassed. The Series connected on its first attempt. Two verified returns from 65 ms polling gave first stick intervals of 8.051 and 8.043 ms. The third movement period began while the controller was already polling quickly. Across all four movement periods, 2,286 Linux stick intervals had a median of 7.977 ms, a 95th percentile of 8.178 ms and a maximum of 16.133 ms. These intervals measure updates after the first observed movement. The check did not time physical stick actuation or test simultaneous internet traffic on the card.
 
 To check this behavior, leave the connected pad untouched for at least 20 seconds, then circle a stick continuously for 15 seconds. Repeat once. Check the first few reports as well as sustained input, reassociation and timeouts. A slow polling rate at rest is normal. During a separate burst of 140–168 ms gaps the controller kept transmitting while the card missed reports and beacons. That pattern warrants checking the shared radio for scans.
+
+### Direct empty replies
+
+Each saved controller with an accepted primary gamepad layout can try its own temporary station entry on the private Xbox AP. The card must support adding stations and AP U-APSD, and Xax must own that controller’s reply queue. Pairing, guided diagnostics, split channels, driver-managed queues and USB receivers keep their existing paths.
+
+With presets off, each controller needs its own [late completion measurements](#automatic-timing-recovery). Xax checks the recipient and sequence of each reply, even when two controllers use identical sequence numbers. The same test applies across gamepad models and card vendors. The existing Series preset can also start the trial because its single-attempt replies suppress completion feedback. Xax can carry evidence of late completions into one setup retry on the same radio, controller and channel. A saved offset alone cannot enable this path.
+
+Xax can use the entry while waiting for encryption confirmation and again during play. The port stays closed. Only optional empty replies use the entry. A background worker removes the recipient’s entry before a queued data command can leave on a real controller wake. It gives removals priority and adds entries in turn, with separate association IDs. During removal Xax keeps processing input and answering gameplay polls for all controllers. A repeated keepalive request can share its still-pending acknowledgment. Only sustained rumble or audio extends the pause before restoring the station. When multiple controllers are present, a confirmed controller can skip up to two optional fast replies immediately after sending its keepalive acknowledgment. This leaves room for the other controllers while the entry is unavailable. A command, a slow wake or queued input takes priority.
+
+Xax looks for 64 fast intervals in fresh, authenticated input before announcing `confirmed direct empty replies`. An explicit refusal, prolonged silence, a stalled confirmation, repeated backlogged input or a rejoin after a gap can return that controller to host timing. Other controllers keep their entries. If the kernel leaves ownership uncertain, Xax ends the AP session. It never claims an entry the kernel reported as already present.
+
+An accessory pauses its controller’s trial during discovery. After protected setup, an approved Chatpad with a working keyboard binding or a headset negotiated for capture only can share the direct path. Key and microphone packets can carry commands but cannot establish the gamepad’s report interval or confirm recovery. Pending approvals, unknown accessories and failed bindings keep the controller on host timing.
+
+Mono and stereo playback reserve the command path, even when muted. A headset needs a packet every 8 ms and removing a station on the MT7922 can take several periods. Xax keeps the entry off that controller for the whole stream. Other controllers remain eligible. On unplug, Xax remembers the controller’s qualification for this association, waits for pending commands to clear and checks fresh gamepad reports before publishing direct timing again. A trailing capture packet cannot reopen the detached slot. A new accessory announcement starts discovery again.
+
+If a previously confirmed controller goes silent or requests reassociation after a gap during another player’s playback, Xax releases its entry. Once playback ends, a fresh gamepad report from that controller allows a single new trial on this association. Polls, accessory packets and input from other players cannot trigger it. Driver refusals and repeated stalls still disable the route.
+
+On the MT7922, an Xbox One (`045e:02d1`) and a Series X|S (`045e:0b12`) both confirmed direct replies on channel 161. The 55-second check used automatic shared mode with Ethernet connected, the Wi-Fi station disconnected, no dongle, presets off and saved timings bypassed. Both controllers connected once. Neither requested reassociation during the check. The table covers consecutive delivered primary reports within three movement prompts, excluding gaps across rest periods.
+
+| Controller | Intervals | Median | 95th percentile | Longest | First two reports after each rest, time apart |
+|---|---:|---:|---:|---:|---:|
+| Xbox One | 2,284 | 8.025 ms | 8.324 ms | 24.296 ms | 8.079 / 8.159 ms |
+| Series X\|S | 2,255 | 8.008 ms | 8.444 ms | 24.268 ms | 8.168 / 7.959 ms |
+
+Only the Series switched to slow polls during these rests. The intervals measure delivery cadence after the first observed report. Physical input latency, extended play and sharing with a busy Wi-Fi network remain unmeasured in this check.
+
+With both controllers on this card, headset playback affected both players even while the other player kept a direct entry. In one Series jack check, the Xbox One’s 95th percentile report interval reached 51 ms. The Xbox One mono headset also intermittently timed out during format negotiation. One trial that retried the Series during mono playback saw a Series disconnect. Xax now waits for the stream to end before retrying. The follow-up confirmed both controllers after unplugging, but the headset failed to start, so the revised retry still needs validation with active playback. Chatpad and capture-only routing have simulated coverage. Check [stereo delivery](#stereo-on-the-mt7922) and input timing separately. A confirmed direct profile describes the observed report period and does not bound occasional delays.
+
+The MT7922 is the physically verified card. For another card, compare a cold run with the usual host timing and record setup retries, slow wakes, stick intervals, command delivery and reconnects. Driver support for station creation alone cannot predict latency.
+
+### Automatic timing recovery
+
+The host timing path learns timing for one gamepad at a time on computer Wi-Fi cards where Xax handles empty replies. It works on a shared channel and on an independent card. The Series setting above still selects the initial reply frequency on the tested MT7922 models. Each new association starts with fresh clock measurements. After verified gamepad input, Xax can reuse previously confirmed reply timing for this card and controller.
+
+Xax estimates the fast period from recent single-step input reports or, during setup, controller polls. When Linux returns usable transmit status, Xax measures the time from responding to a wake to the local completion of the matching empty reply. It takes the median of at least five successful observations within one cycle and excludes reported retries. This includes scheduling and driver overhead. A card without usable status starts halfway through its measured cycle. Xax checks the result against fresh input.
+
+Xax can start a reversible trial before the first long pause. It considers replies consistently late when at least three quarters of the recent transmit completions fall in the second half of a cycle and within one eighth of a cycle of their median. The trial affects optional empty replies immediately. Confirmation takes longer because it relies on subsequent input.
+
+* **Starting play.** A recent setup retry or a rejoin after a silence just before the first delivered report can trigger a trial if the poll clock is established. A management frame alone cannot start the trial.
+* **Queued reports.** With consistently late completions, two successive fast reports indicating queued data can trigger a trial. Otherwise Xax requires four. Each must advance the report sequence one position and arrive near the measured cadence.
+* **Pauses during movement.** Without an early warning, a silence spanning 12–36 measured cycles must follow fast input. Sequence progress must fit the elapsed time. A matching reassociation request in the final five cycles can corroborate one stall. Without that evidence Xax requires two gaps of at least 22 cycles within 12 seconds.
+* **Returning from rest.** After fast input, Xax measures slow polls while the controller rests. Three similar slow intervals and consistently late replies allow Xax to anticipate the next wake before movement. The first report following a measured rest can start a trial if it indicates queued data or Xax already confirmed an active timing correction on this link. Without an idle rhythm, at least three of the last four report intervals must span six to ten fast cycles with corresponding sequence progress. At least two must indicate queued data.
+
+During active recovery Xax answers each wake and moves occasional empty replies toward the following wake. It requires a timed submission and 320 fast intervals to confirm the change. Two more stalls close together during a trial can trigger a nearby phase. The search allows two alternatives. Two corroborated stalls within two seconds of one another after confirmation invalidate the active offset and start a new trial. An inconclusive trial or exhausted search restores ordinary pacing and starts a cooldown.
+
+During slow recovery Xax uses the median slow interval to predict the next wake. It initially allows the same transmission time that worked during play. A single missed poll or a brief pair of fast reports can still yield a prediction. Each new wake replaces any pending timers. Only a real wake can arm them and queued commands take priority.
+
+The first report after rest can be followed by a fast report and then another slow gap. With a confirmed active timing, a measured idle rhythm and consistently late transmit completions in this session, Xax can shift the ordinary empty reply to cover the first fast window. It uses the current transmit time to advance the reply by at most one eighth of a report cycle from its active timing. This leaves sustained gameplay timing unchanged.
+
+Quiet polls keep their usual replies. When the first input arrives one fast cycle after a poll, Xax preserves the fast reply while setting a slow deadline in case the controller stays on its idle clock. Each new wake cancels both deadlines. The two deadlines use the existing replies and only the slow one can confirm idle timing. Cards with fast, inconsistent or missing completion feedback skip the adjustment.
+
+When slow input arrives sooner than predicted, Xax can bring the next reply forward even if the last timer was cancelled. It compares the observed gap with the elapsed time implied by the report sequence. This prevents a timer set just beyond the new interval from repeatedly losing the race to the next report.
+
+If the backlog persists, Xax can try two nearby offsets. A measured idle rhythm allows a change after two timed submissions and two slow intervals indicating queued data. When both timings were already confirmed, two fresh reports at the expected slow wakes can also trigger the change without a queue flag. Each must directly follow a timed reply with no intervening poll. During a trial, a gap spanning two slow wakes can count as one observation if the sequence advance agrees and no poll intervened.
+
+Ten fast intervals end the trial. Xax keeps the delay and clock of a recently submitted idle reply, including one just before movement resumed. A proposed delay that never fired receives no credit. A trial expires after 1.5 seconds. A brief burst of input followed by silence can time out without erasing the saved timing. Repeated slow input or a verified change of clock can still invalidate it. Starting a trial on the first report cannot guarantee when the controller will resume fast reporting.
+
+A single 50 ms gap, ordinary idle polls or duplicate reports cannot start a gameplay trial. During setup a saved gamepad with consistently late completions on a direct-capable card can use single-attempt empty replies as soon as Xax accepts its layout. Otherwise, after at least 32 polls Xax can adjust optional replies for a saved controller if it sees late completions while waiting for confirmation or the exchange is already retrying. This includes a retry of the initial metadata request while the controller is still polling. After a failed attempt or established input timeout, the next attempt by that controller on the same channel within 30 seconds can start with single-attempt empty replies. Confirmation requirements, commands and link deadlines stay unchanged.
+
+Look for `Adaptive timing` in the foreground output or service journal. USB receivers and driver-managed U-APSD retain their existing delivery. Predicted host replies require a single controller without active accessories. [Direct replies](#direct-empty-replies) can continue independently on each eligible gamepad, including those with approved Chatpads or capture-only audio. Pairing, split-channel operation and guided diagnostics suspend both methods. Off-channel network scans can still [interrupt play](#background-scans-during-play).
+
+### Saving and rechecking timing
+
+The automatic service and writable foreground sessions save active and idle reply timings independently. Only a verified controller can use its profile. Xax checks the physical card, driver, kernel, advertised capabilities, available firmware version, controller enrollment, controller model and firmware, operating mode, channel, AP role, station state and rate policy. The disconnected part of shared mode appears as `independent`. Returning to connected sharing switches profiles. When the driver omits its firmware version, the live clock checks still apply after reboot.
+
+The watcher writes at most 32 recent configurations per card to a private `.wifi-timing-v1.json` file in the Xax state directory. The input loop does no file I/O. The file contains private matching data. Share the export below instead. A read-only `--saved` session can load timing and recalibrate in memory. It never replaces the stored measurements.
+
+Xax restores no pending timers or packets. A compatible clock must be measured before an active offset is used. Idle replies follow real slow wakes. When the measured interval shifts by more than a sixteenth of a report cycle, Xax preserves the learned lead before the next wake. A larger change beyond half a cycle discards the idle estimate. Repeated input stalls can invalidate one timing while the other stays in effect. Five consistent input intervals on a substantially different fast clock can invalidate both. A new candidate has to earn confirmation again.
+
+### Sharing timing profiles
+
+```sh
+xax wifi export-timing INTERFACE
+sudo xax wifi export-timing INTERFACE --output timings.json
+sudo xax wifi diagnose INTERFACE --report-only --output diagnostic.jsonl
+```
+
+The export prints JSON or creates a new private file. The active driver supplies the live profile during play. Use `sudo` to include saved profiles with the controller off or Xax stopped. An unavailable list appears as `null`, an empty list as `[]`. A missing active or idle measurement also appears as `null`. A system service must be updated before it can publish live timings.
+
+The export identifies the card, driver, kernel, controller model, firmware and radio settings. It excludes network names, interface names, device addresses, enrollment data, matching digests and input values. The card record in a Wi-Fi diagnostic includes the same `timing_profiles` data. Review it with `xax wifi replay diagnostic.jsonl`. Exports are for review and cannot change runtime settings.
+
+A single controller uses the existing `timing_profiles.live` field. With multiple controllers, `timing_profiles.live_controllers` lists confirmed direct profiles by slot number. A slot number identifies a player within the session. When direct replies are confirmed, the live profile includes `direct_report_us`, the current estimated report period in microseconds. A direct reply uses no scheduled offset, so both offset fields in the live profile are empty. Saved fallback offsets stay on disk. Each association rechecks whether direct replies are suitable.
+
+Each confirmed host timing includes the fast report period (`report_us`), observed interval (`interval_us`) and host delay from a real wake until the scheduled reply (`delay_us`). All three use microseconds. A 61 ms delay on a 65 ms idle interval schedules a reply about 4 ms before the next expected wake. It does not measure button latency.
+
+### Comparing recovery without controller presets
+
+To retain learned timings while disabling the Series preset and guided gameplay calibration, stop the card service, unplug the receiver and run
+
+```sh
+sudo env XAX_WIFI_NO_PRESET=1 ./target/release/xax wifi run INTERFACE --auto --share
+```
+
+Look for `controller presets off`. After movement and a return from rest, repeat the launch on the same channel and look for `restored profile`. If the card confirms direct replies, expect `confirmed direct empty replies` instead of a restored offset. This command uses the writable automatic profile.
+
+For a cold run of automatic shared mode, use the command below. It bypasses the Series preset, guided gameplay calibration and both reading and writing the timing store. Automatic channel selection and network management remain active.
+
+```sh
+sudo env XAX_WIFI_COLD_TIMING=1 ./target/release/xax wifi run INTERFACE --auto --share
+```
+
+To test recovery with the Series defaults temporarily disabled, use a saved controller in a foreground session with the service stopped and the receiver unplugged. For a connected Wi-Fi card, run
+
+```sh
+sudo env XAX_WIFI_COLD_TIMING=1 ./target/release/xax wifi run INTERFACE --share --saved
+```
+
+On a disconnected card use `--pause-nm` in place of `--share`. Check for `controller presets off`. This also bypasses any saved gameplay calibration for this run. This comparison can reproduce the original pauses or a setup timeout. Move continuously for 24 seconds, then repeat the rest and movement check above twice. Compare the same channel and sharing mode with and without the variable. Count setup failures, sustained report gaps and disconnects separately. Logged delays are host scheduling offsets. Use an independent receiver to measure when a reply actually reached the air.
 
 ### Recovery and interference
 
@@ -342,7 +452,7 @@ sudo ./target/release/xax wifi test-radio INTERFACE --dedicated
 
 Replace `INTERFACE` with your managed Wi-Fi interface. The read-only probe checks driver capabilities and permitted channels. The active test starts a temporary AP and monitor, transmits closed-pairing beacons for one second, checks the channel and AP address, then releases the interfaces. It does not pair a controller. Start with an idle radio and keep another way to access the machine during testing.
 
-`wifi report` prints one JSON object without scanning or changing the radio. You can share this output when reporting compatibility. It includes the driver, PCI or USB model IDs, Xax version, numeric kernel and firmware versions when available, monitor support, basic rates and station creation support. `controller_uapsd` describes the initial delivery policy. `adaptive_setup` describes automatic delivery comparisons. `adaptation` lists the individual permissions for role, channel, station state, pairing, delivery, learning and timing. The current connection, user options and live capabilities can limit them further. `dedicated_go` describes the advertised Wi-Fi Direct role on an idle card. Unavailable identifiers or versions appear as `null`. The report omits interface names, network names, addresses, serial numbers, profiles and packet contents.
+`wifi report` prints one JSON object without scanning or changing the radio. You can share this output when reporting compatibility. It includes the driver, PCI or USB model IDs, Xax version, numeric kernel and firmware versions when available, monitor support, basic rates and station creation support. `controller_uapsd` describes the initial delivery policy. `adaptive_setup` describes automatic delivery comparisons. `host_managed_timing_recovery` indicates support for measuring and adjusting host-managed empty replies. `adaptation` lists the individual permissions for role, channel, station state, pairing, delivery, learning and timing. The current connection, user options and live capabilities can limit them further. `dedicated_go` describes the advertised Wi-Fi Direct role on an idle card. Unavailable identifiers or versions appear as `null`. The report omits interface names, network names, addresses, serial numbers, profiles and packet contents.
 
 The report lists permitted channels, beacon interval restrictions and the first blocking reason for each role. The shared roles assume a station slot and apply the station's radio mask across candidate channels. The active link, current interface usage and controller delivery still need separate checks. A successful report means Xax could read the advertised capabilities, even if no role is usable.
 
@@ -437,7 +547,7 @@ If the controller never associates, the exchange stopped before authentication. 
 
 Leave Wi-Fi enabled. The service and `xax wifi run INTERFACE --share` can use a disconnected card even when Ethernet is the only internet connection. A blocked radio stays blocked.
 
-- **Disconnected.** After NetworkManager finishes startup, Xax advertises Xbox Wireless on the card and uses [automatic channel selection](#automatic-channel-scanning) for pairing and reconnects. On generic cards with separate radios, the saved channel can select a different AP or group owner role at startup. Xax scans only the channels available to the chosen role. It leaves the station managed, including network scans, power saving and auto-connect. Network scans can still cause controller gaps.
+- **Disconnected.** After NetworkManager finishes startup, Xax advertises Xbox Wireless on the card and uses [automatic channel selection](#automatic-channel-scanning) for pairing and reconnects. On generic cards with separate radios, the saved channel can select a different AP or group owner role at startup. Xax scans only the channels available to the chosen role. The station stays managed unless the [wired connection check](#background-scans-during-play) allows a temporary pause during controller use.
 - **Recovering a lost connection.** If Linux reports no carrier for at least one second while NetworkManager still reports an active connection, Xax gives NetworkManager up to 32 more seconds to retry before starting an independent Xbox network. A successful connection immediately takes priority. Xax requests no scan or connection during this wait. A card that was already idle can start as usual.
 - **Connecting.** Xax stops controller channel changes as NetworkManager starts activation. With an authenticated controller and a radio that supports two simultaneous channels, Xax can keep the Xbox AP and monitor running. NetworkManager’s first candidate can change before association. Xax checks the selected frequency when IP configuration starts, or after one second in Wi-Fi configuration if that comes first. Kernel channel checks continue throughout. Xax never chooses a network or pins an access point for this handoff.
 - **Keeping controllers connected.** Xax checks the actual station frequency, the Xbox AP, the monitor and channel permissions. When NetworkManager finishes, Xax resumes reception checks and [passive optimization](#passive-optimization-in-shared-mode). The controller keeps its association and encryption session.
@@ -489,9 +599,19 @@ Roaming can drop packets or briefly pause traffic. Keeping the same IP address d
 
 ### Background scans during play
 
+One radio cannot exchange controller packets while it is listening on another channel. Automatic timing adjustments can reduce gaps when replies miss a controller wake. They cannot recover packets lost during a network scan. On a computer using Wi-Fi for internet access, leave shared mode enabled so network selection and weak-signal roaming remain available. On an idle card with Ethernet providing connectivity, [dedicated mode](#reduce-background-scans-on-an-idle-radio) can pause scans and Wi-Fi auto-connect until you switch back to shared mode.
+
+**Disconnected Wi-Fi with Ethernet.** Automatic shared mode can pause NetworkManager scans and automatic connections on the disconnected station during setup of a saved controller and while controllers remain connected. Xax requires NetworkManager and `nmcli` 1.58 or newer, an unambiguous IPv4 default route through a separate physical Ethernet device, carrier and a connected Ethernet state. After confirming that the station is unmanaged and idle, Xax can ask Linux to [end an outstanding scan](https://codebrowser.dev/linux/linux/net/wireless/nl80211.c.html#10614). A driver may decline. Xax skips that request if another network interface shares the radio besides its own AP and monitor.
+
+The pause covers an immediate reconnect for up to five seconds. Xax releases it on wired route or carrier loss, on exit, or when controller activity has ended. To make Wi-Fi available during play, run `sudo nmcli device set INTERFACE managed reset`. To opt out for a foreground run, set `XAX_WIFI_ALLOW_SCANS=1` with `sudo env`. A transition from a connected Wi-Fi session gets priority for network reconnection. Manual `--share --saved` comparisons leave network scans alone.
+
+**Connected Wi-Fi.** The disconnected station pause never applies to an active Wi-Fi connection. Automatic shared mode uses the following policy even when Wi-Fi is the only route to the internet.
+
 [NetworkManager](https://github.com/NetworkManager/NetworkManager/blob/main/src/core/supplicant/nm-supplicant-config.c) can configure wpa_supplicant to look for other access points every five minutes. The [supplicant restarts the timer after scan results arrive](https://chromium.googlesource.com/chromiumos/third_party/hostap/+/refs/tags/hostap_2_11/wpa_supplicant/bgscan_simple.c). On the MT7922, scans taking about 17 seconds therefore started about 317 seconds apart. During a scan the radio can leave the controller channel briefly even when the Wi-Fi connection stays on the same access point.
 
 When pairing opens or a controller begins setup, Xax changes only the active network’s `simple:30:-65:300` policy to `simple:30:-65:86400`. This extends the strong-signal interval to 24 hours while preserving the −65 dBm threshold and 30-second weak-signal interval. The change runs on the station watcher thread. It does not request a scan, interrupt one already running, or block scans requested by other applications. Weak signals and manual scans can still produce wake gaps.
+
+Xax checks that the supplicant applied the new interval. On a degraded shared link, the station watcher can recheck once during play in case the connection was still starting or the default policy returned. It requires the same active connection, a matching supplicant network and the exact default setting before writing. This check never requests a scan, changes channels or pauses NetworkManager. It applies to any computer with a supported shared connection. It has no effect on a disconnected station.
 
 Xax restores the original interval when pairing is closed and no controller remains, or when sharing ends. The service records the supplicant object for crash cleanup before applying the change. It checks the connection and current setting before restoring. A replacement connection or a different scan policy is left alone. This feature requires a NetworkManager connection and a supplicant that applies live `bgscan` updates over D-Bus. Dedicated mode, dongles, read-only diagnostics and other scan policies are unaffected.
 

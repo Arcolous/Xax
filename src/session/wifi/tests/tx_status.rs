@@ -1,6 +1,44 @@
 use super::*;
 
 #[test]
+fn shared_card_times_empty_status_without_granting_a_wake() -> io::Result<()> {
+    for policy in [RadioPolicy::CARD, mt7922_card().card_policy(FULL_TX)] {
+        let mut radio = Wifi::new(
+            AP,
+            vec![44],
+            Recording {
+                policy,
+                ..Recording::default()
+            },
+        );
+        radio.shared = true;
+        radio.wake_timing = recovery::Mode::Cold;
+        let mut s = Session::new(&mut radio, false, Instant::now(), Bonds::fixture([FIRST]));
+        let start = Instant::now();
+        let ms = Duration::from_millis;
+        s.wifi_packet(&mut packet(FIRST, 0, &[0; 14]), start)?;
+        for n in 1..=12 {
+            let at = start + ms(n * 8);
+            s.wifi_packet(&mut packet(FIRST, 0x11c8, &[1, 0]), at)?;
+            let frames = s.r.io.frames.take();
+            let Some(null) = frames.last().filter(|frame| frame[0] == 0xc8) else {
+                continue;
+            };
+            let mut status = vec![0, 0, 11, 0, 0, 0x80, 2, 0, 0, 0, 0];
+            status.extend_from_slice(null);
+            s.wifi_packet(&mut status, at + ms(3))?;
+            s.wifi_packet(&mut status, at + ms(4))?;
+            assert_eq!(s.r.peers[&1].last_seen, at);
+            assert!(s.r.io.frames.borrow().is_empty());
+        }
+        let p = s.r.peers.get_mut(&1).unwrap();
+        assert!(!p.setup_recovery && !p.every_wake());
+        assert_eq!(p.recovery.next_poll(ms(8)), Some(ms(6)));
+    }
+    Ok(())
+}
+
+#[test]
 fn missed_encryption_reply_retries_once_without_restarting_discovery() -> io::Result<()> {
     check_encryption_retry(RadioPolicy::REFERENCE, &[])
 }

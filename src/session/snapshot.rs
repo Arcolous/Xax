@@ -334,6 +334,8 @@ impl<R: super::Wireless> Session<'_, R> {
             driver_version: Some(crate::VERSION.into()),
             wifi_service: None,
             input_timing: self.input_timing,
+            timing_profile: self.r.timing_profile(),
+            live_controllers: self.r.live_controllers(),
             transport: Some(if usb.is_some() {
                 status::Transport::DirectUsb
             } else {

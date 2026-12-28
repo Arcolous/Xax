@@ -165,12 +165,23 @@ pub(in crate::session::wifi) struct Cache {
 }
 
 fn fingerprint(device: &Path, caps: hardware::TxCapabilities) -> Option<[u8; 32]> {
+    radio_fingerprint(device, caps, true)
+}
+
+// Delivery settings can change the transport. Reply timing is checked
+// against fresh polls and input, so it may survive an unknown firmware
+// version across boots. A published revision always participates.
+pub(in crate::session::wifi) fn radio_fingerprint(
+    device: &Path,
+    caps: hardware::TxCapabilities,
+    boot_scoped: bool,
+) -> Option<[u8; 32]> {
     let card = hardware::Device::read(device);
     let read = |name: &str| fs::read_to_string(device.join(name)).ok();
     // Many drivers do not publish a firmware revision. Scope their hints
     // to one boot so a firmware update cannot silently inherit them.
     let firmware = read("firmware_version").filter(|s| !s.trim().is_empty());
-    let boot = if firmware.is_none() {
+    let boot = if boot_scoped && firmware.is_none() {
         Some(fs::read_to_string("/proc/sys/kernel/random/boot_id").ok()?)
     } else {
         None

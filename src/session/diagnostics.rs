@@ -63,6 +63,10 @@ impl Default for Reception {
 }
 
 impl Reception {
+    pub fn report_count(&self) -> u64 {
+        self.reports.count
+    }
+
     pub fn sample_wifi(&mut self, now: Instant, audio: status::AudioDelivery) {
         let meter = self.wifi.get_or_insert_default();
         meter.audio = audio;

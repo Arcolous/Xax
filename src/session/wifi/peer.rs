@@ -1,6 +1,7 @@
 //! Per-controller command queue, sequencing and delivery on wake windows.
 use super::calibration::{Meter, Play};
 use super::diagnose::SetupCommand;
+use super::recovery::Recovery;
 use super::{Air, ControllerDelivery, Mac, adaptive::Tx, ccmp, timing, tx_rejected, wire};
 use crate::gip::SYSTEM;
 use std::{
@@ -28,8 +29,14 @@ pub(super) struct Peer {
     pub(super) protected_setup: OnceCell<Box<timing::ProtectedSetup>>,
     pub(super) setup: bool,
     pub(super) more_data: bool,
-    pub(super) series_wakes: bool,
-    wake_reply: Option<Instant>,
+    pub(super) series_default: bool,
+    pub(super) setup_recovery: bool,
+    pub(super) route: super::reply_station::Route,
+    pub(super) learning: bool,
+    pub(super) recovery: Recovery,
+    pub(super) timing_context: Option<crate::status::TimingContext>,
+    pub(super) noack_refused: Cell<bool>,
+    wake_reply: Option<WakeReply>,
     pub(super) next_empty: Option<Instant>,
     pub(super) play: Play,
     pub(super) meter: Option<Box<Meter>>,
@@ -47,6 +54,45 @@ pub(super) struct Peer {
     audio_frame_limit: usize,
     pub(super) tx_failure: Cell<Option<&'static str>>,
     pub(super) key: Option<ccmp::Key>,
+}
+
+// Both deadlines, when present, belong to the same real wake. A new
+// wake or a change of eligibility always cancels them together.
+struct WakeReply {
+    due: Instant,
+    early: Option<(Instant, Instant)>,
+}
+
+impl WakeReply {
+    fn at(due: Instant) -> Self {
+        Self { due, early: None }
+    }
+
+    fn for_return(
+        recovery: &Recovery,
+        scheduled: Option<&Self>,
+        now: Instant,
+        gap: Duration,
+    ) -> Option<Self> {
+        let window = recovery.return_window(now)?;
+        let due = match scheduled {
+            Some(reply) => reply.due,
+            None => now + recovery.fast_return_fallback(gap)?,
+        };
+        Some(Self {
+            due,
+            early: Some(window),
+        })
+    }
+}
+
+pub(super) fn primary_sequence(data: &[u8]) -> Option<u8> {
+    match data {
+        [0x20, 0, seq, len, body @ ..] if *seq != 0 && usize::from(*len) == body.len() => {
+            Some(*seq)
+        }
+        _ => None,
+    }
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -93,6 +139,7 @@ enum CommandKind {
         partial: bool,
     },
     SecurityRequest,
+    KeepaliveAck(u8),
     Other,
 }
 
@@ -275,12 +322,6 @@ pub(super) const COMMAND_TID: u8 = 6;
 // independent of setup TX rates, command delivery and hardware ACKs.
 pub(super) const EMPTY_INTERVAL: Duration = Duration::from_millis(62);
 
-// After about ten seconds at rest the Series switches from 8 ms to
-// 65 ms polls. Its first reports can still be 64 ms apart. The MT7922
-// took 5–6 ms to put an injected null on air. Sending at 59.5 ms often
-// put it just *before* the next uplink. Aim just after that uplink.
-const SERIES_IDLE_REPLY: Duration = Duration::from_micros(60_300);
-
 // A normal Hello in the 43f0 trace arrived after about 0.51 s. Require
 // sustained traffic as well as elapsed time, so neither a burst nor a
 // quiet link triggers recovery. Replay uses the same threshold.
@@ -310,7 +351,13 @@ impl Peer {
             protected_setup: OnceCell::new(),
             setup: true,
             more_data: false,
-            series_wakes: false,
+            series_default: false,
+            setup_recovery: false,
+            route: Default::default(),
+            learning: false,
+            recovery: Recovery::default(),
+            timing_context: None,
+            noack_refused: Cell::new(false),
             wake_reply: None,
             next_empty: None,
             play: Play::default(),
@@ -350,6 +397,10 @@ impl Peer {
     }
 
     pub(super) fn finish_setup(&mut self, connected: bool) {
+        // Keep measurements and the retry hint for the first report of
+        // this link, but never carry a discovery timer into gameplay.
+        self.setup_recovery = false;
+        self.wake_reply = None;
         if let Some(mut counters) = self.protected_setup.take() {
             counters.polls = self.polls.saturating_sub(counters.polls_before);
             counters.queued = self.pending.borrow().len();
@@ -480,11 +531,21 @@ impl Peer {
     fn transmit_at(&self, io: &impl Air, frame: &mut [u8], driver_rate: bool) -> io::Result<()> {
         let seq = self.sequence.get();
         frame[22..24].copy_from_slice(&seq.to_le_bytes());
-        if self.series_wakes
+        if self.single_attempt()
             && frame[0] == 0xc8
             && let Ok(null) = (&*frame).try_into()
         {
-            io.transmit_null_once(null, self.setup)?;
+            if let Err(e) =
+                io.transmit_null_once(null, self.setup, driver_rate || self.route.enabled)
+            {
+                // A driver may support the normal rate but reject TX_NOACK.
+                // Retry only a definitive rejection, never an ambiguous write.
+                if !super::unsupported(&e) {
+                    return Err(e);
+                }
+                self.noack_refused.set(true);
+                io.transmit(frame, self.setup, driver_rate)?;
+            }
         } else {
             io.transmit(frame, self.setup, driver_rate)?;
         }
@@ -496,10 +557,179 @@ impl Peer {
         self.awaiting_trigger || !self.pending.borrow().is_empty()
     }
 
-    pub(super) fn slow_series_wake(&self, now: Instant) -> bool {
-        self.series_wakes
-            && !self.setup
-            && (48..=80).contains(&now.saturating_duration_since(self.last_seen).as_millis())
+    pub(super) fn every_wake(&self) -> bool {
+        self.route.enabled || self.series_default || self.recovery.every_wake()
+    }
+
+    fn single_attempt(&self) -> bool {
+        !self.noack_refused.get() && self.precise_wake()
+    }
+
+    pub(super) fn slow_wake(&self, now: Instant) -> bool {
+        !self.setup
+            && self.recovery.slow_wake(
+                now.saturating_duration_since(self.last_seen),
+                self.series_default || self.route.enabled,
+            )
+    }
+
+    fn wake_delay(&self, gap: Duration) -> Option<Duration> {
+        if self.setup || self.route.enabled {
+            return None;
+        }
+        self.recovery.slow_delay(gap, self.series_default)
+    }
+
+    pub(super) fn precise_wake(&self) -> bool {
+        (self.setup && self.setup_recovery)
+            || self.every_wake()
+            || self.recovery.delay().is_some()
+            || (self.learning && self.recovery.anticipate_idle())
+    }
+
+    pub(super) fn reassociation(&mut self, now: Instant) {
+        if self.route.installed
+            && self.route.enabled
+            && self
+                .recovery
+                .cycle()
+                .is_some_and(|p| now.saturating_duration_since(self.last_seen) >= p * 6)
+        {
+            self.route.rejoined_after_gap();
+        }
+        if self.learning {
+            self.recovery.reassociation(now, self.last_seen);
+        }
+    }
+
+    pub(super) fn stop_recovery(&mut self, id: u8, now: Instant) {
+        self.route.retry_late = false;
+        if self.route.enabled {
+            self.select_route(id, now, false);
+            self.recovery = Recovery::default();
+        }
+        if self.setup_recovery {
+            self.setup_recovery = false;
+            self.wake_reply = None;
+            self.recovery = Recovery::default();
+        }
+        if self.learning {
+            let active = self.recovery.every_wake()
+                || self.recovery.delay().is_some()
+                || self.recovery.anticipate_idle();
+            self.learning = false;
+            self.timing_context = None;
+            self.recovery = Recovery::default();
+            if active {
+                self.wake_reply = None;
+                if !self.series_default {
+                    self.next_empty.get_or_insert(now);
+                }
+                self.recovery.announce(id);
+            }
+        }
+    }
+
+    pub(super) fn restore_timings(&mut self, id: u8, replies: crate::status::Timings) {
+        self.wake_reply = None;
+        self.recovery.restore(replies);
+        if self.every_wake() {
+            self.next_empty = None;
+        }
+        session_info!("Slot {id} · Adaptive timing · restored profile");
+        self.recovery.announce(id);
+    }
+
+    pub(super) fn select_route(&mut self, id: u8, now: Instant, enable: bool) {
+        self.route.select(enable);
+        self.wake_reply = None;
+        self.learning = false;
+        self.timing_context = None;
+        if enable {
+            self.next_empty = None;
+            session_info!("Slot {id} · Adaptive timing · trying direct empty replies");
+        } else {
+            if !self.setup {
+                // Discard predictions from before the station trial. Saved
+                // host offsets will be rechecked against a fresh clock.
+                self.recovery = Recovery::default();
+                if !self.every_wake() {
+                    self.next_empty = Some(now);
+                }
+            }
+            session_info!("Slot {id} · Adaptive timing · host timing restored");
+        }
+    }
+
+    pub(super) fn update_recovery(&mut self, id: u8, now: Instant, eligible: bool) {
+        if self.route.enabled {
+            return;
+        }
+        if !eligible || self.skip_empty || self.delivery != ControllerDelivery::HostManaged {
+            self.stop_recovery(id, now);
+            return;
+        }
+        self.learning = true;
+        let old = self.recovery.state();
+        self.recovery.expire(now);
+        if old != self.recovery.state() {
+            self.wake_reply = None;
+            self.recovery.announce(id);
+        }
+    }
+
+    pub(super) fn observe_input(&mut self, id: u8, now: Instant, previous: Instant, seq: u8) {
+        if self.skip_empty
+            || self.tx_failure.get().is_some()
+            || now.elapsed() >= Duration::from_millis(10)
+        {
+            self.interrupt_recovery(now);
+            return;
+        }
+        if self.route.enabled {
+            self.route
+                .report(id, now, previous, self.more_data, self.recovery.cycle());
+            return;
+        }
+        let old = self.recovery.state();
+        self.recovery.report(now, seq, self.more_data, previous);
+        if old != self.recovery.state() {
+            if self.every_wake() {
+                self.next_empty = None;
+            } else {
+                self.next_empty.get_or_insert(now);
+            }
+            // A new timing estimate applies to this real wake. A report
+            // interleaved with a more recent poll must not arm a timer.
+            let gap = now.saturating_duration_since(previous);
+            let delay = self.wake_delay(gap);
+            if delay.is_some() || !self.precise_wake() {
+                let early = self.wake_reply.take().and_then(|r| r.early);
+                self.wake_reply = delay.map(|delay| WakeReply {
+                    due: now + delay,
+                    early,
+                });
+                let (_, _, _, predicting) = old;
+                if !predicting && let Some((due, _)) = early {
+                    session_info!(
+                        "Slot {id} · Adaptive timing · first active reply scheduled in {} µs after rest · wake gap {} µs",
+                        due.saturating_duration_since(now).as_micros(),
+                        gap.as_micros()
+                    );
+                }
+            }
+            self.recovery.announce(id);
+        }
+    }
+
+    fn interrupt_recovery(&mut self, now: Instant) {
+        if self.learning {
+            self.recovery.interrupt();
+            self.wake_reply = None;
+            if !self.every_wake() {
+                self.next_empty.get_or_insert(now);
+            }
+        }
     }
 
     // A timer is never a receive event. It cannot renew last_seen, grant
@@ -510,14 +740,27 @@ impl Peer {
         now: Instant,
         timeout: Duration,
     ) -> io::Result<Duration> {
-        let Some(due) = self.wake_reply else {
+        let Some(reply) = &mut self.wake_reply else {
             return Ok(timeout);
         };
+        // On short report cycles the next fast wake can arrive before
+        // the normal three millisecond timer tolerance has expired.
+        let early = reply.early.filter(|&(_, end)| now < end);
+        let due = early.map_or(reply.due, |(at, _)| at);
         if now < due {
+            if self.precise_wake() {
+                return Ok(timeout.min(due - now));
+            }
             // poll(2) truncates fractional milliseconds.
             return Ok(timeout.min((due - now).max(Duration::from_millis(1))));
         }
-        self.wake_reply = None;
+        let timeout = if early.is_some() {
+            reply.early = None;
+            timeout.min(reply.due - now)
+        } else {
+            self.wake_reply = None;
+            timeout
+        };
         if now - due < Duration::from_millis(3)
             && !self.skip_empty
             && self.tx_failure.get().is_none()
@@ -525,7 +768,13 @@ impl Peer {
         {
             let mut null = self.null;
             match self.transmit(io, &mut null) {
-                Err(e) if tx_rejected(&e) => (),
+                // The shifted ordinary reply must never count as a
+                // submission of the slow prediction.
+                Ok(()) if early.is_some() => (),
+                Ok(()) => self
+                    .recovery
+                    .submitted(now, due.saturating_duration_since(self.last_seen)),
+                Err(e) if tx_rejected(&e) => self.interrupt_recovery(now),
                 Err(e) if super::unsupported(&e) => self.skip_empty = true,
                 result => result?,
             }
@@ -540,6 +789,17 @@ impl Peer {
         multiple: bool,
         split: bool,
     ) -> io::Result<()> {
+        self.respond_to(io, now, multiple, split, &[])
+    }
+
+    pub(super) fn respond_to(
+        &mut self,
+        io: &impl Air,
+        now: Instant,
+        multiple: bool,
+        split: bool,
+        data: &[u8],
+    ) -> io::Result<()> {
         if self.tx_failure.get().is_some() {
             return Ok(());
         }
@@ -552,9 +812,28 @@ impl Peer {
         } else {
             self.burst_start = None;
         }
+        let gap = now.saturating_duration_since(self.last_seen);
+        let measure = io.policy().wake_recovery
+            && !self.skip_empty
+            && (self.setup
+                || self.learning
+                || self.series_default
+                || self.route.enabled
+                || self.route.input_accessory()
+                || (multiple && !split));
+        let sample = measure
+            .then(|| self.route.primary_gap(now, gap, data))
+            .flatten();
+        if let Some(interval) = sample {
+            self.recovery.wake(interval);
+        }
         // A new wake supersedes any prediction for the previous one.
-        self.wake_reply =
-            (self.slow_series_wake(now) && !self.skip_empty).then(|| now + SERIES_IDLE_REPLY);
+        self.wake_reply = if !self.skip_empty {
+            self.wake_delay(gap).map(|delay| WakeReply::at(now + delay))
+        } else {
+            None
+        };
+        let previous = self.last_seen;
         self.last_seen = now;
         if let Some(meter) = &mut self.meter {
             meter.wake(now);
@@ -588,12 +867,63 @@ impl Peer {
         {
             return Ok(());
         }
-        let mut command = pending.pop_front();
+        // Leave commands unencoded until DEL_STATION is acknowledged.
+        // An encrypted retransmission here could remain buffered by the AP.
+        let mut command = if self.route.blocked {
+            // While the worker releases the station, continue to answer
+            // live play and idle wakes. Silence here can keep the Series
+            // on slow polling even after the first stick report.
+            if !pending.is_empty() && (!self.route.enabled || self.setup) {
+                return Ok(());
+            }
+            None
+        } else {
+            pending.pop_front()
+        };
         // The Series re-associates during continuous input when the MT7922
         // leaves seven out of eight wakes unanswered. An old null must
         // never compete with the next wake's command.
         if command.is_none() && (self.skip_empty || self.next_empty.is_some_and(|due| now < due)) {
             return Ok(());
+        }
+        if command.is_none()
+            && multiple
+            && !split
+            && !self.setup
+            && pending.is_empty()
+            && !self.more_data
+            && (data.is_empty() || primary_sequence(data).is_some())
+            && self.route.yield_fast_reply(now, gap)
+        {
+            return Ok(());
+        }
+        if command.is_none() && !multiple && !split && !self.route.enabled {
+            if self.learning
+                && primary_sequence(data).is_some()
+                && let Some(reply) =
+                    WakeReply::for_return(&self.recovery, self.wake_reply.as_ref(), now, gap)
+            {
+                self.wake_reply = Some(reply);
+                return Ok(());
+            }
+            let delay = if self.learning {
+                self.recovery.active_delay(now, previous)
+            } else if self.setup
+                && self.setup_recovery
+                && self.key.is_some()
+                && self.encryption_reply.get() == EncryptionReply::Unsent
+                && self.polls.is_multiple_of(4)
+            {
+                // After a confirmation stall, move one in four optional
+                // nulls towards the following poll. Never defer a command.
+                self.recovery.next_poll(gap)
+            } else {
+                None
+            };
+            if let Some(delay) = delay {
+                self.wake_reply = Some(WakeReply::at(now + delay));
+                return Ok(());
+            }
         }
         // Reuse the second wake window already reserved for Identify.
         // An ACK or response cancels it before a rate change is needed.
@@ -624,6 +954,15 @@ impl Peer {
         let combined = command
             .as_ref()
             .and_then(|cmd| cmd.combined(pending, self.audio_frame_limit));
+        let keepalive_ack = command
+            .as_ref()
+            .is_some_and(|c| matches!(c.kind, CommandKind::KeepaliveAck(_)));
+        let stream = command.as_ref().is_some_and(|c| {
+            matches!(
+                c.kind,
+                CommandKind::Rumble { .. } | CommandKind::Audio { .. }
+            )
+        });
         let mut encoded;
         let frame = match command.as_mut().map(|c| &mut c.frame) {
             Some(Outbound::Ready(frame)) => frame.as_mut_slice(),
@@ -652,6 +991,10 @@ impl Peer {
             rate = Some(if driver { Tx::DriverRate } else { Tx::Fixed });
             result = self.transmit_at(io, frame, driver);
         }
+        if sample.is_some() && frame[0] == 0xc8 && result.is_ok() && !self.single_attempt() {
+            self.recovery
+                .sent(u16::from_le_bytes([frame[22], frame[23]]), now);
+        }
         if let Some(command) = diagnostic
             && let Some(trace) = self.protected_setup.get_mut()
         {
@@ -678,6 +1021,21 @@ impl Peer {
         }
         match result {
             Ok(()) => {
+                if frame[0] == 0x88
+                    && io.policy().wake_recovery
+                    && self.delivery == ControllerDelivery::HostManaged
+                {
+                    let cycle = self.recovery.cycle();
+                    self.route.submitted(now, cycle, stream);
+                    if multiple
+                        && !split
+                        && self.route.confirmed
+                        && let Some(period) = cycle
+                        && keepalive_ack
+                    {
+                        self.route.keepalive_sent(now, period);
+                    }
+                }
                 // A queued second copy can race a delayed response to the
                 // first. Change the live rate only on its own matching ACK,
                 // or when the driver explicitly rejected the original rate.
@@ -763,6 +1121,7 @@ impl Peer {
             // Keep the command for the next poll. An empty response expires
             // with this window. Neither should interrupt fresh input.
             Err(e) if tx_rejected(&e) => {
+                self.interrupt_recovery(now);
                 if let Some(cmd) = command {
                     self.pending.get_mut().push_front(cmd);
                 }
@@ -773,6 +1132,16 @@ impl Peer {
     }
 
     pub(super) fn queue(&self, ap: Mac, secure: bool, data: &[u8]) -> io::Result<()> {
+        self.queue_at(ap, secure, data, Instant::now())
+    }
+
+    pub(super) fn queue_at(
+        &self,
+        ap: Mac,
+        secure: bool,
+        data: &[u8],
+        now: Instant,
+    ) -> io::Result<()> {
         if self.tx_failure.get().is_some() {
             return Ok(());
         }
@@ -800,7 +1169,7 @@ impl Peer {
                 let endpoint = flags & 7;
                 CommandKind::Audio {
                     endpoint,
-                    expires: Instant::now() + 3 * crate::audio::INTERVAL,
+                    expires: now + 3 * crate::audio::INTERVAL,
                 }
             }
             // A full gamepad motor update replaces all earlier levels,
@@ -824,7 +1193,7 @@ impl Peer {
                 pending.retain(|cmd| !matches!(cmd.kind, CommandKind::Rumble { endpoint: other, .. } if other == endpoint));
                 let expires = (length != 0).then(|| {
                     let ticks = (u64::from(length) + u64::from(delay)) * (1 + u64::from(repeats));
-                    Instant::now() + Duration::from_millis(ticks * crate::gamepad::RUMBLE_TICK_MS)
+                    now + Duration::from_millis(ticks * crate::gamepad::RUMBLE_TICK_MS)
                 });
                 CommandKind::Rumble { endpoint, expires }
             }
@@ -855,6 +1224,29 @@ impl Peer {
                     sequence,
                     partial,
                 }
+            }
+            [
+                1,
+                SYSTEM,
+                seq,
+                9,
+                0,
+                crate::gip::KEEPALIVE,
+                SYSTEM,
+                1,
+                0,
+                0,
+                0,
+                0,
+                0,
+            ] if secure && self.route.enabled && !self.setup => {
+                // A retry can arrive in the wake that will transmit the
+                // original ACK. Never queue another copy behind it.
+                let kind = CommandKind::KeepaliveAck(seq);
+                if pending.iter().any(|cmd| cmd.kind == kind) {
+                    return Ok(());
+                }
+                kind
             }
             [crate::gip::EXTENDED, 0x30, _, 1, 0] if secure => {
                 // The timer can fire without a wake. Keep only one outstanding query.

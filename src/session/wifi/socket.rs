@@ -152,7 +152,7 @@ fn filtered_layout(
     fd: &OwnedFd,
     mac: Mac,
     layout: MonitorLayout,
-    calibration: bool,
+    observe_empty: bool,
 ) -> io::Result<()> {
     use libc::{
         BPF_ABS, BPF_B, BPF_H, BPF_IND, BPF_JEQ, BPF_JMP, BPF_JSET, BPF_K, BPF_LD, BPF_RET, BPF_W,
@@ -161,7 +161,7 @@ fn filtered_layout(
         MonitorLayout::Reference | MonitorLayout::SlimReceiver => false,
         MonitorLayout::Extended => true,
     };
-    let observe_empty = calibration && padded_identify;
+    let observe_empty = observe_empty && layout != MonitorLayout::SlimReceiver;
     // Only accept traffic addressed to the Xbox AP, plus kernel TX status
     // for management and identification from that AP.
     let first = u32::from_be_bytes(mac[..4].try_into().unwrap());
@@ -187,11 +187,16 @@ fn filtered_layout(
         op(BPF_JMP | BPF_JEQ | BPF_K, last, 8),
         op(BPF_LD | BPF_B | BPF_IND, 0, 0),
         op(BPF_JMP | BPF_JSET | BPF_K, 0x0c, 5),
-        // Only calibration checks for a QoS null after the padded block.
+        // Optional null status follows the Identify checks. The reference
+        // layout omits the eight instructions for padded Identify.
         op(
             BPF_JMP | BPF_JEQ | BPF_K,
             0x88,
-            if observe_empty { 14 } else { 5 },
+            match (observe_empty, padded_identify) {
+                (true, true) => 14,
+                (true, false) => 6,
+                _ => 5,
+            },
         ),
         op(BPF_LD | BPF_B | BPF_IND, 1, 0),
         libc::sock_filter {
@@ -321,6 +326,16 @@ impl Socket {
         Ok(())
     }
 
+    // Optional local TX completion reports. A refusal leaves the original
+    // filter in place and timing recovery can still use controller feedback.
+    pub(super) fn observe_replies(&self, mac: Mac) -> io::Result<()> {
+        let policy = self.interfaces.policy;
+        if policy.wake_recovery {
+            filtered_layout(&self.fd, mac, policy.monitor, true)?;
+        }
+        Ok(())
+    }
+
     pub fn enable_timing(&mut self, mac: Mac) {
         self.timing = Some(Box::new(RefCell::new(Timing::new(mac))));
     }
@@ -359,10 +374,18 @@ impl Socket {
         &self,
         buf: &mut [u8],
         timeout: Duration,
+        precise: bool,
     ) -> io::Result<(Duration, Option<Input>)> {
         let wait = |fds: &mut [PollFd<'_>]| -> io::Result<_> {
             let start = Instant::now();
-            let ready = Self::ready(fds, timeout)?;
+            let ready = if precise {
+                // The learned offsets differ by less than a millisecond.
+                // Wait once, still interruptible by any inbound packet.
+                let result = nix::poll::ppoll(fds, Some(timeout.into()), None);
+                Self::poll_result(fds, result)?
+            } else {
+                Self::ready(fds, timeout)?
+            };
             Ok((ready, start.elapsed()))
         };
         let monitor = PollFd::new(self.fd.as_fd(), PollFlags::POLLIN);
@@ -454,10 +477,15 @@ impl Socket {
     }
 
     fn ready(fds: &mut [PollFd<'_>], timeout: Duration) -> io::Result<bool> {
-        match poll(
+        let result = poll(
             fds,
             PollTimeout::try_from(timeout).unwrap_or(PollTimeout::MAX),
-        ) {
+        );
+        Self::poll_result(fds, result)
+    }
+
+    fn poll_result(fds: &[PollFd<'_>], result: nix::Result<i32>) -> io::Result<bool> {
+        match result {
             Ok(0) | Err(Errno::EINTR) => Ok(false),
             Err(e) => Err(e.into()),
             Ok(_)
@@ -502,8 +530,10 @@ const PAIR_RADIOTAP: &[u8] = &[0, 0, 12, 0, 4, 0x80, 0, 0, 12, 0, 0x20, 0];
 
 // Preserve the fixed setup and play rates. TX_NOACK prevents the card
 // from retrying an empty reply after its controller wake has passed.
-fn single_attempt_null(setup: bool) -> &'static [u8] {
-    if setup {
+fn single_attempt_null(setup: bool, driver_rate: bool) -> &'static [u8] {
+    if driver_rate {
+        &[0, 0, 10, 0, 0, 0x80, 0, 0, 0x38, 0]
+    } else if setup {
         &[0, 0, 12, 0, 4, 0x80, 0, 0, 12, 0, 0x38, 0]
     } else {
         &[0, 0, 13, 0, 0, 0x80, 8, 0, 0x38, 0, 7, 0, 6]
@@ -568,6 +598,10 @@ impl Air for Socket {
         Ok(tuned)
     }
 
+    fn reply_worker(&self) -> io::Result<super::reply_station::Worker> {
+        self.interfaces.reply_worker()
+    }
+
     fn station_installer(&self) -> io::Result<super::stations::Installer> {
         self.interfaces.station_installer()
     }
@@ -596,8 +630,13 @@ impl Air for Socket {
         result
     }
 
-    fn transmit_null_once(&self, frame: &[u8; 26], setup: bool) -> io::Result<()> {
-        self.inject(single_attempt_null(setup), frame, setup)
+    fn transmit_null_once(
+        &self,
+        frame: &[u8; 26],
+        setup: bool,
+        driver_rate: bool,
+    ) -> io::Result<()> {
+        self.inject(single_attempt_null(setup, driver_rate), frame, setup)
     }
 
     fn transmit(&self, frame: &[u8], setup: bool, driver_rate: bool) -> io::Result<()> {
@@ -683,9 +722,10 @@ mod tests {
 
     #[test]
     #[ignore = "requires Linux Unix datagrams and SO_ATTACH_FILTER"]
-    fn linux_wifi_filter_empty_status_is_exclusive_to_generic_calibration() -> io::Result<()> {
+    fn linux_wifi_filter_empty_status_is_opt_in_on_compatible_cards() -> io::Result<()> {
         for (layout, enabled, expected) in [
-            (MonitorLayout::Reference, true, false),
+            (MonitorLayout::Reference, false, false),
+            (MonitorLayout::Reference, true, true),
             (MonitorLayout::SlimReceiver, true, false),
             (MonitorLayout::Extended, false, false),
             (MonitorLayout::Extended, true, true),
@@ -808,7 +848,10 @@ mod tests {
         for (setup, flags) in [(true, 10), (false, 8)] {
             let mut expected = radiotap(setup, false, 26).to_vec();
             expected[flags] |= 0x08;
-            assert_eq!(single_attempt_null(setup), expected);
+            assert_eq!(single_attempt_null(setup, false), expected);
+            let mut driver = radiotap(setup, true, 26).to_vec();
+            driver[8] |= 0x08;
+            assert_eq!(single_attempt_null(setup, true), driver);
         }
     }
 

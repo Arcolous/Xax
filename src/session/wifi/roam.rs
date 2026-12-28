@@ -924,11 +924,13 @@ impl SharedConnection {
                 return Err(e);
             }
         }
-        self.changes
-            .bgscan
-            .as_ref()
-            .unwrap()
-            .set("bgscan", PLAY_SCAN)?;
+        let network = self.changes.bgscan.as_ref().unwrap();
+        network.set("bgscan", PLAY_SCAN)?;
+        if !network.has_scan(PLAY_SCAN)? {
+            return Err(io::Error::other(
+                "Wi-Fi background scan interval was not applied",
+            ));
+        }
         println!(
             "Deferred periodic Wi-Fi scans during controller setup and play. Weak-signal roaming remains enabled."
         );
@@ -1148,6 +1150,22 @@ mod tests {
         assert!(network.has_scan(PLAY_SCAN)?);
         let state: Changes = serde_json::from_slice(&fs::read(&file)?)?;
         assert!(state.bgscan.is_some() && state.network.is_none());
+        // Recheck only the known default on the original connection. The
+        // simulated supplicant rejects redundant writes of the play value.
+        shared.set_playing(true)?;
+        fs::write("/tmp/bgscan", "simple:10:-80:90")?;
+        shared.set_playing(true)?;
+        assert!(network.has_scan("simple:10:-80:90")?);
+        fs::write("/tmp/bgscan", NORMAL_SCAN)?;
+        fs::write(
+            "/tmp/activation",
+            "/org/freedesktop/NetworkManager/ActiveConnection/12",
+        )?;
+        shared.set_playing(true)?;
+        assert!(network.has_scan(NORMAL_SCAN)?);
+        fs::write("/tmp/activation", &state.activation)?;
+        shared.set_playing(true)?;
+        assert!(network.has_scan(PLAY_SCAN)?);
         fs::write("/tmp/reject-scan", "")?;
         assert!(shared.set_playing(false).is_err());
         assert!(network.has_scan(PLAY_SCAN)?);

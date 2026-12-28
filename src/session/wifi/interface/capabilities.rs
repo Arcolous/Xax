@@ -449,7 +449,7 @@ impl Survey {
                     "Prefer 5 GHz on the current network · passive optimization"
                 }
                 Mode::Share | Mode::Independent => {
-                    "Independent while disconnected · Wi-Fi auto-connect stays enabled"
+                    "Independent while disconnected · Ethernet can allow scan deferral"
                 }
                 Mode::Dedicated(Some(_)) => "Fixed by --channel",
                 _ if channels.len() == 1 => "One permitted Xbox channel",

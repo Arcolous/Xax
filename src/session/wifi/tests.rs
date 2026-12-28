@@ -8,6 +8,8 @@ mod invitations;
 mod monitor;
 mod queue;
 mod reconnect;
+mod reply_routing;
+mod return_timing;
 mod shutdown;
 mod tx_status;
 mod uapsd;
@@ -107,6 +109,20 @@ impl Air for Recording {
         )
     }
 
+    fn reply_worker(&self) -> io::Result<reply_station::Worker> {
+        let stations = self.async_stations.clone();
+        let mut error = self.station_error.take();
+        reply_station::Worker::start("test-replies", move |(mac, aid): (Mac, Option<u16>)| {
+            stations
+                .lock()
+                .unwrap()
+                .push((mac, aid.unwrap_or_default()));
+            error
+                .take()
+                .map_or(Ok(()), |e| Err(io::Error::from_raw_os_error(e)))
+        })
+    }
+
     fn station_installer(&self) -> io::Result<stations::Installer> {
         let installed = self.async_stations.clone();
         stations::Installer::start("test-station", move |request| {
@@ -142,11 +158,16 @@ impl Air for Recording {
         Ok(self.cookie.get())
     }
 
-    fn transmit_null_once(&self, frame: &[u8; 26], setup: bool) -> io::Result<()> {
+    fn transmit_null_once(
+        &self,
+        frame: &[u8; 26],
+        setup: bool,
+        driver_rate: bool,
+    ) -> io::Result<()> {
         assert_eq!(frame[0], 0xc8);
         self.single_attempt_nulls
             .set(self.single_attempt_nulls.get() + 1);
-        self.transmit(frame, setup, false)
+        self.transmit(frame, setup, driver_rate)
     }
 
     fn transmit(&self, frame: &[u8], setup: bool, driver_rate: bool) -> io::Result<()> {
@@ -200,7 +221,7 @@ fn linux_wifi_hwsim_status() -> io::Result<()> {
             let now = Instant::now();
             assert!(now < deadline, "missing nl80211 management TX status");
             if let (_, Some(socket::Input::Status(report))) =
-                io.read_input(&mut data, deadline - now)?
+                io.read_input(&mut data, deadline - now, false)?
             {
                 assert_eq!(report.peer, peer);
                 assert_eq!(report.cookie, cookie);

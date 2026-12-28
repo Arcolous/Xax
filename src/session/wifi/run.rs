@@ -183,7 +183,8 @@ pub(super) fn run(
     }
     let mode = plan.mode;
     let tx = plan.tx;
-    let adapt = if matches!(start, Start::TestWake | Start::Triggers) || plan.wake.is_some() {
+    let pinned = matches!(start, Start::TestWake | Start::Triggers) || plan.wake.is_some();
+    let adapt = if pinned {
         adaptive::Permissions::PINNED
     } else {
         plan.setup.adapt
@@ -251,8 +252,27 @@ pub(super) fn run(
         Mode::Share if !start.read_only() => Some(saved::Channel::load(&bonds, native)),
         _ => saved,
     };
-    let saved =
-        (!start.read_only() && (channel.is_some() || cache.is_some())).then(|| saved::Writer {
+    let recover = policy.wake_recovery && !pinned && !matches!(mode, Mode::Receiver { .. });
+    let cold = recover
+        && matches!(start, Start::Saved | Start::Automatic)
+        && std::env::var("XAX_WIFI_COLD_TIMING").as_deref() == Ok("1");
+    let timings = (recover && !cold)
+        .then(|| profiles::Store::open(name, tx))
+        .flatten();
+    let samples = timings
+        .as_ref()
+        .map(|store| store.load(&bonds))
+        .unwrap_or_default();
+    let go = plan.is_go();
+    if mode == Mode::Independent
+        && reconnect == Some(ReconnectChannel::Candidate)
+        && profiles::Sample::prefer_five(&samples, &mut plan.scan, go)
+    {
+        reconnect = Some(ReconnectChannel::Confirmed);
+    }
+    let saved = (!start.read_only() && (channel.is_some() || cache.is_some() || timings.is_some()))
+        .then(|| saved::Writer {
+            timings,
             channel,
             cache,
             radio: native,
@@ -300,6 +320,21 @@ pub(super) fn run(
     let mut control = control_socket::Server::new(control_socket::adapter(port)?)?;
     let channels = io.interfaces.channels.clone();
     let mut radio = Wifi::new(mac, scan, io);
+    if recover {
+        radio.stations.replies = reply_station::Station::new(policy, tx);
+        radio.profiles = Some(profiles::Profiles::new(mode, go, down, samples));
+    }
+    // A cold comparison bypasses the timing store entirely. A no-preset run
+    // can still learn and reuse verified timings across service restarts.
+    if pinned {
+        radio.wake_timing = recovery::Mode::Fixed;
+    } else if cold || (recover && std::env::var("XAX_WIFI_NO_PRESET").as_deref() == Ok("1")) {
+        radio.wake_timing = recovery::Mode::Cold;
+        println!("Wi-Fi timing comparison · controller presets off");
+    }
+    if !pinned && let Err(e) = radio.io.observe_replies(mac) {
+        eprintln!("Wi-Fi reply timing will use controller feedback only: {e}");
+    }
     if radio.io.policy().diagnostics && std::env::var("XAX_WIFI_TIMING").as_deref() == Ok("1") {
         radio.io.enable_timing(mac);
     }
@@ -391,6 +426,9 @@ pub(super) fn run(
         session.confirm_channel(guard);
         result
     });
+    let release = session.r.close_reply_station();
+    let outputs_safe = release.is_ok();
+    let result = result.and(release);
     session.r.io.report_timing();
     if shared_mode {
         // The station guard owns the wait if it has settings to restore.
@@ -414,7 +452,7 @@ pub(super) fn run(
         session.r.stopping = true;
         // A disconnected receiver cannot deliver motor or LED commands.
         // Still park the Linux devices below for the Wi-Fi handoff.
-        if !receiver || !result.as_ref().is_err_and(receiver_offline) {
+        if outputs_safe && (!receiver || !result.as_ref().is_err_and(receiver_offline)) {
             for (&id, client) in &mut session.clients.0 {
                 client.stop_outputs(id, session.r);
             }

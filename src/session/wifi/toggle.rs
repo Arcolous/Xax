@@ -210,8 +210,9 @@ adapter gives it priority. Games keep their gamepads for up to 30 seconds
 when switching adapters and 60 seconds during shared Wi-Fi transitions.
 Card wake is off by default. Check support with xax wifi probe INTERFACE.
 
-Shared mode works independently while disconnected and leaves automatic
-connections enabled. Xax prefers 5 GHz on the same network and can use
+Shared mode works independently while disconnected. With Ethernet active,
+Xax may pause scans and auto-connect on the idle card during controller use.
+When connected, Xax prefers 5 GHz on the same network and can use
 2.4 GHz as a fallback. Sharing may interrupt Wi-Fi. A 6 GHz connection
 needs a temporary move to 5 GHz. Use --dedicated to reserve an idle card.
 
@@ -225,6 +226,7 @@ needs a temporary move to 5 GHz. Use --dedicated to reserve an idle card.
   sudo xax wifi mode dedicated Wait for an idle card and reserve it
   sudo xax wifi mode shared    Use the card with or without Wi-Fi (default)
   xax wifi diagnose            Run guided tests and save one shareable log
+  xax wifi export-timing INTERFACE  Export confirmed timing profiles as JSON
   xax wifi status              Show the current setting and service state
   xax wifi --help              See manual options, including --wifi-only"
     );
@@ -459,7 +461,7 @@ pub(super) fn on(requested: Option<&str>) -> io::Result<()> {
     }
     let warning = match preference()? {
         Preference::Shared => {
-            "Sharing can interrupt Wi-Fi. Xax prefers 5 GHz on the same network with 2.4 GHz as a fallback.\nSharing can temporarily move 6 GHz to 5 GHz.\nXax works independently when disconnected and leaves automatic connections enabled.\nGames keep their gamepads for up to 60 seconds during Wi-Fi transitions."
+            "Sharing can interrupt Wi-Fi. Xax prefers 5 GHz on the same network with 2.4 GHz as a fallback.\nSharing can temporarily move 6 GHz to 5 GHz.\nOn Ethernet, Xax may pause scans and auto-connect on a disconnected card during play.\nGames keep their gamepads for up to 60 seconds during Wi-Fi transitions."
         }
         Preference::Dedicated => {
             "Dedicated mode waits for a disconnected card. NetworkManager 1.58+ pauses scans and automatic connections while Xax uses it."

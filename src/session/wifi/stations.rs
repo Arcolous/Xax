@@ -20,7 +20,7 @@ fn station_add_uncertain(error: &io::Error) -> bool {
     ) || error.raw_os_error() == Some(nix::libc::ENOBUFS)
 }
 
-fn refused(e: io::Error) -> io::Result<Admission> {
+pub(super) fn refused(e: io::Error) -> io::Result<Admission> {
     use nix::libc::{EAGAIN, EBUSY, EEXIST, ENOSPC};
     // Only a definite per-station rejection is recoverable. Other errors
     // can indicate a lost interface or leave kernel ownership uncertain.
@@ -61,6 +61,7 @@ pub(super) struct Pending {
 
 #[derive(Default)]
 pub(super) struct Stations {
+    pub(super) replies: super::reply_station::Station,
     pub(super) installer: Option<Installer>,
     pub(super) owned: BTreeMap<Mac, u16>,
     pub(super) hint: Option<Mac>,
@@ -72,11 +73,12 @@ impl Stations {
         self.installer.as_ref()?.pending.as_ref()
     }
 
-    fn next_aid(&self) -> io::Result<u16> {
+    pub(super) fn next_aid(&self) -> io::Result<u16> {
         (1..=2007)
             .find(|id| {
                 self.pending().is_none_or(|p| p.aid != *id)
                     && !self.owned.values().any(|used| used == id)
+                    && !self.replies.reserves(*id)
             })
             .ok_or_else(|| io::Error::other("no free Xbox AP association ID"))
     }
@@ -167,7 +169,9 @@ impl Stations {
         delivery: ControllerDelivery,
         playing: bool,
     ) -> io::Result<Admission> {
-        if self.pending().is_some_and(|p| p.peer == peer) {
+        if self.pending().is_some_and(|p| p.peer == peer)
+            || (delivery == ControllerDelivery::DriverUapsd && self.replies.blocks(peer))
+        {
             return Ok(Admission::Deferred);
         }
         if delivery == ControllerDelivery::DriverUapsd {
@@ -304,6 +308,11 @@ impl Stations {
                     return Ok(true);
                 }
                 Kind::Poll { .. } | Kind::Data(..) if now < off.until => {
+                    // The retiring controller's optional station may still be
+                    // draining in the background while other players continue.
+                    if self.replies.blocks(peer) {
+                        return Ok(true);
+                    }
                     let Some(frame) = &off.frame else {
                         return Ok(true);
                     };

@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, time::Instant};
 
 mod cache;
-pub(super) use cache::Cache;
+pub(super) use cache::{Cache, radio_fingerprint};
 
 // Hardware restrictions are independent of the initial delivery choice.
 // No capability, cache entry or diagnostic may opt a receiver into card trials.

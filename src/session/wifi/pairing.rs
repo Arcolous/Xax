@@ -575,7 +575,10 @@ impl<T: Air> Session<'_, Wifi<T>> {
     }
 
     fn prepare_station(&mut self, peer: Mac, now: Instant, window: Instant) -> io::Result<bool> {
+        // Let the previous reply stations drain before pairing,
+        // including a controller that has already released its slot.
         if self.r.pairing_support() != Support::Station
+            || !self.r.stations.replies.idle()
             || self.r.peers.values().any(|p| p.mac == peer)
             || now.max(Instant::now()) >= window
         {

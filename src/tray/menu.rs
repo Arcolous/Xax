@@ -227,7 +227,7 @@ fn wifi_menu(icons: &Icons, settings: Option<&wifi::Settings>, busy: bool, usb: 
         Shared => {
             rows.push(info(
                 &icons.info,
-                "Works offline and keeps auto-connect enabled",
+                "On Ethernet, play can pause Wi-Fi auto-connect",
             ));
             rows.push(info(
                 &icons.warning,

@@ -22,6 +22,7 @@ pub(super) fn policy(device: &Device, tx: TxCapabilities) -> Option<RadioPolicy>
         Some(("14c3", id)) if MT7922_PRODUCTS.contains(&id) => RadioPolicy {
             shared_role: SharedRole::RequireGroupOwner("MT7922"),
             reception: ReceptionCheck::BeforeSharing("MT7922"),
+            wake_recovery: true,
             series_wake_replies: true,
             fixed_stereo: tx.stereo_rates,
             ..RadioPolicy::REFERENCE
@@ -127,6 +128,7 @@ mod tests {
                 policy.reception == ReceptionCheck::BeforeSharing("MT7922"),
                 guarded
             );
+            assert!(policy.wake_recovery);
             assert_eq!(policy.series_wake_replies, guarded);
             assert_eq!(policy.delivery, ControllerDelivery::HostManaged);
             assert_eq!(

@@ -141,6 +141,7 @@ pub(super) fn build_for(radio: Radio<'_>, device: &Path, mode: Mode) -> Value {
         "prepare_first_pairing": policy.prepare_first_pairing,
         "retry_missed_pairing": policy.retry_missed(setup.adapt.pairing),
         "adaptive_setup": setup.adapt.delivery,
+        "host_managed_timing_recovery": policy.wake_recovery,
         "adaptation": setup.adapt,
         "basic_6mbps": {"2.4GHz":low,"5GHz":high},
         "dedicated_ap": role(radio, mode, AP, policy.shared_role),
@@ -188,6 +189,7 @@ mod tests {
         };
         let report = build(view, &device);
         assert_eq!(report["driver"], "rtw89_8852ce");
+        assert_eq!(report["host_managed_timing_recovery"], true);
         assert_eq!(
             report["hardware"],
             json!({"bus":"usb","vendor":"0bda","product":"1234"})
@@ -210,6 +212,7 @@ mod tests {
             json!({"bus":"pci","vendor":"14c3","product":"0616"})
         );
         assert_eq!(guarded["controller_uapsd"], false);
+        assert_eq!(guarded["host_managed_timing_recovery"], true);
         assert_eq!(
             guarded["shared_ap"]["unavailable"],
             "MT7922 sharing requires P2P-GO"

@@ -28,7 +28,7 @@ pub(super) struct Log {
     length: u64,
 }
 
-pub(super) fn private_file(path: &Path) -> io::Result<File> {
+pub(in crate::session::wifi) fn private_file(path: &Path) -> io::Result<File> {
     let out = File::options()
         .write(true)
         .create_new(true)
@@ -583,6 +583,13 @@ fn read(mut input: impl BufRead, verbose: bool) -> io::Result<overview::Overview
                     label(&info["hardware"]["product"]),
                     label(&info["kernel"])
                 );
+                if !fixture.receiver
+                    && let Some(value) = info.get("timing_profiles")
+                    && let Ok(timings) =
+                        serde_json::from_value::<super::super::profiles::Export>(value.clone())
+                {
+                    timings.describe();
+                }
                 if verbose {
                     println!("Recorded policy {selected:?}\nCurrent policy  {now:?}");
                 }

@@ -754,3 +754,27 @@ fn channel_storage_is_per_receiver_and_never_changes_a_bond() -> io::Result<()> 
     assert_eq!(fs::read(&profile)?, before);
     fs::remove_dir_all(dir)
 }
+
+#[test]
+fn disconnected_setup_can_defer_scans_but_cannot_claim_a_live_handoff() -> io::Result<()> {
+    let mut radio = Wifi::new(AP, vec![161], Recording::default());
+    let mut s = Session::new(&mut radio, false, Instant::now(), Bonds::fixture([FIRST]));
+    s.pair.close();
+    let watch = Arc::new(nm::StationWatch::new(nm::Handoff::SameChannel));
+    let guard = interface::Guard::new(Some(watch.clone()));
+    s.confirm_channel(&guard);
+    assert!(!guard.offline_setup.load(Ordering::Relaxed));
+    begin_protected_discovery(&mut s, 1, FIRST, 1)?;
+    s.confirm_channel(&guard);
+    assert!(guard.offline_setup.load(Ordering::Relaxed));
+    assert_eq!(watch.live_channel(), None);
+    s.read_only = true;
+    s.confirm_channel(&guard);
+    assert!(!guard.offline_setup.load(Ordering::Relaxed));
+    s.read_only = false;
+    guard.transition(interface::Transition::Shared);
+    s.confirm_channel(&guard);
+    assert!(!guard.offline_setup.load(Ordering::Relaxed));
+    assert!(guard.playing.load(Ordering::Relaxed));
+    Ok(())
+}

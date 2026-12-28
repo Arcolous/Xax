@@ -219,6 +219,13 @@ impl Audio {
         (self.started && self.flow != 0 && self.desktop.is_some()).then_some(self.next_render)
     }
 
+    // A silent speaker still consumes a render period every 8 ms.
+    // Only a negotiated capture-only stream can lend the command path
+    // to a temporary Wi-Fi reply station.
+    pub(crate) fn capture_only(&self) -> bool {
+        self.started && self.selected[1] == 0
+    }
+
     pub(crate) fn rendering_stereo(&self) -> bool {
         self.render_deadline().is_some() && is_48khz_stereo_period(self.flow)
     }

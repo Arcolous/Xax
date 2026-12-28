@@ -40,6 +40,31 @@ impl Play {
     }
 }
 
+// Both calibration and live timing require an exact local QoS null.
+pub(super) fn empty_status(packet: &[u8], ap: Mac) -> Option<(Mac, u16, bool, Option<u8>)> {
+    let &[0, _, lo, hi] = packet.first_chunk()? else {
+        return None;
+    };
+    let (rt, data) = packet.split_at_checked(u16::from_le_bytes([lo, hi]) as usize)?;
+    let meta = frames::radiotap(rt).ok()?;
+    let (ack, retries) = meta.tx?;
+    let data = if meta.flags & 0x10 != 0 {
+        data.split_last_chunk::<4>()?.0
+    } else {
+        data
+    };
+    if data.len() != 26
+        || data[..2] != [0xc8, 2]
+        || data[10..16] != ap
+        || data[16..22] != ap
+        || data[24..] != [0, 0]
+    {
+        return None;
+    }
+    let seq = u16::from_le_bytes([data[22], data[23]]);
+    Some((data[4..10].try_into().ok()?, seq, ack, retries))
+}
+
 // Only allocated by the guided comparison. Count unambiguous local TX
 // reports once, within the window that submitted the matching empty reply.
 #[derive(Default)]
@@ -88,27 +113,10 @@ impl Meter {
     }
 
     pub fn status(&mut self, packet: &[u8], ap: Mac, peer: Mac) -> Option<()> {
-        let &[0, _, lo, hi] = packet.first_chunk()? else {
-            return None;
-        };
-        let (rt, data) = packet.split_at_checked(u16::from_le_bytes([lo, hi]) as usize)?;
-        let meta = frames::radiotap(rt).ok()?;
-        let (ack, _) = meta.tx?;
-        let data = if meta.flags & 0x10 != 0 {
-            data.split_last_chunk::<4>()?.0
-        } else {
-            data
-        };
-        if data.len() != 26
-            || data[..2] != [0xc8, 2]
-            || data[4..10] != peer
-            || data[10..16] != ap
-            || data[16..22] != ap
-            || data[24..] != [0, 0]
-        {
+        let (recipient, seq, ack, _) = empty_status(packet, ap)?;
+        if recipient != peer {
             return None;
         }
-        let seq = u16::from_le_bytes([data[22], data[23]]);
         let i = self.pending.iter().position(|&s| s == seq)?;
         self.pending.swap_remove(i);
         if ack {
