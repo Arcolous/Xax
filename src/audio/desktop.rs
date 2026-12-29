@@ -1,4 +1,7 @@
-use super::{Format, RETRY};
+// SPDX-License-Identifier: GPL-3.0-only
+// SPDX-FileCopyrightText: 2026 Arcolous <talentboar@proton.me>
+
+use super::{Format, INTERVAL, RETRY};
 use nix::{
     fcntl::OFlag,
     unistd::{Uid, User, fchown, pipe2},
@@ -8,12 +11,13 @@ use std::{
     ffi::OsString,
     fs::{self, File},
     io::{self, Error, ErrorKind, Read, Write},
+    os::fd::AsRawFd,
     os::unix::{
         fs::{FileTypeExt, MetadataExt},
         process::CommandExt,
     },
     process::{Child, Command, Stdio},
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 #[derive(Debug, PartialEq, Eq)]
@@ -77,10 +81,104 @@ impl Drop for Process {
 #[derive(Default)]
 struct Streams {
     ready: bool,
-    capture: Option<File>,
+    capture: Option<Microphone>,
     playback: Option<File>,
     processes: Vec<Process>,
     partial_frame: Vec<u8>,
+}
+
+nix::ioctl_read_bad!(bytes_available, nix::libc::FIONREAD, nix::libc::c_int);
+
+fn queued(pipe: &File) -> io::Result<usize> {
+    let mut bytes = 0;
+    // SAFETY: FIONREAD writes one int, and the pipe remains open for the call.
+    unsafe { bytes_available(pipe.as_raw_fd(), &mut bytes)? };
+    Ok(bytes as usize)
+}
+
+pub(crate) fn audio_pipe() -> io::Result<(File, File)> {
+    let (read, write) = pipe2(OFlag::O_CLOEXEC | OFlag::O_NONBLOCK)?;
+    Ok((read.into(), write.into()))
+}
+
+pub(crate) struct Microphone {
+    writer: File,
+    reader: File,
+    pending: usize,
+    idle_at: Option<Instant>,
+}
+
+// Probe before the radio can go idle. A recording application must still
+// be detectable if the headset stops delivering capture packets.
+const READER_TIMEOUT: Duration = Duration::from_secs(1);
+
+impl Microphone {
+    pub(crate) fn open(now: Instant) -> io::Result<(File, Self)> {
+        let (reader, writer) = audio_pipe()?;
+        Ok((
+            reader.try_clone()?,
+            Self {
+                reader,
+                writer,
+                pending: 0,
+                idle_at: Some(now + READER_TIMEOUT),
+            },
+        ))
+    }
+
+    fn write(&mut self, samples: &[u8]) -> io::Result<()> {
+        // One period is at most 1536 bytes, below Linux PIPE_BUF. A full
+        // nonblocking pipe drops one whole period without splitting a sample.
+        loop {
+            match self.writer.write(samples) {
+                Ok(n) if n == samples.len() => {
+                    self.pending += n;
+                    return Ok(());
+                }
+                Err(e) if e.kind() == ErrorKind::WouldBlock => return Ok(()),
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Ok(_) => return Err(Error::other("short microphone pipe write")),
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
+    // Our nonblocking copy of the read end can discard queued speech
+    // without counting that as a recording application reading the mic.
+    fn discard(&mut self) -> io::Result<()> {
+        let mut buf = [0; 4096];
+        while self.pending != 0 {
+            match self.reader.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => self.pending = self.pending.saturating_sub(n),
+                Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        self.pending = 0;
+        Ok(())
+    }
+
+    fn recording(&mut self, now: Instant, frame: usize, paused: bool) -> io::Result<bool> {
+        // A headset captures continuously after START. Only a desktop
+        // reader draining the pipe proves that anyone is recording.
+        let remaining = queued(&self.reader)?;
+        if remaining < self.pending {
+            self.pending = remaining;
+            self.idle_at = Some(now + READER_TIMEOUT);
+            return Ok(true);
+        }
+        if self.idle_at.is_some_and(|at| paused || now >= at) {
+            // Never replay an old recording to the next user of the mic.
+            self.discard()?;
+            self.idle_at = None;
+            // One silent frame lets a new reader request capture even
+            // while the radio is stopped.
+            self.write(&[0; 4][..frame])?;
+        }
+        Ok(false)
+    }
 }
 
 impl Streams {
@@ -91,6 +189,7 @@ impl Streams {
         model: &str,
         profile: &str,
         levels: [u8; 2],
+        now: Instant,
     ) -> io::Result<Self> {
         let mut streams = Self::default();
         for (index, code) in formats.into_iter().enumerate() {
@@ -100,11 +199,14 @@ impl Streams {
             // The synchronous PipeWire module consumes each graph buffer once.
             // An asynchronous recording stream used as a sink can skip and
             // repeat buffers when an effects graph relinks to it.
-            let (read, write) = pipe2(OFlag::O_CLOEXEC | OFlag::O_NONBLOCK)?;
-            let (mode, class, label, local, peer) = if index == 0 {
-                ("source", "Source", "Microphone", write, read)
+            let (mode, class, label, peer) = if index == 0 {
+                let (read, mic) = Microphone::open(now)?;
+                streams.capture = Some(mic);
+                ("source", "Source", "Microphone", read)
             } else {
-                ("sink", "Sink", "Headphones", read, write)
+                let (read, write) = audio_pipe()?;
+                streams.playback = Some(read);
+                ("sink", "Sink", "Headphones", write)
             };
             // The module reopens the inherited anonymous pipe read/write.
             // Give the desktop account access before dropping privileges.
@@ -149,37 +251,45 @@ impl Streams {
                     .stderr(Stdio::null())
                     .spawn()?,
             );
-            if index == 0 {
-                streams.capture = Some(local.into());
-            } else {
-                streams.playback = Some(local.into());
-            }
             streams.processes.push(child);
         }
         Ok(streams)
     }
 
-    fn capture(&mut self, samples: &[u8]) -> io::Result<()> {
-        let Some(pipe) = &mut self.capture else {
-            return Ok(());
+    fn period(
+        &mut self,
+        formats: [u8; 2],
+        paused: bool,
+        data: &mut [u8],
+        now: Instant,
+        late: Duration,
+    ) -> io::Result<bool> {
+        let recording = match (&mut self.capture, Format::decode(formats[0])) {
+            (Some(mic), Some(format)) => mic.recording(now, format.frame(), paused)?,
+            _ => false,
         };
-        // One period is at most 1536 bytes, below Linux PIPE_BUF. A full
-        // nonblocking pipe drops one whole period without splitting a sample.
-        loop {
-            match pipe.write(samples) {
-                Ok(n) if n == samples.len() => return Ok(()),
-                Err(e) if e.kind() == ErrorKind::WouldBlock => return Ok(()),
-                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-                Ok(_) => return Err(Error::other("short microphone pipe write")),
-                Err(e) => return Err(e),
+        let (Some(pipe), Some(format)) = (&mut self.playback, Format::decode(formats[1])) else {
+            return Ok(recording);
+        };
+        let frame = format.frame();
+        if paused {
+            // Leave the first playback frame in the pipe until START succeeds.
+            return Ok(recording || queued(pipe)? + self.partial_frame.len() >= frame);
+        }
+        // A slow START or stalled event loop can leave the desktop permanently
+        // ahead of the headset. Retire only missed, whole periods. Keep the
+        // current period and one more for normal PipeWire scheduling jitter.
+        if late >= INTERVAL {
+            let period = format.period();
+            let buffered = (queued(pipe)? + self.partial_frame.len()) / period;
+            let missed = (late.as_millis() / INTERVAL.as_millis()) as usize;
+            let skip = buffered.saturating_sub(2).min(missed) * period;
+            if skip != 0 {
+                let unread = skip - self.partial_frame.len();
+                io::copy(&mut pipe.take(unread as u64), &mut io::sink())?;
+                self.partial_frame.clear();
             }
         }
-    }
-
-    fn playback(&mut self, data: &mut [u8], frame: usize) -> io::Result<()> {
-        let Some(pipe) = &mut self.playback else {
-            return Ok(());
-        };
         let mut n = self.partial_frame.len();
         data[..n].copy_from_slice(&self.partial_frame);
         self.partial_frame.clear();
@@ -195,7 +305,7 @@ impl Streams {
         let aligned = n - n % frame;
         self.partial_frame.extend_from_slice(&data[aligned..n]);
         data[aligned..].fill(0);
-        Ok(())
+        Ok(recording || aligned != 0)
     }
 }
 
@@ -291,6 +401,7 @@ impl Desktop {
             &self.model,
             &self.profile,
             levels,
+            now,
         ) {
             Ok(streams) => self.streams = Some(streams),
             Err(e) => eprintln!("{}: could not open headset audio: {e}", self.address),
@@ -303,25 +414,53 @@ impl Desktop {
         self.next_check = now + RETRY;
     }
 
-    pub(super) fn capture(&mut self, samples: &[u8], now: Instant) {
-        if let Some(streams) = &mut self.streams
-            && let Err(e) = streams.capture(samples)
+    fn with_active_mic(&mut self, now: Instant, f: impl FnOnce(&mut Microphone) -> io::Result<()>) {
+        if let Some(mic) = self
+            .streams
+            .as_mut()
+            .and_then(|streams| streams.capture.as_mut())
+            && mic.idle_at.is_some()
+            && let Err(e) = f(mic)
         {
             self.disconnected(e, now);
         }
     }
 
-    pub(super) fn playback(&mut self, bytes: &mut [u8], frame: usize, now: Instant) {
-        if let Some(streams) = &mut self.streams
-            && let Err(e) = streams.playback(bytes, frame)
-        {
-            bytes.fill(0);
-            self.disconnected(e, now);
+    pub(super) fn discard_capture(&mut self, now: Instant) {
+        self.with_active_mic(now, Microphone::discard);
+    }
+
+    pub(super) fn capture(&mut self, samples: &[u8], now: Instant) {
+        self.with_active_mic(now, |mic| mic.write(samples));
+    }
+
+    pub(super) fn period(
+        &mut self,
+        formats: [u8; 2],
+        paused: bool,
+        data: &mut [u8],
+        now: Instant,
+        late: Duration,
+    ) -> bool {
+        let Some(streams) = &mut self.streams else {
+            return false;
+        };
+        match streams.period(formats, paused, data, now, late) {
+            Ok(active) => active,
+            Err(e) => {
+                data.fill(0);
+                self.disconnected(e, now);
+                false
+            }
         }
     }
 
     #[cfg(test)]
-    pub(super) fn from_pipes(capture: Option<File>, playback: Option<File>, now: Instant) -> Self {
+    pub(super) fn from_pipes(
+        capture: Option<Microphone>,
+        playback: Option<File>,
+        now: Instant,
+    ) -> Self {
         let mut desktop = Self::new("test".into(), "Test headset", "test".into(), now);
         desktop.routing = Some(Routing::Current);
         desktop.next_check = now + RETRY;
@@ -337,8 +476,7 @@ impl Desktop {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::audio::{Action, Audio};
-    use std::time::Duration;
+    use crate::audio::{Action, Audio, IDLE_TIMEOUT};
 
     #[test]
     fn only_an_unconfigured_root_service_follows_the_seat() -> io::Result<()> {
@@ -504,6 +642,58 @@ mod tests {
         Ok(())
     }
 
+    fn link(src: &str, dst: &str) -> io::Result<()> {
+        for _ in 0..100 {
+            if Command::new("pw-link")
+                .args([src, dst])
+                .stderr(Stdio::null())
+                .status()?
+                .success()
+            {
+                return Ok(());
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        Err(Error::other(format!(
+            "missing virtual headset link {src} to {dst}"
+        )))
+    }
+
+    #[test]
+    #[ignore = "requires pw-cli, pw-link and a private PipeWire server"]
+    fn linux_headset_link_resumes_both_idle_directions_independently() -> io::Result<()> {
+        let now = Instant::now();
+        let idle = now + IDLE_TIMEOUT;
+        let address = format!("idle-{}", std::process::id());
+        let open = |[mic, speaker]: [u8; 2]| -> io::Result<Audio> {
+            let mut audio = Audio::new(&[mic, speaker], (0, 0), now).unwrap();
+            audio.tick(now)?;
+            audio.control(&[2, mic, speaker], now);
+            audio.attach(address.clone(), "Idle test", 2, now);
+            audio.control(&[3, 4, 100, 50, 100, 0, 0, 0], now);
+            audio.tick(now)?;
+            assert!(matches!(audio.tick(idle)?, Some(Action::Stop)));
+            Ok(audio)
+        };
+        let mut mic = open([9, 0])?;
+        let mut speaker = open([0, 9])?;
+        link(
+            &format!("xax.{address}.Source:capture_MONO"),
+            &format!("xax.{address}.Sink:playback_MONO"),
+        )?;
+        for audio in [&mut mic, &mut speaker] {
+            for i in 1..=100 {
+                let at = idle + INTERVAL * i;
+                if matches!(audio.tick(at)?, Some(Action::Start)) {
+                    break;
+                }
+                std::thread::sleep(INTERVAL);
+            }
+            assert!(audio.last_use.is_some(), "no demand after PipeWire link");
+        }
+        Ok(())
+    }
+
     fn loopback(audio: &mut Audio, address: &str) -> io::Result<()> {
         let source = format!("xax.{address}.Source");
         let sink = format!("xax.{address}.Sink");
@@ -521,20 +711,7 @@ mod tests {
         for (input, output) in channels(capture).iter().zip(channels(render)) {
             let src = format!("{source}:capture_{input}");
             let dst = format!("{sink}:playback_{output}");
-            let mut linked = false;
-            for _ in 0..100 {
-                if Command::new("pw-link")
-                    .args([&src, &dst])
-                    .stderr(Stdio::null())
-                    .status()?
-                    .success()
-                {
-                    linked = true;
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(25));
-            }
-            assert!(linked, "missing virtual headset link {src} to {dst}");
+            link(&src, &dst)?;
         }
         let period = render.period() as u16;
         let mut input = period.to_le_bytes().to_vec();

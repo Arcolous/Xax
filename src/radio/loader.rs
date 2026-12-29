@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// SPDX-FileCopyrightText: 2026 Arcolous <talentboar@proton.me>
+
 //! Boot a resident image or transfer the sections of a verified firmware file.
 use super::{
     UsbBoot, io,

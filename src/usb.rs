@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// SPDX-FileCopyrightText: 2026 Arcolous <talentboar@proton.me>
+
 //! Discover physical Xbox receivers independently of the active transport.
 mod integrated;
 mod receiver;

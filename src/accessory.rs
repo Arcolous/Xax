@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// SPDX-FileCopyrightText: 2026 Arcolous <talentboar@proton.me>
+
 //! Class controls use the values and channel limits advertised by each endpoint.
 use std::{
     fmt::Write,
@@ -277,12 +280,20 @@ impl Default for Mixer {
 
 const VOLUMES: [&str; 4] = ["speaker", "balance", "microphone", "sidetone"];
 impl Mixer {
+    pub fn microphone_muted(&self) -> bool {
+        self.report.is_some_and(|r| r[1] & 1 != 0)
+    }
+
+    pub fn speaker_muted(&self) -> bool {
+        self.report.is_some_and(|r| r[1] & 2 != 0)
+    }
+
     pub fn mutes(&self, now: Instant) -> Option<Mutes> {
         let flags = self.report?[1];
         Some(Mutes {
             instance: self.instance,
-            microphone: flags & 1 != 0,
-            speaker: flags & 2 != 0,
+            microphone: self.microphone_muted(),
+            speaker: self.speaker_muted(),
             writable: flags & 128 != 0,
             pending: self.pending_until.is_some_and(|due| now < due),
         })
@@ -331,8 +342,8 @@ impl Mixer {
         let r = self.report.ok_or("waiting for the headset volume report")?;
         let mut s = format!(
             "microphone-mute={} speaker-mute={} headset-detected={} mute-writable={}",
-            r[1] & 1,
-            (r[1] >> 1) & 1,
+            u8::from(self.microphone_muted()),
+            u8::from(self.speaker_muted()),
             (r[1] >> 2) & 1,
             r[1] & 128 != 0
         );

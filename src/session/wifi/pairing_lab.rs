@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// SPDX-FileCopyrightText: 2026 Arcolous <talentboar@proton.me>
+
 //! Hardware trial for an already owned pad. Authenticate and save from
 //! scratch in a disposable profile, optionally at a new receiver address.
 pub(super) mod air;

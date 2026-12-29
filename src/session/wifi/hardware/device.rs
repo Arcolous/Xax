@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// SPDX-FileCopyrightText: 2026 Arcolous <talentboar@proton.me>
+
 //! Read sysfs once, retaining only identifiers needed for policy and reporting.
 use super::{Bus, Device};
 use std::{fs, path::Path};

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// SPDX-FileCopyrightText: 2026 Arcolous <talentboar@proton.me>
+
 //! Desktop tools run without elevation, shell expansion or blocking the menu.
 use crate::{bonds, control_socket, session::DeviceTarget, wire::Mac};
 use std::{

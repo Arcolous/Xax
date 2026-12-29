@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// SPDX-FileCopyrightText: 2026 Arcolous <talentboar@proton.me>
+
 //! Short, scrollback-friendly instructions. Everything important is also
 //! legible on terminals without colour and when replay is piped to a file.
 use super::{evidence::*, *};

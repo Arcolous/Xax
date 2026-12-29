@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// SPDX-FileCopyrightText: 2026 Arcolous <talentboar@proton.me>
+
 //! Accept only Xbox traffic addressed to the temporary local BSSID.
 //! Linux supplies a variable-length radiotap header, sometimes with FCS and
 //! alignment padding. No radio-specific receive descriptor reaches Session.

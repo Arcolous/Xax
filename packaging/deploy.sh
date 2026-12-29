@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-only
+# SPDX-FileCopyrightText: 2026 Arcolous <talentboar@proton.me>
+
 set -euo pipefail
 if (( EUID != 0 )); then
     exec sudo -- "$0" "$@"

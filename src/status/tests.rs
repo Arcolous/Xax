@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// SPDX-FileCopyrightText: 2026 Arcolous <talentboar@proton.me>
+
 use super::*;
 use serde_json::{Value, json};
 
@@ -41,6 +44,7 @@ fn snapshot() -> Snapshot {
     let devices = [1, 2].map(|slot| {
         json!({
             "rumble_enabled": slot == 1,
+            "accessory_keep_awake": slot == 1,
             "slot": slot, "index": 0, "name": format!("Example \"Pad\" {slot}"),
             "event_path": format!("/dev/input/event{slot}"),
             "encrypted": true, "authentication": 2, "state": "connected",
@@ -114,10 +118,17 @@ fn reads_snapshots_from_drivers_before_rumble_settings() {
     let mut old = serde_json::to_value(snapshot()).unwrap();
     old.as_object_mut().unwrap().remove("global_rumble");
     for device in old["devices"].as_array_mut().unwrap() {
-        device.as_object_mut().unwrap().remove("rumble_enabled");
+        let fields = device.as_object_mut().unwrap();
+        fields.remove("rumble_enabled");
+        fields.remove("accessory_keep_awake");
     }
     let view: Snapshot = serde_json::from_value(old).unwrap();
     assert!(view.global_rumble && view.devices.iter().all(|d| d.rumble_enabled));
+    assert!(
+        view.devices
+            .iter()
+            .all(|d| d.accessory_keep_awake.is_none())
+    );
 }
 
 #[test]
@@ -139,6 +150,7 @@ fn slot_details_and_watch_output_keep_adapter_boundaries() -> io::Result<()> {
         "12s left",
         "Global rumble on",
         "Rumble off",
+        "Keep awake   off during accessory use",
         "[2] Blue Pad - Example \"Pad\" 2",
         "5.23.0.0",
         "Device ID    045e:0b00",
@@ -181,6 +193,7 @@ fn slot_details_and_watch_output_keep_adapter_boundaries() -> io::Result<()> {
     let d = &a[0]["devices"][0];
     assert_eq!(a[0]["global_rumble"], true);
     assert_eq!(d["rumble_enabled"], false);
+    assert_eq!(d["accessory_keep_awake"], false);
     assert_eq!(d["capabilities"]["rumble"], true);
     assert_eq!(d["name"], "Example \"Pad\" 2");
     assert_eq!(d["nickname"], "Blue Pad");

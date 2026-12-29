@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// SPDX-FileCopyrightText: 2026 Arcolous <talentboar@proton.me>
+
 //! Follow a running Xax session from a separate computer radio.
 //! The target may be using direct USB and have no Linux netdev at all.
 use super::*;

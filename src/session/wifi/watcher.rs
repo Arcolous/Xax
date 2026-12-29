@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// SPDX-FileCopyrightText: 2026 Arcolous <talentboar@proton.me>
+
 //! Own the automatic service's status port even between radio sessions.
 //! Only the watcher or the live packet loop may grant a diagnostic pause.
 use super::*;

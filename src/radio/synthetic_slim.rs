@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// SPDX-FileCopyrightText: 2026 Arcolous <talentboar@proton.me>
+
 //! Hardware-free USB tests for the slim adapter (045e:02fe).
 use super::*;
 use handoff::Receiver;

@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-only
+# SPDX-FileCopyrightText: 2026 Arcolous <talentboar@proton.me>
+
 # Privileged part of the two RAM tests. Never displace a live driver.
 set -euo pipefail
 if (( EUID != 0 || $# != 3 )) || [[ ! $1 =~ ^[0-9]+-[0-9]+(\.[0-9]+)*$ || ! -x $2 ||

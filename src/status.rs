@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// SPDX-FileCopyrightText: 2026 Arcolous <talentboar@proton.me>
+
 //! Read-only snapshots. Only these public fields cross the session boundary.
 mod diagnostics;
 mod timing;
@@ -130,6 +133,8 @@ pub struct Device {
     pub chatpad_enabled: Option<bool>,
     #[serde(default = "rumble_on")]
     pub rumble_enabled: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub accessory_keep_awake: Option<bool>,
     pub slot: u8,
     pub nickname: Option<String>,
     pub state: State,

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// SPDX-FileCopyrightText: 2026 Arcolous <talentboar@proton.me>
+
 //! Complete uinput force-feedback requests before applying them to local state.
 //! evdev 0.13 drops both condition records for FF_DAMPER and FF_INERTIA.
 use crate::wheel::Wheel;

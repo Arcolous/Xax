@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-only
+# SPDX-FileCopyrightText: 2026 Arcolous <talentboar@proton.me>
+
 # Only --wifi-sleep, --wifi-pattern and --handoff-sleep wait for a manual suspend.
 set -euo pipefail
 port_pattern='^[0-9]+-[0-9]+(\.[0-9]+)*$'

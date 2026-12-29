@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// SPDX-FileCopyrightText: 2026 Arcolous <talentboar@proton.me>
+
 //! Diagnose the first invitation without copying a controller address, a
 //! credential or an approval request into the submission.
 use super::{evidence::*, *};

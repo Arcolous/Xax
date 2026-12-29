@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// SPDX-FileCopyrightText: 2026 Arcolous <talentboar@proton.me>
+
 //! Reproduce the change from idle polling to movement using each
 //! production delivery policy and a simulated radio clock.
 use super::*;

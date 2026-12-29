@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// SPDX-FileCopyrightText: 2026 Arcolous <talentboar@proton.me>
+
 //! Keep the AP owner alive across one systemd sleep marker. The normal
 //! teardown path still owns the sleep lock if any preparation step fails.
 use super::*;

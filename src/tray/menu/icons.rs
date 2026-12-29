@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// SPDX-FileCopyrightText: 2026 Arcolous <talentboar@proton.me>
+
 //! DBusMenu takes a single PNG per row, unlike the panel's ARGB pixmaps.
 //! Keep one set for the current appearance across menu rebuilds and LED flashes.
 use crate::tray::Theme;

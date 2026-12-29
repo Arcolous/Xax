@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// SPDX-FileCopyrightText: 2026 Arcolous <talentboar@proton.me>
+
 //! One Linux Wi-Fi transport for an Xbox receiver or a user-selected radio.
 //! The session still authorizes every association and authenticates
 //! the controller before accepting protected GIP or creating Linux devices.

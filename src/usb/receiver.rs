@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// SPDX-FileCopyrightText: 2026 Arcolous <talentboar@proton.me>
+
 //! Bind a USB port to its own Linux wireless interface. Never choose a
 //! machine's first Wi-Fi radio, even while the USB driver is still probing.
 use super::{Adapter, adapter_at};

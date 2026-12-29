@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// SPDX-FileCopyrightText: 2026 Arcolous <talentboar@proton.me>
+
 use super::*;
 
 fn start_gamepad(s: &mut Session<Wifi<Recording>>, version: u8, metadata: &[u8]) -> io::Result<()> {

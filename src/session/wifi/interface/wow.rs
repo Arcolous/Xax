@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// SPDX-FileCopyrightText: 2026 Arcolous <talentboar@proton.me>
+
 //! Temporary, per-wiphy WoWLAN configuration. The driver's AP suspend
 //! behavior determines which management frames can wake the host.
 use super::{Attributes, Nl80211, WIPHY, WOWLAN_TRIGGERS_SUPPORTED, attributes, get, hardware};

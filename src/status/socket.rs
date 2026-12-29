@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// SPDX-FileCopyrightText: 2026 Arcolous <talentboar@proton.me>
+
 //! Connecting requests one snapshot. SOCK_SEQPACKET preserves the complete
 //! reply without framing, partial-write state or commands entering the driver.
 use super::Snapshot;

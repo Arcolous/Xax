@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// SPDX-FileCopyrightText: 2026 Arcolous <talentboar@proton.me>
+
 //! CCMP-128 for unfragmented, three-address Xbox QoS data. The session
 //! owns replay protection by traffic ID. Never expose unauthenticated bytes.
 use crate::{security::LinkKey, wire::PacketNumber};

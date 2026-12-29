@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// SPDX-FileCopyrightText: 2026 Arcolous <talentboar@proton.me>
+
 //! The tray runs as the logged-in user, separately from every radio session.
 mod icon;
 mod launch;

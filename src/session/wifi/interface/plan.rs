@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// SPDX-FileCopyrightText: 2026 Arcolous <talentboar@proton.me>
+
 //! Select legal channels and an AP role, then create the socket-owned
 //! interfaces only after rechecking the station and any required roam.
 use super::*;

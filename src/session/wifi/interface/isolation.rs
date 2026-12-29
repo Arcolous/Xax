@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// SPDX-FileCopyrightText: 2026 Arcolous <talentboar@proton.me>
+
 //! Opt-in hardware test. Exercise concurrent roles without a packet socket,
 //! controller identity, pairing window, or changes to saved connections.
 use super::*;

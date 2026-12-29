@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// SPDX-FileCopyrightText: 2026 Arcolous <talentboar@proton.me>
+
 use super::{
     Adapter, Battery, Endpoint, History, PaddleInput, PairingFeedback, UNCERTIFIED_DEVICE, Wireless,
 };
@@ -179,6 +182,10 @@ impl Adapter {
                 };
                 writeln!(out, " · {encryption}")?;
                 writeln!(out, "      Linked for   {}", duration(d.associated_seconds))?;
+                if let Some(enabled) = d.accessory_keep_awake {
+                    let state = if enabled { "on" } else { "off" };
+                    writeln!(out, "      Keep awake   {state} during accessory use")?;
+                }
                 match d.signal_dbm {
                     Some(dbm) => {
                         write!(out, "      Signal       ~{dbm} dBm")?;

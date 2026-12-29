@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-only
+# SPDX-FileCopyrightText: 2026 Arcolous <talentboar@proton.me>
+
 # Exercise the desktop protocol and real CLI with a private bus, USB tree and
 # abstract socket namespace. No running Xax service or desktop is involved.
 set -euo pipefail
@@ -306,6 +309,32 @@ assert ("Paired devices", "Xbox Wireless Controller  ·  Pending  ·  0606") in 
 assert offline + ("Chatpad",) not in layout() and offline + ("Identify",) not in layout()
 assert icon() == one
 
+# Only offer this setting when the driver advertises it. The connected
+# and paired menus act on the same stable ID, even when slots change.
+awake = "Awake during accessory use"
+assert (label, awake) not in layout() and offline + (awake,) not in layout()
+live["accessory_keep_awake"] = True
+saved["accessory_keep_awake"] = False
+wait_for(lambda: (label, awake) in layout() and offline + (awake,) in layout())
+def check_toggle_order(*parent):
+    rows = [path[-1] for path in layout() if path[:-1] == parent]
+    assert rows[rows.index("Controller rumble") + 1] == awake, rows
+
+check_toggle_order(label)
+check_toggle_order(*offline)
+assert layout()[label, awake][1]["toggle-state"] == 1
+assert layout()[offline + (awake,)][1]["toggle-state"] == 0
+click(label, awake)
+wait_for(lambda: requests[-1] == "keep-awake 020304050607 off")
+live["accessory_keep_awake"] = False
+wait_for(lambda: layout()[label, awake][1]["toggle-state"] == 0)
+assert layout()["Paired devices", "[2] Blue__Pad", awake][1]["toggle-state"] == 0
+click(*offline, awake)
+wait_for(lambda: requests[-1] == "keep-awake 080808080808 on")
+saved["accessory_keep_awake"] = True
+wait_for(lambda: layout()[offline + (awake,)][1]["toggle-state"] == 1)
+assert layout()[label, awake][1]["toggle-state"] == 0
+
 # The editor is unprivileged, passes user text literally and leaves polling active.
 click(*offline, "Rename…")
 wait_for(lambda: Path("dialog").exists() and not layout()[label, "Rename…"][1].get("enabled", True))
@@ -402,7 +431,15 @@ audio["mutes"].update(pending=False, microphone=True)
 wait_for(lambda: layout()[mic][1]["toggle-state"] == 1)
 click(*speaker)
 wait_for(lambda: mixer[-1] == "mixer speaker-mute 0 9")
-audio["mutes"].update(writable=False, speaker=False)
+audio["mutes"].update(speaker=False)
+wait_for(lambda: layout()[speaker][1]["toggle-state"] == 0)
+click(*speaker)
+wait_for(lambda: mixer[-1] == "mixer speaker-mute 1 9")
+audio["mutes"].update(speaker=True)
+wait_for(lambda: layout()[speaker][1]["toggle-state"] == 1)
+click(*mic)
+wait_for(lambda: mixer[-1] == "mixer microphone-mute 0 9")
+audio["mutes"].update(writable=False, microphone=False)
 wait_for(lambda: (label, "Headset", "Read-only controls") in layout())
 assert not layout()[mic][1].get("enabled", True)
 standalone = dict(saved, id=[9]*6, nickname=None, name="Stereo", state={"connected": 3})
@@ -449,6 +486,7 @@ click("Global rumble")
 wait_for(lambda: requests[-1] == "rumble off")
 state["global_rumble"] = False
 wait_for(lambda: (muted, "Global rumble is off") in layout())
+check_toggle_order(muted)
 assert not layout()["[1] Red", "Identify"][1].get("enabled", True)
 click(muted, "Controller rumble")
 wait_for(lambda: requests[-1] == "rumble 020304050607 on")
@@ -606,6 +644,7 @@ card = serve("wifi:wl0", dict(second, read_only=True))
 wait_for(lambda: ("Read-only session",) in layout())
 assert ("Start pairing",) not in layout() and ("[2] Other", "Unpair…") not in layout()
 assert not layout()["[2] Other", "Controller rumble"][1].get("enabled", True)
+assert not layout()["[2] Other", awake][1].get("enabled", True)
 assert ("[2] Other", "Rename…") not in layout()
 assert ("Paired devices", "[2] Other", "Unpair…") not in layout()
 assert ("[2] Other", "Chatpad", "For this connection only") in layout()

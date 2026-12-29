@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// SPDX-FileCopyrightText: 2026 Arcolous <talentboar@proton.me>
+
 //! Short, connection-scoped controller actions. The session keeps servicing
 //! input and Linux force-feedback requests between pulses.
 use super::{Endpoint, Route, SYSTEM, Session, metadata::Layout, stop_rumble};
@@ -81,6 +84,7 @@ impl<R: super::Wireless> Session<'_, R> {
                     .power_off()
                     .ok_or_else(|| io::Error::other("no primary device"))?;
                 self.r.gip(id, mac, true, &packet)?;
+                client.next_full_power = None;
                 return Ok(format!("Slot {id}: power-off requested. Pairing retained."));
             }
         };

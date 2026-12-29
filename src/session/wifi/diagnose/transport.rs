@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// SPDX-FileCopyrightText: 2026 Arcolous <talentboar@proton.me>
+
 //! Observations for guided trials only. A rejected monitor copy never
 //! becomes a protocol ACK, cancels a retry or changes a delivery counter.
 use super::*;

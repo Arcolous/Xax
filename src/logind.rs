@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// SPDX-FileCopyrightText: 2026 Arcolous <talentboar@proton.me>
+
 //! Local seat lookup through systemd's synchronous, D-Bus-free sd-login API.
 use nix::{libc, unistd::Uid};
 use std::{

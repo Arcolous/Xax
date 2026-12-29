@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// SPDX-FileCopyrightText: 2026 Arcolous <talentboar@proton.me>
+
 //! Nonblocking descriptors for controller traffic and optional TX status. The receive
 //! filter runs before queuing, including when sharing a busy Wi-Fi channel.
 use super::{

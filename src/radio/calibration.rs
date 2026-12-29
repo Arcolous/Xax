@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// SPDX-FileCopyrightText: 2026 Arcolous <talentboar@proton.me>
+
 //! Factory records are read through a 16-byte window. Selecting a page
 //! starts a device operation, so finish each read before selecting another.
 use super::{

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// SPDX-FileCopyrightText: 2026 Arcolous <talentboar@proton.me>
+
 //! Acceptance test for externally timed, physical button-to-evdev presses.
 //! Each column is a separate run on the same controller and host. See WIFI.md.
 

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// SPDX-FileCopyrightText: 2026 Arcolous <talentboar@proton.me>
+
 //! Scope station settings to a shared session and keep the active connection
 //! through a same-network move to a compatible 5 GHz access point.
 use super::{

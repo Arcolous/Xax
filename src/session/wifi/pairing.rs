@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// SPDX-FileCopyrightText: 2026 Arcolous <talentboar@proton.me>
+
 //! One invitation and at most three submitted replies. A radio can
 //! acknowledge a frame before the controller starts association, and a
 //! failure report can arrive more than once or after association.

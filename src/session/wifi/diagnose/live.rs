@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// SPDX-FileCopyrightText: 2026 Arcolous <talentboar@proton.me>
+
 //! Narrow, root-only view of an already running session. This module has
 //! no firmware path, driver binding or transport startup capability.
 use super::*;
@@ -285,6 +288,7 @@ mod tests {
             approval: None,
             chatpad_enabled: None,
             rumble_enabled: true,
+            accessory_keep_awake: Some(true),
             slot: 1,
             nickname: Some("sentinel_owner".into()),
             state: status::State::Connected,

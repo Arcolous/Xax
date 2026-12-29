@@ -1,4 +1,6 @@
 /* SPDX-License-Identifier: GPL-3.0-only */
+/* SPDX-FileCopyrightText: 2026 Arcolous <talentboar@proton.me> */
+
 /* Original and slim MT76x2 adapters. Boot with MAC transmit and receive disabled. */
     .section .vectors, "ax"
     .global _start

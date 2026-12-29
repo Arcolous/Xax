@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// SPDX-FileCopyrightText: 2026 Arcolous <talentboar@proton.me>
+
 //! Device-scoped kernel and power evidence. Do not persist free-form text,
 //! identifiers, kernel timestamps or messages from other devices.
 use super::*;

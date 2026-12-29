@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// SPDX-FileCopyrightText: 2026 Arcolous <talentboar@proton.me>
+
 //! A prompt belongs to a single live, encrypted association. A response can
 //! neither follow a reused slot nor turn into permission for another key.
 mod notification;

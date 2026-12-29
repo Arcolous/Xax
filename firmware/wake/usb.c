@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
+// SPDX-FileCopyrightText: 2026 Arcolous <talentboar@proton.me>
+
 // MT76x2 RAM listener. The ROM has already enumerated the device.
 // Return mode retains only this adapter’s own descriptors through driver reset.
 #include "usb.h"

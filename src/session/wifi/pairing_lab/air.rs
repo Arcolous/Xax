@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// SPDX-FileCopyrightText: 2026 Arcolous <talentboar@proton.me>
+
 //! Independent, receive-only measurements for the isolated pairing trial.
 //! Never create a second AP or deliver any observed frame to the session.
 mod qos;

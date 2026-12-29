@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// SPDX-FileCopyrightText: 2026 Arcolous <talentboar@proton.me>
+
 //! One event loop owns the radio and all wireless client IDs (WCIDs).
 // In the guided Wi-Fi test the structured recorder already captures
 // these milestones. Keep warnings and requests for user action visible.
@@ -346,7 +349,13 @@ struct Client {
     enrolling: Option<Bond>,
     approval: Option<approval::Prompt>,
     chatpad: Option<bool>,
+    // One idle timer covers all endpoints on this wireless link. OFF
+    // disables refreshes while we wait for the device to disconnect.
+    next_full_power: Option<Instant>,
 }
+
+const FULL_POWER_INTERVAL: Duration = Duration::from_secs(60);
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Retirement {
     Reset,
@@ -541,6 +550,7 @@ impl Client {
             enrolling: None,
             approval: None,
             chatpad: Some(true),
+            next_full_power: Some(now),
         }
     }
 
@@ -761,11 +771,12 @@ impl Client {
         id: u8,
         transmit: &dyn Fn(&[u8], gip::Delivery) -> io::Result<()>,
         test: &mut TriggerTest,
-        rumble_enabled: bool,
+        bonds: &Bonds,
     ) -> io::Result<()> {
         if matches!(self.link, Link::KeyInstalled { .. }) {
             return Ok(());
         }
+        let rumble_enabled = bonds.rumble_enabled(self.mac);
         for (&index, endpoint) in &mut self.endpoints {
             let now = Instant::now();
             if self.link == Link::Encrypted && self.enrolling.is_none() && endpoint.held.is_none() {
@@ -787,11 +798,59 @@ impl Client {
                 break;
             }
         }
+        self.refresh_power(
+            &Route {
+                transmit,
+                id,
+                index: 0,
+            },
+            bonds,
+            Instant::now(),
+        )
+    }
+
+    fn refresh_power(&mut self, route: &Route, bonds: &Bonds, now: Instant) -> io::Result<()> {
+        let Some(due) = self.next_full_power else {
+            return Ok(());
+        };
+        // Require new use since the last refresh window. A plugged-in
+        // accessory, background status and the audio clock don't count.
+        if now >= due
+            && self
+                .endpoints
+                .iter()
+                .any(|(&index, ep)| ep.accessory_used(index, due))
+            && self.connected()
+            && let Some(primary) = self.endpoints.get_mut(&0)
+            && primary.protected
+            && primary.retirement.is_none()
+        {
+            if bonds.keep_awake_enabled(self.mac) {
+                primary.send(route, 5, SYSTEM, &[gip::FULL_POWER])?;
+                self.next_full_power = Some(now + FULL_POWER_INTERVAL);
+            } else {
+                // Ignore input from the disabled period if the user turns
+                // this back on long after the last key press.
+                self.next_full_power = Some(now);
+            }
+        }
         Ok(())
     }
 }
 
 impl Endpoint {
+    fn accessory_used(&self, index: u8, since: Instant) -> bool {
+        if !self.protected || self.detached || self.held.is_some() {
+            return false;
+        }
+        // Audio may also belong to a standalone wireless headset. The
+        // primary controller already counts its own physical controls.
+        let recent = |time: Option<Instant>| time.is_some_and(|at| at >= since);
+        recent(self.audio.as_ref().and_then(|audio| audio.last_use))
+            || recent(self.hid.as_ref().and_then(|hid| hid.last_activity))
+            || (index != 0 && recent(self.pad.as_ref().and_then(Pad::last_activity)))
+    }
+
     fn starting_gamepad(&self) -> bool {
         self.protected && self.pending_gamepad.is_some() && self.start_request.is_some()
     }
@@ -1620,12 +1679,12 @@ impl Endpoint {
             [state @ ("full-power" | "reset")]
                 if route.index == 0 && self.protected && self.start_request.is_none() =>
             {
-                self.send(
-                    route,
-                    5,
-                    SYSTEM,
-                    &[if *state == "full-power" { 3 } else { 7 }],
-                )?;
+                let value = if *state == "full-power" {
+                    gip::FULL_POWER
+                } else {
+                    7
+                };
+                self.send(route, 5, SYSTEM, &[value])?;
                 Ok(format!("{state} requested"))
             }
             ["vendor", args @ ..] => self.vendor.info(&self.messages, args),
@@ -1889,6 +1948,7 @@ impl Endpoint {
                 }
                 self.send(route, 5, SYSTEM, &[0])
             }
+            Ok(Some(Action::Stop)) => self.send(route, 5, SYSTEM, &[1]),
             Ok(Some(Action::Volume(levels))) => self.send(route, 8, SYSTEM, &levels),
             Ok(Some(Action::Render(pcm))) => self.send(route, 0x60, SYSTEM, &pcm),
             Ok(None) => Ok(()),
@@ -2663,6 +2723,11 @@ impl<'a, R: Wireless> Session<'a, R> {
                     let name =
                         device_name::display(&device.name, device.nickname.as_deref(), usize::MAX);
                     let rumble = if device.rumble { "on" } else { "off" };
+                    let awake = if device.accessory_keep_awake == Some(true) {
+                        "on"
+                    } else {
+                        "off"
+                    };
                     let trust = if let Some(enabled) = device.chatpad {
                         let chatpad = if enabled { "on" } else { "off" };
                         format!("  ·  {UNCERTIFIED_DEVICE}  ·  Chatpad {chatpad}")
@@ -2670,7 +2735,7 @@ impl<'a, R: Wireless> Session<'a, R> {
                         String::new()
                     };
                     devices.push(format!(
-                        "{}  {state:8}  {name}  ·  Rumble {rumble}{trust}",
+                        "{}  {state:8}  {name}  ·  Rumble {rumble}{trust}  ·  Keep awake during accessory use ({awake})",
                         crate::hex(&device.id)
                     ));
                 }
@@ -2709,14 +2774,21 @@ impl<'a, R: Wireless> Session<'a, R> {
             _ if let Some(target) = request.strip_prefix("power-off ") => {
                 self.gamepad_action(target, GamepadAction::PowerOff, now)
             }
-            _ if let Some((target, state @ ("on" | "off"))) = request
-                .strip_prefix("rumble ")
-                .and_then(|s| s.split_once(' '))
+            _ if let Some((setting @ ("rumble" | "keep-awake"), args)) =
+                request.split_once(' ')
+                && let Some((target, state @ ("on" | "off"))) = args.split_once(' ')
                 && let Some(mac) = self.saved_target(target) =>
             {
-                self.bonds
-                    .set_rumble(mac, state == "on")
-                    .map(|()| format!("Rumble {state} for {}.", crate::hex(&mac)))
+                let enabled = state == "on";
+                let (label, result) = if setting == "rumble" {
+                    ("Rumble", self.bonds.set_rumble(mac, enabled))
+                } else {
+                    (
+                        "Keep awake during accessory use",
+                        self.bonds.set_keep_awake(mac, enabled),
+                    )
+                };
+                result.map(|()| format!("{label} {state} for {}.", crate::hex(&mac)))
             }
             _ if let Some((target, name)) = request
                 .strip_prefix("rename ")
@@ -2767,6 +2839,7 @@ impl<'a, R: Wireless> Session<'a, R> {
             _ if request.starts_with("unpair ")
                 || request.starts_with("rename ")
                 || request.starts_with("chatpad ")
+                || request.starts_with("keep-awake ")
                 || request.starts_with("rumble ") =>
             {
                 Err(io::Error::other(
@@ -3283,7 +3356,7 @@ impl<'a, R: Wireless> Session<'a, R> {
                 id,
                 &|data, delivery| self.r.submit_gip(id, mac, secure, data, delivery),
                 &mut self.trigger_test,
-                self.bonds.rumble_enabled(mac),
+                &self.bonds,
             )?;
             if let Some(reason) = client.retirement() {
                 abandoned.push((id, reason));
@@ -4397,6 +4470,7 @@ mod tests {
         // upowerd discovers both logical devices and observes their changes.
         let worker = thread::spawn(move || -> io::Result<()> {
             let mut peer = Client::new([2; 6], Link::Encrypted);
+            let bonds = Bonds::fixture([peer.mac]);
             let mut test = TriggerTest::new(false);
             let transmit = |_: &[u8], _| Ok(());
             loop {
@@ -4405,7 +4479,7 @@ mod tests {
                     Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(()),
                     Err(mpsc::RecvTimeoutError::Timeout) => {}
                 }
-                peer.tick(1, &transmit, &mut test, true)?;
+                peer.tick(1, &transmit, &mut test, &bonds)?;
             }
         });
         for (index, name, messages) in [
@@ -4964,7 +5038,7 @@ mod tests {
         peer.receive(1, &metadata_fragments(0), &tx, &mut test)?;
         // All bytes arrived, but the controller still owes the GIP terminator.
         peer.endpoints.get_mut(&0).unwrap().request = Some(expired_request());
-        peer.tick(1, &tx, &mut test, true)?;
+        peer.tick(1, &tx, &mut test, &Bonds::fixture([peer.mac]))?;
         assert!(peer.awaiting_discovery());
         peer.receive(1, &[4, 0xa0, 23, 0, 0xb6, 1], &tx, &mut test)?;
         peer.receive(1, &gip::packet(0x20, 0, 1, &[0; 14]), &tx, &mut test)?;
@@ -5907,7 +5981,7 @@ mod tests {
                 1,
                 &|_, _| Err(io::Error::from_raw_os_error(nix::libc::ENODEV)),
                 &mut TriggerTest::new(false),
-                true,
+                &Bonds::fixture([client.mac]),
             )
             .unwrap_err();
         assert!(crate::usb::disconnected(&error));
@@ -5958,7 +6032,7 @@ mod tests {
             if let Some(report) = &fault {
                 peer.receive(1, report, &tx, &mut test)?;
             } else {
-                peer.tick(1, &tx, &mut test, true)?;
+                peer.tick(1, &tx, &mut test, &Bonds::fixture([peer.mac]))?;
             }
             let main_released = fault.as_ref().is_some_and(|r| r[0] == 0x20);
             let guide_released = fault.as_ref().is_some_and(|r| r[0] == 7);
@@ -6317,6 +6391,219 @@ mod tests {
     }
 
     #[test]
+    fn accessory_power_needs_fresh_use_and_stops_on_disconnect() -> io::Result<()> {
+        use crate::audio::{Action, Audio, INTERVAL};
+        use std::cell::RefCell;
+
+        let writes = RefCell::new(Vec::new());
+        let route = Route {
+            id: 1,
+            index: 0,
+            transmit: &|data, _| {
+                writes.borrow_mut().push(data.to_vec());
+                Ok(())
+            },
+        };
+        // Use an unrelated mono endpoint, including the standalone case.
+        let bonds = Bonds::fixture([[2; 6]]);
+        for index in [0, 6] {
+            let mut client = Client::new([2; 6], Link::Encrypted);
+            client.endpoints.entry(0).or_default().protected = true;
+            let now = Instant::now();
+            let (read, mut speaker) = crate::audio::audio_pipe()?;
+            let mut audio = Audio::new(&[0, 5], (1, 2), now).unwrap();
+            audio.tick(now)?;
+            audio.control(&[2, 0, 5], now);
+            audio.control(&[3, 0, 60, 50, 90, 0, 0, 0], now);
+            audio.attach_test_pipes(None, Some(read), now);
+            let ep = client.endpoints.entry(index).or_default();
+            ep.protected = true;
+            ep.audio = Some(audio);
+            let render = |client: &mut Client, at| -> io::Result<()> {
+                let ep = client.endpoints.get_mut(&index).unwrap();
+                assert!(matches!(
+                    ep.audio.as_mut().unwrap().tick(at)?,
+                    Some(Action::Render(_))
+                ));
+                Ok(())
+            };
+            render(&mut client, now)?;
+            client.refresh_power(&route, &bonds, now)?;
+            assert!(writes.borrow().is_empty(), "generated silence");
+            let start = now + INTERVAL;
+            // Simulate twenty minutes of playback with untouched controls.
+            for second in 0..=1200 {
+                let at = start + Duration::from_secs(second);
+                speaker.write_all(&[1; 256])?;
+                render(&mut client, at)?;
+                client.refresh_power(&route, &bonds, at)?;
+                if second % 60 == 0 {
+                    let seq = (1 + second / 60) as u8;
+                    assert_eq!(writes.take(), [vec![5, SYSTEM, seq, 1, 3]]);
+                } else {
+                    assert!(writes.borrow().is_empty());
+                }
+            }
+            let later = start + Duration::from_secs(1260);
+            client.refresh_power(&route, &bonds, later)?;
+            assert!(writes.borrow().is_empty(), "stale activity");
+            if index != 0 {
+                speaker.write_all(&[2; 256])?;
+                render(&mut client, later)?;
+                client.receive(
+                    1,
+                    &[3, SYSTEM | index, 1, 1, 0],
+                    route.transmit,
+                    &mut TriggerTest::new(false),
+                )?;
+                client.refresh_power(&route, &bonds, later)?;
+            }
+            assert!(writes.borrow().is_empty());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn accessory_power_counts_delivered_inputs_only_on_a_ready_link() -> io::Result<()> {
+        let mut client = Client::new([2; 6], Link::Encrypted);
+        let bonds = Bonds::fixture([client.mac]);
+        let primary = client.endpoints.entry(0).or_default();
+        primary.protected = true;
+        primary.start_request = Some(RequestTimer::new(Instant::now()));
+        let profile = metadata::profile(&metadata::SAMPLE, (0, 0), (1, 0)).unwrap();
+        let ep = client.endpoints.entry(3).or_default();
+        ep.protected = true;
+        ep.pad = Some(Pad::recording(profile));
+        let (hid, _reader) = crate::hid::Hid::test_pair()?;
+        let ep = client.endpoints.entry(4).or_default();
+        ep.protected = true;
+        ep.hid = Some(hid);
+        let mut test = TriggerTest::new(false);
+        let writes = std::cell::RefCell::new(Vec::new());
+        let tx = |data: &[u8], _| {
+            writes.borrow_mut().push(data.to_vec());
+            Ok(())
+        };
+        client.receive(1, &gip::packet(0x20, 3, 1, &[0; 14]), &tx, &mut test)?;
+        client.receive(1, &gip::packet(0x0b, SYSTEM | 4, 1, &[0]), &tx, &mut test)?;
+        assert!(!client.endpoints[&3].accessory_used(3, client.associated));
+        assert!(!client.endpoints[&4].accessory_used(4, client.associated));
+        client.receive(1, &gip::packet(0x0b, SYSTEM | 4, 2, &[1]), &tx, &mut test)?;
+        client.tick(1, &tx, &mut test, &bonds)?;
+        assert!(writes.borrow().is_empty());
+        client.endpoints.get_mut(&0).unwrap().start_request = None;
+        client.tick(1, &tx, &mut test, &bonds)?;
+        assert_eq!(writes.take(), [vec![5, SYSTEM, 1, 1, 3]]);
+        let now = Instant::now();
+        client.next_full_power = Some(now);
+        client.receive(1, &gip::packet(0x20, 3, 2, &[16; 14]), &tx, &mut test)?;
+        client.tick(1, &tx, &mut test, &bonds)?;
+        assert_eq!(writes.take(), [vec![5, SYSTEM, 2, 1, 3]]);
+        Ok(())
+    }
+
+    #[test]
+    fn keep_awake_follows_the_pairing_and_leaves_playback_running() -> io::Result<()> {
+        let mut salt = [0; 8];
+        openssl::rand::rand_bytes(&mut salt)?;
+        let dir = std::env::temp_dir().join(format!("xax-awake-{}", crate::hex(&salt)));
+        crate::radio::synthetic_slim::with_original_radio(|radio, writes| {
+            let ap = radio.mac;
+            let now = Instant::now();
+            let mut s = Session::new(radio, false, now, Bonds::load(&dir, ap)?);
+            let bond = Bonds::fixture([[2; 6]]).credential([2; 6]).unwrap();
+            let playing = |mac| -> io::Result<Client> {
+                let mut client = Client::new(mac, Link::Encrypted);
+                client.endpoints.entry(0).or_default().protected = true;
+                let ep = client.endpoints.entry(1).or_default();
+                ep.protected = true;
+                let at = Instant::now();
+                let mut audio = crate::audio::Audio::new(&[0, 5], (0, 0), at).unwrap();
+                audio.tick(at)?;
+                audio.control(&[2, 0, 5], at);
+                audio.control(&[3, 0, 50, 50, 100, 0, 0, 0], at);
+                let (read, mut speaker) = crate::audio::audio_pipe()?;
+                speaker.write_all(&[1; 512])?;
+                audio.attach_test_pipes(None, Some(read), at);
+                ep.audio = Some(audio);
+                Ok(client)
+            };
+            for (slot, mac) in [(1, [2; 6]), (2, [4; 6])] {
+                s.bonds.invite(mac, now);
+                assert!(s.bonds.authorize(mac, bond, now)?);
+                s.clients.0.insert(slot, playing(mac)?);
+            }
+            for invalid in [
+                "keep-awake 3 off",
+                "keep-awake 1 yes",
+                "keep-awake 060606060606 off",
+            ] {
+                assert!(command(&mut s, invalid)?.starts_with("ERR "));
+            }
+            s.read_only = true;
+            assert!(command(&mut s, "keep-awake 1 off")?.contains("read-only"));
+            s.read_only = false;
+            assert!(command(&mut s, "keep-awake 1 off")?.starts_with("OK "));
+            let paired = s.controllers(now).paired.unwrap();
+            assert_eq!(paired[0].accessory_keep_awake, Some(false));
+            assert_eq!(paired[1].accessory_keep_awake, Some(true));
+            assert!(command(&mut s, "paired")?.contains("Keep awake during accessory use (off)"));
+            writes.try_iter().for_each(drop);
+            s.tick()?;
+            // Both controllers receive their audio. Only the second gets
+            // the primary endpoint's idle timer refresh.
+            let sent: Vec<_> = writes.try_iter().collect();
+            assert_eq!(sent.len(), 3);
+            assert_eq!((sent[0][60], sent[1][60]), (0x60, 0x60));
+            assert_eq!(&sent[2][36..42], &[4; 6]);
+            assert_eq!(&sent[2][60..65], &[5, SYSTEM, 1, 1, 3]);
+
+            // Simulate a restart, a slot change and a change made offline.
+            s.clients.0.clear();
+            s.bonds = Bonds::load(&dir, ap)?;
+            assert!(command(&mut s, "keep-awake 040404040404 off")?.starts_with("OK "));
+            s.clients.0.insert(3, playing([2; 6])?);
+            s.clients.0.insert(1, playing([4; 6])?);
+            assert!(
+                s.snapshot(now)
+                    .devices
+                    .iter()
+                    .all(|d| d.accessory_keep_awake == Some(false))
+            );
+            s.tick()?;
+            assert_eq!(
+                writes.try_iter().map(|p| p[60]).collect::<Vec<_>>(),
+                [0x60, 0x60]
+            );
+            assert!(command(&mut s, "keep-awake 3 on")?.starts_with("OK "));
+            let saved = Bonds::load(&dir, ap)?;
+            assert!(saved.keep_awake_enabled([2; 6]));
+            assert!(!saved.keep_awake_enabled([4; 6]));
+            assert!(saved.rumble_enabled([2; 6]));
+            // Re-enabling ignores the previous period and takes effect on
+            // the next one without having to reconnect or restart audio.
+            let client = s.clients.0.get_mut(&3).unwrap();
+            let route = Route {
+                transmit: &|data, delivery| s.r.submit_gip(3, [2; 6], true, data, delivery),
+                id: 3,
+                index: 0,
+            };
+            let at = Instant::now() + crate::audio::INTERVAL;
+            client.refresh_power(&route, &s.bonds, at)?;
+            assert!(writes.try_recv().is_err());
+            let ep = client.endpoints.get_mut(&1).unwrap();
+            assert!(matches!(
+                ep.audio.as_mut().unwrap().tick(at)?,
+                Some(crate::audio::Action::Render(_))
+            ));
+            client.refresh_power(&route, &s.bonds, at)?;
+            assert_eq!(&writes.try_recv().unwrap()[60..65], &[5, SYSTEM, 1, 1, 3]);
+            Ok(())
+        })?;
+        std::fs::remove_dir_all(dir)
+    }
+
+    #[test]
     fn power_off_requests_one_ready_gamepad_and_keeps_its_pairing() -> io::Result<()> {
         crate::radio::synthetic_slim::with_original_radio(|radio, writes| {
             let now = Instant::now();
@@ -6349,6 +6636,8 @@ mod tests {
             assert_eq!(&sent[36..42], &[4; 6]);
             assert_eq!(&sent[60..65], &gip::packet(5, SYSTEM, 1, &[4]));
             assert!(s.clients.0[&1].input_ready() && s.clients.0[&2].input_ready());
+            assert!(s.clients.0[&1].next_full_power.is_some());
+            assert!(s.clients.0[&2].next_full_power.is_none());
             assert!(s.bonds.paired().contains_key(&[4; 6]));
             // A stale menu click must never power down a replacement in the same slot.
             let replacement = s.clients.0.remove(&1).unwrap();
@@ -7375,8 +7664,7 @@ mod tests {
 
     #[test]
     fn synthetic_headset_duplex_audio() -> io::Result<()> {
-        use nix::{fcntl::OFlag, unistd::pipe2};
-        use std::{cell::RefCell, fs::File, io::Read};
+        use std::{cell::RefCell, io::Read};
 
         let index = 2;
         let flags = SYSTEM | index;
@@ -7413,12 +7701,8 @@ mod tests {
         client.receive(6, &[8, flags, 3, 3, 2, 9, 16], &tx, &mut test)?;
         assert_eq!(writes.borrow().last().unwrap(), &[5, flags, 4, 1, 0]);
 
-        let pipe = || -> io::Result<(File, File)> {
-            let (r, w) = pipe2(OFlag::O_NONBLOCK | OFlag::O_CLOEXEC)?;
-            Ok((r.into(), w.into()))
-        };
-        let (mut microphone, capture) = pipe()?;
-        let (playback, mut speakers) = pipe()?;
+        let (mut microphone, capture) = crate::audio::Microphone::open(now)?;
+        let (playback, mut speakers) = crate::audio::audio_pipe()?;
         client
             .endpoints
             .get_mut(&index)

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// SPDX-FileCopyrightText: 2026 Arcolous <talentboar@proton.me>
+
 use super::*;
 use adaptive::{Adaptive, Profile, Reply, Tx};
 use nix::libc::{EAGAIN, EBUSY, EEXIST, EINVAL, ENOBUFS, EOPNOTSUPP, EPERM, ETIMEDOUT};

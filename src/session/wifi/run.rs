@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// SPDX-FileCopyrightText: 2026 Arcolous <talentboar@proton.me>
+
 //! Reserve the radio identity, run a session and release resources in
 //! order, including on a receiver handoff or suspend.
 use super::*;

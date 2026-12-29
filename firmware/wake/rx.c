@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
+// SPDX-FileCopyrightText: 2026 Arcolous <talentboar@proton.me>
+
 // One wake per suspend. Only the Linux-programmed beacon may run.
 // No CPU transmit queue or association response.
 #include "usb.h"

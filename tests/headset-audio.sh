@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-only
+# SPDX-FileCopyrightText: 2026 Arcolous <talentboar@proton.me>
+
 # Run the desktop bridge against a private graph with no hardware monitors.
 set -euo pipefail
 cd -- "$(dirname -- "$0")/.."

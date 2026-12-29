@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// SPDX-FileCopyrightText: 2026 Arcolous <talentboar@proton.me>
+
 //! Integrated Xbox receivers use model IDs absent from mt76x2u's USB table.
 //! Ask Linux to probe a matching, unclaimed MT76x2 interface. Never detach
 //! another driver or keep a dynamic USB match after probing.

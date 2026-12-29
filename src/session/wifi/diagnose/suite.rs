@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// SPDX-FileCopyrightText: 2026 Arcolous <talentboar@proton.me>
+
 //! One station, profile reservation and optional shared connection for the
 //! whole run. Every comparison gets fresh temporary interfaces and session.
 use super::*;

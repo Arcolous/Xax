@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// SPDX-FileCopyrightText: 2026 Arcolous <talentboar@proton.me>
+
 //! Adapter lifecycle and controller traffic over the Xax USB interface.
 use crate::{
     registers::MAC_DEFAULTS,

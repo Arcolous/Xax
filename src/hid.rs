@@ -1,11 +1,16 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// SPDX-FileCopyrightText: 2026 Arcolous <talentboar@proton.me>
+
 use crate::gip::Identity;
 use std::{
     fs::{File, OpenOptions},
     io::{self, Error, ErrorKind, Read, Write},
     os::unix::fs::OpenOptionsExt,
+    time::Instant,
 };
 
 const START: u32 = 2;
+const NUMBERED_INPUT_REPORTS: u64 = 1 << 2;
 const GET_REPORT: u32 = 9;
 const GET_REPORT_REPLY: u32 = 10;
 const CREATE2: u32 = 11;
@@ -86,8 +91,21 @@ fn chatpad_report(mut report: &[u8]) -> bool {
     input && depth == 0
 }
 
-pub struct Hid(File);
+pub struct Hid {
+    file: File,
+    numbered: bool,
+    pub(crate) last_activity: Option<Instant>,
+}
+
 impl Hid {
+    fn new(file: File) -> Self {
+        Self {
+            file,
+            numbered: false,
+            last_activity: None,
+        }
+    }
+
     pub fn supports_chatpad(descriptor: &[u8]) -> bool {
         descriptor.get(9..).is_some_and(chatpad_report)
     }
@@ -98,7 +116,7 @@ impl Hid {
         let (device, reader) = UnixDatagram::pair()?;
         device.set_nonblocking(true)?;
         reader.set_nonblocking(true)?;
-        Ok((Self(File::from(OwnedFd::from(device))), reader))
+        Ok((Self::new(File::from(OwnedFd::from(device))), reader))
     }
 
     pub fn create(
@@ -129,7 +147,7 @@ impl Hid {
     }
 
     pub fn create_device(info: DeviceInfo, report: &[u8]) -> io::Result<Self> {
-        let mut hid = Self(
+        let mut hid = Self::new(
             OpenOptions::new()
                 .read(true)
                 .write(true)
@@ -159,7 +177,7 @@ impl Hid {
     }
 
     fn send(&mut self, event: &[u8]) -> io::Result<()> {
-        if self.0.write(event)? == event.len() {
+        if self.file.write(event)? == event.len() {
             Ok(())
         } else {
             Err(Error::new(ErrorKind::WriteZero, "short UHID event write"))
@@ -173,19 +191,28 @@ impl Hid {
         let mut event = INPUT2.to_ne_bytes().to_vec();
         event.extend((report.len() as u16).to_ne_bytes());
         event.extend(report);
-        self.send(&event)
+        self.send(&event)?;
+        // A report ID alone must not turn a key release into activity.
+        if report[usize::from(self.numbered)..].iter().any(|&b| b != 0) {
+            self.last_activity = Some(Instant::now());
+        }
+        Ok(())
     }
 
     /// Respond to kernel reads of a numbered input report when one is provided.
     pub fn service(&mut self, input: Option<&[u8]>) -> io::Result<()> {
         let mut event = [0; DATA_MAX + 284];
         for _ in 0..16 {
-            match self.0.read(&mut event) {
+            match self.file.read(&mut event) {
                 Ok(0) => return Err(Error::new(ErrorKind::UnexpectedEof, "UHID closed")),
                 Ok(n) if n >= 8 => {
                     let kind = u32::from_ne_bytes(event[..4].try_into().unwrap());
                     let reply = match kind {
                         START => {
+                            if let Some(&flags) = event[4..n].first_chunk() {
+                                self.numbered =
+                                    u64::from_ne_bytes(flags) & NUMBERED_INPUT_REPORTS != 0;
+                            }
                             // CREATE2 probes asynchronously. Resend on UHID_START.
                             if let Some(data) = input {
                                 self.input(data)?;
@@ -223,6 +250,21 @@ impl Hid {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn numbered_idle_reports_do_not_count_as_key_presses() -> io::Result<()> {
+        let (mut hid, kernel) = Hid::test_pair()?;
+        let mut start = START.to_ne_bytes().to_vec();
+        start.extend(NUMBERED_INPUT_REPORTS.to_ne_bytes());
+        kernel.send(&start)?;
+        hid.service(None)?;
+        hid.input(&[1, 0, 0])?;
+        assert!(hid.last_activity.is_none());
+        hid.input(&[1, 0, 4])?;
+        assert!(hid.last_activity.is_some());
+        Ok(())
+    }
+
     #[test]
     fn chatpad_limits_the_whole_report_including_its_id() {
         let mut desc = vec![5, 1, 9, 6, 0xa1, 1, 0x75, 8, 0x96, 0, 16, 0x81, 2, 0xc0];

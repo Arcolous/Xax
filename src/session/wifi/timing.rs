@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// SPDX-FileCopyrightText: 2026 Arcolous <talentboar@proton.me>
+
 //! Live queue timing and opt-in delivery diagnostics. No observations
 //! influence controller deadlines, delivery decisions or retransmissions.
 use super::{Mac, Rejection, Reply, feedback, frames};

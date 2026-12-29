@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// SPDX-FileCopyrightText: 2026 Arcolous <talentboar@proton.me>
+
 mod accessory;
 mod attestation;
 mod audio;
@@ -61,6 +64,7 @@ const USAGE: &str = "Xax — Linux Xbox Wireless Adapter driver
   xax identify SLOT|DEVICE_ID [--port PORT]
   xax test-rumble SLOT|DEVICE_ID [--port PORT]
   xax power-off SLOT|DEVICE_ID [--port PORT]
+  xax keep-awake SLOT|DEVICE_ID on|off [--port PORT]
   xax rumble on|off [--port wifi:INTERFACE]
   xax rumble SLOT|DEVICE_ID on|off [--port PORT]
   xax status [SLOT] [--port PORT] [--watch] [--json]
@@ -560,6 +564,9 @@ Global off mutes all adapters without changing device preferences."
         "power-off" => {
             "Usage: xax power-off SLOT|DEVICE_ID [--port PORT]\n\nAsk one connected gamepad to turn off and keep its pairing."
         }
+        "keep-awake" => {
+            "Usage: xax keep-awake SLOT|DEVICE_ID on|off [--port PORT]\n\nKeep this controller awake during accessory use. On by default.\nTurning this off restores normal controller sleep during playback and recording."
+        }
         "unpair" => "Usage: xax unpair SLOT|DEVICE_ID [--port PORT]",
         "paired" => "Usage: xax paired [--port PORT]",
         _ => {
@@ -620,7 +627,7 @@ Global off mutes all adapters without changing device preferences."
             )));
         }
         [cmd, id, state]
-            if matches!(cmd.as_str(), "rumble" | "chatpad")
+            if matches!(cmd.as_str(), "rumble" | "chatpad" | "keep-awake")
                 && session::DeviceTarget::parse(id).is_some()
                 && matches!(state.as_str(), "on" | "off") => {}
         [cmd, id, name]
@@ -707,6 +714,7 @@ fn main() -> ExitCode {
                     | "identify"
                     | "test-rumble"
                     | "power-off"
+                    | "keep-awake"
                     | "approve"
                     | "deny"
                     | "chatpad"

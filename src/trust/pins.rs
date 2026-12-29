@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// SPDX-FileCopyrightText: 2026 Arcolous <talentboar@proton.me>
+
 //! Public verification parameters for the two GIP credential formats.
 //! See README.md for provenance and how to check the pins.
 

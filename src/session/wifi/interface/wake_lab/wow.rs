@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// SPDX-FileCopyrightText: 2026 Arcolous <talentboar@proton.me>
+
 //! Exercise the driver's WoWLAN suspend path on a dedicated MT7922.
 //! A magic packet is a control for beacon retention, never an Xbox trigger.
 use super::super::wow::{configured, with_flags};

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// SPDX-FileCopyrightText: 2026 Arcolous <talentboar@proton.me>
+
 //! Public, read-only measurements. Peer addresses and internal timers stay in the driver.
 use serde::{Deserialize, Serialize};
 

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// SPDX-FileCopyrightText: 2026 Arcolous <talentboar@proton.me>
+
 use super::*;
 
 #[test]
@@ -1002,7 +1005,8 @@ fn stale_headset_audio_never_retires_the_gamepad() -> io::Result<()> {
     let mut speaker = Audio::new(&[0, 5], (0, 0), now).unwrap();
     speaker.tick(now)?;
     speaker.control(&[2, 0, 5], now);
-    speaker.attach_test_pipes(None, Some(std::fs::File::open("/dev/zero")?), now);
+    let (read, _writer) = crate::audio::audio_pipe()?;
+    speaker.attach_test_pipes(None, Some(read), now);
     speaker.capture(&254u16.to_le_bytes(), now);
 
     // Miss enough wake windows to overflow an ordinary command queue.
@@ -1229,11 +1233,7 @@ fn stereo_survives_a_late_wake_without_holding_up_controls() -> io::Result<()> {
 #[test]
 fn stereo_rumble_and_mic_share_each_wake_while_gamepad_input_continues() -> io::Result<()> {
     use crate::audio::{Action, Audio};
-    use nix::{fcntl::OFlag, unistd::pipe2};
-    use std::{
-        fs::File,
-        io::{Read, Write},
-    };
+    use std::io::{Read, Write};
 
     for delivery in [
         ControllerDelivery::HostManaged,
@@ -1250,10 +1250,9 @@ fn stereo_rumble_and_mic_share_each_wake_while_gamepad_input_continues() -> io::
         let mut audio = Audio::new(&[9, 16], (0x045e, 0x02f6), now).unwrap();
         audio.tick(now)?;
         audio.control(&[2, 9, 16], now);
-        let (r, capture) = pipe2(OFlag::O_NONBLOCK | OFlag::O_CLOEXEC)?;
-        let (playback, w) = pipe2(OFlag::O_NONBLOCK | OFlag::O_CLOEXEC)?;
-        let (mut mic, mut speakers) = (File::from(r), File::from(w));
-        audio.attach_test_pipes(Some(capture.into()), Some(playback.into()), now);
+        let (mut mic, capture) = crate::audio::Microphone::open(now)?;
+        let (playback, mut speakers) = crate::audio::audio_pipe()?;
+        audio.attach_test_pipes(Some(capture), Some(playback), now);
         let key = ccmp::Key::new(&[1; 16], 1)?;
         let mut previous = 0;
         // One wake per period, including clock corrections and sequence wrap.
@@ -1363,6 +1362,33 @@ fn paired_playback_rechecks_motor_expiry_stop_and_tx_refusals() -> io::Result<()
     receive(&mut peer, Instant::now(), &audio)?;
     assert_eq!(peer.audio.get().dropped(), 0);
     assert!(peer.pending.borrow().is_empty());
+    Ok(())
+}
+
+#[test]
+fn idle_audio_stop_clears_only_its_own_periods() -> io::Result<()> {
+    let io = Recording::default();
+    let mut peer = Peer::new(AP, FIRST, ControllerDelivery::HostManaged);
+    peer.key = Some(ccmp::Key::new(&[1; 16], 1)?);
+    peer.setup = false;
+    let now = Instant::now();
+    let refresh = gip::packet(5, SYSTEM, 1, &[3]);
+    let mono = gip::packet(0x60, SYSTEM | 2, 1, &[1; 256]);
+    let stereo = gip::packet(0x60, SYSTEM | 1, 1, &[2; 1536]);
+    let stop = gip::packet(5, SYSTEM | 1, 2, &[1]);
+    for data in [&stereo, &refresh, &mono, &stop] {
+        peer.queue_at(AP, true, data, now)?;
+    }
+    let key = ccmp::Key::new(&[1; 16], 1)?;
+    for expected in [[mono, refresh].concat(), stop] {
+        peer.respond(&io, now, false, false)?;
+        let mut sent = io.frames.borrow_mut().pop().unwrap();
+        let (header, body) = sent.split_first_chunk_mut::<26>().unwrap();
+        assert_eq!(key.open(header, body).unwrap().1, expected);
+    }
+    assert!(peer.pending.borrow().is_empty());
+    assert_eq!(peer.audio.get().superseded, 1);
+    assert_eq!(peer.audio.get().with_rumble, 0);
     Ok(())
 }
 

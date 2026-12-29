@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// SPDX-FileCopyrightText: 2026 Arcolous <talentboar@proton.me>
+
 //! MT76 USB descriptors and Xbox management frames. The Windows USB replay tests
 //! exercise association and protected controller traffic.
 

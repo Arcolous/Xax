@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// SPDX-FileCopyrightText: 2026 Arcolous <talentboar@proton.me>
+
 //! Each pairing window authorizes one new credential. A radio address only
 //! selects a candidate record, never sufficient proof of a reconnect.
 use crate::{trust::Issuer, wire::Mac};
@@ -34,6 +37,8 @@ pub struct SavedDevice {
     pub nickname: Option<String>,
     #[serde(default)]
     pub rumble_disabled: bool,
+    #[serde(default)]
+    pub keep_awake_disabled: bool,
     // None on a user-approved key means off, ask on first Chatpad detection.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub chatpad: Option<bool>,
@@ -283,6 +288,7 @@ impl Bonds {
                 enrolled_at: Some(std::time::SystemTime::now()),
                 nickname: None,
                 rumble_disabled: false,
+                keep_awake_disabled: false,
                 chatpad: None,
             },
         );
@@ -325,6 +331,10 @@ impl Bonds {
         self.update_device(mac, |device| device.rumble_disabled = !enabled)
     }
 
+    pub fn set_keep_awake(&mut self, mac: Mac, enabled: bool) -> io::Result<()> {
+        self.update_device(mac, |device| device.keep_awake_disabled = !enabled)
+    }
+
     pub fn set_chatpad(&mut self, mac: Mac, enabled: bool) -> io::Result<()> {
         if !self
             .credential(mac)
@@ -339,6 +349,13 @@ impl Bonds {
 
     pub fn rumble_enabled(&self, mac: Mac) -> bool {
         self.global_rumble && !self.records.get(&mac).is_some_and(|d| d.rumble_disabled)
+    }
+
+    pub fn keep_awake_enabled(&self, mac: Mac) -> bool {
+        !self
+            .records
+            .get(&mac)
+            .is_some_and(|d| d.keep_awake_disabled)
     }
 
     fn update_device(&mut self, mac: Mac, edit: impl FnOnce(&mut SavedDevice)) -> io::Result<()> {
@@ -387,6 +404,7 @@ impl Bonds {
             enrolled_at: None,
             nickname: None,
             rumble_disabled: false,
+            keep_awake_disabled: false,
             chatpad: None,
         };
         Self {
@@ -409,10 +427,13 @@ mod tests {
         let mac = [2; 6];
         let mut bonds = Bonds::fixture([mac]);
         let mut legacy = serde_json::to_value(&bonds.paired()[&mac])?;
-        legacy.as_object_mut().unwrap().remove("issuer");
+        let fields = legacy.as_object_mut().unwrap();
+        fields.remove("issuer");
+        fields.remove("keep_awake_disabled");
         let saved: SavedDevice = serde_json::from_value(legacy)?;
         assert_eq!(saved.bond.issuer, Issuer::Microsoft);
         assert!(saved.chatpad.is_none());
+        assert!(!saved.keep_awake_disabled);
         let now = Instant::now();
         assert!(bonds.authorize(mac, saved.bond, now)?);
         let local = Bond {

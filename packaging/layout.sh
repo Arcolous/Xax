@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: GPL-3.0-only
+# SPDX-FileCopyrightText: 2026 Arcolous <talentboar@proton.me>
+
 # Sourced by the installer and again by the privileged deployment script.
 ID=
 if [[ -r /etc/os-release ]]; then

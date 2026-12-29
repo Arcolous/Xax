@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// SPDX-FileCopyrightText: 2026 Arcolous <talentboar@proton.me>
+
 //! Replay sanitized Series uplink timing. The Xbox One traffic, GIP payloads,
 //! injection of missed wakes and lost ACKs are simulated, not a simultaneous
 //! two-controller trace. Only the recording AP and test PCM pipes see data.
@@ -19,6 +22,7 @@ const IDLE: &[u32] = &[
 ];
 
 struct Playback {
+    speaker: File,
     next: Instant,
     pn: u64,
     periods: u64,
@@ -53,6 +57,7 @@ impl Playback {
         drain(s, 2)?;
         send(s, &gip::packet(8, SYSTEM | 1, 3, &[1, 4]), 48)?;
         drain(s, 2)?;
+        let (playback, speaker) = crate::audio::audio_pipe()?;
         s.clients
             .0
             .get_mut(&2)
@@ -64,8 +69,8 @@ impl Playback {
             .as_mut()
             .unwrap()
             .attach_test_pipes(
-                Some(File::options().write(true).open("/dev/null")?),
-                Some(File::open("/dev/zero")?),
+                Some(crate::audio::Microphone::open(at(56))?.1),
+                Some(playback),
                 at(56),
             );
         send(s, &gip::packet(8, SYSTEM | 1, 4, &[0, 4, 0, 80, 80]), 56)?;
@@ -73,6 +78,7 @@ impl Playback {
         assert!(s.clients.0[&2].reply_access() == Access::Playback);
         assert!(s.r.peers[&1].route.installed);
         Ok(Self {
+            speaker,
             next: at(64),
             pn,
             periods: 0,
@@ -84,6 +90,7 @@ impl Playback {
             let now = self.next;
             self.next += crate::audio::INTERVAL;
             self.periods += 1;
+            self.speaker.write_all(&[0; 384])?;
             tick_audio_on(s, 2, now)?;
             // Stress the sender with one missed wake in five, comparable
             // to the local replacement fraction during the incident.

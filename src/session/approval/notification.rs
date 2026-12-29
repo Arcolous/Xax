@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// SPDX-FileCopyrightText: 2026 Arcolous <talentboar@proton.me>
+
 //! Optional freedesktop desktop actions. Never connect a privileged process to
 //! the user's session bus. A missing helper or dismissed banner gives no consent.
 use nix::unistd::{Uid, User};

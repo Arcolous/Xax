@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// SPDX-FileCopyrightText: 2026 Arcolous <talentboar@proton.me>
+
 //! Per-controller command queue, sequencing and delivery on wake windows.
 use super::calibration::{Meter, Play};
 use super::diagnose::SetupCommand;
@@ -163,6 +166,7 @@ enum CommandKind {
     IdentifyRetry(u8),
     GetCapabilities,
     AccessoryPower,
+    FullPower,
     AudioFormat,
     Audio {
         endpoint: u8,
@@ -245,17 +249,21 @@ impl Command {
         }
     }
 
-    fn gamepad_rumble(&self) -> bool {
-        matches!(self.kind, CommandKind::Rumble { endpoint: 0, .. })
-            && matches!(self.frame, Outbound::Live { .. })
+    fn can_follow_audio(&self, audio: &Self) -> bool {
+        matches!(self.frame, Outbound::Live { .. })
+            && match self.kind {
+                CommandKind::Rumble { endpoint: 0, .. } => audio.stereo(),
+                CommandKind::FullPower => audio.audio_endpoint().is_some(),
+                _ => false,
+            }
     }
 
     // Only one stereo stream can borrow space across missed wakes.
-    // A motor update can share the first wake.
+    // A motor update or idle timer refresh can share the first wake.
     fn stereo_run(&self, pending: &VecDeque<Self>, first: &Self, limit: usize, depth: u32) -> bool {
         let mut periods = 0;
         pending.iter().chain([self]).all(|cmd| {
-            if cmd.gamepad_rumble() {
+            if cmd.can_follow_audio(first) {
                 return first.fits_with(cmd, limit);
             }
             periods += 1;
@@ -291,33 +299,33 @@ impl Command {
         self.wire_len() + other.wire_len() - PROTECTED_OVERHEAD <= limit
     }
 
-    // A wake can carry both messages. The controller accepts motor levels
-    // after a complete stereo period. Motor-first playback crackles. Never
-    // reach past a control command, another endpoint or a setup exchange.
+    // Keep the complete period first. A standalone idle timer refresh
+    // would cost a period on a pad with one wake per 8 ms. Never reach
+    // past another control command, endpoint or setup exchange.
     fn combined(&self, pending: &VecDeque<Self>, limit: usize) -> Option<(usize, Vec<u8>)> {
         let next = pending.front()?;
-        let (index, audio, motor) = if self.gamepad_rumble() && next.stereo() {
+        let (index, audio, control) = if self.can_follow_audio(next) {
             (0, next, self)
-        } else if self.stereo() {
-            let (index, motor) = pending
+        } else if self.audio_endpoint().is_some() {
+            let (index, control) = pending
                 .iter()
                 .enumerate()
                 .find(|(_, cmd)| cmd.audio_endpoint() != self.audio_endpoint() || !cmd.stereo())?;
-            if !motor.gamepad_rumble() {
+            if !control.can_follow_audio(self) {
                 return None;
             }
-            (index, self, motor)
+            (index, self, control)
         } else {
             return None;
         };
-        let (Outbound::Live { data: render, .. }, Outbound::Live { data: levels, .. }) =
-            (&audio.frame, &motor.frame)
+        let (Outbound::Live { data: render, .. }, Outbound::Live { data: command, .. }) =
+            (&audio.frame, &control.frame)
         else {
             return None;
         };
         audio
-            .fits_with(motor, limit)
-            .then(|| (index, [render.as_slice(), levels].concat()))
+            .fits_with(control, limit)
+            .then(|| (index, [render.as_slice(), command].concat()))
     }
 
     // Each of these starts a new exchange or releases a one-shot
@@ -1145,7 +1153,7 @@ impl Peer {
                 }
             }
             // Only unsealed commands can pass a waiting render. Preserve
-            // control order and the existing stereo + motor combination.
+            // control order and commands that can share a period.
             if let Some(i) = pending.iter().position(|c| c.audio_endpoint().is_none()) {
                 if i != 0 && matches!(pending[i].frame, Outbound::Live { .. }) {
                     let cmd = pending.remove(i).unwrap();
@@ -1313,14 +1321,15 @@ impl Peer {
         let keepalive_ack = command
             .as_ref()
             .is_some_and(|c| matches!(c.kind, CommandKind::KeepaliveAck(_)));
-        let stream = command.as_ref().is_some_and(|c| {
-            matches!(
-                c.kind,
-                CommandKind::Rumble { .. } | CommandKind::Audio { .. }
-            )
-        });
+        let stream = combined.is_some()
+            || command.as_ref().is_some_and(|c| {
+                matches!(
+                    c.kind,
+                    CommandKind::Rumble { .. } | CommandKind::Audio { .. }
+                )
+            });
         // Only standalone time-limited PCM can forgo radio retries.
-        // Never apply this to a command or a stereo + motor pair.
+        // A control command always needs retries, even when paired.
         let host_playback = self.host_playback(split);
         let payload = if combined.is_some() {
             Payload::Playback
@@ -1342,7 +1351,7 @@ impl Peer {
         } else {
             Payload::Ordinary
         };
-        // When a waiting motor update moved to the front, the stereo
+        // When a waiting control moved to the front, the stereo
         // period comes from the queue instead of the current command.
         let track = if payload == Payload::Playback && host_playback && io.policy().observe_stereo()
         {
@@ -1353,6 +1362,7 @@ impl Peer {
                     combined
                         .as_ref()
                         .and_then(|(i, _)| self.pending.get_mut().get(*i))
+                        .filter(|c| c.stereo())
                 })
                 .map(|c| c.endpoint)
         } else {
@@ -1477,13 +1487,15 @@ impl Peer {
                 }
                 if let Some((index, _)) = combined {
                     self.last_render = Some(now);
-                    self.pending
-                        .get_mut()
-                        .remove(index)
-                        .unwrap()
-                        .delivery
-                        .submitted(now);
-                    self.audio.get_mut().with_rumble += 1;
+                    let other = self.pending.get_mut().remove(index).unwrap();
+                    other.delivery.submitted(now);
+                    if matches!(other.kind, CommandKind::Rumble { .. })
+                        || command
+                            .as_ref()
+                            .is_some_and(|c| matches!(c.kind, CommandKind::Rumble { .. }))
+                    {
+                        self.audio.get_mut().with_rumble += 1;
+                    }
                     self.audio.get_mut().submitted += 1;
                 } else if command
                     .as_ref()
@@ -1618,7 +1630,7 @@ impl Peer {
             return Ok(());
         }
         let identify = matches!(data, [4, SYSTEM, _, 0]);
-        // A motor command can share the active stream's next period.
+        // Primary controls can share the active stream's next period.
         let depth = self.stereo.depth(
             if endpoint == 0 {
                 self.stereo.endpoint()
@@ -1627,6 +1639,16 @@ impl Peer {
             },
             now,
         );
+        // A control can pass queued PCM on a shared radio. Never let a
+        // leftover period reach the headset after its STOP.
+        if secure && matches!(data, [5, flags, _, 1, 1] if flags & !7 == SYSTEM) {
+            let before = pending.len();
+            pending.retain(|c| c.audio_endpoint() != Some(endpoint));
+            self.audio.update(|mut stats| {
+                stats.superseded += (before - pending.len()) as u64;
+                stats
+            });
+        }
         let kind = match *data {
             // Unfragmented request, host transfer terminator or Security
             // Complete. A delivery ACK alone cannot replace the reply.
@@ -1746,6 +1768,7 @@ impl Peer {
                 }
                 CommandKind::GetCapabilities
             }
+            [5, SYSTEM, _, 1, crate::gip::FULL_POWER] if secure => CommandKind::FullPower,
             [5, SYSTEM, _, 1, state @ (0 | 1)] if secure => {
                 // Each protected metadata retry starts with Pause. Replace
                 // any unfinished round before queuing Pause/Start/Identify.
@@ -1767,10 +1790,12 @@ impl Peer {
         // must also get their packet numbers at dispatch, in delivery order.
         let live = secure
             && !self.setup
-            && (matches!(kind, CommandKind::Audio { .. } | CommandKind::Rumble { .. })
-                || pending
-                    .iter()
-                    .any(|c| matches!(c.frame, Outbound::Live { .. })));
+            && (matches!(
+                kind,
+                CommandKind::Audio { .. } | CommandKind::Rumble { .. } | CommandKind::FullPower
+            ) || pending
+                .iter()
+                .any(|c| matches!(c.frame, Outbound::Live { .. })));
         let build = || {
             if live {
                 if self.key.is_none() {

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// SPDX-FileCopyrightText: 2026 Arcolous <talentboar@proton.me>
+
 //! Entries on the private Xbox AP. A pairing hint can precede a slot,
 //! and U-APSD can keep a station briefly after its slot is released.
 //! Only an acknowledged NEW_STATION gives us ownership of an entry.

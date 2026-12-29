@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
+// SPDX-FileCopyrightText: 2026 Arcolous <talentboar@proton.me>
+
 #ifndef XAX_WAKE_RX_H
 #define XAX_WAKE_RX_H
 

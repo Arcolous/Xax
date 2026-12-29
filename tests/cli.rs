@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// SPDX-FileCopyrightText: 2026 Arcolous <talentboar@proton.me>
+
 use std::process::Command;
 
 #[test]
@@ -56,6 +59,11 @@ fn adapter_errors_show_only_the_requested_command_before_usb_lookup() {
         &["power-off"],
         &["power-off", "0"],
         &["power-off", "1", "extra"],
+        &["keep-awake", "off"],
+        &["keep-awake", "17", "off"],
+        &["keep-awake", "1", "yes"],
+        &["keep-awake", "invalid", "on"],
+        &["keep-awake", "1", "off", "--port"],
         &["rumble"],
         &["rumble", "enable"],
         &["rumble", "off", "--port", "1-2"],
@@ -170,6 +178,7 @@ fn wireless_commands_are_available_in_the_standard_build() {
         "xax approve REQUEST",
         "xax deny REQUEST",
         "xax chatpad SLOT|DEVICE_ID on|off",
+        "xax keep-awake SLOT|DEVICE_ID on|off",
     ] {
         assert!(String::from_utf8_lossy(&help.stdout).contains(command));
     }
@@ -396,6 +405,8 @@ fn linux_status_wifi_cli_routes_controller_commands_to_the_selected_card() -> st
         &["identify", "1"],
         &["rumble", "off"],
         &["rumble", "1", "on"],
+        &["keep-awake", "1", "off"],
+        &["keep-awake", "7e0203040506", "on"],
         &["test-rumble", "1"],
         &["power-off", "1"],
         &["power-off", "7e0203040506"],

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// SPDX-FileCopyrightText: 2026 Arcolous <talentboar@proton.me>
+
 //! Bounded alternatives for ordinary computer Wi-Fi cards. A live peer
 //! owns its delivery policy. Only another association can replace it.
 use super::{ControllerDelivery, Mac, Mode, RadioPolicy, calibration::Play, hardware};

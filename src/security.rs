@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// SPDX-FileCopyrightText: 2026 Arcolous <talentboar@proton.me>
+
 //! Accessory authentication messages follow Microsoft DevAuthE's HostGetRequest
 //! and HostSetResponse and the Windows USB exchanges documented in TEST.md.
 use crate::attestation::{self, Credential, Measurement};

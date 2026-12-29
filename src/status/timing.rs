@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// SPDX-FileCopyrightText: 2026 Arcolous <talentboar@proton.me>
+
 //! Shareable measurements. Keep private radio and enrollment identifiers
 //! out of both the status socket and the diagnostic projection.
 use serde::{Deserialize, Serialize};

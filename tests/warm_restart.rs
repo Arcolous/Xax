@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// SPDX-FileCopyrightText: 2026 Arcolous <talentboar@proton.me>
+
 //! Opt-in physical USB test. Run with one previously paired controller powered on.
 use std::{
     env, fs,

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// SPDX-FileCopyrightText: 2026 Arcolous <talentboar@proton.me>
+
 use super::{
     Action, Icons, Item, Launch, WIDTH, button, checkbox, control, info, notice, rumble, shorten,
     submenu,
@@ -52,6 +55,23 @@ fn review(icons: &Icons, port: &str, prompt: &PendingApproval, read_only: bool) 
         format!("{title}  ·  [{}]", prompt.slot),
         rows,
     )
+}
+
+fn keep_awake(
+    icons: &Icons,
+    port: &str,
+    state: &ControllerList,
+    device: &PairedDevice,
+) -> Option<Item> {
+    let enabled = device.accessory_keep_awake?;
+    let new = if enabled { "off" } else { "on" };
+    Some(checkbox(
+        &icons.accessory,
+        "Awake during accessory use",
+        enabled,
+        !state.read_only,
+        control(port, format!("keep-awake {} {new}", crate::hex(&device.id))),
+    ))
 }
 
 fn chatpad(
@@ -215,15 +235,14 @@ fn paired(
         info(icon, &device.name),
         info(&icons.number, format!("ID  ·  {id}")),
     ];
-    if let Some(item) = chatpad(icons, port, state, device) {
-        rows.push(item);
+    if !state.read_only && !matches!(device.state, PairedState::Connected(_)) {
+        rows.push(rumble(icons, port, Some(&id), device.rumble, true));
     }
+    rows.extend(keep_awake(icons, port, state, device));
+    rows.extend(chatpad(icons, port, state, device));
     if !state.read_only {
         rows.push(Item::Separator);
         naming(icons, &mut rows, port, device.id, &device.nickname, busy);
-        if !matches!(device.state, PairedState::Connected(_)) {
-            rows.push(rumble(icons, port, Some(&id), device.rumble, true));
-        }
         rows.push(unpair(icons, port, &id, name));
     }
     submenu(icon, label, rows)
@@ -285,11 +304,18 @@ fn controller(
     }
     let label = named(&format!("[{}] ", pad.slot), name, &suffix);
     let mut items = Vec::new();
+    let saved = state
+        .paired
+        .as_ref()
+        .and_then(|devices| devices.iter().find(|d| d.id == pad.id));
     if let Some(enabled) = pad.rumble {
         items.push(rumble(icons, port, Some(&id), enabled, !state.read_only));
-        if !state.global_rumble {
-            items.push(info(&icons.info, "Global rumble is off"));
-        }
+    }
+    if let Some(device) = saved {
+        items.extend(keep_awake(icons, port, state, device));
+    }
+    if pad.rumble.is_some() && !state.global_rumble {
+        items.push(info(&icons.info, "Global rumble is off"));
     }
     if pad.layout == Layout::Gamepad {
         let can_rumble = state.global_rumble && pad.rumble == Some(true);
@@ -320,11 +346,8 @@ fn controller(
         };
         items.push(headset(icons, audio, title));
     }
-    if let Some(saved) = &state.paired
-        && let Some(device) = saved.iter().find(|d| d.id == pad.id)
-        && let Some(item) = chatpad(icons, port, state, device)
-    {
-        items.push(item);
+    if let Some(device) = saved {
+        items.extend(chatpad(icons, port, state, device));
     }
     items.push(details(icons, pad, state.channel));
     if !state.read_only {

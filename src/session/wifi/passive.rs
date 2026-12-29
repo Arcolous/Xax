@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// SPDX-FileCopyrightText: 2026 Arcolous <talentboar@proton.me>
+
 //! History for a physical card and a network, independent of Xbox profiles.
 //! The interface watcher is the only writer. No radio or network operations.
 use super::{Bonds, Mac};

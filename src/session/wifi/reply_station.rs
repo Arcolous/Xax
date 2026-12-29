@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// SPDX-FileCopyrightText: 2026 Arcolous <talentboar@proton.me>
+
 //! On some radios an AP entry makes empty replies fast, but its power-save
 //! queue can hold GIP data indefinitely. Keep the port closed and use
 //! the entry only for empty replies. Commands stay in the ordinary
@@ -154,7 +157,7 @@ impl super::super::Client {
                 return Access::Busy;
             }
             if let Some(audio) = &ep.audio {
-                if !audio.capture_only() {
+                if !audio.allows_direct_replies() {
                     return if audio.render_deadline().is_some() {
                         Access::Playback
                     } else {

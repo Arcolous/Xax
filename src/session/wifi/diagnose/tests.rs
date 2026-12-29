@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// SPDX-FileCopyrightText: 2026 Arcolous <talentboar@proton.me>
+
 pub(in crate::session::wifi) use super::enrollment::Finding;
 pub(in crate::session::wifi) use super::evidence::{Goal, Grade};
 use super::{evidence::*, *};

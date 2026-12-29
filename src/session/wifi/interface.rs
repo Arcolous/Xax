@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// SPDX-FileCopyrightText: 2026 Arcolous <talentboar@proton.me>
+
 //! Use a separate AP for hardware ACKs and timed beacons, and a passive
 //! monitor alongside it for Xbox management subtypes and QoS frames.
 //! Only a disconnected station can be reserved for Xbox use.

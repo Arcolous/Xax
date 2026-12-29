@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// SPDX-FileCopyrightText: 2026 Arcolous <talentboar@proton.me>
+
 use super::{Bonds, Client, Clients, Endpoint, Link, Pairing, Session};
 use crate::{
     control_socket, device_name,
@@ -37,6 +40,7 @@ pub(crate) struct PairedDevice {
     pub nickname: Option<String>,
     pub state: PairedState,
     pub rumble: bool,
+    pub accessory_keep_awake: Option<bool>,
     pub chatpad: Option<bool>,
 }
 
@@ -175,6 +179,8 @@ impl Clients {
                     chatpad_enabled: (issuer == Some(crate::trust::Issuer::Unknown))
                         .then_some(client.chatpad == Some(true)),
                     rumble_enabled: state == State::Connected && bonds.rumble_enabled(client.mac),
+                    accessory_keep_awake: (state == State::Connected)
+                        .then(|| bonds.keep_awake_enabled(client.mac)),
                     slot,
                     nickname: bonds
                         .nickname(client.mac)
@@ -239,6 +245,7 @@ impl<R: super::Wireless> Session<'_, R> {
                 nickname: saved.nickname.clone(),
                 state,
                 rumble: !saved.rumble_disabled,
+                accessory_keep_awake: Some(!saved.keep_awake_disabled),
                 chatpad: (bond.issuer == crate::trust::Issuer::Unknown)
                     .then_some(chatpad == Some(true)),
             }

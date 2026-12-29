@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-only
+# SPDX-FileCopyrightText: 2026 Arcolous <talentboar@proton.me>
+
 # --check uses recorded packets only. --vm is for a disposable Linux guest.
 set -euo pipefail
 export LC_ALL=C

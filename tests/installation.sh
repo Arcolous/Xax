@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-only
+# SPDX-FileCopyrightText: 2026 Arcolous <talentboar@proton.me>
+
 # Run the public scripts against a disposable system tree, without USB or root.
 set -euo pipefail
 repo=$(cd -- "$(dirname -- "$0")/.." && pwd)

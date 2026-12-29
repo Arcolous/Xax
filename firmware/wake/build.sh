@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-only
+# SPDX-FileCopyrightText: 2026 Arcolous <talentboar@proton.me>
+
 # Offline cross-build only. No USB access, firmware downloads or installation.
 set -euo pipefail
 export LC_ALL=C

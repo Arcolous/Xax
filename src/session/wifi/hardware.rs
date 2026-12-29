@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// SPDX-FileCopyrightText: 2026 Arcolous <talentboar@proton.me>
+
 //! Select one policy when the radio is discovered. Vendor modules only
 //! consume the device identity and the advertised capabilities. They never
 //! open a socket, probe a card by transmitting, or run on the packet path.

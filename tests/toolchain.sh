@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-only
+# SPDX-FileCopyrightText: 2026 Arcolous <talentboar@proton.me>
+
 # Exercise the release build with isolated toolchains and no network access.
 set -euo pipefail
 repo=$(cd -- "$(dirname -- "$0")/.." && pwd)

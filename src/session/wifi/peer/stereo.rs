@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// SPDX-FileCopyrightText: 2026 Arcolous <talentboar@proton.me>
+
 //! Stereo TX feedback belongs to one controller and one audio endpoint.
 //! The radio's basic rate and the host's queue policy are independent.
 use crate::audio::INTERVAL;

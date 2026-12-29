@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// SPDX-FileCopyrightText: 2026 Arcolous <talentboar@proton.me>
+
 //! Guided diagnostics. Saving a verified card configuration is opt-in.
 //! The offline reader shares the policy engine and evidence reducer only.
 mod air;

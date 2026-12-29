@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// SPDX-FileCopyrightText: 2026 Arcolous <talentboar@proton.me>
+
 //! Passive measurements. The controller schedules its own wake windows.
 //! An input frame can replace a null poll and must count as the same wake.
 use crate::{session::diagnostics::hz, status::WifiPolling};

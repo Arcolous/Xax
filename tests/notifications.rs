@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// SPDX-FileCopyrightText: 2026 Arcolous <talentboar@proton.me>
+
 //! Run the driver's approval test against a private desktop and the real notify-send.
 use nix::unistd::Uid;
 use std::{

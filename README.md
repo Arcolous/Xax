@@ -218,7 +218,7 @@ The Xax icon starts at desktop login. Its badge counts connected controllers. Ch
 - Select a controller to identify it, test rumble or turn it off. **Details** shows signal strength, channel and live input and wake rates when available. With more than four connected devices on one adapter, open **Connected devices** first.
 - Open **Paired devices** under the relevant adapter to manage saved devices even when they’re off. Offline names include the last four digits of the device ID. **Unpair…** asks for confirmation.
 - Choose **Rename…** on a connected or saved device to enter a nickname. Xax uses Zenity or KDialog when available and otherwise opens a terminal. **Clear nickname** restores the model name. The tray updates immediately and the Linux input name changes on reconnect.
-- For a headset attached to a controller, open **Headset** to mute the microphone or speakers. Standalone headsets have their own menu. Checkmarks reflect the headset’s last report. Some models only support the physical controls.
+- For a headset attached to a controller, open **Headset** to mute the microphone or speakers. Standalone headsets have their own menu. Xax silences each checked stream using the headset’s reported mute state. Some models only support the physical controls.
 - **Wi-Fi** controls the computer card and sharing mode. **Diagnostics** works with both USB receivers and Wi-Fi cards. It shows Xax and driver versions, opens **Live status…** in a terminal and offers [guided tests or a read-only report](#diagnose-a-wi-fi-card-or-xbox-receiver).
 
 ### Uncertified devices
@@ -243,7 +243,7 @@ Use `xax --version` to check the installed CLI and `xax status SLOT` to check th
 
 When the automatic Wi-Fi service is waiting, `xax wifi status` and the tray show why. Use `xax status --port wifi:INTERFACE --json` to inspect that card even while an Xbox receiver is in use. A waiting card reports `online: false` with `wifi_service.state`. A failed start also includes `reason` and `retry`.
 
-Slots (1–16) and control IDs can change on reconnect. A slot filter limits the device list while `connected` counts all ready devices on the adapter. Battery percentages are estimates. Audio status indicates whether Xax has opened the desktop streams.
+Slots (1–16) and control IDs can change on reconnect. A slot filter limits the device list while `connected` counts all ready devices on the adapter. Battery percentages are estimates. Audio status shows which desktop streams are available while the wireless headset stream is running. Both directions show as inactive during an idle pause.
 
 A gamepad shows `Starting` (`starting` in JSON) while Xax waits for confirmation that it is active. After Xax verifies encrypted metadata or capabilities, a fresh encrypted full-power status or a valid main report completes setup. Both legacy one-byte status and extended status with optional event records are accepted. Main and overflow input must each fit one unfragmented 64-byte GIP message, including its header. A connected controller can show zero reports until you use a control. Xax retries an unanswered START up to three times at 500 ms intervals. After about two seconds without a response, Xax disconnects that gamepad and records the reason in `xax status SLOT`.
 
@@ -285,7 +285,11 @@ For an offline installation outside SteamOS, install the dependencies and cache 
 
 ## Sleep during play
 
-Xax prevents automatic sleep while you’re using a controller on desktops that honor systemd’s idle lock. It releases the lock after 60 seconds of inactivity or when the last active controller disconnects. You can still suspend manually.
+Xax keeps a wireless controller awake during headset playback, microphone recording and input from attached accessories such as an approved Chatpad. It refreshes that controller’s idle timer at most once a minute while you use the accessory. Leaving an accessory plugged in allows normal automatic shutoff.
+
+To let one controller sleep during accessory use, uncheck **Awake during accessory use** in its tray menu or under **Paired devices**. You can also run `xax keep-awake 1 off` for slot 1. Use `xax keep-awake 1 on` to restore the default. The setting takes effect immediately and stays with the pairing across restarts and slot changes. For an offline controller, replace the slot with its device ID from `xax paired`.
+
+Xax prevents automatic PC sleep while you’re using controller inputs on desktops that honor systemd’s idle lock. It releases the lock after 60 seconds of inactivity or when the last active controller disconnects. You can still suspend manually.
 
 [Controller wake](WIFI.md#wireless-wake) is on by default for compatible original and slim Xbox Wireless Adapters. Leave the adapter in a powered USB port that supports wake. Press the Xbox button on a paired controller to wake the PC from suspend. The light may flash briefly while the controller reconnects.
 
@@ -335,7 +339,9 @@ For an encrypted Identify connection, run `capabilities` before requesting `seri
 
 ## Desktop audio
 
-If capture starts before the volume report, Xax shows read-only defaults of 50% speaker, 50% balance and 100% microphone until the device reports its settings. After a volume report, `xax status SLOT` flags a microphone as stalled after ten seconds without valid capture. The device stays connected and the next valid capture clears the warning.
+After five seconds without desktop playback or recording, Xax pauses the wireless audio stream to avoid sending continuous silent packets. The headset stays available in PipeWire. Playing audio or starting a recording resumes the stream automatically. An app that keeps streaming silent samples still counts as playback. The controller’s keep-awake setting leaves this pause unchanged.
+
+If capture starts before the volume report, Xax shows read-only defaults of 50% speaker, 50% balance and 100% microphone until the device reports its settings. After a volume report, `xax status SLOT` flags a microphone as stalled after ten seconds without valid capture while streaming. The device stays connected and the next valid capture clears the warning.
 
 The system service automatically connects headset audio to the active local user on the primary seat (`seat0`). It waits for login and PipeWire startup, closes the streams on logout, and follows user switches within about a second. Select the headset output and microphone in your desktop sound settings.
 

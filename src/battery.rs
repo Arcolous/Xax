@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// SPDX-FileCopyrightText: 2026 Arcolous <talentboar@proton.me>
+
 //! GIP Status Device reports and their Linux device-scoped power supplies.
 use crate::{
     gip::Identity,

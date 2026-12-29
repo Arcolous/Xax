@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// SPDX-FileCopyrightText: 2026 Arcolous <talentboar@proton.me>
+
 //! Direct USB is opt-in. Verify a supplied local file before opening any
 //! device and keep the verified bytes through reconnects and suspend.
 use crate::{radio, trust};

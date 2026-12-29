@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// SPDX-FileCopyrightText: 2026 Arcolous <talentboar@proton.me>
+
 //! Only USB discovery may select a receiver. Never infer one from a driver
 //! name or let an offline fixture select a live device.
 use super::*;

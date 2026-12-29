@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// SPDX-FileCopyrightText: 2026 Arcolous <talentboar@proton.me>
+
 //! Hardware experiment only. Link the same freestanding listener used for
 //! offline tests into the test executable, never into the installed service.
 mod wow;

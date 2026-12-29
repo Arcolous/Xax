@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// SPDX-FileCopyrightText: 2026 Arcolous <talentboar@proton.me>
+
 //! Exercise protected accessory packets on the same link as a real
 //! gamepad discovery. Only the AP, Linux input devices and PCM pipes
 //! are simulated.
@@ -6,7 +9,7 @@ mod playback;
 use super::*;
 use crate::session::Route;
 use reply_station::Access;
-use std::fs::File;
+use std::{fs::File, io::Write};
 
 fn deliver(
     s: &mut Session<Wifi<Recording>>,
@@ -93,7 +96,7 @@ fn start_headset(
     pn: &mut u64,
     output: u8,
     now: Instant,
-) -> io::Result<()> {
+) -> io::Result<Option<File>> {
     let desc = metadata::class_example("Windows.Xbox.Input.Headset", &[], &[9, output], &[]);
     attach(s, pn, 1, 0x02f6, &desc, now)?;
     audio_tick(s, now)?;
@@ -116,18 +119,92 @@ fn start_headset(
         .get_mut(&1)
         .unwrap();
     let audio = ep.audio.as_mut().unwrap();
-    audio.attach_test_pipes(
-        Some(File::options().write(true).open("/dev/null")?),
-        Some(File::open("/dev/zero")?),
-        now,
-    );
+    let (_, mic) = crate::audio::Microphone::open(now)?;
+    let (playback, speaker) = (output != 0)
+        .then(crate::audio::audio_pipe)
+        .transpose()?
+        .unzip();
+    audio.attach_test_pipes(Some(mic), playback, now);
     deliver(
         s,
         pn,
         &microphone(1, output),
         now + Duration::from_millis(40),
     )?;
-    update(s, now + Duration::from_millis(41))
+    update(s, now + Duration::from_millis(41))?;
+    Ok(speaker)
+}
+
+#[test]
+fn accessory_power_refresh_shares_playback_and_leaves_other_slots_idle() -> io::Result<()> {
+    for delivery in [
+        ControllerDelivery::HostManaged,
+        ControllerDelivery::DriverUapsd,
+    ] {
+        let mut r = radio(RadioPolicy::CARD);
+        let mut s = Session::new(
+            &mut r,
+            false,
+            Instant::now(),
+            Bonds::fixture([FIRST, SECOND]),
+        );
+        let start = two_pads(&mut s, [230; 2])?;
+        let mut pn = 3;
+        let mut speaker = start_headset(&mut s, &mut pn, 16, start)?.unwrap();
+        s.r.peers.get_mut(&1).unwrap().delivery = delivery;
+        s.r.io.frames.take();
+        let samples = [21; 1536];
+        speaker.write_all(&samples)?;
+        let at = Instant::now();
+        s.tick()?;
+        assert!(s.r.peers[&2].pending.borrow().is_empty());
+        s.wifi_packet(&mut packet(FIRST, 0x11c8, &[1, 0]), at)?;
+        let mut frames = s.r.io.frames.take();
+        assert_eq!(frames.len(), 1);
+        let (header, body) = frames[0].split_first_chunk_mut::<26>().unwrap();
+        let key = ccmp::Key::new(&[9; 16], 1)?;
+        let (_, data) = key.open(header, body).unwrap();
+        let (render, rest) = gip::Frame::decode(data).unwrap();
+        assert_eq!((render.command, render.flags), (0x60, SYSTEM | 1));
+        assert_eq!(render.payload, samples);
+        assert!(matches!(rest, [5, SYSTEM, _, 1, 3]));
+        let stats = s.r.peers[&1].audio.get();
+        assert_eq!(
+            (stats.submitted, stats.dropped(), stats.with_rumble),
+            (1, 0, 0)
+        );
+        assert!(s.r.peers[&1].pending.borrow().is_empty());
+        assert!(
+            s.clients.0[&1].endpoints[&0]
+                .pad
+                .as_ref()
+                .unwrap()
+                .last_activity()
+                .is_none()
+        );
+
+        // On idle, STOP only the expansion. Wake it on new desktop data
+        // before allowing the next period to use the command path.
+        let idle = start + Duration::from_secs(6);
+        audio_tick(&mut s, idle)?;
+        assert!(s.clients.0[&1].reply_access() == Access::Input);
+        drain_at(&mut s, 1, idle)?;
+        speaker.write_all(&samples)?;
+        let wake = idle + crate::audio::INTERVAL;
+        audio_tick(&mut s, wake)?;
+        assert!(s.clients.0[&1].reply_access() == Access::Busy);
+        drain_at(&mut s, 1, wake)?;
+        let mut frames = s.r.io.frames.take();
+        assert_eq!(frames.len(), 2);
+        for (frame, state) in frames.iter_mut().zip([1, 0]) {
+            let (header, body) = frame.split_first_chunk_mut::<26>().unwrap();
+            let (_, command) = key.open(header, body).unwrap();
+            assert!(matches!(command, [5, 0x21, _, 1, value] if *value == state));
+        }
+        assert!(s.clients.0.values().all(crate::session::Client::connected));
+        s.r.close_reply_station()?;
+    }
+    Ok(())
 }
 
 #[test]
@@ -325,11 +402,12 @@ fn stereo_keeps_the_command_path_until_unplug_and_does_not_block_the_other_playe
         update(&mut s, start)?;
     }
     let mut pn = 3;
-    start_headset(&mut s, &mut pn, 16, start)?;
+    let mut speaker = start_headset(&mut s, &mut pn, 16, start)?.unwrap();
     assert!(s.clients.0[&1].reply_access() == Access::Playback);
     let changes = s.r.io.async_stations.lock().unwrap().len();
     for n in 0..100u8 {
         let t = 64 + 8 * u64::from(n);
+        speaker.write_all(&[n; 1536])?;
         audio_tick(&mut s, at(t))?;
         if n == 5 {
             s.r.gip(

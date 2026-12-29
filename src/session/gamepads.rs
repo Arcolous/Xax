@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// SPDX-FileCopyrightText: 2026 Arcolous <talentboar@proton.me>
+
 //! Move only neutral uinput handles between exclusive owners of the same
 //! radio profile. Active controllers write directly to uinput as usual.
 use super::{Bond, Identity, MAX_SLOTS, Mac, PausedPad, Session, Wireless};

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// SPDX-FileCopyrightText: 2026 Arcolous <talentboar@proton.me>
+
 use crate::{radio::handoff::Beacon, wire};
 
 // Same layout as firmware/wake/usb.h. Build a synthetic association on

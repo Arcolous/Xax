@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// SPDX-FileCopyrightText: 2026 Arcolous <talentboar@proton.me>
+
 //! Bounded local command channel for adapters and accessories.
 use nix::{
     sys::socket::{getsockopt, sockopt::PeerCredentials},

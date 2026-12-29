@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// SPDX-FileCopyrightText: 2026 Arcolous <talentboar@proton.me>
+
 //! Select one radio identity without merging or copying its credentials.
 use super::{Bonds, Mac, Mode, Start, passive};
 pub(super) use crate::session::channels::Channel;

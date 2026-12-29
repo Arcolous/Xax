@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// SPDX-FileCopyrightText: 2026 Arcolous <talentboar@proton.me>
+
 use std::{
     borrow::Cow,
     sync::{
@@ -15,6 +18,8 @@ pub const EXTENDED_TIMEOUT: Duration = Duration::from_millis(300);
 // 8 ms wake. Retain an overall limit as well as the idle timeout.
 pub const TELEMETRY_LIMIT: Duration = Duration::from_secs(30);
 pub const KEEPALIVE: u8 = 0x1f;
+// Set Device State (0x05) payload that resets the wireless idle timer.
+pub const FULL_POWER: u8 = 3;
 const INITIAL: u8 = 0x40;
 const FRAGMENT: u8 = 0x80;
 const ACK_INTERVAL: Duration = Duration::from_millis(100);

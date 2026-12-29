@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// SPDX-FileCopyrightText: 2026 Arcolous <talentboar@proton.me>
+
 //! Xbox One input reports and per-controller uinput devices.
 use crate::controls::Controls;
 use crate::metadata::{DLI_BYTES, Layout, Paddles, Profile, SHARE_BYTES};

@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
+// SPDX-FileCopyrightText: 2026 Arcolous <talentboar@proton.me>
+
 // Verify each bus access of the RAM test without a receiver or cross compiler.
 #include <assert.h>
 #include "../firmware/wake/usb.h"

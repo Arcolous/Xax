@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// SPDX-FileCopyrightText: 2026 Arcolous <talentboar@proton.me>
+
 //! Per-station power saving for a shared radio. No profile changes.
 use super::{Attributes, IFINDEX, IFTYPE, Nl80211, STATION, WIPHY, invalid, number, query};
 use std::io;
