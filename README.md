@@ -107,9 +107,9 @@ Xax reports P1–P4 as Linux `BTN_GRIPR`, `BTN_GRIPR2`, `BTN_GRIPL` and `BTN_GRI
 | Xbox One Chat Headset | Mono audio and volume reporting | **Simulated** — audio setup and volume reports |
 | Xbox Controller Headset (`045e:02f6`, 3.5 mm jack) | 48 kHz stereo playback, 24 kHz microphone and mixer controls | **Hardware** — hot-plug, stereo playback, desktop detection and mixer changes on Series X\|S. Microphone samples verified in simulation. |
 | Xbox One Stereo Headset Adapter with a headset | [Headset audio](#desktop-audio) and mixer controls | **Shared** — playback, microphone and mixer tests |
-| Racing wheel and pedals | Steering, pedals and [force feedback](#battery-and-accessory-controls) on compatible wheels | **Shared** — wheel input and force feedback tests |
+| Racing wheel and pedals | Steering, pedals, connection state, [angle adjustment and force feedback](#battery-and-accessory-controls) on compatible wheels | **Shared** — wheel input, configuration and force feedback tests |
 | Flight stick | Stick, throttle, buttons and [LED controls](#battery-and-accessory-controls) | **Shared** — axis and button tests |
-| Arcade stick | Stick and buttons | **Shared** — axis and button tests |
+| Arcade stick | Stick, buttons and advertised button information | **Shared** — axis, button and descriptor tests |
 | Navigation controller | D-pad and buttons | **Shared** — navigation input tests |
 
 ### Manual dependency installation
@@ -245,7 +245,7 @@ When the automatic Wi-Fi service is waiting, `xax wifi status` and the tray show
 
 Slots (1–16) and control IDs can change on reconnect. A slot filter limits the device list while `connected` counts all ready devices on the adapter. Battery percentages are estimates. Audio status indicates whether Xax has opened the desktop streams.
 
-A gamepad shows `Starting` (`starting` in JSON) while Xax waits for confirmation that it is active. After Xax verifies encrypted metadata or capabilities, a fresh four-byte encrypted Active status or a valid main report completes setup. A connected controller can show zero reports until you use a control. Xax retries an unanswered START up to three times at 500 ms intervals. After about two seconds without a response, Xax disconnects that gamepad and records the reason in `xax status SLOT`.
+A gamepad shows `Starting` (`starting` in JSON) while Xax waits for confirmation that it is active. After Xax verifies encrypted metadata or capabilities, a fresh encrypted full-power status or a valid main report completes setup. Both legacy one-byte status and extended status with optional event records are accepted. Main and overflow input must each fit one unfragmented 64-byte GIP message, including its header. A connected controller can show zero reports until you use a control. Xax retries an unanswered START up to three times at 500 ms intervals. After about two seconds without a response, Xax disconnects that gamepad and records the reason in `xax status SLOT`.
 
 Each connection starts with fresh signal and input readings. Unavailable values appear as `null` in JSON.
 
@@ -312,17 +312,30 @@ For the running Wi-Fi service, use `xax test-triggers` and tap A on a rumble-ena
 
 Run `upower -d` for battery status or `upower --monitor-detail` for updates. The four levels are estimates (5%, 25%, 50% and 85%). Charging is reported separately. Battery reporting and Chatpad input require writable `/dev/uhid`.
 
-Use the Control ID shown by `xax status` as the accessory address. Run `xax control ADDRESS` followed by a command below.
+Use the Control ID shown by `xax status` as the controller or accessory address. Run `xax control ADDRESS` followed by a command below. For example, `xax control 1234.1.0 capabilities` reads the primary controller's extended command bitmap.
 
 | Command | What it does |
 | --- | --- |
+| `capabilities` | Read the extended command bitmap in wire order. Xax reuses the current connection's response when available. |
+| `serial` | Request the serial number if advertised. This identifier is private. |
+| `telemetry` | Request advertised telemetry and list hexadecimal tags with their numeric values. |
+| `vendor [HEX_TYPE]` | List the advertised vendor message contracts or read the most recent custom bytes for one upstream type, such as `20` or `26`. |
+| `full-power` | Reset the connected wireless device's idle timer once. |
+| `reset` | Request a device restart. This interrupts the connection and keeps the pairing. |
+| `buttons` | Show the navigation role of each arcade button. The 16-byte arcade layout supports navigation and configured axes. The full layout also reports individual button bits. |
+| `wheel` | Show the steering range, current angle, power, pedals, handbrake and shifter connections. |
+| `angle DEGREES` | Request a steering angle in the wheel's advertised software range. Read `wheel` again for the actual setting. |
 | `leds [INDEX]` | List flight-stick LEDs or inspect one LED's type and limits. |
 | `led GAIN [INDEX A B C]...` | Set global brightness and optional per-LED values. RGB LEDs take red, green and blue intensities. |
 | `mixer [FIELD VALUE]` | Show headset settings or change a writable field such as `speaker`, `microphone`, `balance`, `sidetone`, `speaker-mute` or `microphone-mute`. |
 | `force [AXIS SIGNED_PERMILLE MILLISECONDS]` | List wheel force axes or apply a timed force to one axis. Use zero force to stop it. |
 | `power [LEVEL]` | Read or set wheel force-feedback power (0–255). |
 
+For an encrypted Identify connection, run `capabilities` before requesting `serial` or `telemetry` from the controller. Xax sends neither query automatically. Serial numbers, telemetry and vendor data stay out of public status and session logs. When a DLI report contains a full timestamp, `vendor 20` shows the raw counter and its change in device ticks. The driver measures delivery times with the host clock.
+
 ## Desktop audio
+
+If capture starts before the volume report, Xax shows read-only defaults of 50% speaker, 50% balance and 100% microphone until the device reports its settings. After a volume report, `xax status SLOT` flags a microphone as stalled after ten seconds without valid capture. The device stays connected and the next valid capture clears the warning.
 
 The system service automatically connects headset audio to the active local user on the primary seat (`seat0`). It waits for login and PipeWire startup, closes the streams on logout, and follows user switches within about a second. Select the headset output and microphone in your desktop sound settings.
 
@@ -364,10 +377,9 @@ See [TEST.md](TEST.md#running-the-tests) for the automated suite and Linux integ
 ```
 Copyright (C) 2026 Arcolous
 
-This program is free software: you can redistribute it and/or modify
-it under the terms of the GNU General Public License as published by
-the Free Software Foundation, either version 3 of the License, or
-(at your option) any later version.
+This program is free software: you can redistribute it and/or modify 
+it under the terms of the GNU General Public License as published by 
+the Free Software Foundation, version 3.  
 
 This program is distributed in the hope that it will be useful,
 but WITHOUT ANY WARRANTY; without even the implied warranty of

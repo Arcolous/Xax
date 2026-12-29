@@ -810,13 +810,182 @@ fn pending_rumble_uses_the_latest_levels_and_never_replays_an_expired_pulse() ->
             expected
         );
     }
-    s.r.gip(1, FIRST, true, &play(0, 8))?;
+    s.r.gip(1, FIRST, true, &play(gip::ACME, 8))?;
     s.r.peers
         .get_mut(&1)
         .unwrap()
         .respond(&s.r.io, later, false, false)?;
     assert!(s.r.peers[&1].pending.borrow().is_empty());
     assert!(s.r.io.frames.borrow().iter().all(|frame| frame[0] == 0xc8));
+    Ok(())
+}
+
+#[test]
+fn sequenced_motors_commit_only_successful_writes_including_stereo_pairs() -> io::Result<()> {
+    use crate::session::{Endpoint, Route};
+    let mut radio = Wifi::new(AP, vec![36], Recording::default());
+    let mut s = Session::new(&mut radio, false, Instant::now(), Bonds::fixture([FIRST]));
+    connect(&mut s, 1, FIRST, 1)?;
+    let now = Instant::now();
+    s.expire_wifi(now)?;
+    let io = &s.r.io;
+    io.frames.borrow_mut().clear();
+    let peer = s.r.peers.get_mut(&1).unwrap();
+    let blob = metadata::class_example(
+        "Windows.Xbox.Input.Gamepad",
+        &[],
+        &[],
+        &[(32, 14, 16), (9, 9, 0x0e)],
+    );
+    let mut ep = Endpoint {
+        messages: metadata::parse(&blob, (1, 2), (1, 0)).unwrap().1,
+        ..Default::default()
+    };
+    let motor = |peer: &peer::Peer, ep: &mut Endpoint, level: u8| {
+        let route = Route {
+            id: 1,
+            index: 0,
+            transmit: &|data, delivery| peer.enqueue(AP, true, data, delivery, now),
+        };
+        ep.send(
+            &route,
+            9,
+            0,
+            &[0, 15, 0, 0, level, 0, u8::from(level != 0), 0, 0],
+        )
+    };
+    let check = |seq, level| -> io::Result<()> {
+        let mut frame = io.frames.borrow_mut().pop().unwrap();
+        let (header, body) = frame.split_first_chunk_mut::<26>().unwrap();
+        let (_, data) = ccmp::Key::new(&[1; 16], 1)?.open(header, body).unwrap();
+        assert_eq!(
+            data.last_chunk::<13>().unwrap(),
+            &[
+                9,
+                gip::ACME,
+                seq,
+                9,
+                0,
+                15,
+                0,
+                0,
+                level,
+                0,
+                u8::from(level != 0),
+                0,
+                0
+            ]
+        );
+        Ok(())
+    };
+
+    motor(peer, &mut ep, 10)?;
+    peer.respond(io, now, false, false)?;
+    check(1, 10)?;
+    motor(peer, &mut ep, 20)?;
+    io.error.set(Some(nix::libc::ENOBUFS));
+    peer.respond(io, now, false, false)?;
+    for level in 21..=40 {
+        motor(peer, &mut ep, level)?;
+    }
+    peer.respond(io, now, false, false)?;
+    check(2, 40)?;
+    motor(peer, &mut ep, 50)?;
+    peer.respond(io, now + Duration::from_secs(1), false, false)?;
+    assert!(peer.pending.borrow().is_empty());
+
+    let stereo = gip::packet(0x60, SYSTEM | 1, 1, &[0; 1536]);
+    peer.queue_at(AP, true, &stereo, now)?;
+    motor(peer, &mut ep, 60)?;
+    motor(peer, &mut ep, 61)?;
+    peer.respond(io, now, false, false)?;
+    check(3, 61)?;
+    assert_eq!(peer.audio.get().with_rumble, 1);
+    motor(peer, &mut ep, 0)?;
+    peer.respond(io, now, false, false)?;
+    check(4, 0)?;
+    ep.motor_sequence
+        .as_ref()
+        .unwrap()
+        .store(255, std::sync::atomic::Ordering::Relaxed);
+    motor(peer, &mut ep, 0)?;
+    peer.respond(io, now, false, false)?;
+    check(1, 0)?;
+    Ok(())
+}
+
+#[test]
+fn extended_response_budget_begins_at_the_successful_wake() -> io::Result<()> {
+    use nix::{fcntl::OFlag, unistd::pipe2};
+    use std::{fs::File, io::Read};
+    let mut radio = Wifi::new(AP, vec![36], Recording::default());
+    let mut s = Session::new(&mut radio, false, Instant::now(), Bonds::fixture([FIRST]));
+    connect(&mut s, 1, FIRST, 1)?;
+    let peer = s.r.peers.get_mut(&1).unwrap();
+    let ep = s
+        .clients
+        .0
+        .get_mut(&1)
+        .unwrap()
+        .endpoints
+        .get_mut(&0)
+        .unwrap();
+    ep.extended.advertised = true;
+    ep.extended.capabilities = Some([0x11; 32]);
+    let (r, w) = pipe2(OFlag::O_CLOEXEC | OFlag::O_NONBLOCK)?;
+    let at = Instant::now();
+    let route = crate::session::Route {
+        id: 1,
+        index: 0,
+        transmit: &|data, delivery| peer.enqueue(AP, true, data, delivery, at),
+    };
+    ep.control_request(&route, File::from(w), "serial", at);
+    assert!(!ep.extended.awaiting_response());
+    s.r.io.error.set(Some(nix::libc::ENOBUFS));
+    peer.respond(&s.r.io, at + Duration::from_millis(50), false, false)?;
+    assert!(!ep.extended.awaiting_response());
+    peer.respond(&s.r.io, at + Duration::from_millis(200), false, false)?;
+    ep.extended
+        .expire(at + Duration::from_millis(350), &mut ep.rx);
+    assert!(ep.extended.awaiting_response());
+    ep.extended
+        .expire(at + Duration::from_millis(500), &mut ep.rx);
+    assert!(!ep.extended.awaiting_response());
+    let mut reply = String::new();
+    File::from(r).read_to_string(&mut reply)?;
+    assert!(reply.contains("timed out"));
+    Ok(())
+}
+
+#[test]
+fn sleeping_peer_discards_expired_queries_but_keeps_setup_commands() -> io::Result<()> {
+    let mut radio = Wifi::new(AP, vec![36], Recording::default());
+    let mut s = Session::new(&mut radio, false, Instant::now(), Bonds::fixture([FIRST]));
+    connect(&mut s, 1, FIRST, 1)?;
+    let peer = s.r.peers.get_mut(&1).unwrap();
+    let now = Instant::now();
+    for command in [0, 1, 4] {
+        peer.enqueue(
+            AP,
+            true,
+            &[gip::EXTENDED, SYSTEM, 1, 1, command],
+            gip::Delivery::Query {
+                expires: now + gip::EXTENDED_TIMEOUT,
+                sent: Default::default(),
+            },
+            now,
+        )?;
+    }
+    let setup = [gip::EXTENDED, SYSTEM | gip::ACME, 2, 1, 0];
+    peer.queue_at(AP, true, &setup, now)?;
+    peer.respond(&s.r.io, now + gip::EXTENDED_TIMEOUT, false, false)?;
+    assert!(peer.pending.borrow().is_empty());
+    let mut sent = s.r.io.frames.borrow_mut().pop().unwrap();
+    let (header, body) = sent.split_first_chunk_mut::<26>().unwrap();
+    assert_eq!(
+        ccmp::Key::new(&[1; 16], 1)?.open(header, body).unwrap().1,
+        setup
+    );
     Ok(())
 }
 

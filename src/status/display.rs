@@ -347,6 +347,22 @@ impl Endpoint {
                 state(a.playback),
                 state(a.microphone)
             )?;
+            if a.missing_volume {
+                writeln!(
+                    out,
+                    "      Volume       Missing report · using read-only defaults"
+                )?;
+                writeln!(
+                    out,
+                    "                   Speaker 50% · Balance 50% · Microphone 100%"
+                )?;
+            }
+            if a.microphone_stalled {
+                writeln!(
+                    out,
+                    "      Microphone   Stalled · no valid capture for 10 seconds"
+                )?;
+            }
         }
         if let Some(id) = &self.control_id {
             writeln!(out, "      Control ID   {id}")?;

@@ -257,7 +257,17 @@ pub trait Wireless {
         Ok(())
     }
     fn install_key(&mut self, id: u8, key: &[u8; 16], pn: u64) -> io::Result<()>;
-    fn gip(&self, id: u8, peer: Mac, secure: bool, data: &[u8]) -> io::Result<()>;
+    fn gip(&self, id: u8, peer: Mac, secure: bool, data: &[u8]) -> io::Result<()> {
+        self.submit_gip(id, peer, secure, data, crate::gip::Delivery::Ordinary)
+    }
+    fn submit_gip(
+        &self,
+        id: u8,
+        peer: Mac,
+        secure: bool,
+        data: &[u8],
+        delivery: crate::gip::Delivery,
+    ) -> io::Result<()>;
 }
 
 impl Wireless for Radio<'_> {
@@ -346,11 +356,20 @@ impl Wireless for Radio<'_> {
         Ok(true)
     }
 
-    fn gip(&self, id: u8, peer: Mac, secure: bool, data: &[u8]) -> io::Result<()> {
+    fn submit_gip(
+        &self,
+        id: u8,
+        peer: Mac,
+        secure: bool,
+        data: &[u8],
+        delivery: crate::gip::Delivery,
+    ) -> io::Result<()> {
         let control = if secure { 0x4288 } else { 0x0288 };
         let mut header = wire::frame(control, self.mac, peer, &[0, 0]);
         header[2] = 144;
-        Station::new(id)?.transmit(self.bus, header, data)
+        Station::new(id)?.transmit(self.bus, header, data)?;
+        delivery.submitted(std::time::Instant::now());
+        Ok(())
     }
 }
 

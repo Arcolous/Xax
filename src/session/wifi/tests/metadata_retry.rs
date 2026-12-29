@@ -7,7 +7,7 @@ fn tick(s: &mut Sim<'_>, now: Instant) -> io::Result<()> {
     let route = crate::session::Route {
         id: 1,
         index: 0,
-        transmit: &|data| s.r.gip(1, FIRST, true, data),
+        transmit: &|data, delivery| s.r.submit_gip(1, FIRST, true, data, delivery),
     };
     let client = s.clients.0.get_mut(&1).unwrap();
     client

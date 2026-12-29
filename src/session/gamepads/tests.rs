@@ -193,7 +193,9 @@ fn device_survives_a_separate_holder_process() -> io::Result<()> {
     let (owner, mut devices) = receive(&client)?;
     assert_eq!(owner, radio);
     assert_eq!(devices.len(), 1);
-    devices[0].pad.guide(true)?;
+    devices[0]
+        .pad
+        .auxiliary(crate::gamepad::AuxiliaryInput::Guide(true))?;
     assert!(reader.recv(&mut [0; 128])? > 0);
     Ok(())
 }

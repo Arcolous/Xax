@@ -29,6 +29,10 @@ pub struct Battery {
 pub struct Audio {
     pub microphone: bool,
     pub playback: bool,
+    #[serde(default)]
+    pub missing_volume: bool,
+    #[serde(default)]
+    pub microphone_stalled: bool,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

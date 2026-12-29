@@ -1,5 +1,219 @@
 use super::*;
 
+fn start_gamepad(s: &mut Session<Wifi<Recording>>, version: u8, metadata: &[u8]) -> io::Result<()> {
+    let identity = hello(0, 0x045e, 0x0b12, [5, 9, 2709, 0]);
+    let identify = gip::packet(4, SYSTEM, 2, metadata);
+    begin_discovery_for(s, 1, FIRST, 9, version, &identity, &identify)?;
+    drain(s, 1)?;
+    let response = if version == 1 {
+        identify
+    } else {
+        capabilities_reply()
+    };
+    s.wifi_packet(&mut encrypted(FIRST, 9, 1, &response), Instant::now())?;
+    drain(s, 1)?;
+    assert!(s.clients.0[&1].endpoints[&0].start_request.is_some());
+    Ok(())
+}
+
+#[test]
+fn event_status_confirms_both_protected_start_paths_without_reporting_input() -> io::Result<()> {
+    for version in [1, 2] {
+        let mut radio = Wifi::new(AP, vec![44], Recording::default());
+        let mut s = Session::new(&mut radio, false, Instant::now(), Bonds::fixture([FIRST]));
+        start_gamepad(&mut s, version, &metadata::series_example((5, 9), true))?;
+        let mut status = [0; 35];
+        status[..6].copy_from_slice(&[0x8b, 2, 0, 0, 1, 0x42]);
+        let mut inconsistent = status;
+        inconsistent[4] = 4;
+        let mut pn = 1;
+        for invalid in [
+            gip::packet(3, SYSTEM, 2, &[0x8b, 0]),
+            gip::packet(3, SYSTEM, 3, &status[..4]),
+            gip::packet(3, SYSTEM, 4, &status[..34]),
+            gip::packet(3, SYSTEM, 5, &inconsistent),
+            gip::packet(3, SYSTEM | 1, 6, &status),
+            // A reassembled status is not a single primary status packet.
+            [vec![3, SYSTEM | 0xc0, 7, 35, 35], status.to_vec()].concat(),
+            vec![3, SYSTEM | 0x80, 7, 0, 35],
+        ] {
+            pn += 1;
+            s.wifi_packet(&mut encrypted(FIRST, 9, pn, &invalid), Instant::now())?;
+            assert!(!s.clients.0[&1].connected());
+            assert!(s.clients.0[&1].endpoints[&0].battery.status().is_none());
+        }
+        // Activity is clear on a resting pad. Full power is sufficient.
+        let active = gip::packet(3, SYSTEM | gip::ACME, 8, &status);
+        s.wifi_packet(&mut encrypted(FIRST, 9, pn + 1, &active), Instant::now())?;
+        drain(&mut s, 1)?;
+        let client = &s.clients.0[&1];
+        assert!(client.gamepad_ready() && !client.input_ready());
+        assert_eq!(client.rx_stats.report_count(), 0);
+        assert_eq!(client.endpoints[&0].battery.status().unwrap().percent, 85);
+
+        // Legacy status still updates the battery during play.
+        let legacy = gip::packet(3, SYSTEM, 9, &[0x86]);
+        s.wifi_packet(&mut encrypted(FIRST, 9, pn + 2, &legacy), Instant::now())?;
+        assert_eq!(
+            s.clients.0[&1].endpoints[&0]
+                .battery
+                .status()
+                .unwrap()
+                .percent,
+            50
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn legacy_active_confirms_only_an_authenticated_primary_start() -> io::Result<()> {
+    for version in [1, 2] {
+        let mut radio = Wifi::new(AP, vec![44], Recording::default());
+        let mut s = Session::new(&mut radio, false, Instant::now(), Bonds::fixture([FIRST]));
+        start_gamepad(
+            &mut s,
+            version,
+            &metadata::gamepad_example((5, 9), 14, false),
+        )?;
+        let active = gip::packet(3, SYSTEM, 7, &[0x86]);
+        for mut invalid in [
+            packet(FIRST, 0x1188, &active),
+            encrypted(FIRST, 9, 1, &active),
+            encrypted(FIRST, 9, 2, &gip::packet(3, SYSTEM | 1, 7, &[0x86])),
+            encrypted(FIRST, 9, 3, &[3, 0xe0, 7, 1, 1, 0x86, 3, 0xa0, 7, 0, 1]),
+        ] {
+            s.wifi_packet(&mut invalid, Instant::now())?;
+            assert!(!s.clients.0[&1].gamepad_ready());
+        }
+        s.wifi_packet(&mut encrypted(FIRST, 9, 4, &active), Instant::now())?;
+        let client = &s.clients.0[&1];
+        assert!(client.gamepad_ready() && !client.input_ready());
+        assert_eq!(client.endpoints[&0].battery.status().unwrap().percent, 50);
+    }
+    Ok(())
+}
+
+#[test]
+fn input_must_fit_one_64_byte_message_before_and_after_start() -> io::Result<()> {
+    for version in [1, 2] {
+        let mut radio = Wifi::new(AP, vec![44], Recording::default());
+        let mut s = Session::new(&mut radio, false, Instant::now(), Bonds::fixture([FIRST]));
+        start_gamepad(
+            &mut s,
+            version,
+            &metadata::gamepad_example((5, 9), 65, false),
+        )?;
+        let mut pn = 1;
+        for phase in 0..2 {
+            for invalid in [
+                [
+                    vec![32, 0xc0, 2, 14, 14],
+                    vec![0; 14],
+                    vec![32, 0x80, 2, 0, 14],
+                ]
+                .concat(),
+                gip::packet(32, 0, 3, &[0; 61]),
+                [vec![32, 0, 4, 0xbc, 0x80, 0], vec![0; 60]].concat(),
+            ] {
+                pn += 1;
+                s.wifi_packet(&mut encrypted(FIRST, 9, pn, &invalid), Instant::now())?;
+                let client = &s.clients.0[&1];
+                assert_eq!(client.rx_stats.report_count(), phase);
+                assert_eq!(client.gamepad_ready(), phase != 0);
+            }
+            // The limit is per message, even with another message in this packet.
+            let mut valid = gip::packet(32, 0, 5, &[0; 60]);
+            valid.extend(gip::packet(7, SYSTEM, 6, &[1, 0x5b]));
+            pn += 1;
+            s.wifi_packet(&mut encrypted(FIRST, 9, pn, &valid), Instant::now())?;
+            assert_eq!(s.clients.0[&1].rx_stats.report_count(), phase + 1);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn early_controls_are_bound_to_one_protected_start() -> io::Result<()> {
+    let mut radio = Wifi::new(AP, vec![44], Recording::default());
+    let mut s = Session::new(&mut radio, false, Instant::now(), Bonds::fixture([FIRST]));
+    let blob = metadata::series_example((5, 9), true);
+    start_gamepad(&mut s, 2, &blob)?;
+    let guide = gip::packet(7, SYSTEM, 1, &[1, 0x5b]);
+    for mut invalid in [
+        packet(FIRST, 0x1188, &guide),
+        encrypted(FIRST, 9, 1, &guide), // already consumed by Get Capabilities
+        encrypted(FIRST, 9, 2, &gip::packet(0x0c, 0, 1, &[0; 17])),
+        encrypted(FIRST, 9, 3, &gip::packet(0x26, 0, 1, &[0; 18])),
+    ] {
+        s.wifi_packet(&mut invalid, Instant::now())?;
+    }
+    assert!(s.clients.0[&1].endpoints[&0].startup_inputs.is_empty());
+    for seq in 1..=40 {
+        let data = gip::packet(7, SYSTEM, seq, &[seq % 2, 0x5b]);
+        let mut frame = encrypted(FIRST, 9, u64::from(seq) + 3, &data);
+        s.wifi_packet(&mut frame, Instant::now())?;
+    }
+    let ep = &s.clients.0[&1].endpoints[&0];
+    assert!(ep.starting_gamepad() && ep.pad.is_none());
+    assert_eq!(ep.startup_inputs.len(), 32);
+
+    // A power-off status with five events cancels this START. No input
+    // from this connection can appear on the next one.
+    let mut off = [0; 55];
+    off[..5].copy_from_slice(&[0x08, 3, 0, 0, 5]);
+    let status = gip::packet(3, SYSTEM, 41, &off);
+    s.wifi_packet(&mut encrypted(FIRST, 9, 44, &status), Instant::now())?;
+    assert!(!s.clients.0.contains_key(&1));
+    start_gamepad(&mut s, 2, &blob)?;
+    let active = gip::packet(3, SYSTEM, 2, &[0x80, 0, 0, 0]);
+    s.wifi_packet(&mut encrypted(FIRST, 9, 2, &active), Instant::now())?;
+    let ep = s
+        .clients
+        .0
+        .get_mut(&1)
+        .unwrap()
+        .endpoints
+        .get_mut(&0)
+        .unwrap();
+    assert!(ep.pad.as_mut().unwrap().take_events().is_empty());
+    Ok(())
+}
+
+#[test]
+fn variable_input_lengths_work_from_the_first_protected_report() -> io::Result<()> {
+    for (blob, min, max) in [
+        (metadata::gamepad_example((5, 9), 18, false), 14, 18),
+        (metadata::series_example((5, 9), true), 40, 44),
+    ] {
+        for version in [1, 2] {
+            for at_rest in [false, true] {
+                let mut radio = Wifi::new(AP, vec![44], Recording::default());
+                let mut s =
+                    Session::new(&mut radio, false, Instant::now(), Bonds::fixture([FIRST]));
+                start_gamepad(&mut s, version, &blob)?;
+                if at_rest {
+                    let status = gip::packet(3, SYSTEM, 2, &[0x80, 0, 0, 0]);
+                    s.wifi_packet(&mut encrypted(FIRST, 9, 2, &status), Instant::now())?;
+                }
+                for (i, len) in [min, max - 1, max, min + 1].into_iter().enumerate() {
+                    let input = gip::packet(0x20, 0, i as u8 + 1, &vec![0; len]);
+                    s.wifi_packet(
+                        &mut encrypted(FIRST, 9, i as u64 + 3, &input),
+                        Instant::now(),
+                    )?;
+                    let client = &s.clients.0[&1];
+                    assert!(client.input_ready());
+                    let stats = client.wireless(Instant::now());
+                    assert_eq!(stats.input_reports, i as u64 + 1);
+                    assert!(stats.input_size_mismatch.is_none());
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 #[test]
 fn extended_gamepad_requires_v2_and_both_command_lists() -> io::Result<()> {
     for (version, missing) in [(1, None), (2, Some(2)), (2, Some(3))] {
@@ -40,7 +254,7 @@ fn extended_gamepad_requires_v2_and_both_command_lists() -> io::Result<()> {
         assert!(s.clients.0[&1].endpoints[&0].pad.is_none());
         s.wifi_packet(&mut encrypted(FIRST, 9, 3, &identify), Instant::now())?;
         drain(&mut s, 1)?;
-        let short = gip::packet(3, SYSTEM, 2, &[0x80]);
+        let short = gip::packet(3, SYSTEM, 2, &[0x80, 0]);
         s.wifi_packet(&mut encrypted(FIRST, 9, 4, &short), Instant::now())?;
         assert!(!s.clients.0[&1].connected());
         let status = gip::packet(3, SYSTEM, 3, &[0x80, 0, 0, 0]);
@@ -85,7 +299,9 @@ fn extended_gamepad_connects_at_rest_and_acknowledges_idle_requests() -> io::Res
     assert!(matches!(&command(&s)?[..], [0x1e, 0x30, _, 1, 0]));
     assert!(s.r.peers[&1].pending.borrow().is_empty());
 
-    let caps = capabilities_reply();
+    let mut caps = capabilities_reply();
+    caps[37] = 0x80;
+    let expected_map: [u8; 32] = caps[6..].try_into().unwrap();
     let input = gip::packet(0x20, 0, 1, &[0; 44]);
     let mut tampered = encrypted(FIRST, 9, 1, &caps);
     *tampered.last_mut().unwrap() ^= 1;
@@ -142,7 +358,9 @@ fn extended_gamepad_connects_at_rest_and_acknowledges_idle_requests() -> io::Res
     assert_eq!(s.r.peers[&1].pending.borrow().len(), 1);
     pn += 1;
     s.wifi_packet(&mut encrypted(FIRST, 9, pn, &caps), Instant::now())?;
-    assert!(s.clients.0[&1].endpoints[&0].capabilities_error.is_none());
+    let ep = &s.clients.0[&1].endpoints[&0];
+    assert!(ep.capabilities_error.is_none());
+    assert_eq!(ep.extended.capabilities, Some(expected_map));
     assert_eq!(
         command(&s)?,
         [1, SYSTEM, 1, 9, 0, 0x1e, SYSTEM, 34, 0, 0, 0, 0, 0]
@@ -154,7 +372,7 @@ fn extended_gamepad_connects_at_rest_and_acknowledges_idle_requests() -> io::Res
     s.wifi_packet(&mut packet(FIRST, 0x1188, &active), Instant::now())?;
     s.wifi_packet(&mut encrypted(FIRST, 9, pn, &active), Instant::now())?;
     for data in [
-        gip::packet(3, SYSTEM, 2, &[0x80]),
+        gip::packet(3, SYSTEM, 2, &[0x80, 0]),
         gip::packet(3, SYSTEM, 2, &[0x80, 0, 0, 0, 0]),
         gip::packet(3, SYSTEM | 1, 2, &[0x80, 0, 0, 0]),
         gip::packet(3, SYSTEM, 2, &[0x40, 0, 0, 0]),
@@ -162,7 +380,8 @@ fn extended_gamepad_connects_at_rest_and_acknowledges_idle_requests() -> io::Res
         gip::packet(0x1f, 0x31, 3, &[0]),
         gip::packet(0x1f, SYSTEM, 4, &[0]),
         gip::packet(0x20, 1, 3, &[0; 44]),
-        gip::packet(0x20, 0, 4, &[0; 43]),
+        // 14 bytes of controls, 18 of Share and 8 of DLI are mandatory.
+        gip::packet(0x20, 0, 4, &[0; 39]),
         gip::packet(0x20, 0, 5, &[0; 45]),
     ] {
         pn += 1;
@@ -186,6 +405,9 @@ fn extended_gamepad_connects_at_rest_and_acknowledges_idle_requests() -> io::Res
     drain(&mut s, 1)?;
     s.expire_wifi(Instant::now())?;
     assert!(!s.r.peers[&1].setup);
+    let ep = &s.clients.0[&1].endpoints[&0];
+    assert!(ep.extended.advertised);
+    assert_eq!(ep.extended.capabilities, Some(expected_map));
     assert!(s.clients.0[&1].gamepad_ready() && !s.clients.0[&1].input_ready());
     assert_eq!(s.snapshot(Instant::now()).connected, 1);
     assert!(matches!(
@@ -195,7 +417,7 @@ fn extended_gamepad_connects_at_rest_and_acknowledges_idle_requests() -> io::Res
     assert_eq!(s.controllers(Instant::now()).controllers.len(), 1);
     for data in [
         active,
-        gip::packet(0x20, 0, 6, &[0; 43]),
+        gip::packet(0x20, 0, 6, &[0; 39]),
         gip::packet(0x20, 0, 7, &[0; 45]),
     ] {
         pn += 1;
@@ -1174,7 +1396,7 @@ fn diagnostic_setup_slim_delay_spares_other_pads_fresh_metadata_and_shutdown() -
         let (header, body) = frames[1].split_first_chunk_mut::<26>().unwrap();
         let (_, command) = ccmp::Key::new(&[9; 16], 1)?.open(header, body).unwrap();
         if shutdown {
-            assert!(matches!(command, [5, SYSTEM, _, 1, 4]));
+            assert!(matches!(command, [5, SYSTEM, _, 1, 4, 5, SYSTEM, _, 1, 1]));
         } else {
             assert!(matches!(command, [1, SYSTEM, 5, 9, 0, 4, ..]));
         }

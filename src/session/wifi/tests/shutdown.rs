@@ -84,7 +84,7 @@ fn unpair_powers_off_only_the_selected_gamepad_on_its_next_wake() -> io::Result<
     let (header, body) = sent[0].split_first_chunk_mut::<26>().unwrap();
     assert_eq!(&header[4..10], FIRST);
     let (_, payload) = ccmp::Key::new(&[1; 16], 1)?.open(header, body).unwrap();
-    assert!(matches!(payload, [5, SYSTEM, _, 1, 4]));
+    assert!(matches!(payload, [5, SYSTEM, _, 1, 4, 5, SYSTEM, _, 1, 1]));
     std::fs::remove_dir_all(dir)
 }
 
@@ -234,7 +234,7 @@ fn suspend_replaces_stale_work_and_uses_only_each_protected_peers_wakes() -> io:
         if i < 2 {
             assert_eq!(&payload[4..], crate::gamepad::stop_rumble());
         } else {
-            assert!(matches!(payload, [5, SYSTEM, _, 1, 4]));
+            assert!(matches!(payload, [5, SYSTEM, _, 1, 4, 5, SYSTEM, _, 1, 1]));
         }
     }
     assert!(s.r.peers.values().all(|p| p.pending.borrow().is_empty()));

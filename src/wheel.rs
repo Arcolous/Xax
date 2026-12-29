@@ -163,7 +163,6 @@ fn force(data: FFEffectData, t: f32, motion: Motion, derivative: Option<FFCondit
 
 pub struct Wheel {
     pub mask: u8,
-    pub power: Option<u8>,
     motors: u8,
     slots: [Option<Effect>; SLOTS],
     direct: [Option<(f32, Instant)>; 7],
@@ -179,7 +178,6 @@ impl Wheel {
     pub fn new(mask: u8, motors: u8, now: Instant) -> Self {
         Self {
             mask: mask & 127,
-            power: None,
             motors,
             slots: [None; SLOTS],
             direct: [None; 7],

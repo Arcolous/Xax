@@ -516,7 +516,7 @@ fn begin_pad_security(
 
 fn tick_security(s: &mut Session<Wifi<Recording>>, now: Instant) -> io::Result<()> {
     let route = super::super::Route {
-        transmit: &|data| s.r.gip(1, FIRST, false, data),
+        transmit: &|data, delivery| s.r.submit_gip(1, FIRST, false, data, delivery),
         id: 1,
         index: 0,
     };

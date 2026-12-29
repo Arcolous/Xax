@@ -246,7 +246,7 @@ impl<R: Wireless> Session<'_, R> {
         let route = Route {
             id,
             index: 0,
-            transmit: &|data| self.r.gip(id, mac, true, data),
+            transmit: &|data, delivery| self.r.submit_gip(id, mac, true, data, delivery),
         };
         let ep = client.endpoints.get_mut(&0).unwrap();
         if let Err(e) = ep.release(&route) {
@@ -319,7 +319,7 @@ impl<R: Wireless> Session<'_, R> {
             let route = Route {
                 id,
                 index,
-                transmit: &|data| self.r.gip(id, mac, true, data),
+                transmit: &|data, delivery| self.r.submit_gip(id, mac, true, data, delivery),
             };
             if enabled && ep.held.is_some() {
                 ep.release(&route)?;

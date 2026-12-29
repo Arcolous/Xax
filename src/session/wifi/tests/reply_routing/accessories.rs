@@ -66,7 +66,7 @@ fn tick_audio_on(s: &mut Session<Wifi<Recording>>, slot: u8, at: Instant) -> io:
     let route = Route {
         id: slot,
         index: 1,
-        transmit: &|data| s.r.peers[&slot].queue_at(AP, true, data, at),
+        transmit: &|data, delivery| s.r.peers[&slot].enqueue(AP, true, data, delivery, at),
     };
     let ep = s
         .clients

@@ -3,7 +3,7 @@ use super::calibration::{Meter, Play};
 use super::diagnose::SetupCommand;
 use super::recovery::Recovery;
 use super::{Air, ControllerDelivery, Mac, adaptive::Tx, ccmp, timing, tx_rejected, wire};
-use crate::gip::SYSTEM;
+use crate::gip::{Delivery, SYSTEM};
 use std::{
     cell::{Cell, OnceCell, RefCell},
     collections::VecDeque,
@@ -136,6 +136,7 @@ pub(super) struct Command {
     pub(super) frame: Outbound,
     endpoint: u8,
     kind: CommandKind,
+    delivery: Delivery,
 }
 
 // Discovery keeps its prebuilt frames and reserved packet numbers. During
@@ -509,7 +510,7 @@ impl Peer {
                 Command::retire_discovery(pending);
                 self.identify_probe = None;
             }
-            let capabilities = self.key.is_some() && frame.is_capabilities_reply();
+            let capabilities = self.key.is_some() && frame.capabilities().is_some();
             if capabilities {
                 pending.retain(|c| c.kind != CommandKind::GetCapabilities);
             }
@@ -946,19 +947,22 @@ impl Peer {
         self.awaiting_trigger = false;
         let pending = self.pending.get_mut();
         // Check both components before combining them. A stop has no expiry.
-        pending.retain(|command| match command.kind {
-            CommandKind::Rumble {
-                expires: Some(end), ..
-            } => now < end,
-            CommandKind::Audio { expires, .. } if now >= expires => {
-                self.audio.get_mut().expired += 1;
-                false
-            }
-            CommandKind::Audio { .. } if command.wire_len() > self.audio_frame_limit => {
-                self.audio.get_mut().oversized += 1;
-                false
-            }
-            _ => true,
+        pending.retain(|command| {
+            !matches!(command.delivery, Delivery::Query { expires, .. } if now >= expires)
+                && match command.kind {
+                    CommandKind::Rumble {
+                        expires: Some(end), ..
+                    } => now < end,
+                    CommandKind::Audio { expires, .. } if now >= expires => {
+                        self.audio.get_mut().expired += 1;
+                        false
+                    }
+                    CommandKind::Audio { .. } if command.wire_len() > self.audio_frame_limit => {
+                        self.audio.get_mut().oversized += 1;
+                        false
+                    }
+                    _ => true,
+                }
         });
         // A microphone wake can arrive just after the next render tick.
         // Allow two consecutive fresh periods when there is still time to
@@ -1230,9 +1234,17 @@ impl Peer {
                 {
                     self.start_sent = true;
                 }
+                if let Some(cmd) = &command {
+                    cmd.delivery.submitted(now);
+                }
                 if let Some((index, _)) = combined {
                     self.last_render = Some(now);
-                    self.pending.get_mut().remove(index);
+                    self.pending
+                        .get_mut()
+                        .remove(index)
+                        .unwrap()
+                        .delivery
+                        .submitted(now);
                     self.audio.get_mut().with_rumble += 1;
                     self.audio.get_mut().submitted += 1;
                 } else if command
@@ -1314,7 +1326,7 @@ impl Peer {
     }
 
     pub(super) fn queue(&self, ap: Mac, secure: bool, data: &[u8]) -> io::Result<()> {
-        self.queue_at(ap, secure, data, Instant::now())
+        self.enqueue(ap, secure, data, Delivery::Ordinary, Instant::now())
     }
 
     fn isolate_accessory(&self, pending: &mut VecDeque<Command>, endpoint: u8) {
@@ -1324,11 +1336,23 @@ impl Peer {
         pending.retain(|c| c.endpoint != endpoint);
     }
 
+    #[cfg(test)]
     pub(super) fn queue_at(
         &self,
         ap: Mac,
         secure: bool,
         data: &[u8],
+        now: Instant,
+    ) -> io::Result<()> {
+        self.enqueue(ap, secure, data, Delivery::Ordinary, now)
+    }
+
+    pub(super) fn enqueue(
+        &self,
+        ap: Mac,
+        secure: bool,
+        data: &[u8],
+        delivery: Delivery,
         now: Instant,
     ) -> io::Result<()> {
         if self.tx_failure.get().is_some() {
@@ -1390,21 +1414,10 @@ impl Peer {
             // A full gamepad motor update replaces all earlier levels,
             // including a failed submission still awaiting a wake window.
             // A stop never expires. Other endpoints keep their own output.
-            [
-                9,
-                endpoint @ 0..=15,
-                _,
-                9,
-                0,
-                15,
-                _,
-                _,
-                _,
-                _,
-                length,
-                delay,
-                repeats,
-            ] if secure => {
+            [9, flags, _, 9, 0, 15, _, _, _, _, length, delay, repeats]
+                if secure && flags & !(7 | crate::gip::ACME) == 0 =>
+            {
+                let endpoint = flags & 7;
                 pending.retain(|cmd| !matches!(cmd.kind, CommandKind::Rumble { endpoint: other, .. } if other == endpoint));
                 let expires = (length != 0).then(|| {
                     let ticks = (u64::from(length) + u64::from(delay)) * (1 + u64::from(repeats));
@@ -1514,6 +1527,7 @@ impl Peer {
         let command = Command {
             frame: build()?,
             endpoint,
+            delivery,
             kind,
         };
         while let Some(i) = command.displaced_period(&pending, self.audio_frame_limit) {
@@ -1579,6 +1593,7 @@ impl Peer {
                 frame,
                 endpoint,
                 kind: CommandKind::IdentifyRetry(data[2]),
+                delivery: Delivery::Ordinary,
             });
         }
         Ok(())

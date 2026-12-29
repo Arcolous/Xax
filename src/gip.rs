@@ -1,17 +1,64 @@
 use std::{
     borrow::Cow,
+    sync::{
+        Arc, OnceLock,
+        atomic::{AtomicU8, Ordering},
+    },
     time::{Duration, Instant},
 };
 
 pub const SYSTEM: u8 = 0x20;
 pub const ACME: u8 = 0x10;
 pub const EXTENDED: u8 = 0x1e;
+pub const EXTENDED_TIMEOUT: Duration = Duration::from_millis(300);
+// A maximum-length reply takes about ten seconds at one fragment per
+// 8 ms wake. Retain an overall limit as well as the idle timeout.
+pub const TELEMETRY_LIMIT: Duration = Duration::from_secs(30);
 pub const KEEPALIVE: u8 = 0x1f;
 const INITIAL: u8 = 0x40;
 const FRAGMENT: u8 = 0x80;
 const ACK_INTERVAL: Duration = Duration::from_millis(100);
 const TIMEOUT: Duration = Duration::from_secs(1);
 const MAX_ACK_RETRIES: u8 = 8;
+
+// USB submits synchronously. Wi-Fi can replace, expire or retry a queued
+// packet, so these two operations commit only on a successful radio write.
+pub enum Delivery {
+    Ordinary,
+    Motor {
+        counter: Arc<AtomicU8>,
+        sequence: u8,
+    },
+    Query {
+        expires: Instant,
+        sent: Arc<OnceLock<Instant>>,
+    },
+}
+
+impl Delivery {
+    pub fn submitted(&self, now: Instant) {
+        match self {
+            Self::Motor { counter, sequence } => counter.store(*sequence, Ordering::Relaxed),
+            Self::Query { sent, .. } => {
+                let _ = sent.set(now);
+            }
+            Self::Ordinary => {}
+        }
+    }
+}
+
+// MS-GIPUSB 3.1.5.5.2.2. Bit 0 reports recent activity, independently
+// of the power state. Event records occupy at least three slots even
+// when the controller has fewer events to report.
+pub fn valid_extended_status(data: &[u8]) -> bool {
+    match data {
+        [_, 0 | 1, 0, 0] => true,
+        [_, 2 | 3, 0, 0, count @ 1..=5, events @ ..] => {
+            matches!(events.len(), 30 | 40 | 50) && usize::from(*count) * 10 <= events.len()
+        }
+        _ => false,
+    }
+}
 
 fn security_interval(retries: u8) -> Duration {
     ACK_INTERVAL * (1 << retries.saturating_sub(2).min(3))
@@ -68,17 +115,27 @@ impl<'a> Frame<'a> {
         self.flags & 8 == 0 && (self.flags & INITIAL == 0 || self.tlo.is_some())
     }
 
+    // MS-GIPUSB 3.1.5.6.1.2-3. Count the encoded header (including
+    // padding), not the containing packet, which can carry several reports.
+    pub fn valid_report(self, wire_len: usize) -> bool {
+        match (self.flags & SYSTEM != 0, self.command) {
+            (false, 0x20 | 0x26) => !self.is_fragment() && wire_len <= 64,
+            (true, 3 | 7) => !self.is_fragment(),
+            _ => true,
+        }
+    }
+
     // MS-GIPUSB 3.1.5.5.10.1. The primary returns a single successful
     // reply with a 256-bit command map including Get Capabilities itself.
-    pub fn is_capabilities_reply(self) -> bool {
-        self.command == EXTENDED
-            && self.flags & !ACME == SYSTEM
-            && self.payload.len() == 34
-            && matches!(self.payload, [0, 0, first, ..] if first & 1 != 0)
+    pub fn capabilities(self) -> Option<&'a [u8; 32]> {
+        let [0, 0, bitmap @ ..] = self.payload else {
+            return None;
+        };
+        let map: &[u8; 32] = bitmap.try_into().ok()?;
+        (self.command == EXTENDED && self.flags & !ACME == SYSTEM && map[0] & 1 != 0).then_some(map)
     }
 
     // MS-GIPUSB 3.1.5.5.10.1 omits the bitmap on a nonzero status.
-    // A negative response never satisfies is_capabilities_reply().
     pub fn capabilities_error(self) -> Option<&'static str> {
         if self.command != EXTENDED || self.flags & !ACME != SYSTEM {
             return None;
@@ -95,6 +152,10 @@ impl<'a> Frame<'a> {
     // Reassembly can acknowledge a fragment even without an explicit request.
     pub fn may_need_ack(self) -> bool {
         self.flags & ACME != 0 || self.tlo.is_some()
+    }
+
+    pub fn is_fragment(self) -> bool {
+        self.tlo.is_some()
     }
 
     pub fn starts_message(self) -> bool {
@@ -176,6 +237,23 @@ pub enum ReceiveTick {
 }
 
 impl Receiver {
+    pub fn extended_deadline(&self, sequence: u8) -> Option<Instant> {
+        let t = self.transfer.as_ref()?;
+        (t.id.command == EXTENDED && t.id.flags == SYSTEM && t.id.sequence == sequence)
+            .then_some(t.last_progress + TIMEOUT)
+    }
+
+    // A timed-out query must not continue generating ACKs on later wakes.
+    pub fn cancel_extended(&mut self) {
+        if self
+            .transfer
+            .as_ref()
+            .is_some_and(|t| t.id.command == EXTENDED && t.id.flags == SYSTEM)
+        {
+            self.transfer = None;
+        }
+    }
+
     // Align an acknowledged fragment with a simulated Wi-Fi clock.
     #[cfg(test)]
     pub(crate) fn set_fragment_time(&mut self, at: Instant) {
@@ -613,6 +691,38 @@ impl RequestTimer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn extended_status_requires_the_declared_events_and_complete_slots() {
+        for activity in [0, 1] {
+            assert!(valid_extended_status(&[0x8b, activity, 0, 0]));
+            for slots in 3..=5 {
+                for count in 1..=slots {
+                    let mut data = vec![0x8b, activity | 2, 0, 0, count];
+                    data.resize(5 + 10 * usize::from(count), 0x55);
+                    data.resize(5 + 10 * usize::from(slots), 0);
+                    assert!(valid_extended_status(&data));
+                    assert!(!valid_extended_status(&data[..data.len() - 1]));
+                    data.push(0);
+                    assert!(!valid_extended_status(&data));
+                }
+            }
+        }
+        for data in [
+            &[0x80][..],
+            &[0x80, 2, 0, 0],
+            &[0x80, 4, 0, 0],
+            &[0x80, 0, 1, 0],
+            &[0x80, 0, 0, 1],
+        ] {
+            assert!(!valid_extended_status(data));
+        }
+        for (flags, count, size) in [(0, 3, 35), (2, 0, 35), (2, 2, 25), (2, 4, 35), (3, 6, 65)] {
+            let mut data = vec![0x80, flags, 0, 0, count];
+            data.resize(size, 0);
+            assert!(!valid_extended_status(&data));
+        }
+    }
 
     fn receive<'a>(rx: &mut Receiver, bytes: &'a [u8], now: Instant) -> Received<'a> {
         let (frame, rest) = Frame::decode(bytes).unwrap();

@@ -728,7 +728,7 @@ fn radio_switch_preserves_two_gamepads_and_requires_fresh_protected_input() -> i
         reader.set_nonblocking(true)?;
         let mut pad = Pad::with_test_fd(ep.pad.as_ref().unwrap().profile, dev.into());
         pad.event_path = Some(format!("/dev/input/event{slot}"));
-        pad.guide(true)?;
+        pad.auxiliary(crate::gamepad::AuxiliaryInput::Guide(true))?;
         assert!(reader.recv(&mut [0; 128])? > 0);
         ep.pad = Some(pad);
         readers.push(reader);

@@ -19,12 +19,15 @@ impl Layout {
             _ => None,
         }
     }
-    pub fn minimum(self) -> usize {
+    pub fn minimum(self, maximum: usize) -> usize {
         match self {
             Self::Gamepad => 14,
             Self::Navigation => 2,
             Self::Flight => 43,
             Self::Wheel => 17,
+            // H002109 advertises 16 bytes in its metadata example. Only
+            // the full table 3.10 layout includes the raw button bitmap.
+            Self::Arcade if maximum == 16 => 16,
             Self::Arcade => 22,
             Self::Chatpad | Self::Headset | Self::Unbound => 0,
         }
@@ -64,6 +67,48 @@ pub struct Profile {
 pub const SHARE_BYTES: usize = 18;
 pub const DLI_BYTES: usize = 8;
 pub const SPLIT_PADDLE_BYTES: usize = 17;
+
+fn required_extensions(share: bool, dli: bool) -> usize {
+    if share {
+        SHARE_BYTES + DLI_BYTES * usize::from(dli)
+    } else {
+        0
+    }
+}
+
+impl Profile {
+    pub fn standard_bytes(&self) -> usize {
+        self.layout.minimum(self.input_max)
+    }
+
+    // A DLI interface alone does not guarantee a timestamp on every
+    // report. The combined Share + DLI layout needs both for map alignment.
+    pub fn has_timestamp(&self, len: usize) -> bool {
+        self.dli && len >= self.standard_bytes() + SHARE_BYTES * usize::from(self.share) + DLI_BYTES
+    }
+
+    // MS-GIPUSB 3.1.5.6.1.2-3. Only the vendor data between the standard
+    // controls and the extensions may vary. Keep the original Elite's
+    // mapped/raw pair intact and the inline Elite's Share boundary fixed.
+    pub fn accepts_main_input(&self, len: usize) -> bool {
+        let base = self.standard_bytes();
+        if base == 0
+            || len > self.input_max
+            || len < base + required_extensions(self.share, self.dli)
+        {
+            return false;
+        }
+        match self.paddles {
+            Some(Paddles::Original) => len == 29,
+            Some(Paddles::Inline(_)) if self.share => len == self.input_max,
+            _ => true,
+        }
+    }
+
+    pub fn accepts_overflow(&self, len: usize) -> bool {
+        self.overflow_share && (SHARE_BYTES..=self.overflow_max).contains(&len)
+    }
+}
 
 const SHARE: [u8; 16] = [
     0xfe, 0xd2, 0xdd, 0xec, 0x87, 0xd3, 0x94, 0x42, 0xbd, 0x96, 0x1a, 0x71, 0x2e, 0x3d, 0xc7, 0x7d,
@@ -139,11 +184,39 @@ impl<'a> DeviceMetadata<'a> {
     }
 }
 
-pub fn profile(
+#[derive(Clone, Copy, Debug)]
+pub struct Message {
+    pub command: u8,
+    pub maximum: usize,
+    pub big_endian: bool,
+    pub reliable: bool,
+    pub sequenced: bool,
+    pub upstream: bool,
+    pub downstream: bool,
+}
+
+#[derive(Default)]
+pub struct Messages(pub Vec<Message>);
+
+impl Messages {
+    pub fn upstream(&self, cmd: u8) -> Option<&Message> {
+        self.0.iter().find(|m| m.command == cmd && m.upstream)
+    }
+    pub fn downstream(&self, cmd: u8) -> Option<&Message> {
+        self.0.iter().find(|m| m.command == cmd && m.downstream)
+    }
+}
+
+#[cfg(test)]
+pub fn profile(blob: &[u8], hardware: (u16, u16), version: (u16, u16)) -> ParseResult<Profile> {
+    parse(blob, hardware, version).map(|(profile, _)| profile)
+}
+
+pub fn parse(
     blob: &[u8],
     hardware: (u16, u16),
     (major, minor): (u16, u16),
-) -> ParseResult<Profile> {
+) -> ParseResult<(Profile, Messages)> {
     if word(blob, 2).ok_or(Malformed)? != 1 {
         return Err(Unsupported("unsupported GIP metadata version"));
     }
@@ -166,13 +239,43 @@ pub fn profile(
             "metadata does not cover the announced firmware",
         ));
     }
+    let count = *messages.split_off_first().ok_or(Malformed)?;
+    let mut contracts = Vec::with_capacity(count.into());
+    for _ in 0..count {
+        let size = usize::from(word(messages, 0).ok_or(Malformed)?);
+        let (msg, rest) = messages.split_at_checked(size).ok_or(Malformed)?;
+        messages = rest;
+        if msg.len() < 23 {
+            return Err(Malformed);
+        }
+        let len = usize::from(word(msg, 3).ok_or(Malformed)?);
+        let flags = msg[7];
+        contracts.push(Message {
+            command: msg[2],
+            maximum: len,
+            big_endian: flags & 1 != 0,
+            reliable: flags & 2 != 0,
+            sequenced: flags & 4 != 0,
+            upstream: flags & 0x30 != 0,
+            downstream: flags & 0x28 != 0,
+        });
+    }
+    let contracts = Messages(contracts);
+    let input = contracts.upstream(0x20);
+    let input_max = input.map_or(0, |m| m.maximum);
+    let interfaces = device.list(5, 16)?;
+    let has = |guid: &[u8; 16]| interfaces.as_chunks::<16>().0.contains(guid);
+    let share = has(&SHARE);
+    let dli = has(&DLI);
+    let extensions = required_extensions(share, dli);
     let (count, mut names) = device.section(4)?;
+    let mut recognized = false;
     let mut layout = None;
     for _ in 0..count {
         let len = usize::from(word(names, 0).ok_or(Malformed)?);
         let (name, rest) = names[2..].split_at_checked(len).ok_or(Malformed)?;
         names = rest;
-        layout = layout.or(match name {
+        let candidate = match name {
             b"Windows.Xbox.Input.Headset" | b"Windows.Xbox.Input.CustomAudio" => {
                 Some(Layout::Headset)
             }
@@ -182,10 +285,23 @@ pub fn profile(
             b"Microsoft.Xbox.Input.ArcadeStick" | b"Windows.Xbox.Input.ArcadeStick" => {
                 Some(Layout::Arcade)
             }
-            b"Windows.Xbox.Input.Gamepad" => Some(Layout::Gamepad),
+            b"Windows.Xbox.Input.Gamepad" | b"Windows.Xbox.Input.GamepadEmu" => {
+                Some(Layout::Gamepad)
+            }
             b"Windows.Xbox.Input.NavigationController" => Some(Layout::Navigation),
             _ => None,
-        });
+        };
+        // PreferredTypes lists handlers in priority order. A known name
+        // is only usable when its controls fit the declared input report.
+        if let Some(candidate) = candidate {
+            recognized = true;
+            if input_max >= candidate.minimum(input_max) + extensions {
+                layout.get_or_insert(candidate);
+            }
+        }
+    }
+    if recognized && layout.is_none() {
+        return Err(Unsupported("missing compatible upstream input report"));
     }
     let layout = layout.unwrap_or(Layout::Unbound);
     let inbound = device.list(2, 1)?;
@@ -193,8 +309,6 @@ pub fn profile(
     if !outbound.contains(&5) {
         return Err(Unsupported("device does not advertise Set Device State"));
     }
-    let interfaces = device.list(5, 16)?;
-    let has = |guid: &[u8; 16]| interfaces.as_chunks::<16>().0.contains(guid);
     let mut profile = Profile {
         layout,
         paddles: None,
@@ -206,9 +320,9 @@ pub fn profile(
         rumble: false,
         wheel_force: false,
         flight_leds: false,
-        input_max: 0,
+        input_max,
         config_max: 0,
-        big_endian: false,
+        big_endian: input.is_some_and(|m| m.big_endian),
         audio_range: if layout == Layout::Headset {
             let formats = device.list(1, 2)?;
             if !inbound.contains(&8)
@@ -245,39 +359,27 @@ pub fn profile(
             None
         },
         overflow_max: 0,
-        share: has(&SHARE),
+        share,
         overflow_share: has(&OVERFLOW_SHARE),
-        dli: has(&DLI),
+        dli,
     };
-    let count = *messages.split_off_first().ok_or(Malformed)?;
     let mut config_request = false;
     let mut force_commands = 0;
     let mut light_commands = 0;
     let mut paddle_report = false;
     let mut paddle_enable = false;
-    for _ in 0..count {
-        let size = usize::from(word(messages, 0).ok_or(Malformed)?);
-        let (msg, rest) = messages.split_at_checked(size).ok_or(Malformed)?;
-        messages = rest;
-        if msg.len() < 23 {
-            return Err(Malformed);
-        }
-        let len = usize::from(word(msg, 3).ok_or(Malformed)?);
-        let flags = msg[7];
-        match msg[2] {
-            0x0c if layout == Layout::Gamepad && flags & 0x10 != 0 && len == SPLIT_PADDLE_BYTES => {
+    for m in &contracts.0 {
+        let len = m.maximum;
+        match m.command {
+            0x0c if layout == Layout::Gamepad && m.upstream && len == SPLIT_PADDLE_BYTES => {
                 paddle_report = true
             }
-            0x4d if flags & 8 != 0 && len >= 2 => paddle_enable = true,
-            0x20 if flags & 0x10 != 0 => {
-                profile.input_max = len;
-                profile.big_endian = flags & 1 != 0;
-            }
-            0 if layout == Layout::Flight && flags & 0x20 != 0 && len >= 4 => {
+            0x4d if m.downstream && len >= 2 => paddle_enable = true,
+            0 if layout == Layout::Flight && m.upstream && m.downstream && len >= 4 => {
                 config_request = true;
                 profile.config_max = len;
             }
-            10 if flags & 8 != 0 => {
+            10 if m.downstream => {
                 if layout == Layout::Wheel && len >= 3 {
                     profile.rumble = true;
                 }
@@ -287,15 +389,17 @@ pub fn profile(
                     _ => false,
                 }
             }
-            1 if layout == Layout::Flight && flags & 0x20 != 0 && len >= 6 => light_commands |= 1,
-            2 if layout == Layout::Flight && flags & 8 != 0 && len >= 34 => light_commands |= 2,
-            11 if layout == Layout::Wheel && flags & 8 != 0 && len >= 60 => force_commands |= 1,
-            12 if layout == Layout::Wheel && flags & 8 != 0 && len >= 9 => force_commands |= 2,
-            13 if layout == Layout::Wheel && flags & 8 != 0 && len >= 53 => force_commands |= 4,
-            0x21 if flags & 0x10 != 0 => profile.config_max = len,
-            0x26 if flags & 0x10 != 0 => profile.overflow_max = len,
-            9 if layout == Layout::Arcade && flags & 8 != 0 && len >= 2 => profile.rumble = true,
-            9 if layout == Layout::Gamepad && flags & 8 != 0 && len >= 9 => profile.rumble = true,
+            1 if layout == Layout::Flight && m.upstream && m.downstream && len >= 6 => {
+                light_commands |= 1
+            }
+            2 if layout == Layout::Flight && m.downstream && len >= 34 => light_commands |= 2,
+            11 if layout == Layout::Wheel && m.downstream && len >= 60 => force_commands |= 1,
+            12 if layout == Layout::Wheel && m.downstream && len >= 9 => force_commands |= 2,
+            13 if layout == Layout::Wheel && m.downstream && len >= 53 => force_commands |= 4,
+            0x21 if m.upstream => profile.config_max = len,
+            0x26 if m.upstream => profile.overflow_max = len,
+            9 if layout == Layout::Arcade && m.downstream && len >= 2 => profile.rumble = true,
+            9 if layout == Layout::Gamepad && m.downstream && len >= 9 => profile.rumble = true,
             _ => {}
         }
     }
@@ -305,16 +409,6 @@ pub fn profile(
         && (!config_request || profile.config_max < if layout == Layout::Wheel { 11 } else { 4 })
     {
         return Err(Unsupported("missing class configuration messages"));
-    }
-    if profile.input_max < layout.minimum() {
-        return Err(Unsupported("missing compatible upstream input report"));
-    }
-    let extensions =
-        SHARE_BYTES * usize::from(profile.share) + DLI_BYTES * usize::from(profile.dli);
-    if profile.share && profile.input_max < layout.minimum() + extensions {
-        return Err(Unsupported(
-            "input report too short for the Share map and advertised extensions",
-        ));
     }
     if profile.overflow_share && profile.overflow_max < SHARE_BYTES {
         return Err(Unsupported("missing or short Share overflow report"));
@@ -330,7 +424,9 @@ pub fn profile(
     if layout == Layout::Gamepad && hardware == (0x045e, 0x0b00) {
         // Elite Series 2 offsets are relative to the GIP payload. Never
         // interpret the function map or DLI timestamp as paddle data.
-        let body = profile.input_max.saturating_sub(extensions);
+        let body = profile.input_max.saturating_sub(
+            SHARE_BYTES * usize::from(profile.share) + DLI_BYTES * usize::from(profile.dli),
+        );
         profile.paddles = match (major, minor) {
             (4, _) if body >= 16 => Some(Paddles::Inline(14)),
             (5, 0..=10) if body >= 20 => Some(Paddles::Inline(18)),
@@ -338,7 +434,7 @@ pub fn profile(
             _ => None,
         };
     }
-    Ok(profile)
+    Ok((profile, contracts))
 }
 
 // Published binary example in MS-GIPUSB §2.2.2 (Microsoft, 2024).
@@ -361,6 +457,31 @@ pub const SAMPLE: [u8; 182] = [
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gamepad_emu_validates_message_contracts_and_firmware() {
+        let id = (0x1234, 0x5678);
+        let emu = |len| {
+            example(
+                "Windows.Xbox.Input.GamepadEmu",
+                &[],
+                &[],
+                &[(0x20, len, 0x16), (9, 9, 0x0e)],
+                (1, 0),
+                &[],
+            )
+        };
+        let bytes = emu(16);
+        let (profile, first) = parse(&bytes, id, (1, 0)).unwrap();
+        assert_eq!(profile.layout, Layout::Gamepad);
+        let input = first.upstream(0x20).unwrap();
+        assert!(input.sequenced && input.reliable && !input.downstream);
+        assert!(first.downstream(9).unwrap().reliable && first.upstream(9).is_none());
+        assert_eq!(parse(&emu(18), id, (1, 0)).unwrap().0.input_max, 18);
+        assert!(parse(&bytes, id, (1, 1)).is_err());
+        assert!(parse(&bytes[..bytes.len() - 1], id, (1, 0)).is_err());
+        assert!(parse(&emu(13), id, (1, 0)).is_err());
+    }
 
     #[test]
     fn original_elite_requires_its_own_gamepad_report() {
@@ -464,6 +585,13 @@ mod tests {
             profile(&blob, (0x045e, 0x0b12), (5, 23))
         };
         assert!(parse(&[], 14, 0).is_ok());
+        for maximum in 14..=24 {
+            let p = parse(&[DLI], maximum, 0).unwrap();
+            for len in 14..=usize::from(maximum) {
+                assert!(p.accepts_main_input(len));
+                assert_eq!(p.has_timestamp(len), len >= 22);
+            }
+        }
         for (interfaces, minimum) in [(&[SHARE][..], 32), (&[SHARE, DLI], 40)] {
             assert!(parse(interfaces, minimum - 1, 0).is_err());
             assert!(parse(interfaces, minimum, 0).unwrap().share);
@@ -486,27 +614,32 @@ mod tests {
 
     #[test]
     fn preferred_order_and_report_directions() {
-        let mut blob = SAMPLE.to_vec();
         // Insert two preferred types before Gamepad, adjusting the two offsets
         // that follow the list (interfaces and the message table).
-        let classes = 16 + 0x29;
-        let mut prefix = Vec::new();
-        for name in [
-            "Example.Xbox.Device",
-            "Windows.Xbox.Input.NavigationController",
-        ] {
-            prefix.extend((name.len() as u16).to_le_bytes());
-            prefix.extend(name.as_bytes());
-        }
-        for position in [14, 16, 28] {
-            let value = word(&blob, position).unwrap() + prefix.len() as u16;
-            blob[position..position + 2].copy_from_slice(&value.to_le_bytes());
-        }
-        blob[classes] = 3;
-        blob.splice(classes + 1..classes + 1, prefix);
-        let nav = profile(&blob, (0, 0), (1, 0)).unwrap();
+        let with_types = |first: &str, len: u8| {
+            let mut blob = SAMPLE.to_vec();
+            blob[16 + 0x77 + 1 + 3] = len;
+            let classes = 16 + 0x29;
+            let mut prefix = Vec::new();
+            for name in [first, "Windows.Xbox.Input.NavigationController"] {
+                prefix.extend((name.len() as u16).to_le_bytes());
+                prefix.extend(name.as_bytes());
+            }
+            for position in [14, 16, 28] {
+                let value = word(&blob, position).unwrap() + prefix.len() as u16;
+                blob[position..position + 2].copy_from_slice(&value.to_le_bytes());
+            }
+            blob[classes] = 3;
+            blob.splice(classes + 1..classes + 1, prefix);
+            profile(&blob, (0, 0), (1, 0)).unwrap()
+        };
+        let nav = with_types("Example.Xbox.Device", 14);
         assert_eq!(nav.layout, Layout::Navigation);
         assert!(!nav.rumble);
+        // GamepadEmu can only claim a report that fits a standard gamepad.
+        let emu = "Windows.Xbox.Input.GamepadEmu";
+        assert_eq!(with_types(emu, 14).layout, Layout::Gamepad);
+        assert_eq!(with_types(emu, 2).layout, Layout::Navigation);
         let mut blob = SAMPLE;
         let messages = 16 + 0x77 + 1;
         // Mark the rumble command upstream only.

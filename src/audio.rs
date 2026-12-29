@@ -8,6 +8,7 @@ use std::{
 
 pub(crate) const INTERVAL: Duration = Duration::from_millis(8);
 const RETRY: Duration = Duration::from_secs(1);
+const CAPTURE_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub(crate) fn is_48khz_stereo_period(bytes: usize) -> bool {
     Format {
@@ -69,6 +70,9 @@ pub struct Audio {
     due: Instant,
     running: bool,
     started: bool,
+    missing_volume: bool,
+    capture_due: Option<Instant>,
+    microphone_stalled: bool,
     next_render: Instant,
     flow: usize,
     desktop: Option<Desktop>,
@@ -98,6 +102,9 @@ impl Audio {
             due: now,
             running: false,
             started: false,
+            missing_volume: false,
+            capture_due: None,
+            microphone_stalled: false,
             next_render: now,
             flow: 0,
             desktop: None,
@@ -138,6 +145,11 @@ impl Audio {
             data
         };
         if self.running && self.mixer.update(volume) {
+            self.missing_volume = false;
+            // A volume change is not evidence that the microphone recovered.
+            if self.selected[0] != 0 && !self.microphone_stalled {
+                self.capture_due.get_or_insert(now + CAPTURE_TIMEOUT);
+            }
             self.start_stream(now);
         }
         None
@@ -147,6 +159,17 @@ impl Audio {
         if !self.started {
             self.started = true;
             self.next_render = now;
+        }
+    }
+
+    pub fn mixer_info(&self) -> Result<String, &'static str> {
+        if self.missing_volume {
+            Ok(
+                "No volume report · read-only defaults · speaker=50 balance=50 microphone=100"
+                    .into(),
+            )
+        } else {
+            self.mixer.info()
         }
     }
 
@@ -191,6 +214,18 @@ impl Audio {
         {
             return;
         }
+        if !self.started {
+            // MS-GIPUSB 2.2.11. Capture can precede the first volume
+            // report. Keep the controls read-only until a real one arrives.
+            self.missing_volume = true;
+            eprintln!(
+                "Headset capture started without volume information. Using read-only defaults."
+            );
+        }
+        if capture.is_some() {
+            self.microphone_stalled = false;
+            self.capture_due = Some(now + CAPTURE_TIMEOUT);
+        }
         if let Some(desktop) = &mut self.desktop
             && !samples.is_empty()
         {
@@ -212,8 +247,10 @@ impl Audio {
             .as_ref()
             .map_or((false, false), Desktop::streams);
         crate::status::Audio {
-            microphone: self.started && microphone,
+            microphone: self.started && microphone && !self.microphone_stalled,
             playback: self.started && playback,
+            missing_volume: self.missing_volume,
+            microphone_stalled: self.microphone_stalled,
         }
     }
 
@@ -257,15 +294,27 @@ impl Audio {
     }
 
     pub fn tick(&mut self, now: Instant) -> io::Result<Option<Action>> {
+        if !self.missing_volume && self.capture_due.is_some_and(|due| now >= due) {
+            self.capture_due = None;
+            self.microphone_stalled = true;
+            eprintln!("Headset microphone stalled. No valid capture for 10 seconds.");
+        }
         if self.started
             && let Some(desktop) = &mut self.desktop
         {
+            // Read-only defaults describe hardware state. Only seed
+            // PipeWire with gains we can actually transfer from a jack.
             let levels = if self.jack {
                 self.mixer.desktop_levels()
             } else {
                 [100; 2]
             };
             desktop.service(self.selected, levels, now);
+            if self.missing_volume && desktop.streams() != (false, false) {
+                // The streams opened at unity. A late report must leave
+                // both their user volume and the device gain intact.
+                self.setup_gain = false;
+            }
             if self.setup_gain
                 && desktop.ready()
                 && self.mixer.mutes(now).is_some_and(|m| !m.pending)
@@ -500,6 +549,37 @@ mod tests {
     }
 
     #[test]
+    fn microphone_stall_requires_capture_and_recovers_without_restarting() -> io::Result<()> {
+        let now = Instant::now();
+        let volume = [3, 0, 50, 50, 100, 0, 0, 0];
+        let mut audio = Audio::new(&[5, 0], (0, 0), now).unwrap();
+        audio.tick(now)?;
+        audio.control(&[2, 5, 0], now);
+        audio.control(&volume, now);
+        let deadline = now + CAPTURE_TIMEOUT;
+        audio.control(&volume, deadline - INTERVAL);
+        audio.capture(&[0; 7], deadline - INTERVAL);
+        audio.tick(deadline - INTERVAL)?;
+        assert!(!audio.status().microphone_stalled);
+        assert!(audio.tick(deadline)?.is_none());
+        assert!(audio.status().microphone_stalled);
+        audio.control(&volume, deadline);
+        assert!(audio.status().microphone_stalled);
+        audio.capture(&[0; 258], deadline);
+        assert!(!audio.status().microphone_stalled);
+        audio.tick(deadline + CAPTURE_TIMEOUT)?;
+        assert!(audio.status().microphone_stalled);
+
+        let mut speaker = Audio::new(&[0, 5], (0, 0), now).unwrap();
+        speaker.tick(now)?;
+        speaker.control(&[2, 0, 5], now);
+        speaker.control(&volume, now);
+        speaker.tick(deadline)?;
+        assert!(!speaker.status().microphone_stalled);
+        Ok(())
+    }
+
+    #[test]
     fn capture_before_volume_leaves_mixer_unknown() -> io::Result<()> {
         let now = Instant::now();
         let mut audio = Audio::new(&[5, 5], (0, 0), now).unwrap();
@@ -511,14 +591,45 @@ mod tests {
         assert_eq!(audio.render_deadline(), Some(now + INTERVAL));
         let waiting = "waiting for the headset volume report";
         assert_eq!(audio.mixer.info(), Err(waiting));
+        assert!(audio.status().missing_volume);
+        assert!(
+            audio
+                .mixer_info()
+                .unwrap()
+                .contains("speaker=50 balance=50 microphone=100")
+        );
+        assert_eq!(audio.mixer.desktop_levels(), [100, 100]);
         assert_eq!(audio.mixer_request("speaker", "30", now), Err(waiting));
         audio.control(&[3, 5, 128 | 64, 100, 80, 0, 0, 0], now);
+        assert!(!audio.status().missing_volume);
         audio.capture(&[0; 258], now);
         let report = audio.mixer.info().unwrap();
         assert!(report.contains("speaker=64 (writable)"));
         assert!(report.contains("microphone-mute=1"));
         assert!(audio.mixer_request("microphone", "10", now).is_err());
         assert_eq!(audio.mixer_request("speaker", "30", now).unwrap()[2], 30);
+        Ok(())
+    }
+
+    #[test]
+    fn late_volume_does_not_change_gain_on_an_existing_stream() -> io::Result<()> {
+        for product in [0x0b17, 0x02f6] {
+            let now = Instant::now();
+            let mut audio = Audio::new(&[5, 5], (0x045e, product), now).unwrap();
+            audio.tick(now)?;
+            audio.control(&[2, 5, 5], now);
+            audio.attach("test".into(), "Test headset", 1, now);
+            audio.attach_test_pipes(None, Some(std::fs::File::open("/dev/zero")?), now);
+            audio.capture(&[0; 258], now);
+            assert!(matches!(audio.tick(now)?, Some(Action::Render(_))));
+            assert!(!audio.setup_gain);
+            assert_eq!(audio.mixer.desktop_levels(), [100; 2]);
+            assert!(audio.mixer_info().unwrap().contains("speaker=50"));
+            audio.control(&[3, 0, 128 | 64, 100, 80, 0, 0, 0], now + INTERVAL);
+            assert!(!audio.missing_volume);
+            assert!(matches!(audio.tick(now + RETRY)?, Some(Action::Render(_))));
+            assert!(audio.mixer.info().unwrap().contains("speaker=64"));
+        }
         Ok(())
     }
 

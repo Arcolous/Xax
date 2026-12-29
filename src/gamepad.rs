@@ -49,6 +49,41 @@ fn series_2_events(bits: u8, slot: u8) -> impl Iterator<Item = InputEvent> {
     keys.chain((slot <= 3).then(|| *AbsoluteAxisEvent::new(ABS_PROFILE, slot.into())))
 }
 
+// These messages update independent controls. They can arrive before the
+// first main report, so keep only the decoded state needed by uinput.
+#[derive(Clone, Copy)]
+pub enum AuxiliaryInput {
+    Guide(bool),
+    Share(bool),
+    Paddles(u8, u8),
+}
+
+impl AuxiliaryInput {
+    pub fn decode(profile: &Profile, command: u8, data: &[u8]) -> Option<Self> {
+        match command {
+            7 if profile.guide && matches!(data, [0 | 1, 0x5b]) => Some(Self::Guide(data[0] != 0)),
+            0x26 if profile.accepts_overflow(data.len()) => {
+                Some(Self::Share(data.last_chunk::<SHARE_BYTES>()?.contains(&1)))
+            }
+            // The first 14 bytes are unmapped controls. Only 0x20 owns them.
+            0x0c if profile.paddles == Some(Paddles::Separate)
+                && data.len() == crate::metadata::SPLIT_PADDLE_BYTES =>
+            {
+                Some(Self::Paddles(data[14], data[15]))
+            }
+            _ => None,
+        }
+    }
+
+    fn append(self, events: &mut Vec<InputEvent>) {
+        match self {
+            Self::Guide(down) => events.push(*KeyEvent::new(Key::BTN_MODE, down.into())),
+            Self::Share(down) => events.push(*KeyEvent::new(Key::KEY_RECORD, down.into())),
+            Self::Paddles(bits, slot) => events.extend(series_2_events(bits, slot)),
+        }
+    }
+}
+
 fn decode_report(
     profile: Profile,
     command: u8,
@@ -56,31 +91,11 @@ fn decode_report(
     events: &mut Vec<InputEvent>,
 ) -> Option<()> {
     events.clear();
-    if command == 0x0c {
-        // The first 14 bytes are unmapped controls. Only 0x20 owns those axes and buttons.
-        if profile.paddles != Some(Paddles::Separate)
-            || d.len() != crate::metadata::SPLIT_PADDLE_BYTES
-        {
-            return None;
-        }
-        events.extend(series_2_events(d[14], d[15]));
+    if matches!(command, 7 | 0x0c | 0x26) {
+        AuxiliaryInput::decode(&profile, command, d)?.append(events);
         return Some(());
     }
-    let share = |data: &[u8]| *KeyEvent::new(Key::KEY_RECORD, i32::from(data.contains(&1)));
-    if command == 0x26 {
-        if !profile.overflow_share || d.len() != profile.overflow_max {
-            return None;
-        }
-        events.push(share(d.last_chunk::<SHARE_BYTES>()?));
-        return Some(());
-    }
-    if matches!(
-        profile.layout,
-        Layout::Chatpad | Layout::Headset | Layout::Unbound
-    ) || command != 0x20
-        || d.len() > profile.input_max
-        || d.len() < profile.layout.minimum()
-    {
+    if command != 0x20 || !profile.accepts_main_input(d.len()) {
         return None;
     }
     let word = if profile.big_endian {
@@ -97,18 +112,10 @@ fn decode_report(
             .map(|&(bit, key)| *KeyEvent::new(key, pressed(bit))),
     );
     if profile.share {
-        // MS-GIPUSB 3.1.5.6.1.3 fixes the size of reports with extensions.
-        // A short report would shift vendor bytes into the function map.
-        if d.len() != profile.input_max {
-            return None;
-        }
-        let end = d
-            .len()
-            .checked_sub(if profile.dli { DLI_BYTES } else { 0 })?;
-        let extension = d
-            .get(profile.layout.minimum()..end)?
-            .last_chunk::<SHARE_BYTES>()?;
-        events.push(share(extension));
+        // Locate the map from the actual end, before any DLI timestamp.
+        let end = d.len() - if profile.dli { DLI_BYTES } else { 0 };
+        let extension = d[..end].last_chunk::<SHARE_BYTES>()?;
+        AuxiliaryInput::Share(extension.contains(&1)).append(events);
     }
     match profile.paddles {
         Some(Paddles::Original) => {
@@ -122,6 +129,7 @@ fn decode_report(
             };
             events.extend(grip_events(bits, [2, 8, 1, 4]));
         }
+        // A shorter controls-only report cannot update the inline paddle state.
         Some(Paddles::Inline(offset)) if d.len() == profile.input_max => {
             let &[bits, slot] = d.get(offset..)?.first_chunk()?;
             events.extend(series_2_events(bits, slot));
@@ -653,7 +661,12 @@ impl Pad {
 
     #[cfg(test)]
     pub fn recording(profile: Profile) -> Self {
-        Self::new(Output::Recording(Vec::new()), profile, None, None)
+        Self::recording_with_controls(profile, None)
+    }
+
+    #[cfg(test)]
+    pub fn recording_with_controls(profile: Profile, controls: Option<Controls>) -> Self {
+        Self::new(Output::Recording(Vec::new()), profile, controls, None)
     }
 
     pub fn into_recovery(self) -> (Option<Controls>, InputState) {
@@ -712,7 +725,6 @@ impl Pad {
                 } else {
                     u16::from_le_bytes(raw)
                 };
-                w.power = data.get(15).copied();
                 w.position(
                     (2. * f32::from(n) / field.max as f32 - 1.).clamp(-1., 1.),
                     Instant::now(),
@@ -775,9 +787,9 @@ impl Pad {
         self.state.recent(now)
     }
 
-    pub fn guide(&mut self, down: bool) -> io::Result<()> {
+    pub fn auxiliary(&mut self, input: AuxiliaryInput) -> io::Result<()> {
         self.events.clear();
-        self.events.push(*KeyEvent::new(Key::BTN_MODE, down.into()));
+        input.append(&mut self.events);
         self.state.observe(&self.events, None, Instant::now());
         self.dev.emit(&mut self.events)
     }
@@ -974,9 +986,9 @@ pub(crate) mod tests {
     fn rejected_reports_never_leak_partial_controls_into_the_next_write() -> io::Result<()> {
         let mut pad = Pad::recording(original_elite(29));
         let capacity = pad.events.capacity();
-        // A truncated Elite report is rejected after the base keys were decoded.
+        // A truncated Elite report must leave no pending button presses.
         assert!(!pad.input(0x20, &[0xff; 28])?);
-        pad.guide(true)?;
+        pad.auxiliary(AuxiliaryInput::Guide(true))?;
         assert_eq!(pad.take_events(), [*KeyEvent::new(Key::BTN_MODE, 1)]);
         assert!(pad.input(0x20, &[0; 29])?);
         assert_eq!(
@@ -993,7 +1005,7 @@ pub(crate) mod tests {
     fn restored_input_excludes_rejected_reports_and_clears_on_disconnect() -> io::Result<()> {
         let profile = original_elite(29);
         let mut pad = Pad::recording(profile);
-        pad.guide(true)?;
+        pad.auxiliary(AuxiliaryInput::Guide(true))?;
         assert!(!pad.input(0x20, &[0xff; 28])?);
         let mut replacement = Pad::recording(profile);
         replacement.restore(pad.into_recovery().1)?;
@@ -1175,6 +1187,16 @@ pub(crate) mod tests {
             assert!(events.contains(&*KeyEvent::new(GRIPS[0], i32::from(slot == 0))));
         }
         assert!(report(profile, 0x20, &data[..49]).is_none());
+
+        let blob = crate::metadata::gamepad_example((5, 10), 46, false);
+        let profile = crate::metadata::profile(&blob, (0x045e, 0x0b00), (5, 10)).unwrap();
+        let short = report(profile, 0x20, &data[..14]).unwrap();
+        assert!(short.contains(&*KeyEvent::new(Key::BTN_SOUTH, 1)));
+        assert!(
+            short
+                .iter()
+                .all(|event| !GRIPS.contains(&Key(event.code())))
+        );
     }
 
     #[test]
@@ -1209,8 +1231,51 @@ pub(crate) mod tests {
             [*KeyEvent::new(Key::KEY_RECORD, 1)]
         );
         assert!(report(profile, 0x20, &input[..27]).is_none());
-        assert!(report(profile, 0x20, &input[..41]).is_none());
-        assert!(report(profile, 0x26, &overflow[..23]).is_none());
+        assert!(report(profile, 0x26, &overflow[..17]).is_none());
+        assert!(report(profile, 0x20, &input[..41]).is_some());
+        assert!(report(profile, 0x26, &overflow[..23]).is_some());
+    }
+
+    #[test]
+    fn variable_vendor_data_never_becomes_share_or_timestamp_input() {
+        for dli in [false, true] {
+            let profile = Profile {
+                share: true,
+                overflow_share: true,
+                dli,
+                input_max: 44,
+                overflow_max: 24,
+                ..crate::metadata::profile(&crate::metadata::SAMPLE, (0, 0), (1, 0)).unwrap()
+            };
+            for (command, base, timestamp, max) in [
+                (0x20, 14, if dli { DLI_BYTES } else { 0 }, profile.input_max),
+                (0x26, 0, 0, profile.overflow_max),
+            ] {
+                let min = base + SHARE_BYTES + timestamp;
+                for len in 0..=max + 1 {
+                    let mut data = vec![1; len];
+                    if !(min..=max).contains(&len) {
+                        assert!(report(profile, command, &data).is_none());
+                        continue;
+                    }
+                    // Every byte outside the map looks like a Share press.
+                    let end = len - timestamp;
+                    let start = end - SHARE_BYTES;
+                    data[start..end].fill(0);
+                    for position in [None, Some(start), Some(end - 1)] {
+                        if let Some(index) = position {
+                            data[index] = 1;
+                        }
+                        let events = report(profile, command, &data).unwrap();
+                        assert!(events.contains(&*KeyEvent::new(
+                            Key::KEY_RECORD,
+                            i32::from(position.is_some())
+                        )));
+                        data[start..end].fill(0);
+                    }
+                }
+            }
+        }
     }
     #[test]
     fn handoff_keeps_uploaded_rumble_but_discards_offline_playback() -> io::Result<()> {
@@ -1685,7 +1750,7 @@ pub(crate) mod tests {
         effect.stop()?;
         feedback_worker.join().unwrap()?;
         drop(effect);
-        b.guide(true)?;
+        b.auxiliary(AuxiliaryInput::Guide(true))?;
         assert!(pressed(
             &db.fetch_events()?.collect::<Vec<_>>(),
             Key::BTN_MODE

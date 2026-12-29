@@ -353,6 +353,30 @@ fn port_filter_skips_unrelated_sockets_and_keeps_empty_slots() {
 }
 
 #[test]
+fn headset_diagnostics_distinguish_missing_volume_from_a_stall() -> io::Result<()> {
+    for missing in [true, false] {
+        let mut out = Vec::new();
+        parse("1")
+            .unwrap()
+            .write(&mut out, false, vec![adapter("1-3")], |_| {
+                let mut view = snapshot();
+                let audio = view.devices[0].accessories[0].audio.as_mut().unwrap();
+                assert!(!audio.missing_volume && !audio.microphone_stalled);
+                audio.missing_volume = missing;
+                audio.microphone_stalled = !missing;
+                audio.microphone = missing;
+                Ok(view)
+            })?;
+        let text = String::from_utf8(out).unwrap();
+        assert_eq!(text.contains("read-only defaults"), missing);
+        assert_eq!(text.contains("Microphone 100%"), missing);
+        assert_eq!(text.contains("no valid capture for 10 seconds"), !missing);
+        assert!(text.lines().all(|line| line.chars().count() <= 80));
+    }
+    Ok(())
+}
+
+#[test]
 fn summary_keeps_one_row_per_device_and_detail_fits_a_terminal() -> io::Result<()> {
     let mut out = Vec::new();
     let read = |_: &str| {
@@ -592,6 +616,7 @@ fn full_radio() -> Snapshot {
     let mut device = view["devices"][1].take();
     device["nickname"] = json!("🎮".repeat(16));
     device["name"] = json!("Xbox Elite Wireless Controller Series 2");
+    device["control_id"] = json!("1234567.16.0");
     let mut acc = device["accessories"][0].take();
     acc["battery"] = device["battery"].clone();
     // Third-party models may have long names in the local hardware database.

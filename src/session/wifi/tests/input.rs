@@ -68,7 +68,8 @@ fn guided_input_requires_movement_rest_and_a_fresh_return() -> io::Result<()> {
                     let mut frame = if let Some(x) = value {
                         let mut data = [0; 44];
                         data[7] = x;
-                        let len = if pattern == Short { 43 } else { 44 };
+                        // Shorter than the controls, Share map and timestamp combined.
+                        let len = if pattern == Short { 39 } else { 44 };
                         let input = gip::packet(0x20, 0, (tick % 255 + 1) as u8, &data[..len]);
                         encrypted(FIRST, 9, tick + 3, &input)
                     } else {
@@ -84,7 +85,7 @@ fn guided_input_requires_movement_rest_and_a_fresh_return() -> io::Result<()> {
                             let size = mismatch.unwrap();
                             assert_eq!(
                                 (size.count, size.received, size.advertised),
-                                (tick, 43, 44)
+                                (tick, 39, 44)
                             );
                         } else {
                             assert!(mismatch.is_none());
@@ -102,7 +103,7 @@ fn guided_input_requires_movement_rest_and_a_fresh_return() -> io::Result<()> {
                         event,
                         Evidence::InputSize {
                             advertised: 44,
-                            received: 43
+                            received: 39
                         }
                     )
                 })

@@ -5,6 +5,135 @@ use std::{
     time::{Duration, Instant},
 };
 
+// H001861, wheel static configuration and state reports. The reported
+// angle can differ from the request when a wheel has discrete stops.
+pub struct WheelInfo {
+    min: u16,
+    max: u16,
+    software: bool,
+    physical: bool,
+    pub power: Option<u8>,
+    angle: u16,
+    connections: u8,
+    shifter: u8,
+}
+
+impl WheelInfo {
+    pub fn new(config: &[u8], big_endian: bool) -> Self {
+        let word = if big_endian {
+            u16::from_be_bytes
+        } else {
+            u16::from_le_bytes
+        };
+        Self {
+            min: word([config[5], config[6]]),
+            max: word([config[7], config[8]]),
+            software: config[10] & 0x40 != 0,
+            physical: config[10] & 0x80 != 0,
+            power: None,
+            angle: 0,
+            connections: 0,
+            shifter: 0,
+        }
+    }
+
+    pub fn update(&mut self, data: &[u8], big_endian: bool) {
+        let word = if big_endian {
+            u16::from_be_bytes
+        } else {
+            u16::from_le_bytes
+        };
+        self.shifter = data[11];
+        self.angle = word([data[13], data[14]]);
+        self.power = Some(data[15]);
+        self.connections = data[16];
+    }
+
+    pub fn info(&self) -> String {
+        let mut text = format!(
+            "range={}..{} software={} physical={}",
+            self.min, self.max, self.software, self.physical
+        );
+        if let Some(power) = self.power {
+            let _ = write!(
+                text,
+                " angle={} power={power} shifter={} shifter_type={} max_gear={}",
+                self.angle,
+                self.shifter >> 5 != 0,
+                self.shifter >> 5,
+                self.shifter & 31
+            );
+            for (bit, name) in [
+                (7, "throttle"),
+                (6, "brake"),
+                (5, "clutch"),
+                (4, "handbrake"),
+                (3, "powered"),
+            ] {
+                let _ = write!(text, " {name}={}", self.connections & (1 << bit) != 0);
+            }
+        }
+        text
+    }
+
+    pub fn angle(&self, requested: &str, big_endian: bool) -> Result<[u8; 3], &'static str> {
+        if !self.software || self.min == 0 || self.min >= self.max {
+            return Err("wheel does not support software angle adjustment");
+        }
+        let angle = requested
+            .parse::<u16>()
+            .ok()
+            .filter(|n| (self.min..=self.max).contains(n))
+            .ok_or("angle outside the wheel's advertised range")?;
+        let [a, b] = if big_endian {
+            angle.to_be_bytes()
+        } else {
+            angle.to_le_bytes()
+        };
+        Ok([1, a, b])
+    }
+}
+
+// H002109. Each button descriptor is independent, indexed and valid only
+// for this connection. Never delay the normal input path for discovery.
+pub struct ArcadeButtons(Vec<Option<u8>>);
+
+impl ArcadeButtons {
+    pub const REPORT_BYTES: usize = 18;
+
+    pub fn new(count: u8) -> Self {
+        Self(vec![None; usize::from(count)])
+    }
+
+    pub fn accept(&mut self, data: &[u8]) {
+        if data.len() == Self::REPORT_BYTES
+            && data[1] & 15 == 0
+            && let Some(entry) = self.0.get_mut(usize::from(data[0]))
+            && matches!(data[1] >> 4, 0 | 2..=13)
+        {
+            entry.get_or_insert(data[1] >> 4);
+        }
+    }
+
+    pub fn info(&self) -> String {
+        let names = [
+            "none", "reserved", "menu", "view", "accept", "cancel", "x", "y", "up", "down", "left",
+            "right", "next", "previous",
+        ];
+        self.0
+            .iter()
+            .enumerate()
+            .map(|(index, value)| {
+                format!(
+                    "{index}={}",
+                    value.map_or("unknown", |v| names[usize::from(v)])
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+}
+
 pub struct Lights {
     count: u8,
     gain: u8,
@@ -174,8 +303,8 @@ impl Mixer {
     // Leave physical headset knobs, mute bits, balance and sidetone alone.
     pub fn desktop_levels(&self) -> [u8; 2] {
         // A read-only gain still applies in hardware. Don't attenuate it
-        // again in software. With no report use the GIP startup defaults.
-        self.report.map_or([100, 50], |r| {
+        // again in software, including the read-only startup defaults.
+        self.report.map_or([100; 2], |r| {
             [r[4], r[2]].map(|level| if level & 128 != 0 { level & 127 } else { 100 })
         })
     }

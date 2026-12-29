@@ -16,18 +16,20 @@ fuzz_target!(|bytes: &[u8]| {
     if let Some(mac) = bytes.get(40..46) {
         let _ = wire::decode(bytes, mac.try_into().unwrap());
     }
-    let _ = metadata::profile(bytes, (0, 0), (1, 0));
+    let _ = metadata::parse(bytes, (0, 0), (1, 0));
     let mut rx = gip::Receiver::default();
     let mut remaining = bytes;
     let now = Instant::now();
     while let Some((frame, rest)) = gip::Frame::decode(remaining) {
         assert!(rest.len() < remaining.len());
+        let wire_len = remaining.len() - rest.len();
         remaining = rest;
         if frame.valid_flags()
+            && frame.valid_report(wire_len)
             && let Some(data) = rx.receive(frame, now).message
         {
             let _ = gip::Identity::parse(&data);
-            let _ = metadata::profile(&data, (0, 0), (1, 0));
+            let _ = metadata::parse(&data, (0, 0), (1, 0));
         }
     }
 });

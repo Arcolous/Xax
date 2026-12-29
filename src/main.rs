@@ -75,7 +75,9 @@ const USAGE: &str = "Xax — Linux Xbox Wireless Adapter driver
   xax wifi replay FILE [--verbose | --compare OTHER]
   xax wifi probe|report|test-radio|test-wake|run INTERFACE [OPTIONS]
   xax serve SYSFS_DEVICE [--no-native-wake] [--direct-usb PID...]
-  xax control PID.SLOT.INDEX leds|led|mixer|force|power [ARGS...]
+  xax control PID.SLOT.INDEX capabilities|serial|telemetry|full-power|reset
+  xax control PID.SLOT.INDEX vendor [HEX_TYPE]
+  xax control PID.SLOT.INDEX leds|led|mixer|force|power|wheel|angle|buttons [ARGS...]
   xax test-triggers PORT [--usb-firmware FILE [--takeover]]
   xax test-triggers [--port wifi:INTERFACE]
 

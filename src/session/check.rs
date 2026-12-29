@@ -77,7 +77,10 @@ impl<R: super::Wireless> Session<'_, R> {
                     return Err(io::Error::other("controller is not ready"));
                 }
                 // Keep the bond and let the normal departure event retire the slot.
-                self.r.gip(id, mac, true, &ep.power_off())?;
+                let packet = client
+                    .power_off()
+                    .ok_or_else(|| io::Error::other("no primary device"))?;
+                self.r.gip(id, mac, true, &packet)?;
                 return Ok(format!("Slot {id}: power-off requested. Pairing retained."));
             }
         };
@@ -105,7 +108,7 @@ impl<R: super::Wireless> Session<'_, R> {
         let route = Route {
             id,
             index: 0,
-            transmit: &|data| self.r.gip(id, mac, true, data),
+            transmit: &|data, delivery| self.r.submit_gip(id, mac, true, data, delivery),
         };
         if flash {
             ep.light(&route, BLINK_FAST)?;

@@ -89,10 +89,14 @@ pub fn request(address: SocketAddr, request: &str) -> io::Result<String> {
         ));
     }
     // The invitation can arrive at the end of the 60-second scan and
-    // has its own 60-second deadline. Other commands reply immediately.
+    // has its own 60-second deadline. Allow telemetry to finish reassembly.
     let waiting = request == "pair --wait";
-    let timeout = if waiting { 125 } else { 2 };
-    s.set_read_timeout(Some(Duration::from_secs(timeout)))?;
+    let timeout = match request {
+        "pair --wait" => Duration::from_secs(125),
+        "telemetry" => crate::gip::TELEMETRY_LIMIT + Duration::from_secs(2),
+        _ => Duration::from_secs(2),
+    };
+    s.set_read_timeout(Some(timeout))?;
     s.write_all(request.as_bytes())?;
     s.shutdown(Shutdown::Write)?;
     if waiting {
@@ -112,7 +116,11 @@ pub fn request(address: SocketAddr, request: &str) -> io::Result<String> {
         }
     }
     let mut reply = String::new();
-    let mut reader = BufReader::new(s.take(128 * 1024));
+    // A u16-sized GIP transfer can yield 10,922 six-byte records, each
+    // printed as up to 16 bytes, or a hex dump with a short header.
+    let data = is_data_request(request);
+    let limit = if data { 192 * 1024 } else { 128 * 1024 };
+    let mut reader = BufReader::new(s.take(limit));
     if waiting {
         // Pairing can require a decision while this command is still waiting.
         // Print progress as it arrives, preserving the final OK/ERR response.
@@ -129,21 +137,78 @@ pub fn request(address: SocketAddr, request: &str) -> io::Result<String> {
     if reader.get_ref().limit() == 0 {
         return Err(io::Error::other("control reply too large"));
     }
-    let text = reply.strip_prefix("OK ").ok_or_else(|| {
-        io::Error::other(
-            reply
-                .strip_prefix("ERR ")
-                .unwrap_or("incomplete control reply"),
-        )
-    })?;
-    Ok(text.to_owned())
+    if let Some(reason) = reply.strip_prefix("ERR ") {
+        return Err(io::Error::other(reason.to_owned()));
+    }
+    let text = if data {
+        decode_data(&reply)
+    } else {
+        reply.strip_prefix("OK ")
+    };
+    text.map(str::to_owned)
+        .ok_or_else(|| io::Error::other("incomplete control reply"))
 }
+
+pub fn is_data_request(request: &str) -> bool {
+    matches!(
+        request.split_ascii_whitespace().next(),
+        Some("vendor" | "telemetry")
+    )
+}
+
+fn decode_data(reply: &str) -> Option<&str> {
+    let (len, data) = reply.strip_prefix("DATA ")?.split_once('\n')?;
+    (len.parse::<usize>().ok()? == data.len()).then_some(data)
+}
+
+// Bulk results can exceed the available socket buffer. Resume on a
+// later driver tick without blocking the radio or replaying a prefix.
+// A length header makes premature EOF distinguishable from success.
+pub struct DataReply {
+    peer: Box<dyn Write + Send>,
+    bytes: Vec<u8>,
+    offset: usize,
+    until: Instant,
+}
+
+impl DataReply {
+    pub fn send(peer: Box<dyn Write + Send>, text: String, now: Instant) -> Option<Self> {
+        let mut reply = Self {
+            peer,
+            bytes: format!("DATA {}\n{text}", text.len()).into_bytes(),
+            offset: 0,
+            until: now + Duration::from_secs(1),
+        };
+        (!reply.finished(now)).then_some(reply)
+    }
+
+    pub fn finished(&mut self, now: Instant) -> bool {
+        while self.offset < self.bytes.len() && now < self.until {
+            match self.peer.write(&self.bytes[self.offset..]) {
+                Ok(0) => break,
+                Ok(sent) => self.offset += sent,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => return false,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => return false,
+                Err(_) => break,
+            }
+        }
+        true
+    }
+}
+
 pub fn reply(mut peer: impl Write, result: io::Result<String>) {
     let message = match result {
         Ok(text) => format!("OK {text}"),
         Err(e) => format!("ERR {e}"),
     };
-    let _ = peer.write_all(message.as_bytes());
+    if let Err(error) = peer.write_all(message.as_bytes())
+        && !matches!(
+            error.kind(),
+            io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset
+        )
+    {
+        eprintln!("Control reply failed: {error}");
+    }
 }
 
 pub struct Server {
@@ -273,6 +338,82 @@ mod tests {
         assert!(server.poll(now + Duration::from_secs(1))?.is_none());
         assert!(server.peer.is_none());
         Ok(())
+    }
+
+    #[test]
+    fn partial_bulk_replies_resume_and_truncation_never_succeeds() -> io::Result<()> {
+        use nix::{fcntl::OFlag, unistd::pipe2};
+        use std::fs::File;
+
+        let (reader, writer) = pipe2(OFlag::O_CLOEXEC | OFlag::O_NONBLOCK)?;
+        let mut reader = File::from(reader);
+        let text = "ffff=4294967295\n".repeat(10_922);
+        let now = Instant::now();
+        let mut pending = DataReply::send(Box::new(File::from(writer)), text.clone(), now).unwrap();
+        let mut bytes = Vec::new();
+        loop {
+            assert_eq!(
+                reader.read_to_end(&mut bytes).unwrap_err().kind(),
+                io::ErrorKind::WouldBlock
+            );
+            assert!(decode_data(std::str::from_utf8(&bytes).unwrap()).is_none());
+            if pending.finished(now) {
+                break;
+            }
+        }
+        drop(pending);
+        reader.read_to_end(&mut bytes)?;
+        assert_eq!(
+            decode_data(std::str::from_utf8(&bytes).unwrap()),
+            Some(text.as_str())
+        );
+        assert!(decode_data("OK 2 records\n0001=1").is_none());
+        assert!(decode_data("DATA 4\nabc").is_none());
+        assert!(decode_data("DATA 2\nabc").is_none());
+
+        let (_reader, writer) = pipe2(OFlag::O_CLOEXEC | OFlag::O_NONBLOCK)?;
+        let mut pending = DataReply::send(Box::new(File::from(writer)), text, now).unwrap();
+        assert!(pending.finished(now + Duration::from_secs(1)));
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires Linux abstract Unix sockets"]
+    fn linux_status_control_large_reply_bounds() -> io::Result<()> {
+        let address = accessory(&std::process::id().to_string())?;
+        let listener = UnixListener::bind_addr(&address)?;
+        let responses = std::thread::spawn(move || -> io::Result<()> {
+            for _ in 0..3 {
+                let (mut peer, _) = listener.accept()?;
+                let mut command = String::new();
+                peer.read_to_string(&mut command)?;
+                peer.set_nonblocking(true)?;
+                let data = match command.as_str() {
+                    "telemetry" => "\nffff=4294967295".repeat(10_922),
+                    "vendor 20" => format!("data={}", "ff".repeat(65_535)),
+                    _ => "x".repeat(128 * 1024),
+                };
+                if is_data_request(&command) {
+                    nix::sys::socket::setsockopt(&peer, nix::sys::socket::sockopt::SndBuf, &4096)?;
+                    if let Some(mut output) = DataReply::send(Box::new(peer), data, Instant::now())
+                    {
+                        while !output.finished(Instant::now()) {
+                            std::thread::yield_now();
+                        }
+                    }
+                } else {
+                    reply(peer, Ok(data));
+                }
+            }
+            Ok(())
+        });
+        assert_eq!(request(address.clone(), "telemetry")?.len(), 16 * 10_922);
+        assert_eq!(request(address.clone(), "vendor 20")?.len(), 5 + 2 * 65_535);
+        assert_eq!(
+            request(address, "capabilities").unwrap_err().to_string(),
+            "control reply too large"
+        );
+        responses.join().unwrap()
     }
 
     #[test]

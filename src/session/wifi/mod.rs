@@ -857,7 +857,9 @@ impl<T: Air> Session<'_, Wifi<T>> {
                         let route = super::Route {
                             id: slot,
                             index: 0,
-                            transmit: &|data| self.r.gip(slot, peer, true, data),
+                            transmit: &|data, delivery| {
+                                self.r.submit_gip(slot, peer, true, data, delivery)
+                            },
                         };
                         ep.identify_while_idle(&route)?;
                     }
@@ -929,12 +931,14 @@ impl<T: Air> Session<'_, Wifi<T>> {
                     let route = super::Route {
                         id: slot,
                         index: 0,
-                        transmit: &|bytes| self.r.gip(slot, peer, false, bytes),
+                        transmit: &|bytes, delivery| {
+                            self.r.submit_gip(slot, peer, false, bytes, delivery)
+                        },
                     };
                     if retry_pause {
                         ep.send(&route, 5, crate::gip::SYSTEM, &[1])?;
                     } else {
-                        ep.acknowledge_start(&route)?;
+                        ep.acknowledge_start(&route, &mut self.trigger_test, now)?;
                     }
                 }
                 Some(Event::Gip(slot, peer, false, body, signal, None))
@@ -1297,7 +1301,14 @@ impl<T: Air> Wireless for Wifi<T> {
             .retain(peer::Command::protected);
         Ok(true)
     }
-    fn gip(&self, id: u8, peer: Mac, secure: bool, data: &[u8]) -> io::Result<()> {
+    fn submit_gip(
+        &self,
+        id: u8,
+        peer: Mac,
+        secure: bool,
+        data: &[u8],
+        delivery: crate::gip::Delivery,
+    ) -> io::Result<()> {
         let station = self
             .peers
             .get(&id)
@@ -1307,9 +1318,11 @@ impl<T: Air> Wireless for Wifi<T> {
             if station.route.blocked {
                 return Err(io::Error::other("Wi-Fi command path unavailable"));
             }
-            return station.transmit(&self.io, &mut station.encode(self.mac, secure, data)?);
+            station.transmit(&self.io, &mut station.encode(self.mac, secure, data)?)?;
+            delivery.submitted(Instant::now());
+            return Ok(());
         }
-        station.queue(self.mac, secure, data)
+        station.enqueue(self.mac, secure, data, delivery, Instant::now())
     }
 }
 
