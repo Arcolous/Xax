@@ -64,6 +64,7 @@ pub struct Audio {
     jack: bool,
     setup_gain: bool,
     awaiting_format: bool,
+    format_probe: bool,
     attempts: u8,
     due: Instant,
     running: bool,
@@ -92,6 +93,7 @@ impl Audio {
             jack: device == (0x045e, 0x02f6),
             setup_gain: false,
             awaiting_format: false,
+            format_probe: false,
             attempts: 0,
             due: now,
             running: false,
@@ -226,8 +228,32 @@ impl Audio {
         self.started && self.selected[1] == 0
     }
 
-    pub(crate) fn rendering_stereo(&self) -> bool {
-        self.render_deadline().is_some() && is_48khz_stereo_period(self.flow)
+    pub(crate) fn use_playback_rate(&self) -> bool {
+        self.render_deadline().is_some() && (self.chat || is_48khz_stereo_period(self.flow))
+    }
+
+    fn format_request(&self) -> Vec<u8> {
+        let [capture, render] = self.selected;
+        if self.chat {
+            vec![1, if capture == 9 { 4 } else { 5 }]
+        } else {
+            vec![2, capture, render]
+        }
+    }
+
+    // A lost format request and a lost response look the same. An unused
+    // host-managed poll can repeat the selected format once between normal
+    // attempts without another Pause, a new format or a later deadline.
+    pub(crate) fn retry_format_on_poll(&mut self, now: Instant) -> Option<Vec<u8>> {
+        if !self.awaiting_format
+            || !self.format_probe
+            || now >= self.due
+            || self.due.duration_since(now) > RETRY / 2
+        {
+            return None;
+        }
+        self.format_probe = false;
+        Some(self.format_request())
     }
 
     pub fn tick(&mut self, now: Instant) -> io::Result<Option<Action>> {
@@ -265,14 +291,9 @@ impl Audio {
             }
             self.attempts += 1;
             self.due = now + RETRY;
-            let [capture, render] = self.selected;
             self.awaiting_format = true;
-            let request = if self.chat {
-                vec![1, if capture == 9 { 4 } else { 5 }]
-            } else {
-                vec![2, capture, render]
-            };
-            return Ok(Some(Action::Configure(request)));
+            self.format_probe = true;
+            return Ok(Some(Action::Configure(self.format_request())));
         }
         if self.render_deadline().is_none_or(|due| now < due) {
             return Ok(None);

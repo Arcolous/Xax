@@ -201,6 +201,8 @@ pub(super) struct Route {
     last_stream: Option<Instant>,
     quiet_until: Option<Instant>,
     after_ack: Option<(Instant, Duration)>,
+    render_busy: bool,
+    yielded: bool,
 }
 
 impl Route {
@@ -308,6 +310,18 @@ impl Route {
         false
     }
 
+    // A recently submitted speaker period and an optional fast reply
+    // can compete for the same wake. Never skip consecutive replies,
+    // a slow return, a command, or a wake indicating more queued data.
+    pub fn yield_during_playback(&mut self, gap: Duration) -> bool {
+        self.yielded = self.render_busy
+            && !self.yielded
+            && self.installed
+            && self.confirmed
+            && (Duration::from_millis(6)..=Duration::from_millis(10)).contains(&gap);
+        self.yielded
+    }
+
     pub fn submitted(&mut self, now: Instant, cycle: Option<Duration>, stream: bool) {
         self.after_ack = None;
         // Leave room for a data submission and its retries. Closely spaced
@@ -328,6 +342,17 @@ impl Route {
         );
     }
 
+    fn silence_limit(setup: bool, playback: bool) -> Duration {
+        // A connected idle pad can miss several 65 ms polls during a
+        // stream, including before the first movement after reconnect.
+        // Keep setup and the two-second disconnect deadline unchanged.
+        if !setup && playback {
+            Duration::from_millis(500)
+        } else {
+            Duration::from_millis(250)
+        }
+    }
+
     fn check(
         &mut self,
         now: Instant,
@@ -338,7 +363,7 @@ impl Route {
     ) {
         // Fail back well before encryption or link timeouts. A card
         // accepting NEW_STATION does not prove that it passes Xbox polls.
-        let limit = Duration::from_millis(250);
+        let limit = Self::silence_limit(setup, playback);
         let rejoin = std::mem::take(&mut self.rejoin);
         if self.enabled && self.installed {
             if rejoin || now.saturating_duration_since(last_seen) >= limit {
@@ -439,9 +464,44 @@ impl<T: Air> Session<'_, Wifi<T>> {
             .peers
             .values()
             .any(|p| p.route.access == Access::Playback);
+        let joining = self.r.peers.values().any(|p| p.setup);
+        let competing = playback && eligible && self.r.peers.len() > 1;
+        let render_busy = competing
+            && self
+                .r
+                .peers
+                .values()
+                .any(|p| p.route.access == Access::Playback && p.crowded_render(now));
+        let mut protect = None;
         for (&id, p) in &mut self.r.peers {
+            p.setup_contention = competing && joining && !p.setup;
+            p.route.render_busy = render_busy && !joining && p.route.access == Access::Alone;
             p.route.failed |= refused == Some(p.mac);
             let client = self.clients.0.get(&id);
+            // Check on each wake, not just at the 100 ms maintenance tick.
+            // Normal Series idle polls are ~65 ms apart. Leave room before
+            // the direct entry times out, or during a live, saved controller's
+            // Identify and retried fragment ACKs, before protected setup.
+            if competing
+                && let Some(c) = client
+                && p.delivery == ControllerDelivery::HostManaged
+            {
+                let gap = now.saturating_duration_since(p.last_seen);
+                if p.setup
+                    && p.key.is_none()
+                    && gap < crate::audio::INTERVAL * 2
+                    && c.endpoints
+                        .get(&0)
+                        .is_some_and(|ep| ep.request.is_some() || ep.authentication_retrying(now))
+                    && self.bonds.paired().contains_key(&p.mac)
+                {
+                    protect = Some((id, true));
+                } else if (Duration::from_millis(130)..Duration::from_millis(250)).contains(&gap)
+                    && c.gamepad_ready()
+                {
+                    protect.get_or_insert((id, false));
+                }
+            }
             let reports = client.map_or(0, |c| c.rx_stats.report_count());
             p.route.check(now, p.last_seen, p.setup, playback, reports);
             let access = client.map_or(Access::Busy, super::super::Client::reply_access);
@@ -459,7 +519,12 @@ impl<T: Air> Session<'_, Wifi<T>> {
             // A new accessory must finish protected discovery before
             // borrowing the command path. Keep only this association's
             // qualification during the pause, never a confirmed result.
-            let available = !matches!(p.route.playback_retry, PlaybackRetry::AwaitingInput(_))
+            // A headset unplug releases this pad's command path. Don't
+            // start another station change while a different pad is
+            // still associating. Existing stations stay independent.
+            let hold_resume = joining && !p.setup && !p.route.enabled && p.route.resume;
+            let available = !hold_resume
+                && !matches!(p.route.playback_retry, PlaybackRetry::AwaitingInput(_))
                 && match access {
                     Access::Alone => true,
                     Access::Input => client.is_some_and(super::super::Client::input_ready),
@@ -485,7 +550,8 @@ impl<T: Air> Session<'_, Wifi<T>> {
             }
             if enable
                 && p.pending.get_mut().is_empty()
-                && now.saturating_duration_since(p.last_seen) < Duration::from_millis(250)
+                && now.saturating_duration_since(p.last_seen)
+                    < Route::silence_limit(p.setup, playback)
             {
                 if let Some(due) = p.route.quiet_until.filter(|&due| now < due) {
                     timeout = timeout.min((due - now).max(Duration::from_millis(1)));
@@ -496,6 +562,13 @@ impl<T: Air> Session<'_, Wifi<T>> {
                     {
                         add = Some((id, p.mac));
                     }
+                }
+            }
+        }
+        if let Some((id, discovery)) = protect {
+            for (&other, p) in &mut self.r.peers {
+                if other != id && p.route.access == Access::Playback {
+                    p.make_room(now, discovery);
                 }
             }
         }

@@ -38,6 +38,7 @@ struct Recording {
     cookie: Cell<u64>,
     last_setup: Cell<bool>,
     rates: RefCell<Vec<bool>>,
+    playback_attempts: RefCell<Vec<bool>>,
     single_attempt_nulls: Cell<usize>,
     deliveries: RefCell<Vec<ControllerDelivery>>,
     beacons: RefCell<Vec<bool>>,
@@ -59,6 +60,7 @@ impl Default for Recording {
             cookie: Cell::default(),
             last_setup: Cell::default(),
             rates: RefCell::default(),
+            playback_attempts: RefCell::default(),
             single_attempt_nulls: Cell::default(),
             deliveries: RefCell::default(),
             beacons: RefCell::default(),
@@ -158,6 +160,11 @@ impl Air for Recording {
         self.transmit(frame, false, false)?;
         self.cookie.set(self.cookie.get() + 1);
         Ok(self.cookie.get())
+    }
+
+    fn transmit_playback(&self, frame: &[u8], driver_rate: bool, once: bool) -> io::Result<()> {
+        self.playback_attempts.borrow_mut().push(once);
+        self.transmit(frame, false, driver_rate)
     }
 
     fn transmit_null_once(
@@ -353,12 +360,16 @@ fn poll(s: &mut Session<Wifi<Recording>>, mac: Mac) -> io::Result<()> {
 }
 
 fn drain(s: &mut Session<Wifi<Recording>>, slot: u8) -> io::Result<()> {
+    drain_at(s, slot, Instant::now())
+}
+
+fn drain_at(s: &mut Session<Wifi<Recording>>, slot: u8, now: Instant) -> io::Result<()> {
     let peer = &s.r.peers[&slot];
     let mac = peer.mac;
     assert!(peer.tx_failure.get().is_none());
     let count = peer.pending.borrow().len();
     for _ in 0..count {
-        poll(s, mac)?;
+        s.wifi_packet(&mut packet(mac, 0x11c8, &[1, 0]), now)?;
     }
     assert!(s.r.peers[&slot].pending.borrow().is_empty());
     Ok(())
@@ -400,17 +411,25 @@ fn begin_discovery_for(
         s.wifi_packet(&mut packet(mac, 0x1188, body), Instant::now())?;
         drain(s, slot)?;
     }
-    // Model the post-Finished state as in the USB session tests.
+    confirm_key(s, slot, mac, key, auth_version, Instant::now())
+}
+
+// Model the post-Finished state as in the USB session tests.
+fn confirm_key(
+    s: &mut Session<Wifi<Recording>>,
+    slot: u8,
+    mac: Mac,
+    key: u8,
+    auth_version: u8,
+    now: Instant,
+) -> io::Result<()> {
     let client = s.clients.0.get_mut(&slot).unwrap();
     let primary = client.endpoints.get_mut(&0).unwrap();
     primary.record_input = true;
     primary.auth_version = Some(auth_version);
-    client.link = Link::key_installed(3, Instant::now());
+    client.link = Link::key_installed(3, now);
     s.r.install_key(slot, &[key; 16], 1)?;
-    s.wifi_packet(
-        &mut packet(mac, 0x70, &wire::ENCRYPT_CONFIRM),
-        Instant::now(),
-    )?;
+    s.wifi_packet(&mut packet(mac, 0x70, &wire::ENCRYPT_CONFIRM), now)?;
     assert!(s.clients.0[&slot].awaiting_discovery());
     Ok(())
 }

@@ -146,6 +146,7 @@ trait Air {
     }
     fn management(&self, frame: &[u8]) -> io::Result<u64>;
     fn transmit(&self, frame: &[u8], setup: bool, driver_rate: bool) -> io::Result<()>;
+    fn transmit_playback(&self, frame: &[u8], driver_rate: bool, once: bool) -> io::Result<()>;
     fn transmit_null_once(
         &self,
         frame: &[u8; 26],
@@ -749,14 +750,30 @@ impl<T: Air> Session<'_, Wifi<T>> {
                     }
                     // Only an empty host-managed window can arm an idle
                     // Identify retry or carry an early cumulative ACK.
-                    if station.setup
-                        && !self.r.stopping
+                    if !self.r.stopping
                         && station.delivery == ControllerDelivery::HostManaged
                         && station.pending.get_mut().is_empty()
                         && let Some(client) = self.clients.matched(slot, peer, now)
-                        && let Some((protected, ack)) = client.empty_setup_poll(now)
                     {
-                        station.queue(self.r.mac, protected, &ack)?;
+                        if station.setup {
+                            if let Some((protected, ack)) = client.empty_setup_poll(now) {
+                                station.queue(self.r.mac, protected, &ack)?;
+                            }
+                        } else if !station.route.blocked && client.connected() {
+                            // Use a fresh wake and the endpoint's normal sequence.
+                            // At most one accessory can use this otherwise idle poll.
+                            for (&index, ep) in client.endpoints.range_mut(1..) {
+                                if let Some(request) = ep
+                                    .audio
+                                    .as_mut()
+                                    .and_then(|audio| audio.retry_format_on_poll(now))
+                                {
+                                    let packet = ep.packet(index, 8, crate::gip::SYSTEM, &request);
+                                    station.queue(self.r.mac, true, &packet)?;
+                                    break;
+                                }
+                            }
+                        }
                     }
                     let last = station.last_seen;
                     let sequence = station.sequence.get();
@@ -1592,7 +1609,7 @@ impl<T: Air> Session<'_, Wifi<T>> {
 
     // The basic rate belongs to the whole Xbox AP. Keep discovery at
     // 6 Mb/s, including when another player already has a headset.
-    fn stereo_active(&self) -> bool {
+    fn playback_rate_active(&self) -> bool {
         self.r.io.policy().fixed_stereo[pairing::band(self.r.channel())]
             && self.pair.opened_at.is_none()
             && self.pair.candidate.is_none()
@@ -1602,7 +1619,7 @@ impl<T: Air> Session<'_, Wifi<T>> {
                     && client.endpoints.values().any(|ep| {
                         ep.audio
                             .as_ref()
-                            .is_some_and(crate::audio::Audio::rendering_stereo)
+                            .is_some_and(crate::audio::Audio::use_playback_rate)
                     })
             })
     }
@@ -1642,6 +1659,23 @@ impl<T: Air> Session<'_, Wifi<T>> {
             if peer.setup_recovery && !recover {
                 peer.stop_recovery(slot, now);
                 self.r.setup_retry.remove(&peer.mac);
+            }
+            let failed = peer.failed_accessories.take();
+            if failed != 0 {
+                for index in 1..=7 {
+                    if failed & (1 << index) != 0 {
+                        eprintln!(
+                            "Slot {slot}.{index}: accessory output stalled or refused, waiting for a new Hello"
+                        );
+                        client.endpoints.insert(
+                            index,
+                            super::Endpoint {
+                                detached: true,
+                                ..Default::default()
+                            },
+                        );
+                    }
+                }
             }
             if let Some(reason) = peer.tx_failure.get() {
                 diagnose::transmit_failed();
@@ -1896,7 +1930,7 @@ impl Session<'_, Wifi<socket::Socket>> {
             maintenance.poll(&mut self.bonds)?;
             self.tick()?;
             self.service(control.as_deref_mut(), Some(status), Instant::now())?;
-            self.r.io.set_stereo(self.stereo_active());
+            self.r.io.set_stereo(self.playback_rate_active());
             // Process disconnects, expired invitations and control commands
             // before admitting a peer whose station ACK just arrived.
             if self.r.stations.installing() && !stop.load(Ordering::Relaxed) && !guard.ended() {

@@ -683,6 +683,11 @@ impl Client {
                     None
                 };
                 let endpoint = self.endpoints.entry(index).or_default();
+                // Late capture, status and ACK requests from a stopped or
+                // failed accessory cannot rebuild state or fill the queue.
+                if endpoint.detached && (frame.command != 2 || frame.flags & SYSTEM == 0) {
+                    continue;
+                }
                 if endpoint.held.is_some()
                     && (frame.flags & SYSTEM == 0 || !matches!(frame.command, 2 | 3))
                 {
@@ -1688,9 +1693,19 @@ impl Endpoint {
             Ok(None) => Ok(()),
             Err(e) => {
                 eprintln!("{}: audio stopped: {e}", route.label(&self.name));
-                self.audio = None;
-                self.control = None;
-                self.send(route, 5, SYSTEM, &[1])
+                let stop = self.send(route, 5, SYSTEM, &[1]);
+                if route.index == 0 {
+                    self.audio = None;
+                    self.control = None;
+                } else {
+                    // Drop this expansion only. A new Hello, even with
+                    // the same identity, must run discovery again.
+                    *self = Self {
+                        detached: true,
+                        ..Default::default()
+                    };
+                }
+                stop
             }
         }
     }

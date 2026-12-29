@@ -29,18 +29,19 @@ fn series(s: &mut Session<Wifi<Recording>>) -> io::Result<()> {
     let id = hello(0, 0x045e, 0x0b12, [5, 9, 2709, 0]);
     let identify = gip::packet(4, SYSTEM, 2, &metadata::series_example((5, 9), true));
     begin_discovery_for(s, 1, FIRST, 9, 2, &id, &identify)?;
-    drain(s, 1)?;
-    s.wifi_packet(
-        &mut encrypted(FIRST, 9, 1, &capabilities_reply()),
-        Instant::now(),
-    )?;
-    drain(s, 1)?;
+    finish_series(s, Instant::now())
+}
+
+fn finish_series(s: &mut Session<Wifi<Recording>>, now: Instant) -> io::Result<()> {
+    drain_at(s, 1, now)?;
+    s.wifi_packet(&mut encrypted(FIRST, 9, 1, &capabilities_reply()), now)?;
+    drain_at(s, 1, now)?;
     let active = gip::packet(3, SYSTEM, 2, &[0x80, 0, 0, 0]);
-    s.wifi_packet(&mut encrypted(FIRST, 9, 2, &active), Instant::now())?;
+    s.wifi_packet(&mut encrypted(FIRST, 9, 2, &active), now)?;
     let input = gip::packet(0x20, 0, 1, &[0; 44]);
-    s.wifi_packet(&mut encrypted(FIRST, 9, 3, &input), Instant::now())?;
-    drain(s, 1)?;
-    s.expire_wifi(Instant::now())?;
+    s.wifi_packet(&mut encrypted(FIRST, 9, 3, &input), now)?;
+    drain_at(s, 1, now)?;
+    s.expire_wifi(now)?;
     assert!(s.clients.0[&1].input_ready());
     assert!(!s.r.peers[&1].series_default);
     Ok(())

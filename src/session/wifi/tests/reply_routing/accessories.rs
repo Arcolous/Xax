@@ -1,6 +1,8 @@
 //! Exercise protected accessory packets on the same link as a real
 //! gamepad discovery. Only the AP, Linux input devices and PCM pipes
 //! are simulated.
+mod playback;
+
 use super::*;
 use crate::session::Route;
 use reply_station::Access;
@@ -57,15 +59,19 @@ fn chatpad() -> Vec<u8> {
 }
 
 fn audio_tick(s: &mut Session<Wifi<Recording>>, at: Instant) -> io::Result<()> {
+    tick_audio_on(s, 1, at)
+}
+
+fn tick_audio_on(s: &mut Session<Wifi<Recording>>, slot: u8, at: Instant) -> io::Result<()> {
     let route = Route {
-        id: 1,
+        id: slot,
         index: 1,
-        transmit: &|data| s.r.peers[&1].queue_at(AP, true, data, at),
+        transmit: &|data| s.r.peers[&slot].queue_at(AP, true, data, at),
     };
     let ep = s
         .clients
         .0
-        .get_mut(&1)
+        .get_mut(&slot)
         .unwrap()
         .endpoints
         .get_mut(&1)
@@ -337,7 +343,16 @@ fn playback_gap_allows_one_recheck_only_after_the_other_players_fresh_input() ->
             p.reassociation(at(80));
             80
         } else {
-            268
+            // The Series recovered through 261 and 322 ms gaps on the
+            // two-controller MT7922. Keep a confirmed entry through those
+            // gaps, with a separate bound before the link expires.
+            for us in [261_304, 321_990] {
+                let now = s.r.peers[&2].last_seen + Duration::from_micros(us);
+                update(&mut s, now)?;
+                assert!(s.r.peers[&2].route.installed);
+                assert!(s.r.peers[&2].route.confirmed);
+            }
+            520
         };
         update(&mut s, at(t))?;
         assert!(!s.r.peers[&2].route.blocked);
@@ -427,7 +442,7 @@ fn chat_headset_keeps_format_retries_and_mixer_changes_on_the_host() -> io::Resu
         }
         if timeout {
             assert!(s.clients.0[&1].endpoints[&1].audio.is_none());
-            assert!(s.clients.0[&1].reply_access() == Access::Busy);
+            assert!(s.clients.0[&1].reply_access() == Access::Alone);
         } else {
             deliver(
                 &mut s,
@@ -460,5 +475,158 @@ fn chat_headset_keeps_format_retries_and_mixer_changes_on_the_host() -> io::Resu
         assert!(s.r.peers[&1].route.installed);
         s.r.close_reply_station()?;
     }
+    Ok(())
+}
+
+#[test]
+fn lost_format_can_retry_alone_on_one_live_empty_window() -> io::Result<()> {
+    for (product, formats, request) in [
+        (0x0111, [9, 9], &[1, 4][..]),
+        (0x02f6, [9, 16], &[2, 9, 16][..]),
+        (0x02f6, [9, 0], &[2, 9, 0][..]),
+    ] {
+        let mut r = radio(RadioPolicy::CARD);
+        let mut s = Session::new(&mut r, false, Instant::now(), Bonds::fixture([FIRST]));
+        series(&mut s)?;
+        let mut pn = 3;
+        let start = Instant::now();
+        let desc = metadata::class_example("Windows.Xbox.Input.Headset", &[], &formats, &[]);
+        attach(&mut s, &mut pn, 1, product, &desc, start)?;
+        let start = Instant::now();
+        let at = |n| start + Duration::from_millis(n);
+        audio_tick(&mut s, start)?;
+        drain(&mut s, 1)?;
+        let wake = || packet(FIRST, 0x11c8, &[1, 0]);
+        s.r.io.frames.borrow_mut().clear();
+        s.wifi_packet(&mut wake(), at(499))?;
+        s.wifi_packet(&mut packet(FIRST, 0x19c8, &[1, 0]), at(500))?; // duplicate
+        assert!(s.r.io.frames.take().iter().all(|p| p[0] == 0xc8));
+        s.r.gip(1, FIRST, true, &gip::packet(5, SYSTEM, 22, &[0]))?;
+        s.wifi_packet(&mut wake(), at(501))?;
+        s.wifi_packet(&mut wake(), at(509))?;
+        s.wifi_packet(&mut wake(), at(517))?;
+        let key = ccmp::Key::new(&[9; 16], 1)?;
+        let mut bodies = Vec::new();
+        for mut sent in s.r.io.frames.take().into_iter().filter(|p| p[0] == 0x88) {
+            let (header, body) = sent.split_first_chunk_mut::<26>().unwrap();
+            bodies.push(key.open(header, body).unwrap().1.to_vec());
+        }
+        assert_eq!(bodies.len(), 2);
+        assert_eq!(bodies[0], gip::packet(5, SYSTEM, 22, &[0]));
+        let f = gip::Frame::decode(&bodies[1]).unwrap().0;
+        assert_eq!((f.command, f.flags, f.payload), (8, SYSTEM | 1, request));
+        deliver(
+            &mut s,
+            &mut pn,
+            &gip::packet(8, SYSTEM | 1, 7, request),
+            at(525),
+        )?;
+        s.wifi_packet(&mut wake(), at(533))?;
+        let mut frames = s.r.io.frames.take();
+        let (h, b) = frames
+            .iter_mut()
+            .find(|p| p[0] == 0x88)
+            .unwrap()
+            .split_first_chunk_mut::<26>()
+            .unwrap();
+        let f = gip::Frame::decode(key.open(h, b).unwrap().1).unwrap().0;
+        assert_eq!((f.command, f.flags, f.payload), (5, SYSTEM | 1, &[0][..]));
+        assert!(s.clients.0[&1].input_ready());
+    }
+    Ok(())
+}
+
+#[test]
+fn accessory_flood_or_refusal_cannot_retire_a_pad_or_its_sibling() -> io::Result<()> {
+    for failure in [None, Some(nix::libc::EINVAL), Some(nix::libc::EMSGSIZE)] {
+        let mut r = radio(RadioPolicy::CARD);
+        let mut s = Session::new(
+            &mut r,
+            false,
+            Instant::now(),
+            Bonds::fixture([FIRST, SECOND]),
+        );
+        two_pads(&mut s, [230; 2])?;
+        let make = |ep, seq| gip::packet(8, SYSTEM | ep, seq, &[1, 4]);
+        if let Some(code) = failure {
+            s.r.gip(1, FIRST, true, &make(1, 1))?;
+            s.r.io.error.set(Some(code));
+            poll(&mut s, FIRST)?;
+        } else {
+            for seq in 1..=32 {
+                s.r.gip(1, FIRST, true, &gip::packet(1, SYSTEM | 1, seq, &[0; 9]))?;
+            }
+        }
+        s.r.gip(1, FIRST, true, &make(2, 2))?;
+        let command = gip::packet(5, SYSTEM, 3, &[0]);
+        s.r.gip(1, FIRST, true, &command)?;
+        assert!(s.r.peers[&1].tx_failure.get().is_none());
+        s.expire_wifi(Instant::now())?;
+        s.r.io.frames.borrow_mut().clear();
+        drain(&mut s, 1)?;
+        let mut frames = s.r.io.frames.take();
+        let key = ccmp::Key::new(&[9; 16], 1)?;
+        assert_eq!(frames.len(), 2);
+        for (p, expected) in frames.iter_mut().zip([make(2, 2), command]) {
+            let (h, b) = p.split_first_chunk_mut::<26>().unwrap();
+            assert_eq!(key.open(h, b).unwrap().1, expected);
+        }
+        for (slot, mac, key, size) in [(1, FIRST, 9, 44), (2, SECOND, 2, 14)] {
+            let before = s.clients.0[&slot].rx_stats.report_count();
+            s.wifi_packet(
+                &mut encrypted(mac, key, 100, &gip::packet(0x20, 0, 20, &vec![1; size])),
+                Instant::now(),
+            )?;
+            assert_eq!(s.clients.0[&slot].rx_stats.report_count(), before + 1);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn stalled_negotiation_discards_stale_commands_and_accepts_the_same_headset_again() -> io::Result<()>
+{
+    let mut r = radio(mt7922_card().card_policy(FULL_TX));
+    let mut s = Session::new(&mut r, false, Instant::now(), Bonds::fixture([FIRST]));
+    series(&mut s)?;
+    let mut pn = 3;
+    let start = Instant::now();
+    let desc = metadata::class_example("Windows.Xbox.Input.Headset", &[], &[9, 9], &[]);
+    attach(&mut s, &mut pn, 1, 0x0111, &desc, start)?;
+    let at = |n| start + Duration::from_millis(n);
+    // No wake between retry deadlines. Preserve an unrelated command.
+    let other = gip::packet(5, SYSTEM | 2, 5, &[0]);
+    s.r.gip(1, FIRST, true, &other)?;
+    for n in 0..4 {
+        audio_tick(&mut s, at(50 + n * 1000))?;
+        assert_eq!(s.r.peers[&1].pending.borrow().len(), 3);
+    }
+    audio_tick(&mut s, at(4050))?;
+    let ep = &s.clients.0[&1].endpoints[&1];
+    assert!(ep.detached && ep.audio.is_none() && ep.identity.is_none());
+    assert_eq!(s.r.peers[&1].pending.borrow().len(), 2);
+    s.r.io.frames.take();
+    drain_at(&mut s, 1, at(4060))?;
+    let key = ccmp::Key::new(&[9; 16], 1)?;
+    for (n, mut frame) in s.r.io.frames.take().into_iter().enumerate() {
+        let (h, b) = frame.split_first_chunk_mut::<26>().unwrap();
+        let (_, data) = key.open(h, b).unwrap();
+        if n == 0 {
+            assert_eq!(data, other);
+        } else {
+            assert!(matches!(data, [5, 0x21, _, 1, 1]));
+        }
+    }
+    deliver(
+        &mut s,
+        &mut pn,
+        &gip::packet(8, SYSTEM | gip::ACME | 1, 3, &[1, 4]),
+        at(4070),
+    )?;
+    assert!(s.r.peers[&1].pending.borrow().is_empty());
+    assert!(s.clients.0[&1].reply_access() == Access::Alone);
+    attach(&mut s, &mut pn, 1, 0x0111, &desc, at(4080))?;
+    assert!(s.clients.0[&1].endpoints[&1].audio.is_some());
+    assert!(s.clients.0[&1].input_ready());
     Ok(())
 }

@@ -52,6 +52,12 @@ pub(super) struct Peer {
     pub(super) pending: RefCell<VecDeque<Command>>,
     pub(super) audio: Cell<crate::status::AudioDelivery>,
     audio_frame_limit: usize,
+    render_once_refused: Cell<bool>,
+    pub(super) setup_contention: bool,
+    last_render: Option<Instant>,
+    replaced_render: Cell<Option<Instant>>,
+    render_pause: Option<(Instant, Instant)>,
+    pub(super) failed_accessories: Cell<u8>,
     pub(super) tx_failure: Cell<Option<&'static str>>,
     pub(super) key: Option<ccmp::Key>,
 }
@@ -119,8 +125,16 @@ pub(super) enum EncryptionReply {
     Closed,
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Payload {
+    Ordinary,
+    Playback,
+    PlaybackOnce,
+}
+
 pub(super) struct Command {
     pub(super) frame: Outbound,
+    endpoint: u8,
     kind: CommandKind,
 }
 
@@ -142,6 +156,8 @@ enum CommandKind {
     Identify,
     IdentifyRetry(u8),
     GetCapabilities,
+    AccessoryPower,
+    AudioFormat,
     Audio {
         endpoint: u8,
         expires: Instant,
@@ -392,6 +408,12 @@ impl Peer {
             pending: RefCell::new(VecDeque::with_capacity(MAX_PENDING)),
             audio: Cell::default(),
             audio_frame_limit: usize::MAX,
+            render_once_refused: Cell::new(false),
+            setup_contention: false,
+            last_render: None,
+            replaced_render: Cell::default(),
+            render_pause: None,
+            failed_accessories: Cell::default(),
             tx_failure: Cell::new(None),
             key: None,
         }
@@ -554,10 +576,16 @@ impl Peer {
     // adapter. Assign at delivery, after the queue order is known. CCMP
     // masks these twelve sequence bits out of the authenticated header.
     pub(super) fn transmit(&self, io: &impl Air, frame: &mut [u8]) -> io::Result<()> {
-        self.transmit_at(io, frame, self.driver_rate(io))
+        self.transmit_at(io, frame, self.driver_rate(io), Payload::Ordinary)
     }
 
-    fn transmit_at(&self, io: &impl Air, frame: &mut [u8], driver_rate: bool) -> io::Result<()> {
+    fn transmit_at(
+        &self,
+        io: &impl Air,
+        frame: &mut [u8],
+        driver_rate: bool,
+        payload: Payload,
+    ) -> io::Result<()> {
         let seq = self.sequence.get();
         frame[22..24].copy_from_slice(&seq.to_le_bytes());
         if self.single_attempt()
@@ -574,6 +602,15 @@ impl Peer {
                 }
                 self.noack_refused.set(true);
                 io.transmit(frame, self.setup, driver_rate)?;
+            }
+        } else if payload != Payload::Ordinary && !self.setup {
+            let once = payload == Payload::PlaybackOnce && !self.render_once_refused.get();
+            if let Err(e) = io.transmit_playback(frame, driver_rate, once) {
+                if !once || !super::unsupported(&e) {
+                    return Err(e);
+                }
+                self.render_once_refused.set(true);
+                io.transmit_playback(frame, driver_rate, false)?;
             }
         } else {
             io.transmit(frame, self.setup, driver_rate)?;
@@ -811,6 +848,45 @@ impl Peer {
         Ok(timeout)
     }
 
+    pub(super) fn crowded_render(&self, now: Instant) -> bool {
+        self.last_render
+            .is_some_and(|sent| now.saturating_duration_since(sent) < crate::audio::INTERVAL / 2)
+            && self
+                .replaced_render
+                .get()
+                .is_some_and(|at| now.saturating_duration_since(at) < Duration::from_millis(65))
+    }
+
+    // One recorded Series Hello through the metadata terminator took
+    // 48.6 ms, and 56.4 ms on rejoin without playback. Keep the next
+    // eight periods clear for that exchange. Even repeated Hello packets
+    // cannot extend the window or reopen it on every wake.
+    pub(super) fn make_room(&mut self, now: Instant, discovery: bool) {
+        if self.setup
+            || self.delivery != ControllerDelivery::HostManaged
+            || self
+                .render_pause
+                .is_some_and(|(_, cooldown)| now < cooldown)
+        {
+            return;
+        }
+        let (window, cooldown) = if discovery {
+            (
+                crate::audio::INTERVAL * 8,
+                crate::gip::RequestTimer::INTERVAL,
+            )
+        } else if self
+            .replaced_render
+            .get()
+            .is_some_and(|at| now.saturating_duration_since(at) < Duration::from_millis(65))
+        {
+            (crate::audio::INTERVAL, Duration::from_millis(250))
+        } else {
+            return;
+        };
+        self.render_pause = Some((now + window, now + cooldown));
+    }
+
     pub(super) fn respond(
         &mut self,
         io: &impl Air,
@@ -884,6 +960,48 @@ impl Peer {
             }
             _ => true,
         });
+        // A microphone wake can arrive just after the next render tick.
+        // Allow two consecutive fresh periods when there is still time to
+        // catch up. After missed wakes, keep the newest per endpoint.
+        // Single-player stereo and U-APSD retain their normal queues.
+        let shared_playback = multiple
+            && !split
+            && !self.setup
+            && self.delivery == ControllerDelivery::HostManaged
+            && io.policy().wake_recovery;
+        if shared_playback && pending.iter().any(|c| c.audio_endpoint().is_some()) {
+            let mut seen = 0u8;
+            let jitter = pending.len() == 2
+                && pending[0].audio_endpoint() == pending[1].audio_endpoint()
+                && gap < 2 * crate::audio::INTERVAL
+                && !self.setup_contention
+                && matches!(pending[0].kind,CommandKind::Audio{expires,..} if expires>now+crate::audio::INTERVAL);
+            for i in (0..pending.len()).rev() {
+                if let Some(index) = pending[i].audio_endpoint() {
+                    if !jitter && seen & (1 << index) != 0 {
+                        pending.remove(i);
+                        self.audio.get_mut().superseded += 1;
+                        self.replaced_render.set(Some(now));
+                    }
+                    seen |= 1 << index;
+                }
+            }
+            // Only unsealed commands can pass a waiting render. Preserve
+            // control order and the existing stereo + motor combination.
+            if let Some(i) = pending.iter().position(|c| c.audio_endpoint().is_none()) {
+                if i != 0 && matches!(pending[i].frame, Outbound::Live { .. }) {
+                    let cmd = pending.remove(i).unwrap();
+                    pending.push_front(cmd);
+                }
+            } else if self.render_pause.is_some_and(|(until, _)| now <= until)
+                || self.last_render.is_some_and(|last| {
+                    now.saturating_duration_since(last) < Duration::from_millis(1)
+                })
+            {
+                // A later real wake can still carry the newest period.
+                return Ok(());
+            }
+        }
         // Leave room to hear a reply by using the first two wakes after
         // a gap. If the gaps stop, release within one normal ACK interval.
         // Never reorder the queue or extend a protocol deadline.
@@ -922,7 +1040,8 @@ impl Peer {
             && pending.is_empty()
             && !self.more_data
             && (data.is_empty() || primary_sequence(data).is_some())
-            && self.route.yield_fast_reply(now, gap)
+            && (self.route.yield_fast_reply(now, gap)
+                || (!data.is_empty() && self.route.yield_during_playback(gap)))
         {
             return Ok(());
         }
@@ -992,6 +1111,23 @@ impl Peer {
                 CommandKind::Rumble { .. } | CommandKind::Audio { .. }
             )
         });
+        // Only standalone time-limited PCM can forgo radio retries.
+        // Never apply this to a command or a stereo + motor pair.
+        let payload = if combined.is_some() {
+            Payload::Playback
+        } else if command
+            .as_ref()
+            .is_some_and(|c| c.audio_endpoint().is_some())
+        {
+            if shared_playback && self.setup_contention && io.policy().fixed_stereo.contains(&true)
+            {
+                Payload::PlaybackOnce
+            } else {
+                Payload::Playback
+            }
+        } else {
+            Payload::Ordinary
+        };
         let mut encoded;
         let frame = match command.as_mut().map(|c| &mut c.frame) {
             Some(Outbound::Ready(frame)) => frame.as_mut_slice(),
@@ -1004,7 +1140,7 @@ impl Peer {
             }
             None => &mut null,
         };
-        let mut result = self.transmit_at(io, frame, self.choose_rate(rate, io));
+        let mut result = self.transmit_at(io, frame, self.choose_rate(rate, io), payload);
         if frame[0] == 0xc8
             && let Some(meter) = &mut self.meter
         {
@@ -1018,7 +1154,7 @@ impl Peer {
         {
             let driver = rate == Some(Tx::Fixed);
             rate = Some(if driver { Tx::DriverRate } else { Tx::Fixed });
-            result = self.transmit_at(io, frame, driver);
+            result = self.transmit_at(io, frame, driver, Payload::Ordinary);
         }
         if sample.is_some() && frame[0] == 0xc8 && result.is_ok() && !self.single_attempt() {
             self.recovery
@@ -1095,6 +1231,7 @@ impl Peer {
                     self.start_sent = true;
                 }
                 if let Some((index, _)) = combined {
+                    self.last_render = Some(now);
                     self.pending.get_mut().remove(index);
                     self.audio.get_mut().with_rumble += 1;
                     self.audio.get_mut().submitted += 1;
@@ -1102,13 +1239,18 @@ impl Peer {
                     .as_ref()
                     .is_some_and(|c| c.audio_endpoint().is_some())
                 {
+                    self.last_render = Some(now);
                     self.audio.get_mut().submitted += 1;
                 }
                 Ok(())
             }
             // The monitor can fit the original periods but refuse the pair.
             // Neither command left the socket. Keep both in their original order.
-            Err(e) if e.raw_os_error() == Some(nix::libc::EMSGSIZE) && combined.is_some() => {
+            Err(e)
+                if combined.is_some()
+                    && (e.raw_os_error() == Some(nix::libc::EMSGSIZE)
+                        || super::unsupported(&e)) =>
+            {
                 self.audio_frame_limit = frame.len() - 1;
                 self.pending.get_mut().push_front(command.unwrap());
                 Ok(())
@@ -1127,6 +1269,17 @@ impl Peer {
                     "Wi-Fi rejected a {}-byte headset audio frame: {e}",
                     cmd.wire_len()
                 );
+                Ok(())
+            }
+            // A permanent refusal of one expansion's output cannot be
+            // repaired by tearing down the primary controller. Keep radio
+            // loss and transient backpressure on their usual paths.
+            Err(e)
+                if (super::unsupported(&e) || e.raw_os_error() == Some(nix::libc::EMSGSIZE))
+                    && let Some(cmd) = &command
+                    && cmd.endpoint != 0 =>
+            {
+                self.isolate_accessory(&mut self.pending.borrow_mut(), cmd.endpoint);
                 Ok(())
             }
             // Only a post-setup empty reply is optional. An explicit
@@ -1164,6 +1317,13 @@ impl Peer {
         self.queue_at(ap, secure, data, Instant::now())
     }
 
+    fn isolate_accessory(&self, pending: &mut VecDeque<Command>, endpoint: u8) {
+        debug_assert!((1..=7).contains(&endpoint));
+        self.failed_accessories
+            .update(|mask| mask | (1 << endpoint));
+        pending.retain(|c| c.endpoint != endpoint);
+    }
+
     pub(super) fn queue_at(
         &self,
         ap: Mac,
@@ -1172,6 +1332,14 @@ impl Peer {
         now: Instant,
     ) -> io::Result<()> {
         if self.tx_failure.get().is_some() {
+            return Ok(());
+        }
+        let endpoint = if secure && !self.setup {
+            data.get(1).copied().unwrap_or(0) & 7
+        } else {
+            0
+        };
+        if self.failed_accessories.get() & (1 << endpoint) != 0 {
             return Ok(());
         }
         let mut pending = self.pending.borrow_mut();
@@ -1193,6 +1361,24 @@ impl Peer {
             // Complete. A delivery ACK alone cannot replace the reply.
             [6, 0x30 | 0xa0, _, _, ..] | [6, SYSTEM, _, 2, 1, 0] if !secure => {
                 CommandKind::SecurityRequest
+            }
+            // Only the latest unsent negotiation round is useful. In
+            // particular, a late format response must cancel an unsent
+            // probe before START, and timeout must leave just the Pause.
+            [5, flags, _, 1, 0 | 1] if endpoint != 0 && flags & !7 == SYSTEM => {
+                pending.retain(|c| {
+                    c.endpoint != endpoint
+                        || !matches!(
+                            c.kind,
+                            CommandKind::AccessoryPower | CommandKind::AudioFormat
+                        )
+                });
+                CommandKind::AccessoryPower
+            }
+            [8, flags, _, 2, 1, 4 | 5] | [8, flags, _, 3, 2, _, _]
+                if endpoint != 0 && flags & !7 == SYSTEM =>
+            {
+                CommandKind::AudioFormat
             }
             [0x60, flags, _, _, ..] if secure && flags & !7 == SYSTEM => {
                 let endpoint = flags & 7;
@@ -1327,10 +1513,12 @@ impl Peer {
         };
         let command = Command {
             frame: build()?,
+            endpoint,
             kind,
         };
         while let Some(i) = command.displaced_period(&pending, self.audio_frame_limit) {
             pending.remove(i);
+            self.replaced_render.set(Some(now));
             self.audio.update(|mut a| {
                 a.superseded += 1;
                 a
@@ -1351,7 +1539,24 @@ impl Peer {
                 .iter()
                 .position(|c| matches!(c.kind, CommandKind::Audio { .. }))
             else {
-                // Only a backlog of control commands retires the link.
+                // Attribute an overflow to the backed-up expansion, even
+                // when it is the primary's next ACK that needs the space.
+                let mut counts = [0u8; 8];
+                for c in pending.iter() {
+                    counts[usize::from(c.endpoint)] += 1;
+                }
+                counts[usize::from(endpoint)] += 1;
+                if let Some(index) = (1..=7)
+                    .filter(|&i| counts[i] != 0)
+                    .max_by_key(|&i| counts[i])
+                {
+                    self.isolate_accessory(&mut pending, index as u8);
+                    if index == usize::from(endpoint) {
+                        return Ok(());
+                    }
+                    continue;
+                }
+                // Only a backlog of primary commands retires the link.
                 self.tx_failure
                     .set(Some("Wi-Fi controller transmit queue full"));
                 pending.clear();
@@ -1372,6 +1577,7 @@ impl Peer {
         if let Some(frame) = retry {
             pending.push_back(Command {
                 frame,
+                endpoint,
                 kind: CommandKind::IdentifyRetry(data[2]),
             });
         }

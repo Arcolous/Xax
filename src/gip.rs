@@ -176,6 +176,15 @@ pub enum ReceiveTick {
 }
 
 impl Receiver {
+    // Align an acknowledged fragment with a simulated Wi-Fi clock.
+    #[cfg(test)]
+    pub(crate) fn set_fragment_time(&mut self, at: Instant) {
+        let t = self.transfer.as_mut().unwrap();
+        assert_eq!(t.last_progress, t.last_ack);
+        t.last_progress = at;
+        t.last_ack = at;
+    }
+
     // A zero remaining count also occurs on unfragmented messages. Only
     // an outstanding transfer needs another frame to finish reassembly.
     pub fn awaiting_terminator(&self) -> Option<(u8, u8)> {
@@ -552,7 +561,7 @@ pub enum Retry {
 }
 
 impl RequestTimer {
-    const INTERVAL: Duration = Duration::from_millis(500);
+    pub(crate) const INTERVAL: Duration = Duration::from_millis(500);
 
     pub fn retrying(&self) -> bool {
         self.attempts > 1

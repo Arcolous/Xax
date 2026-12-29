@@ -78,11 +78,11 @@ impl StereoRate {
         }
     }
 
-    fn destination(self, monitor: u32, setup: bool, frame: &[u8]) -> Option<libc::sockaddr_ll> {
+    fn destination(self, monitor: u32, playback: bool, frame: &[u8]) -> Option<libc::sockaddr_ll> {
         // mac80211 selects the AP basic rate for its control protocol.
         // Only the socket metadata changes. The original protected QoS
         // frame, including any coalesced rumble, stays byte-for-byte intact.
-        (self == Self::Active && !setup && frame.len() > 1500 && frame.starts_with(&[0x88, 0x42]))
+        (self == Self::Active && playback && frame.starts_with(&[0x88, 0x42]))
             .then(|| packet_address(monitor, GIP_PROTOCOL))
     }
 }
@@ -462,11 +462,11 @@ impl Socket {
         );
     }
 
-    fn inject(&self, rt: &[u8], frame: &[u8], setup: bool) -> io::Result<()> {
+    fn inject(&self, rt: &[u8], frame: &[u8], setup: bool, playback: bool) -> io::Result<()> {
         let target = self
             .stereo
             .get()
-            .destination(self.interfaces.monitor, setup, frame);
+            .destination(self.interfaces.monitor, playback, frame);
         let result = send_monitor(&self.fd, &mut self.tx.borrow_mut(), rt, frame, target);
         if let Some(timing) = &self.timing {
             timing
@@ -521,6 +521,16 @@ fn radiotap(setup: bool, driver_rate: bool, frame_len: usize) -> &'static [u8] {
         // at the MCS 6 rate used for short controller commands.
         false if frame_len > 1500 => &[0, 0, 13, 0, 0, 0x80, 8, 0, 0x30, 0, 7, 0, 2],
         false => &[0, 0, 13, 0, 0, 0x80, 8, 0, 0x30, 0, 7, 0, 6],
+    }
+}
+
+fn playback_radiotap(driver_rate: bool, len: usize, once: bool) -> &'static [u8] {
+    if !once {
+        radiotap(false, driver_rate, len)
+    } else if !driver_rate && len > 1500 {
+        &[0, 0, 13, 0, 0, 0x80, 8, 0, 0x38, 0, 7, 0, 2]
+    } else {
+        single_attempt_null(false, driver_rate)
     }
 }
 
@@ -616,7 +626,7 @@ impl Air for Socket {
     }
 
     fn retry_pairing(&self, frame: &[u8]) -> io::Result<()> {
-        self.inject(PAIR_RADIOTAP, frame, true)
+        self.inject(PAIR_RADIOTAP, frame, true, false)
     }
 
     fn management(&self, frame: &[u8]) -> io::Result<u64> {
@@ -636,11 +646,26 @@ impl Air for Socket {
         setup: bool,
         driver_rate: bool,
     ) -> io::Result<()> {
-        self.inject(single_attempt_null(setup, driver_rate), frame, setup)
+        self.inject(single_attempt_null(setup, driver_rate), frame, setup, false)
+    }
+
+    fn transmit_playback(&self, frame: &[u8], driver_rate: bool, once: bool) -> io::Result<()> {
+        // Size alone cannot distinguish protected mono from control data.
+        self.inject(
+            playback_radiotap(driver_rate, frame.len(), once),
+            frame,
+            false,
+            true,
+        )
     }
 
     fn transmit(&self, frame: &[u8], setup: bool, driver_rate: bool) -> io::Result<()> {
-        let result = self.inject(radiotap(setup, driver_rate, frame.len()), frame, setup);
+        let result = self.inject(
+            radiotap(setup, driver_rate, frame.len()),
+            frame,
+            setup,
+            false,
+        );
         if setup
             && frame.first() == Some(&0x88)
             && frame.get(26..28) == Some(&[4, crate::gip::SYSTEM])
@@ -690,13 +715,18 @@ mod tests {
         let mut audio = packet(0x60, SYSTEM | 1, 1, &[0; 385 * 4]);
         audio.extend(packet(9, 0, 1, &crate::gamepad::stop_rumble()));
         let frame = peer.encode(AP, true, &audio)?;
-        let target = StereoRate::Active.destination(29, false, &frame).unwrap();
+        let target = StereoRate::Active.destination(29, true, &frame).unwrap();
         assert_eq!(target.sll_protocol, GIP_PROTOCOL.to_be());
         assert_eq!(target.sll_ifindex, 29);
-        for mode in [StereoRate::Idle, StereoRate::Refused] {
-            assert!(mode.destination(29, false, &frame).is_none());
+        for bytes in [256, 384] {
+            let mono = peer.encode(AP, true, &packet(0x60, SYSTEM | 1, 2, &vec![0; bytes]))?;
+            assert!(StereoRate::Active.destination(29, true, &mono).is_some());
+            assert!(StereoRate::Active.destination(29, false, &mono).is_none());
         }
-        assert!(StereoRate::Active.destination(29, true, &frame).is_none());
+        for mode in [StereoRate::Idle, StereoRate::Refused] {
+            assert!(mode.destination(29, true, &frame).is_none());
+        }
+        assert!(StereoRate::Active.destination(29, false, &frame).is_none());
         assert!(
             StereoRate::Active
                 .destination(29, false, &frame[..200])
@@ -704,7 +734,7 @@ mod tests {
         );
         assert!(
             StereoRate::Active
-                .destination(29, false, &peer.encode(AP, false, &audio)?)
+                .destination(29, true, &peer.encode(AP, false, &audio)?)
                 .is_none()
         );
         for driver_rate in [false, true] {
@@ -841,6 +871,18 @@ mod tests {
         assert!(frames::parse(packet, AP, MonitorLayout::Reference).is_err());
         packet[10] = 8; // an explicit no-ACK request cannot confirm delivery
         assert!(frames::parse(packet, AP, MonitorLayout::Reference).is_err());
+    }
+
+    #[test]
+    fn playback_rate_and_order_are_independent_of_the_retry_limit() {
+        for driver in [false, true] {
+            for len in [301, 429, 1599] {
+                let mut expected = radiotap(false, driver, len).to_vec();
+                assert_eq!(playback_radiotap(driver, len, false), expected);
+                expected[8] |= 8;
+                assert_eq!(playback_radiotap(driver, len, true), expected);
+            }
+        }
     }
 
     #[test]
