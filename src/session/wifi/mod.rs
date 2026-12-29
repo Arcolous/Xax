@@ -129,11 +129,20 @@ impl Start {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum PlaybackRate {
+    #[default]
+    Normal,
+    Lower,
+    Higher,
+}
+
 // The hardware boundary also permits deterministic controller tests with
 // no network devices, permissions or radio transmissions.
 trait Air {
     fn policy(&self) -> &RadioPolicy;
     fn fast_playback(&self) -> bool;
+    fn adjustable_rate(&self) -> Option<PlaybackRate>;
     fn rejected(&self, reason: Rejection);
     fn beacon(&self, pairing: bool) -> io::Result<()>;
     fn tune(&self, channel: u8, pairing: bool, scan: &[u8]) -> io::Result<interface::Tuned>;
@@ -274,24 +283,33 @@ impl<T: Air> Wifi<T> {
         if !self.peers.is_empty() || self.channel() == channel {
             return Ok(());
         }
-        if !self.scan.contains(&channel) {
+        let Some(index) = self.scan.iter().position(|&ch| ch == channel) else {
             return Err(io::Error::other("unavailable Xbox channel"));
-        }
+        };
         // Never carry a late station ACK or pairing hint across an AP stop.
         self.close_reply_station()?;
         self.stations.cancel_install(&self.io)?;
         self.stations.release_hint(&self.io)?;
-        let retry = scanning
-            && !self.shared
-            && !self.diagnostic
-            && (self.adaptive.is_some()
-                || self
-                    .audio_channels
-                    .as_ref()
-                    .is_some_and(|a| a.testing(channel)));
-        let tuned = self
-            .io
-            .tune(channel, pairing, if retry { &self.scan } else { &[] })?;
+        let retry = scanning && !self.shared && !self.diagnostic;
+        let trial = retry
+            && self
+                .audio_channels
+                .as_ref()
+                .is_some_and(|a| a.testing(channel));
+        // A driver refusal is different from an empty dwell. Keep the
+        // single retry on the proven channel, even mid-rotation. Only
+        // adopt a reduced scan if the driver actually rejected this one.
+        let mut fallback;
+        let scan = if trial && index != 0 {
+            fallback = self.scan.clone();
+            fallback[..=index].rotate_right(1);
+            &fallback[..]
+        } else if trial || (retry && self.adaptive.is_some()) {
+            &self.scan[..]
+        } else {
+            &[]
+        };
+        let tuned = self.io.tune(channel, pairing, scan)?;
         self.stations.ap_stopped();
         if let Some(remaining) = tuned.remaining {
             self.scan = remaining;
@@ -301,6 +319,9 @@ impl<T: Air> Wifi<T> {
             .iter()
             .position(|&ch| ch == tuned.channel)
             .ok_or_else(|| io::Error::other("unexpected Xbox channel"))?;
+        if trial && tuned.channel != channel {
+            self.cancel_audio_trial();
+        }
         Ok(())
     }
 
@@ -1041,12 +1062,23 @@ impl<T: Air> Wireless for Wifi<T> {
     fn next_channel(&mut self, pairing: bool) -> io::Result<()> {
         let next = self.alternatives().next();
         if let Some(channel) = next {
+            let previous = self.channel();
             self.retune(channel, pairing, true)?;
+            if !pairing
+                && self.channel() != previous
+                && let Some(learning) = &mut self.audio_channels
+            {
+                learning.left_first_dwell(previous);
+            }
         }
         Ok(())
     }
     fn restore_preferred_channel(&mut self) -> io::Result<()> {
-        self.retune(self.scan[0], false, true)
+        self.retune(self.scan[0], false, true)?;
+        if self.peers.is_empty() {
+            self.cancel_audio_trial();
+        }
+        Ok(())
     }
     fn pairing(&self, enabled: bool) -> io::Result<()> {
         self.io.beacon(enabled)
@@ -1686,14 +1718,18 @@ impl<T: Air> Session<'_, Wifi<T>> {
 
     // Changing the Xbox AP's basic rate affects every playback packet.
     // Require just one playing endpoint and no competing setup exchanges.
-    fn higher_playback_rate(&mut self, now: Instant) -> bool {
-        if !self.r.io.policy().stereo_36_5ghz
+    fn playback_rate(&mut self, now: Instant) -> PlaybackRate {
+        let Some(current) = self.r.io.adjustable_rate() else {
+            return PlaybackRate::Normal;
+        };
+        let policy = self.r.io.policy();
+        let allow_lower = policy.stereo_18_5ghz && self.r.peers.len() == 1;
+        if !(allow_lower || policy.stereo_36_5ghz)
             || pairing::band(self.r.channel()) != 1
-            || !self.r.io.fast_playback()
             || !self.can_time_replies()
             || self.r.peers.values().any(|p| p.setup)
         {
-            return false;
+            return PlaybackRate::Normal;
         }
         let mut streams = self.clients.0.iter().flat_map(|(id, c)| {
             c.endpoints.iter().filter_map(move |(index, ep)| {
@@ -1703,18 +1739,21 @@ impl<T: Air> Session<'_, Wifi<T>> {
             })
         });
         let Some((id, client, index, audio)) = streams.next() else {
-            return false;
+            return PlaybackRate::Normal;
         };
-        streams.next().is_none()
+        if streams.next().is_none()
             && client.connected()
             && audio.stereo_playback()
-            && self.r.peers.get_mut(id).is_some_and(|peer| {
-                peer.stereo_endpoint() == Some(*index)
-                    && peer.higher_stereo_rate(
-                        now,
-                        client.rx_stats.recent_dbm(now, crate::audio::INTERVAL * 9),
-                    )
-            })
+            && let Some(peer) = self.r.peers.get_mut(id)
+            && peer.stereo_endpoint() == Some(*index)
+        {
+            let signal = policy
+                .stereo_36_5ghz
+                .then(|| client.rx_stats.recent_dbm(now, crate::audio::INTERVAL * 9))
+                .flatten();
+            return peer.playback_rate(now, current, allow_lower, signal);
+        }
+        PlaybackRate::Normal
     }
 
     fn service_playback(&mut self, now: Instant) -> io::Result<Option<Instant>> {
@@ -2081,9 +2120,10 @@ impl Session<'_, Wifi<socket::Socket>> {
             maintenance.poll(&mut self.bonds)?;
             self.tick()?;
             self.service(control.as_deref_mut(), Some(status), Instant::now())?;
-            let active = self.playback_rate_active();
-            let higher = active && self.higher_playback_rate(Instant::now());
-            self.r.io.set_stereo(active, higher);
+            let rate = self
+                .playback_rate_active()
+                .then(|| self.playback_rate(Instant::now()));
+            self.r.io.set_stereo(rate);
             next_playback = self.service_playback(Instant::now())?;
             // Process disconnects, expired invitations and control commands
             // before admitting a peer whose station ACK just arrived.

@@ -275,7 +275,7 @@ pub(super) fn run(
     }
     let previous_channel = plan.scan[0];
     let (audio_channels, audio) =
-        audio_channels::Learning::open(&mut plan, start, &bonds, native, &mut reconnect);
+        audio_channels::Learning::open(&mut plan, start, &bonds, native, reconnect);
     let audio_fallback = (plan.scan[0] != previous_channel).then_some(previous_channel);
     let saved = (!start.read_only() && (channel.is_some() || cache.is_some() || timings.is_some()))
         .then(|| saved::Writer {
@@ -321,9 +321,6 @@ pub(super) fn run(
         (plan.start()?, scan, go)
     };
     let channel = scan[0];
-    if channel != planned_channel && reconnect.is_some() {
-        reconnect = Some(ReconnectChannel::Candidate);
-    }
     let io = socket::Socket::bind(interfaces, mac)?;
     // The status socket already reserves this port. Only accept commands
     // once the session can process them without waiting for a roam.
@@ -331,6 +328,14 @@ pub(super) fn run(
     let channels = io.interfaces.channels.clone();
     let mut radio = Wifi::new(mac, scan, io);
     radio.audio_channels = audio_channels;
+    // Only extend the trial if the driver accepted that exact channel.
+    // A retry on the original channel keeps its existing reconnect wait.
+    if let Some(wait) = &mut reconnect {
+        let first = radio.begin_audio_trial();
+        if channel != previous_channel {
+            *wait = first;
+        }
+    }
     if recover {
         radio.stations.replies = reply_station::Station::new(policy, tx);
         radio.profiles = Some(profiles::Profiles::new(mode, go, down, samples));

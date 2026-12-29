@@ -3,6 +3,7 @@
 
 //! Stereo TX feedback belongs to one controller and one audio endpoint.
 //! The radio's basic rate and the host's queue policy are independent.
+use super::PlaybackRate;
 use crate::audio::INTERVAL;
 use std::{
     cell::Cell,
@@ -31,7 +32,8 @@ pub(super) struct StereoPacing {
     // Keep actual cuts separate from late but successful delivery.
     cuts: u128,
     failures: u128,
-    higher: bool,
+    // Consecutive successes with more than the normal queue depth waiting.
+    backlog: u8,
     retry_after: Option<Instant>,
 }
 
@@ -131,7 +133,13 @@ impl StereoPacing {
             self.assisting = false;
             self.cuts = 0;
             self.failures = 0;
+            self.backlog = 0;
         }
+        self.backlog = if waiting > NORMAL as usize {
+            self.backlog.saturating_add(1)
+        } else {
+            0
+        };
         // Demand evidence of a missed render opportunity. A long
         // round trip on an otherwise empty queue is harmless.
         let missed = self.missed.take() && self.last_ack.is_some();
@@ -175,33 +183,69 @@ impl StereoPacing {
         self.active(now) && self.late.count_ones() >= 8
     }
 
-    // Only the measured 5 GHz path can request 36 Mb/s. Raising the
-    // basic rate helps when the AP is short of airtime, but gives a
-    // marginal link less protection. Treat missing reports as unknown.
-    pub(super) fn higher_rate(&mut self, now: Instant, signal: Option<i8>) -> bool {
+    // Optional rates only apply on the measured 5 GHz path. An isolated
+    // explicit failure with spare airtime can benefit from more protection.
+    // A queue running out of airtime needs the opposite. Absent reports
+    // are never evidence of either condition.
+    pub(super) fn rate(
+        &mut self,
+        now: Instant,
+        current: PlaybackRate,
+        allow_lower: bool,
+        signal: Option<i8>,
+    ) -> PlaybackRate {
+        use PlaybackRate::{Higher, Lower, Normal};
         let live = self.preset && self.active(now) && self.recent(now, 5);
-        if self.higher {
-            if !live
-                || signal.is_none_or(|dbm| dbm <= -70)
-                || self.failures.count_ones() >= 3
-                || (self.failures as u32).count_ones() >= 2
-                || (self.cuts == 0 && !self.busy(now))
-            {
-                self.higher = false;
-                self.cuts = 0;
-                self.retry_after = Some(now + Duration::from_secs(8));
+        let stop = match current {
+            Normal => {
+                if !live || self.retry_after.is_some_and(|until| now < until) {
+                    return Normal;
+                }
+                if allow_lower
+                    && self.successes >= 32
+                    && self.failures.count_ones() == 1
+                    && self.cuts == 0
+                    && self.late & 1 == 0
+                {
+                    return Lower;
+                }
+                if self.busy(now)
+                    && self.successes >= 64
+                    && self.failures.count_ones() <= 1
+                    && self.cuts.count_ones() >= 4
+                    && signal.is_some_and(|dbm| dbm >= -64)
+                {
+                    return Higher;
+                }
+                return Normal;
             }
-        } else if live
-            && self.busy(now)
-            && self.successes >= 64
-            && self.failures.count_ones() <= 1
-            && self.cuts.count_ones() >= 4
-            && signal.is_some_and(|dbm| dbm >= -64)
-            && self.retry_after.is_none_or(|until| now >= until)
+            Lower => !allow_lower || self.backlog >= 8 || self.cuts != 0,
+            Higher => signal.is_none_or(|dbm| dbm <= -70) || (self.cuts == 0 && !self.busy(now)),
+        };
+        if !live
+            || stop
+            || self.failures.count_ones() >= 3
+            || (self.failures as u32).count_ones() >= 2
         {
-            self.higher = true;
+            if current == Higher {
+                self.cuts = 0;
+            }
+            self.retry_after = Some(now + Duration::from_secs(8));
+            return Normal;
         }
-        self.higher
+        current
+    }
+
+    // The timer can beat a real wake by a fraction of a period. At
+    // 18 Mb/s avoid another immediate send until that packet completes.
+    // Never hold a wake on stale feedback, or after another real wake.
+    pub(super) fn assisted_in_flight(&self, now: Instant, previous: Instant) -> bool {
+        self.preset
+            && self.successes >= CLEAN_RUN
+            && self.recent(now, 2)
+            && self.outstanding.iter().flatten().any(|&(_, _, at)| {
+                at > previous && now.saturating_duration_since(at) < Duration::from_micros(1500)
+            })
     }
 
     pub(super) fn full(&mut self, now: Instant, joining: bool) -> bool {
@@ -247,7 +291,68 @@ mod tests {
     use super::*;
 
     #[test]
+    fn lower_rate_needs_an_isolated_failure_and_exits_when_airtime_runs_short() {
+        use PlaybackRate::{Lower, Normal};
+        let start = Instant::now();
+        let report = |s: &mut StereoPacing, n: u32, preset, ok, waiting| {
+            let at = start + INTERVAL * n;
+            s.submitted(1, preset, n as u16, 1584, at);
+            let done = at + INTERVAL / 2;
+            assert!(s.status(n as u16, 1584, ok, done, waiting));
+            done
+        };
+        for preset in [false, true] {
+            let mut s = StereoPacing::default();
+            for n in 0..96 {
+                let at = report(&mut s, n, preset, n != 64, 0);
+                assert_eq!(s.rate(at, Normal, true, None), Normal);
+            }
+            let ready = report(&mut s, 96, preset, true, 0);
+            assert_eq!(s.rate(ready, Normal, false, None), Normal);
+            assert_eq!(
+                s.rate(ready, Normal, true, None),
+                if preset { Lower } else { Normal }
+            );
+        }
+        let ready = || {
+            let mut s = StereoPacing::default();
+            for n in 0..34 {
+                report(&mut s, n, true, n != 1, 0);
+            }
+            let now = report(&mut s, 34, true, true, 0);
+            assert_eq!(s.rate(now, Normal, true, None), Lower);
+            (s, now)
+        };
+        let (mut s, now) = ready();
+        assert_eq!(s.rate(now, Lower, false, None), Normal);
+        assert_eq!(s.rate(now, Normal, true, None), Normal); // cooldown
+        let (mut s, now) = ready();
+        assert_eq!(s.rate(now + INTERVAL * 5, Lower, true, None), Normal);
+        let (mut s, _) = ready();
+        for n in 35..43 {
+            let at = report(&mut s, n, true, true, 4);
+            assert_eq!(
+                s.rate(at, Lower, true, None),
+                if n == 42 { Normal } else { Lower }
+            );
+        }
+        let (mut s, _) = ready();
+        s.skipped();
+        let at = report(&mut s, 35, true, true, 0);
+        assert_eq!(s.rate(at, Lower, true, None), Normal);
+        let (mut s, _) = ready();
+        report(&mut s, 35, true, false, 0);
+        let at = report(&mut s, 36, true, false, 0);
+        assert_eq!(s.rate(at, Lower, true, None), Normal);
+    }
+
+    #[test]
     fn higher_rate_requires_actual_skips_and_backs_off_on_failures() {
+        let mut current = PlaybackRate::Normal;
+        let mut higher = |s: &mut StereoPacing, at, signal| {
+            current = s.rate(at, current, true, signal);
+            current == PlaybackRate::Higher
+        };
         let start = Instant::now();
         let mut s = StereoPacing::default();
         let report = |s: &mut StereoPacing, n: u32, ok: bool| {
@@ -260,28 +365,28 @@ mod tests {
         // A deep queue alone doesn't justify risking more radio loss.
         for n in 0..80 {
             let at = report(&mut s, n, true);
-            assert!(!s.higher_rate(at, Some(-55)));
+            assert!(!higher(&mut s, at, Some(-55)));
         }
         for n in 80..84 {
             s.skipped();
             let at = report(&mut s, n, true);
-            assert!(!s.higher_rate(at, None));
-            assert!(!s.higher_rate(at, Some(-68)));
-            assert_eq!(s.higher_rate(at, Some(-62)), n == 83);
+            assert!(!higher(&mut s, at, None));
+            assert!(!higher(&mut s, at, Some(-68)));
+            assert_eq!(higher(&mut s, at, Some(-62)), n == 83);
         }
         let at = report(&mut s, 84, false);
-        assert!(s.higher_rate(at, Some(-66)));
+        assert!(higher(&mut s, at, Some(-66)));
         let at = report(&mut s, 85, false);
-        assert!(!s.higher_rate(at, Some(-66)));
+        assert!(!higher(&mut s, at, Some(-66)));
         for n in 86..=1085 {
             if n % 20 == 0 {
                 s.skipped();
             }
             let at = report(&mut s, n, true);
-            assert_eq!(s.higher_rate(at, Some(-60)), n == 1085);
+            assert_eq!(higher(&mut s, at, Some(-60)), n == 1085);
         }
         let at = report(&mut s, 1086, true);
-        assert!(!s.higher_rate(at, Some(-70)));
+        assert!(!higher(&mut s, at, Some(-70)));
     }
 
     #[test]

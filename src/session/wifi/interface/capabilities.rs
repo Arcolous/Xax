@@ -31,6 +31,7 @@ pub(super) fn tx_capabilities(data: &[u8]) -> TxCapabilities {
         ap_uapsd: get(data, SUPPORT_AP_UAPSD) == Some(&[]),
         basic_rates: advertised_rate(data, SETUP_RATE).map(Option::unwrap_or_default),
         stereo_rates,
+        stereo_18_5ghz: stereo_rates[1] && advertised_rate(data, LOWER_RATE)[1] == Some(true),
         stereo_36_5ghz: stereo_rates[1] && advertised_rate(data, HIGHER_RATE)[1] == Some(true),
     }
 }
@@ -625,6 +626,11 @@ pub(super) mod tests {
             [Some(false), Some(true)]
         );
         assert_eq!(tx.stereo_rates, [false, true]);
+        assert!(!tx.stereo_18_5ghz);
+        band(&mut phy, 0, 180);
+        assert!(!tx_capabilities(phy.bytes()).stereo_18_5ghz);
+        band(&mut phy, 1, 180);
+        assert!(tx_capabilities(phy.bytes()).stereo_18_5ghz);
         assert!(!tx.stereo_36_5ghz);
         band(&mut phy, 0, 360);
         assert!(!tx_capabilities(phy.bytes()).stereo_36_5ghz);

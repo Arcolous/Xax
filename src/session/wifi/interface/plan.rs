@@ -149,6 +149,17 @@ pub(in crate::session::wifi) fn rejection(e: &io::Error) -> Option<&Refused> {
     e.get_ref()?.downcast_ref()
 }
 
+// An interface refusal precedes beacon setup. Give the usual alternate
+// role the original first choice, even if the trial channel is AP-only.
+// Only a rejected beacon or basic rate warrants retrying the same role.
+fn retry_target(error: &io::Error, planned: u8, original: Option<u8>) -> (u8, Option<u8>) {
+    if rejection(error).and_then(|r| r.channel) == Some(planned) {
+        (planned, original)
+    } else {
+        (original.unwrap_or(planned), None)
+    }
+}
+
 // A rejected beacon can be specific to the primary frequency. Never
 // retune a shared or user-pinned channel.
 fn alternate_channel(mode: Mode, scan: &[u8], error: &io::Error) -> Option<u8> {
@@ -780,6 +791,7 @@ impl Plan {
         {
             return Err(station_changed());
         }
+        let (preferred, audio_fallback) = retry_target(&first, scan[0], audio_fallback);
         if let Some(ch) = audio_fallback {
             // A refused audio candidate gets one retry on the original
             // channel. Recheck it against the current role and permissions.
@@ -803,11 +815,11 @@ impl Plan {
                 retry.alternate_role()?;
             }
         } else if let Some(other) = retry.independent.take().filter(|_| adapt.role) {
-            if let Some((role, handoff)) = other.after_refusal(&mut retry.scan, go, scan[0])? {
+            if let Some((role, handoff)) = other.after_refusal(&mut retry.scan, go, preferred)? {
                 retry.ap_role = role;
                 retry.handoff = handoff;
             }
-        } else if !retry.scan.contains(&scan[0]) {
+        } else if !retry.scan.contains(&preferred) {
             return Err(station_changed());
         }
         if mode == Mode::Share
@@ -817,7 +829,7 @@ impl Plan {
         }
         retry.use_saved(mac)?;
         retry.preference = preference;
-        prefer_channel(&mut retry.scan, scan[0]);
+        prefer_channel(&mut retry.scan, preferred);
         // A refused beacon or basic rate can be band-specific. Keep
         // the proven interface combination if a different band is legal.
         let channel = audio_fallback.or_else(|| {
@@ -981,6 +993,37 @@ mod tests {
         ] {
             assert!(rejection(&error).is_none());
         }
+    }
+
+    #[test]
+    fn generic_interface_refusal_keeps_the_role_retry_during_an_audio_trial() -> io::Result<()> {
+        for errno in [EOPNOTSUPP, ENOSPC, EBUSY, EINVAL] {
+            let error = |ch| setup_error("setup", ch, io::Error::from_raw_os_error(errno));
+            let refusal = error(None);
+            let (preferred, same_role) = retry_target(&refusal, 44, Some(36));
+            assert_eq!((preferred, same_role), (36, None));
+            for mode in [Mode::Independent, Mode::Dedicated(None)] {
+                let adapt = RadioPolicy::CARD.adapt.for_mode(mode);
+                assert!(adapt.role);
+                assert_eq!(alternate_channel(mode, &[44, 36], &refusal), None);
+            }
+            // The other role might support neither original frequency.
+            for (channels, expected) in [(vec![161, 36], [36, 161]), (vec![149, 161], [149, 161])] {
+                let other = IndependentRole {
+                    role: P2P_GO,
+                    channels,
+                    handoff: nm::Handoff::Release,
+                };
+                let mut scan = vec![36, 44];
+                let (role, _) = other.after_refusal(&mut scan, false, preferred)?.unwrap();
+                assert_eq!(role, P2P_GO);
+                prefer_channel(&mut scan, preferred);
+                assert_eq!(scan, expected);
+            }
+            assert_eq!(retry_target(&error(Some(44)), 44, Some(36)), (44, Some(36)));
+            assert_eq!(retry_target(&refusal, 44, None), (44, None));
+        }
+        Ok(())
     }
 
     #[test]

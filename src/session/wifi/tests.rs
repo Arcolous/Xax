@@ -39,6 +39,7 @@ use std::cell::{Cell, RefCell};
 struct Recording {
     policy: RadioPolicy,
     fast_playback: bool,
+    rate: PlaybackRate,
     rejections: RefCell<Vec<Rejection>>,
     cookie: Cell<u64>,
     last_setup: Cell<bool>,
@@ -62,6 +63,7 @@ impl Default for Recording {
         Self {
             policy: RadioPolicy::REFERENCE,
             fast_playback: false,
+            rate: PlaybackRate::Normal,
             rejections: RefCell::default(),
             cookie: Cell::default(),
             last_setup: Cell::default(),
@@ -90,6 +92,10 @@ impl Air for Recording {
 
     fn fast_playback(&self) -> bool {
         self.fast_playback
+    }
+
+    fn adjustable_rate(&self) -> Option<PlaybackRate> {
+        self.fast_playback.then_some(self.rate)
     }
 
     fn rejected(&self, reason: Rejection) {

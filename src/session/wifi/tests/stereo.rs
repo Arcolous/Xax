@@ -26,6 +26,131 @@ fn complete(p: &mut Peer, io: &Recording, now: Instant) {
     p.playback_status(seq, f.len(), true, now);
 }
 
+fn attach_stereo(s: &mut Session<Wifi<Recording>>, start: Instant) -> io::Result<()> {
+    let mut audio = crate::audio::Audio::new(&[0, 16], (0, 0), start).unwrap();
+    audio.tick(start)?;
+    audio.control(&[2, 0, 16], start);
+    audio.attach_test_pipes(None, Some(std::fs::File::open("/dev/zero")?), start);
+    audio.capture(&1536u16.to_le_bytes(), start);
+    s.clients
+        .0
+        .get_mut(&1)
+        .unwrap()
+        .endpoints
+        .entry(1)
+        .or_default()
+        .audio = Some(audio);
+    Ok(())
+}
+
+#[test]
+fn only_solo_lower_rate_spaces_a_timer_send_and_an_immediate_wake() -> io::Result<()> {
+    use PlaybackRate::{Lower, Normal};
+    for (rate, multiple, gap_us, hold) in [
+        (Lower, false, 400, true),
+        (Lower, false, 1500, false),
+        // Multiple players already have a separate one millisecond guard.
+        (Lower, true, 400, true),
+        (Lower, true, 1200, false),
+        (Normal, false, 400, false),
+    ] {
+        let io = Recording {
+            policy: mt7922_card().card_policy(FULL_TX),
+            fast_playback: true,
+            rate,
+            ..Default::default()
+        };
+        let mut p = headset()?;
+        let start = Instant::now();
+        for n in 0..4 {
+            let at = start + INTERVAL * n;
+            p.queue_at(AP, true, &pcm(n as u8 + 1), at)?;
+            p.respond(&io, at, multiple, false)?;
+            complete(&mut p, &io, at + INTERVAL / 2);
+        }
+        let sent = start + INTERVAL * 4;
+        p.queue_at(AP, true, &pcm(5), sent)?;
+        p.service_stereo(&io, sent, multiple)?;
+        assert_eq!(p.audio.get().stereo_assisted, 1);
+        let wake = sent + Duration::from_micros(gap_us);
+        p.queue_at(AP, true, &pcm(6), wake)?;
+        p.respond(&io, wake, multiple, false)?;
+        assert_eq!(p.last_seen, wake);
+        assert_eq!(p.pending.borrow().len(), usize::from(hold));
+        if hold {
+            let done = wake + Duration::from_micros(100);
+            complete(&mut p, &io, done);
+            let next = if multiple {
+                sent + Duration::from_millis(1)
+            } else {
+                done
+            };
+            p.respond(&io, next, multiple, false)?;
+        }
+        assert_eq!(p.audio.get().submitted, 6);
+        assert_eq!(p.audio.get().dropped(), 0);
+    }
+    Ok(())
+}
+
+#[test]
+fn solo_rate_fallback_requires_the_verified_radio_band_and_stream() -> io::Result<()> {
+    use PlaybackRate::{Lower, Normal};
+    let mut radio = Wifi::new(AP, vec![161, 1], Recording::default());
+    let mut s = Session::new(
+        &mut radio,
+        false,
+        Instant::now(),
+        Bonds::fixture([FIRST, SECOND]),
+    );
+    connect(&mut s, 1, FIRST, 1)?;
+    let start = Instant::now();
+    s.expire_wifi(start)?;
+    let card = mt7922_card().card_policy(FULL_TX);
+    s.r.io.policy = card;
+    s.r.io.fast_playback = true;
+    attach_stereo(&mut s, start)?;
+    assert!(s.playback_rate_active());
+    s.r.io.frames.take();
+    for n in 0..=48 {
+        let at = start + INTERVAL * n;
+        let p = s.r.peers.get_mut(&1).unwrap();
+        p.queue_at(AP, true, &pcm(n as u8 + 1), at)?;
+        p.respond(&s.r.io, at, false, false)?;
+        let frames = s.r.io.frames.take();
+        assert_eq!(frames.len(), 1);
+        let f = &frames[0];
+        let seq = u16::from_le_bytes([f[22], f[23]]);
+        p.playback_status(seq, f.len(), n != 16, at + INTERVAL / 2);
+        assert_eq!(
+            s.playback_rate(at + INTERVAL / 2),
+            if n == 48 { Lower } else { Normal }
+        );
+    }
+    let now = start + INTERVAL * 49;
+    for policy in [
+        hardware::Device::default().card_policy(FULL_TX),
+        mt7922_card().card_policy(TxCapabilities {
+            stereo_18_5ghz: false,
+            ..FULL_TX
+        }),
+    ] {
+        s.r.io.policy = policy;
+        assert_eq!(s.playback_rate(now), Normal);
+    }
+    s.r.io.policy = card;
+    s.r.selected = 1;
+    assert_eq!(s.playback_rate(now), Normal);
+    s.r.selected = 0;
+    s.r.io.rate = Lower;
+    assert_eq!(s.playback_rate(now), Lower);
+    connect(&mut s, 2, SECOND, 2)?;
+    assert_eq!(s.playback_rate(now), Normal);
+    s.expire_wifi(Instant::now())?;
+    assert_eq!(s.playback_rate(now), Normal);
+    Ok(())
+}
+
 #[test]
 fn native_stereo_fast_driver_keeps_its_exact_wakes_and_deadlines() -> io::Result<()> {
     for policy in [RadioPolicy::CARD, intel_card().card_policy(FULL_TX)] {
@@ -187,19 +312,7 @@ fn join_cancels_pending_one_shot_without_a_station_worker() -> io::Result<()> {
     s.expire_wifi(start)?;
     s.r.io.policy = RadioPolicy::CARD;
     assert!(!s.r.stations.replies.supported);
-    let mut audio = crate::audio::Audio::new(&[0, 16], (0, 0), start).unwrap();
-    audio.tick(start)?;
-    audio.control(&[2, 0, 16], start);
-    audio.attach_test_pipes(None, Some(std::fs::File::open("/dev/zero")?), start);
-    audio.capture(&1536u16.to_le_bytes(), start);
-    s.clients
-        .0
-        .get_mut(&1)
-        .unwrap()
-        .endpoints
-        .entry(1)
-        .or_default()
-        .audio = Some(audio);
+    attach_stereo(&mut s, start)?;
     s.r.io.frames.take();
     let p = s.r.peers.get_mut(&1).unwrap();
     for n in 0..4 {

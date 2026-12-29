@@ -857,12 +857,14 @@ fn audio_channels_wait_for_every_pad_and_verify_the_candidate_on_normal_playback
     s.remove(2, "second pad off")?;
     s.audio_maintenance(&guard, later(91))?;
     assert!(guard.check_nearby.load(Ordering::Relaxed));
-    guard.nearby.lock().unwrap()[0] = 12; // recent APs on channel 36
+    guard.nearby.lock().unwrap().costs[0] = 12; // recent APs on channel 36
     s.audio_maintenance(&guard, later(120))?;
     assert!(s.r.io.changes.borrow().is_empty());
     s.audio_maintenance(&guard, later(121))?;
     assert_eq!(*s.r.io.changes.borrow(), [(161, false)]);
-    assert_eq!(s.r.scan, [161, 149, 1, 36]);
+    assert_eq!(s.r.scan, [149, 1, 36, 161]);
+    assert_eq!(s.r.channel(), 161);
+    assert_eq!(s.r.alternatives().next(), Some(149));
     assert!(s.pair.reconnecting && !s.pair.accepts(Instant::now()));
     assert_eq!(
         s.snapshot(later(122))
@@ -1093,5 +1095,469 @@ fn audio_channels_keep_three_players_on_their_channel_until_the_last_one_leaves(
     assert_eq!(guard.confirmed_channel.load(Ordering::Relaxed), 161);
     assert_eq!(*s.r.io.changes.borrow(), [(161, false)]);
     assert_eq!(s.snapshot(done).connected, 3);
+    Ok(())
+}
+
+fn generic_audio_radio() -> Wifi<Recording> {
+    let caps = TxCapabilities::default();
+    let policy = hardware::Device::default().card_policy(caps);
+    assert_eq!(policy, RadioPolicy::CARD);
+    let mut r = Wifi::new(
+        AP,
+        vec![36, 44],
+        Recording {
+            policy,
+            ..Default::default()
+        },
+    );
+    r.adaptive = Some(adaptive::Adaptive::for_card(
+        Mode::Independent,
+        policy,
+        caps,
+        false,
+        false,
+        [],
+    ));
+    r
+}
+
+fn empty_audio_trial(
+    s: &mut Session<Wifi<Recording>>,
+    g: &interface::Guard,
+    now: Instant,
+) -> io::Result<()> {
+    let end = play_windows(s, g, now, &[(615, 10, 0, 0); 12])?;
+    s.remove(1, "headset switched off")?;
+    s.remove(2, "input pad switched off")?;
+    s.audio_maintenance(g, end)?;
+    s.audio_maintenance(g, end + Duration::from_secs(31))?;
+    assert!(s.pair.reconnecting);
+    assert_eq!(s.r.channel(), 44);
+    assert_eq!(g.confirmed_channel.load(Ordering::Relaxed), 36);
+    // No response on the trial channel. Take the next regular empty dwell.
+    s.pair.next_scan = Some(Instant::now());
+    s.tick()?;
+    assert_eq!(s.r.channel(), 36);
+    Ok(())
+}
+
+#[test]
+fn audio_channels_reconnect_timeout_returns_to_proven_channel() -> io::Result<()> {
+    let now = Instant::now();
+    let mut radio = generic_audio_radio();
+    let mut s = audio_session(&mut radio, now)?;
+    let g = interface::Guard::default();
+    empty_audio_trial(&mut s, &g, now)?;
+    s.pair.until = Instant::now();
+    s.tick()?;
+    assert!(!s.pair.reconnecting && s.pair.next_scan.is_none());
+    assert_eq!(
+        s.r.channel(),
+        36,
+        "candidate without any input got the indefinite dwell"
+    );
+    Ok(())
+}
+
+#[test]
+fn audio_channels_old_channel_reconnect_keeps_pairing_preference() -> io::Result<()> {
+    let now = Instant::now();
+    let mut radio = generic_audio_radio();
+    let mut s = audio_session(&mut radio, now)?;
+    let g = interface::Guard::default();
+    empty_audio_trial(&mut s, &g, now)?;
+    connect(&mut s, 1, FIRST, 3)?;
+    s.expire_wifi(Instant::now())?;
+    s.confirm_channel(&g);
+    assert_eq!(s.r.channel(), 36);
+    assert_eq!(g.confirmed_channel.load(Ordering::Relaxed), 36);
+    s.remove(1, "off")?;
+    s.start_pairing(Instant::now())?;
+    assert_eq!(
+        s.r.channel(),
+        36,
+        "opened pairing on unverified trial after reconnecting on original"
+    );
+    Ok(())
+}
+
+#[test]
+fn audio_channels_startup_trial_keeps_the_saved_channel_first_for_restoration() {
+    let mut learning = audio_channels::Learning::new(Mode::Independent);
+    let mut scan = vec![36, 1, 44, 161];
+    learning.try_first(audio_channels::Trial::new(44), &mut scan);
+    assert_eq!(scan[0], 44);
+    let mut r = Wifi::new(AP, scan, Recording::default());
+    r.audio_channels = Some(Box::new(learning));
+    let first = r.begin_audio_trial();
+    assert_eq!(first, ReconnectChannel::AudioTrial);
+    let started = Instant::now();
+    let mut session = Session::new(&mut r, false, started, Bonds::fixture([FIRST]));
+    session.pair.reconnect_scan(started, first);
+    assert_eq!(
+        session.pair.next_scan,
+        Some(started + Duration::from_secs(15))
+    );
+    assert_eq!(session.pair.until, started + Duration::from_secs(60));
+    assert!(!session.pair.accepts(started));
+    assert_eq!(r.channel(), 44);
+    assert_eq!(r.alternatives().next(), Some(36));
+    r.restore_preferred_channel().unwrap();
+    assert_eq!(r.channel(), 36);
+}
+
+#[test]
+fn audio_channels_reinspected_role_keeps_its_own_fallback_and_scan_order() {
+    for actual in [vec![149, 1, 40, 36], vec![36, 1, 44], vec![36], vec![40, 1]] {
+        let mut learning = audio_channels::Learning::new(Mode::Independent);
+        let mut plan = [149, 36, 40, 44];
+        learning.try_first(audio_channels::Trial::new(36), &mut plan);
+        let mut r = Wifi::new(AP, actual.clone(), Recording::default());
+        r.audio_channels = Some(Box::new(learning));
+        assert_eq!(r.begin_audio_trial(), ReconnectChannel::Candidate);
+        assert_eq!(r.scan, actual);
+        assert_eq!(r.channel(), actual[0]);
+        assert!(!r.audio_channels.as_ref().unwrap().testing(36));
+    }
+}
+
+fn busy_149() -> interface::Nearby {
+    let mut row = netlink::Attributes::default();
+    row.number(2, 5745);
+    row.number(7, -5800i32 as u32);
+    row.number(10, 64);
+    row.put(6, &[192, 5, 1, 155, 0, 255, 255]);
+    let mut dump = netlink::Attributes::default();
+    dump.put(47 | 0x8000, row.bytes());
+    interface::nearby_channels(dump.bytes())
+}
+
+#[test]
+fn audio_channels_idle_refresh_avoids_the_saved_block_and_bounds_fallback_time() -> io::Result<()> {
+    for refused in [false, true] {
+        let mut radio = generic_audio_radio();
+        let original = [161, 149, 1, 153, 36, 40, 44, 48, 157];
+        radio.scan = original.to_vec();
+        let guard = interface::Guard::default();
+        let begin = Instant::now();
+        let mut s = audio_session(&mut radio, begin)?;
+        let bad = play_windows(&mut s, &guard, begin, &[(595, 30, 0, 0); 12])?;
+        // A driver without transmit reports needs two clean minutes.
+        let end = play_windows(&mut s, &guard, bad, &[(625, 0, 0, 0); 24])?;
+        assert_eq!(guard.confirmed_channel.load(Ordering::Relaxed), 161);
+        s.remove(1, "headset off")?;
+        s.audio_maintenance(&guard, end + Duration::from_secs(35))?;
+        assert!(s.r.io.changes.borrow().is_empty());
+        s.remove(2, "second pad off")?;
+        let at = |t: u64| end + Duration::from_secs(36 + t);
+        s.audio_maintenance(&guard, at(0))?;
+        assert!(guard.check_nearby.swap(false, Ordering::Relaxed));
+        s.audio_maintenance(&guard, at(24))?;
+        assert!(!guard.check_nearby.load(Ordering::Relaxed));
+        s.audio_maintenance(&guard, at(25))?;
+        assert!(guard.check_nearby.swap(false, Ordering::Relaxed));
+        *guard.nearby.lock().unwrap() = busy_149();
+        s.audio_maintenance(&guard, at(29))?;
+        assert!(!guard.check_nearby.load(Ordering::Relaxed));
+        assert!(s.r.io.changes.borrow().is_empty());
+        if refused {
+            s.r.io.tune_error.set(Some(nix::libc::EINVAL));
+        }
+        s.audio_maintenance(&guard, at(30))?;
+        if refused {
+            assert_eq!(*s.r.io.changes.borrow(), [(36, false), (161, false)]);
+            assert!(!s.r.scan.contains(&36));
+            assert!(!s.pair.reconnecting);
+        } else {
+            let start = s.pair.until - Duration::from_secs(60);
+            assert_eq!(s.r.channel(), 36);
+            for (elapsed, channel) in [(2, 40), (3, 44), (4, 48), (5, 161)] {
+                let due = start + Duration::from_secs(elapsed);
+                assert_eq!(s.pair.next_scan, Some(due));
+                assert_eq!(s.pair.tick(due, &s.clients), crate::session::Tick::Scan);
+                s.r.next_channel(false)?;
+                assert_eq!(s.r.channel(), channel);
+                s.pair.scan_complete(due);
+            }
+            s.start_pairing(Instant::now())?;
+            assert_eq!(s.r.scan, original);
+        }
+        assert_eq!(guard.confirmed_channel.load(Ordering::Relaxed), 161);
+        assert_eq!(s.r.channel(), 161);
+    }
+    Ok(())
+}
+
+#[test]
+fn audio_channels_avoid_a_busy_80_mhz_block_and_wait_for_a_late_pad() -> io::Result<()> {
+    let guard = interface::Guard::default();
+    let mut radio = generic_audio_radio();
+    // Without width information the first unmeasured channel would be 161.
+    radio.scan = vec![149, 161, 153, 157, 1, 36];
+    let mut s = audio_session(&mut radio, Instant::now())?;
+    let end = play_windows(&mut s, &guard, Instant::now(), &[(560, 65, 0, 0); 12])?;
+    assert!(s.r.io.changes.borrow().is_empty());
+    s.remove(1, "headset off")?;
+    s.remove(2, "pad off")?;
+    s.audio_maintenance(&guard, end)?;
+    *guard.nearby.lock().unwrap() = busy_149();
+    s.audio_maintenance(&guard, end + Duration::from_secs(30))?;
+    assert_eq!(*s.r.io.changes.borrow(), [(36, false)]);
+    assert_eq!(s.r.alternatives().next(), Some(149));
+    let started = s.pair.until - Duration::from_secs(60);
+    assert_eq!(s.pair.next_scan, Some(started + Duration::from_secs(15)));
+    // The controller associated 13.3 s after startup in the field.
+    assert!(matches!(
+        s.pair
+            .tick(started + Duration::from_millis(13_300), &s.clients),
+        crate::session::Tick::Idle
+    ));
+    connect(&mut s, 1, FIRST, 3)?;
+    let now = Instant::now();
+    s.expire_wifi(now)?;
+    s.confirm_channel(&guard);
+    assert_eq!(s.r.channel(), 36);
+    assert_eq!(guard.confirmed_channel.load(Ordering::Relaxed), 149);
+    // A generic card without reports needs two clean minutes before saving.
+    play_windows(&mut s, &guard, now, &[(625, 0, 0, 0); 24])?;
+    assert_eq!(guard.confirmed_channel.load(Ordering::Relaxed), 36);
+    assert_eq!(*s.r.io.changes.borrow(), [(36, false)]);
+    Ok(())
+}
+
+const GENERIC_SCAN: [u8; 11] = [149, 36, 1, 40, 6, 44, 11, 48, 153, 157, 161];
+
+fn rotate_from_149<'a>(
+    radio: &'a mut Wifi<Recording>,
+    guard: &interface::Guard,
+) -> io::Result<Session<'a, Wifi<Recording>>> {
+    radio.scan = GENERIC_SCAN.to_vec();
+    let mut s = audio_session(radio, Instant::now())?;
+    let end = play_windows(&mut s, guard, Instant::now(), &[(590, 35, 0, 0); 12])?;
+    s.remove(1, "off")?;
+    s.remove(2, "off")?;
+    s.audio_maintenance(guard, end)?;
+    *guard.nearby.lock().unwrap() = busy_149();
+    s.audio_maintenance(guard, end + Duration::from_secs(31))?;
+    assert_eq!(s.r.channel(), 36);
+    assert_eq!(
+        s.r.alternatives().take(4).collect::<Vec<_>>(),
+        [40, 44, 48, 149]
+    );
+    Ok(s)
+}
+
+// Replay the 15.77 s association on a card with no TX status. Do not
+// mistake a successful input connection for verified audio delivery.
+#[test]
+fn audio_channels_late_association_gets_another_clear_channel_before_149() -> io::Result<()> {
+    let mut radio = generic_audio_radio();
+    let guard = interface::Guard::default();
+    let mut s = rotate_from_149(&mut radio, &guard)?;
+    guard.audio.lock().unwrap().take();
+    s.pair.next_scan = Some(Instant::now());
+    s.tick()?;
+    assert_eq!(s.r.channel(), 40);
+    let now = Instant::now();
+    s.audio_maintenance(&guard, now)?;
+    let pending = guard.audio.lock().unwrap().take().unwrap();
+    let saved = serde_json::to_value(pending).unwrap();
+    assert_eq!(saved[0]["last_trial"], 36);
+    assert_eq!(saved[0]["score"]["loss"], 560);
+    assert!(matches!(
+        s.pair.tick(now + Duration::from_millis(770), &s.clients),
+        crate::session::Tick::Idle
+    ));
+    connect(&mut s, 1, FIRST, 3)?;
+    s.expire_wifi(Instant::now())?;
+    s.confirm_channel(&guard);
+    assert_eq!(guard.confirmed_channel.load(Ordering::Relaxed), 149);
+    assert!(s.pair.next_scan.is_none());
+    play_windows(&mut s, &guard, now, &[(625, 0, 0, 0); 24])?;
+    assert_eq!(guard.confirmed_channel.load(Ordering::Relaxed), 40);
+    assert_eq!(*s.r.io.changes.borrow(), [(36, false), (40, false)]);
+    Ok(())
+}
+
+#[test]
+fn audio_channels_generic_rotation_wraps_once_and_respects_timeout_and_pairing() -> io::Result<()> {
+    for manual in [false, true] {
+        let mut radio = generic_audio_radio();
+        let guard = interface::Guard::default();
+        let mut s = rotate_from_149(&mut radio, &guard)?;
+        let deadline = s.pair.until;
+        for ch in [40, 44, 48, 149] {
+            s.pair.next_scan = Some(Instant::now());
+            s.tick()?;
+            assert_eq!(s.r.channel(), ch);
+            assert_eq!(s.pair.until, deadline);
+            assert!(!s.pair.accepts(Instant::now()));
+            assert_eq!(guard.confirmed_channel.load(Ordering::Relaxed), 149);
+            if manual {
+                s.start_pairing(Instant::now())?;
+                assert!(s.pair.accepts(Instant::now()));
+                break;
+            }
+        }
+        if !manual {
+            s.pair.until = Instant::now();
+            s.tick()?;
+            assert!(s.pair.next_scan.is_none());
+        }
+        assert_eq!(s.r.channel(), 149);
+        assert_eq!(s.r.scan, GENERIC_SCAN);
+        assert!(!s.r.audio_channels.as_ref().unwrap().testing(40));
+    }
+    Ok(())
+}
+
+fn retry_from_149<'a>(
+    radio: &'a mut Wifi<Recording>,
+    guard: &interface::Guard,
+) -> io::Result<(Session<'a, Wifi<Recording>>, Instant)> {
+    let mut s = rotate_from_149(radio, guard)?;
+    let start = s.pair.until - Duration::from_secs(60);
+    assert_eq!(s.pair.next_scan, Some(start + Duration::from_secs(15)));
+    // Leave the first channel unanswered, then recover on the old
+    // preference. A second trial still needs fresh playback evidence.
+    s.pair.next_scan = Some(Instant::now());
+    s.tick()?;
+    s.pair.until = Instant::now();
+    s.tick()?;
+    assert_eq!(s.r.channel(), 149);
+    connect(&mut s, 1, FIRST, 3)?;
+    s.expire_wifi(Instant::now())?;
+    let end = play_windows(
+        &mut s,
+        guard,
+        start + Duration::from_secs(62),
+        &[(590, 35, 0, 0); 12],
+    )?;
+    s.remove(1, "off")?;
+    s.audio_maintenance(guard, end)?;
+    s.audio_maintenance(guard, end + Duration::from_secs(31))?;
+    assert_eq!(s.r.channel(), 40);
+    assert_eq!(
+        s.r.alternatives().take(4).collect::<Vec<_>>(),
+        [44, 48, 36, 149]
+    );
+    Ok((s, end))
+}
+
+#[test]
+fn audio_channels_retry_advances_the_same_fallbacks_without_skipping_any() -> io::Result<()> {
+    for repeat in [false, true] {
+        let mut radio = generic_audio_radio();
+        let guard = interface::Guard::default();
+        let mut s = if repeat {
+            retry_from_149(&mut radio, &guard)?.0
+        } else {
+            rotate_from_149(&mut radio, &guard)?
+        };
+        let start = s.pair.until - Duration::from_secs(60);
+        let mut at = start;
+        // Count only listening time. Model a 200 ms AP restart on each hop.
+        let restart = Duration::from_millis(200);
+        let mut visited = vec![s.r.channel()];
+        while visited.len() < GENERIC_SCAN.len() {
+            let due = s.pair.next_scan.unwrap();
+            assert_eq!(s.pair.tick(due, &s.clients), crate::session::Tick::Scan);
+            s.r.next_channel(false)?;
+            at = due + restart;
+            s.pair.scan_complete(at);
+            visited.push(s.r.channel());
+        }
+        assert_eq!(&visited[4..], [149, 1, 6, 11, 153, 157, 161]);
+        visited.sort_unstable();
+        let mut allowed = GENERIC_SCAN;
+        allowed.sort_unstable();
+        assert_eq!(visited, allowed);
+        let listening = at - start - restart * 10;
+        assert_eq!(listening, Duration::from_secs(if repeat { 14 } else { 24 }));
+        assert_eq!(s.pair.until, start + Duration::from_secs(60));
+    }
+    Ok(())
+}
+
+#[test]
+fn audio_channels_retry_shortens_only_silent_discovery_on_a_generic_card() -> io::Result<()> {
+    for probe in [false, true] {
+        let mut radio = generic_audio_radio();
+        let guard = interface::Guard::default();
+        let (mut s, end) = retry_from_149(&mut radio, &guard)?;
+        let start = s.pair.until - Duration::from_secs(60);
+        let at = |ms| start + Duration::from_millis(ms);
+        assert!(!s.pair.accepts(start));
+        assert_eq!(
+            s.pair.tick(at(4999), &s.clients),
+            crate::session::Tick::Idle
+        );
+        if probe {
+            s.wifi_packet(&mut packet(FIRST, 0x40, &[]), at(4900))?;
+            assert_eq!(s.pair.next_scan, Some(at(15000)));
+            assert_eq!(
+                s.pair.tick(at(13300), &s.clients),
+                crate::session::Tick::Idle
+            );
+            s.wifi_packet(&mut packet(FIRST, 0x40, &[]), at(14800))?;
+            assert_eq!(s.pair.next_scan, Some(at(16800)));
+        } else {
+            s.wifi_packet(&mut packet([9; 6], 0x40, &[]), at(4900))?;
+            assert_eq!(
+                s.pair.tick(at(5000), &s.clients),
+                crate::session::Tick::Scan
+            );
+            s.r.next_channel(false)?;
+            assert_eq!(s.r.channel(), 44);
+            // Driver time is outside the listening interval.
+            s.pair.scan_complete(at(6800));
+            assert_eq!(s.pair.next_scan, Some(at(7800)));
+            s.wifi_packet(&mut packet(FIRST, 0x40, &[]), at(7700))?;
+            assert_eq!(s.pair.next_scan, Some(at(9700)));
+        }
+        assert_eq!(s.pair.until, at(60000));
+        connect(&mut s, 1, FIRST, 4)?;
+        s.expire_wifi(Instant::now())?;
+        s.confirm_channel(&guard);
+        assert!(s.pair.next_scan.is_none());
+        assert_eq!(guard.confirmed_channel.load(Ordering::Relaxed), 149);
+        play_windows(
+            &mut s,
+            &guard,
+            end + Duration::from_secs(60),
+            &[(625, 0, 0, 0); 24],
+        )?;
+        assert_eq!(
+            guard.confirmed_channel.load(Ordering::Relaxed),
+            if probe { 40 } else { 44 }
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn audio_channels_secondary_driver_refusal_returns_to_saved_channel_and_prunes() -> io::Result<()> {
+    for errno in [nix::libc::EINVAL, nix::libc::EOPNOTSUPP] {
+        let mut radio = generic_audio_radio();
+        let guard = interface::Guard::default();
+        let mut s = rotate_from_149(&mut radio, &guard)?;
+        s.r.io.tune_error.set(Some(errno));
+        s.pair.next_scan = Some(Instant::now());
+        s.tick()?;
+        assert_eq!(
+            *s.r.io.changes.borrow(),
+            [(36, false), (40, false), (149, false)]
+        );
+        assert_eq!(s.r.channel(), 149);
+        assert_eq!(
+            s.r.scan,
+            GENERIC_SCAN
+                .into_iter()
+                .filter(|&ch| ch != 40)
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(guard.confirmed_channel.load(Ordering::Relaxed), 149);
+        assert!(!s.r.audio_channels.as_ref().unwrap().testing(44));
+    }
     Ok(())
 }

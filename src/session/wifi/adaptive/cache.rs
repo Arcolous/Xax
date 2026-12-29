@@ -203,10 +203,11 @@ pub(in crate::session::wifi) fn radio_fingerprint(
         fs::read_to_string("/proc/sys/kernel/osrelease").ok()?,
         firmware,
         boot,
-        // The optional 36 Mb/s rate is rechecked on each stream. It
+        // Optional playback rates are rechecked on each stream. They
         // cannot select a setup or reply profile. Preserve the v1 bytes
         // so an upgrade doesn't discard working timings on every card.
         hardware::TxCapabilities {
+            stereo_18_5ghz: false,
             stereo_36_5ghz: false,
             ..caps
         },
@@ -831,6 +832,7 @@ mod tests {
         assert_eq!(id(), initial);
         let previous = r#"{"new_station":true,"ap_uapsd":true,"basic_rates":[true,true],"stereo_rates":[true,true]}"#;
         let legacy: hardware::TxCapabilities = serde_json::from_str(previous)?;
+        assert!(!legacy.stereo_18_5ghz);
         assert!(!legacy.stereo_36_5ghz);
         assert_eq!(serde_json::to_string(&legacy)?, previous);
         assert_eq!(fingerprint(&dir, legacy), Some(initial));

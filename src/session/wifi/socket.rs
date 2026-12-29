@@ -4,9 +4,9 @@
 //! Nonblocking descriptors for controller traffic and optional TX status. The receive
 //! filter runs before queuing, including when sharing a busy Wi-Fi channel.
 use super::{
-    Air, ControllerDelivery, feedback,
+    Air, ControllerDelivery, PlaybackRate, feedback,
     hardware::{MonitorLayout, RadioPolicy},
-    interface::{GIP_PROTOCOL, HIGHER_RATE, Interfaces, SETUP_RATE, STEREO_RATE},
+    interface::{GIP_PROTOCOL, HIGHER_RATE, Interfaces, LOWER_RATE, SETUP_RATE, STEREO_RATE},
     timing::{ReceiveClock, Timing},
 };
 use crate::wire::Mac;
@@ -58,36 +58,44 @@ pub(super) struct Socket {
 enum StereoRate {
     #[default]
     Idle,
-    Active,
-    Higher,
-    // The higher rate was refused. Stay at 24 until playback stops.
+    Active(PlaybackRate),
+    // An optional rate was refused. Stay at 24 until playback stops.
     Limited,
     Refused,
 }
 
 impl StereoRate {
     fn playing(self) -> bool {
-        matches!(self, Self::Active | Self::Higher | Self::Limited)
+        matches!(self, Self::Active(_) | Self::Limited)
     }
 
     fn update(
         self,
-        active: bool,
-        higher: bool,
+        target: Option<PlaybackRate>,
         mut apply: impl FnMut(u8) -> io::Result<()>,
     ) -> Self {
-        let (rate, next) = match (self, active, higher) {
-            (Self::Idle, false, _) => return self,
-            (_, false, _) => (SETUP_RATE, Self::Idle),
-            (Self::Idle, true, _) | (Self::Higher, true, false) => (STEREO_RATE, Self::Active),
-            (Self::Active, true, true) => (HIGHER_RATE, Self::Higher),
+        let (rate, next) = match (self, target) {
+            (Self::Idle, None) => return self,
+            (_, None) => (SETUP_RATE, Self::Idle),
+            (Self::Idle, Some(_)) => (STEREO_RATE, Self::Active(PlaybackRate::Normal)),
+            (Self::Active(current), Some(wanted)) if current != wanted => {
+                let value = match wanted {
+                    PlaybackRate::Normal => STEREO_RATE,
+                    PlaybackRate::Lower => LOWER_RATE,
+                    PlaybackRate::Higher => HIGHER_RATE,
+                };
+                (value, Self::Active(wanted))
+            }
             _ => return self,
         };
         match apply(rate) {
             Ok(()) => next,
-            Err(err) if next == Self::Higher => {
+            Err(err) if matches!(rate, HIGHER_RATE | LOWER_RATE) => {
                 // Reassert the known rate even on an ambiguous netlink error.
-                eprintln!("Could not raise Xbox headset transmit rate: {err}");
+                eprintln!(
+                    "Could not set Xbox headset transmit rate to {} Mb/s: {err}",
+                    rate / 2
+                );
                 match apply(STEREO_RATE) {
                     Ok(()) => Self::Limited,
                     Err(_) => Self::Refused,
@@ -96,7 +104,11 @@ impl StereoRate {
             Err(err) => {
                 // Leave input live. Never retry on every audio period.
                 eprintln!("Could not change Xbox headset transmit rate: {err}");
-                if active { Self::Refused } else { Self::Idle }
+                if target.is_some() {
+                    Self::Refused
+                } else {
+                    Self::Idle
+                }
             }
         }
     }
@@ -497,11 +509,11 @@ impl Socket {
         Self::received(clock.receive(fd, buf, None), buf.len())
     }
 
-    pub(super) fn set_stereo(&self, active: bool, higher: bool) {
+    pub(super) fn set_stereo(&self, target: Option<PlaybackRate>) {
         self.stereo.set(
             self.stereo
                 .get()
-                .update(active, higher, |rate| self.interfaces.stereo_rate(rate)),
+                .update(target, |rate| self.interfaces.stereo_rate(rate)),
         );
     }
 
@@ -636,6 +648,13 @@ impl Air for Socket {
         self.stereo.get().playing()
     }
 
+    fn adjustable_rate(&self) -> Option<PlaybackRate> {
+        match self.stereo.get() {
+            StereoRate::Active(rate) => Some(rate),
+            _ => None,
+        }
+    }
+
     fn rejected(&self, reason: super::Rejection) {
         if let Some(timing) = &self.timing {
             timing.borrow_mut().rejected(reason);
@@ -644,7 +663,7 @@ impl Air for Socket {
 
     fn beacon(&self, pairing: bool) -> io::Result<()> {
         if pairing {
-            self.set_stereo(false, false);
+            self.set_stereo(None);
         }
         self.interfaces.pairing(pairing)
     }
@@ -677,7 +696,7 @@ impl Air for Socket {
     }
 
     fn management(&self, frame: &[u8]) -> io::Result<u64> {
-        self.set_stereo(false, false);
+        self.set_stereo(None);
         let result = self.interfaces.management(frame);
         if let Some(timing) = &self.timing {
             timing
@@ -736,7 +755,7 @@ mod tests {
             let mut changes = Vec::new();
             let mut rate = StereoRate::Idle;
             for active in [false, true, true, true, false, false] {
-                rate = rate.update(active, false, |value| {
+                rate = rate.update(active.then_some(PlaybackRate::Normal), |value| {
                     changes.push(value);
                     if refused && value == STEREO_RATE {
                         Err(io::ErrorKind::Unsupported.into())
@@ -744,7 +763,10 @@ mod tests {
                         Ok(())
                     }
                 });
-                assert_eq!(rate == StereoRate::Active, active && !refused);
+                assert_eq!(
+                    rate == StereoRate::Active(PlaybackRate::Normal),
+                    active && !refused
+                );
             }
             assert_eq!(changes, [STEREO_RATE, SETUP_RATE]);
             assert_eq!(rate, StereoRate::Idle);
@@ -752,35 +774,38 @@ mod tests {
     }
 
     #[test]
-    fn faster_rate_restores_playback_without_retrying_a_refused_upgrade() {
-        for refuse in [true, false] {
-            let mut changes = Vec::new();
-            let mut rate = StereoRate::Idle;
-            for higher in [false, true, true, false, true] {
-                rate = rate.update(true, higher, |value| {
-                    changes.push(value);
-                    if refuse && value == HIGHER_RATE {
-                        Err(io::ErrorKind::Unsupported.into())
-                    } else {
+    fn optional_rates_restore_playback_without_retrying_a_refused_change() {
+        use PlaybackRate::{Higher, Lower, Normal};
+        for (target, value) in [(Lower, 36), (Higher, 72)] {
+            for refuse in [true, false] {
+                let mut changes = Vec::new();
+                let mut rate = StereoRate::Idle;
+                for wanted in [Normal, target, target, Normal, target] {
+                    rate = rate.update(Some(wanted), |requested| {
+                        changes.push(requested);
+                        if refuse && requested == value {
+                            Err(io::ErrorKind::Unsupported.into())
+                        } else {
+                            Ok(())
+                        }
+                    });
+                    assert!(rate.playing());
+                }
+                if refuse {
+                    assert_eq!(changes, [48, value, 48]);
+                    assert_eq!(rate, StereoRate::Limited);
+                } else {
+                    assert_eq!(changes, [48, value, 48, value]);
+                    assert_eq!(rate, StereoRate::Active(target));
+                }
+                assert_eq!(
+                    rate.update(None, |requested| {
+                        assert_eq!(requested, SETUP_RATE);
                         Ok(())
-                    }
-                });
-                assert!(rate.playing());
+                    }),
+                    StereoRate::Idle
+                );
             }
-            if refuse {
-                assert_eq!(changes, [48, 72, 48]);
-                assert_eq!(rate, StereoRate::Limited);
-            } else {
-                assert_eq!(changes, [48, 72, 48, 72]);
-                assert_eq!(rate, StereoRate::Higher);
-            }
-            assert_eq!(
-                rate.update(false, true, |value| {
-                    assert_eq!(value, SETUP_RATE);
-                    Ok(())
-                }),
-                StereoRate::Idle
-            );
         }
     }
 
@@ -795,25 +820,22 @@ mod tests {
         let mut audio = packet(0x60, SYSTEM | 1, 1, &[0; 385 * 4]);
         audio.extend(packet(9, 0, 1, &crate::gamepad::stop_rumble()));
         let frame = peer.encode(AP, true, &audio)?;
-        let target = StereoRate::Active.destination(29, true, &frame).unwrap();
+        let active = StereoRate::Active(PlaybackRate::Normal);
+        let target = active.destination(29, true, &frame).unwrap();
         assert_eq!(target.sll_protocol, GIP_PROTOCOL.to_be());
         assert_eq!(target.sll_ifindex, 29);
         for bytes in [256, 384] {
             let mono = peer.encode(AP, true, &packet(0x60, SYSTEM | 1, 2, &vec![0; bytes]))?;
-            assert!(StereoRate::Active.destination(29, true, &mono).is_some());
-            assert!(StereoRate::Active.destination(29, false, &mono).is_none());
+            assert!(active.destination(29, true, &mono).is_some());
+            assert!(active.destination(29, false, &mono).is_none());
         }
         for mode in [StereoRate::Idle, StereoRate::Refused] {
             assert!(mode.destination(29, true, &frame).is_none());
         }
-        assert!(StereoRate::Active.destination(29, false, &frame).is_none());
+        assert!(active.destination(29, false, &frame).is_none());
+        assert!(active.destination(29, false, &frame[..200]).is_none());
         assert!(
-            StereoRate::Active
-                .destination(29, false, &frame[..200])
-                .is_none()
-        );
-        assert!(
-            StereoRate::Active
+            active
                 .destination(29, true, &peer.encode(AP, false, &audio)?)
                 .is_none()
         );

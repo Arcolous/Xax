@@ -56,6 +56,9 @@ use std::{
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ReconnectChannel {
     Confirmed,
+    AudioTrial,
+    AudioRetry,
+    AudioSearch(usize),
     Candidate,
 }
 
@@ -73,6 +76,9 @@ struct Pairing {
     retry_beacon: Option<RetryBeacon>,
     until: Instant,
     next_scan: Option<Instant>,
+    // An answered probe on a shortened first stop gets the same
+    // discovery time as on the original audio trial.
+    first_probe_until: Option<Instant>,
     reconnecting: bool,
     candidate: Option<Mac>,
     last_paired: Option<Mac>,
@@ -95,15 +101,26 @@ impl Pairing {
             waiter: None,
             until: now + Duration::from_secs(60),
             next_scan: Some(now + Duration::from_secs(2)),
+            first_probe_until: None,
             reconnecting: false,
         }
     }
     fn reconnect_scan(&mut self, now: Instant, first: ReconnectChannel) {
-        // A default or newly chosen channel hasn't earned the extra wait.
+        let short = Duration::from_secs(5);
         let dwell = match first {
-            ReconnectChannel::Confirmed => Self::FIRST_DWELL,
-            ReconnectChannel::Candidate => Duration::from_secs(5),
+            ReconnectChannel::Confirmed | ReconnectChannel::AudioTrial => Self::FIRST_DWELL,
+            ReconnectChannel::Candidate | ReconnectChannel::AudioRetry => short,
+            // Share the short wait across clear channels. Each later
+            // beacon already gets one full second through scan_complete.
+            ReconnectChannel::AudioSearch(others) => {
+                short - Duration::from_secs(others.min(4) as u64)
+            }
         };
+        self.first_probe_until = matches!(
+            first,
+            ReconnectChannel::AudioRetry | ReconnectChannel::AudioSearch(_)
+        )
+        .then_some(now + Self::FIRST_DWELL);
         self.reconnecting = true;
         self.until = now + Duration::from_secs(60);
         self.next_scan = Some(now + dwell);
@@ -112,6 +129,7 @@ impl Pairing {
         // Restarting the Linux AP can take longer than an entire stop.
         // Count the listening window only once the new beacon is live.
         if self.reconnecting {
+            self.first_probe_until = None;
             self.next_scan = Some(now + Duration::from_secs(1));
         } else if self.opened_at.is_some() {
             self.activity(now);
@@ -125,6 +143,7 @@ impl Pairing {
             self.finish(PairingFeedback::TimedOut);
         }
         self.next_scan = Some(now + Self::FIRST_DWELL);
+        self.first_probe_until = None;
         self.reconnecting = false;
         self.last_paired = None;
         self.feedback = None;
@@ -189,11 +208,15 @@ impl Pairing {
         self.opened_at = None;
         self.retry_beacon = None;
         self.next_scan = None;
+        self.first_probe_until = None;
         self.reconnecting = false;
     }
     fn activity(&mut self, now: Instant) {
         if let Some(deadline) = &mut self.next_scan {
             *deadline = (*deadline).max(now + Duration::from_secs(2));
+            if let Some(until) = self.first_probe_until.take() {
+                *deadline = (*deadline).max(until);
+            }
         }
     }
     fn led(&self, clients: usize) -> u8 {
@@ -3792,6 +3815,29 @@ mod tests {
         assert!(p.accepts(at(64)));
         assert_eq!(p.tick(at(76), &idle), Tick::Idle);
         assert_eq!(p.tick(at(77), &idle), Tick::Scan);
+    }
+
+    #[test]
+    fn audio_channels_retry_deadline_never_leaks_into_pairing_or_a_later_scan() {
+        let now = Instant::now();
+        let at = |s| now + Duration::from_secs(s);
+        let mut p = Pairing::new(now);
+        p.reconnect_scan(now, ReconnectChannel::AudioRetry);
+        assert_eq!(p.next_scan, Some(at(5)));
+        assert!(p.start(at(2)));
+        assert!(p.accepts(at(3)));
+        assert_eq!(p.next_scan, Some(at(17)));
+        assert!(p.first_probe_until.is_none());
+        p.close();
+        p.reconnect_scan(at(3), ReconnectChannel::AudioRetry);
+        p.close();
+        assert!(p.first_probe_until.is_none());
+        p.reconnect_scan(at(4), ReconnectChannel::AudioRetry);
+        p.reconnect_scan(at(5), ReconnectChannel::Candidate);
+        p.activity(at(6));
+        assert_eq!(p.next_scan, Some(at(10)));
+        p.reconnect_scan(at(7), ReconnectChannel::Confirmed);
+        assert_eq!(p.next_scan, Some(at(22)));
     }
 
     #[test]

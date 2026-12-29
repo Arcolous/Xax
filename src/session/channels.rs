@@ -195,7 +195,9 @@ impl Optimizer {
                 reason: ChannelReason::AudioDelivery,
             },
         ));
-        println!("Trying channel {to_channel} after audio skips on channel {from_channel}.");
+        println!(
+            "Trying channel {to_channel} after sustained audio loss. Previous channel {from_channel}."
+        );
     }
 
     fn choose(

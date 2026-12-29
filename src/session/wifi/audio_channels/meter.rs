@@ -134,7 +134,10 @@ impl Meter {
             worst.loss = worst.loss.max(score.loss);
             worst.feedback &= score.feedback;
         }
-        if !ready || !complete {
+        // Promotion requires a complete measurement for every headset.
+        // Record sustained trouble immediately, before a departing pad
+        // can lose its evidence while a second one waits for feedback.
+        if !ready || (!complete && worst.loss <= CLEAN) {
             return None;
         }
         for stream in &mut self.streams {

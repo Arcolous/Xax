@@ -28,6 +28,7 @@ pub(super) fn policy(device: &Device, tx: TxCapabilities) -> Option<RadioPolicy>
             wake_recovery: true,
             series_wake_replies: true,
             fixed_stereo: tx.stereo_rates,
+            stereo_18_5ghz: tx.stereo_rates[1] && tx.stereo_18_5ghz,
             stereo_36_5ghz: tx.stereo_rates[1] && tx.stereo_36_5ghz,
             ..RadioPolicy::REFERENCE
         },
@@ -124,9 +125,11 @@ mod tests {
             );
             let policy = device.card_policy(TxCapabilities {
                 stereo_rates: [false, true],
+                stereo_18_5ghz: true,
                 stereo_36_5ghz: true,
                 ..TxCapabilities::default()
             });
+            assert_eq!(policy.stereo_18_5ghz, guarded);
             assert_eq!(policy.stereo_36_5ghz, guarded);
             assert_eq!(
                 policy.fixed_stereo,

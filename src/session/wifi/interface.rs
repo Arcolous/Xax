@@ -10,6 +10,7 @@ mod evidence;
 pub(super) mod fixture;
 mod health;
 pub(super) mod isolation;
+mod nearby;
 mod plan;
 pub(super) mod powersave;
 pub(super) mod report;
@@ -29,6 +30,7 @@ use super::{nm, pairing, passive, roam, saved};
 use crate::session::ReconnectChannel;
 use crate::wire::{self, Mac};
 use combinations::{Radio, Sharing};
+pub(super) use nearby::{Nearby, STRONG_AP, nearby_channels};
 pub(super) use plan::{Observer, Plan, rejection};
 pub(super) use report::report;
 use std::{
@@ -101,6 +103,7 @@ pub(super) const XBOX_BEACON_TU: u16 = 100;
 // ETH_P_802_EX1, local to the private AP and its AF_PACKET metadata.
 pub(super) const GIP_PROTOCOL: u16 = 0x88b5;
 pub(super) const SETUP_RATE: u8 = 12; // 6 Mb/s in 500 kb/s units
+pub(super) const LOWER_RATE: u8 = 36; // 18 Mb/s
 pub(super) const STEREO_RATE: u8 = 48; // 24 Mb/s
 pub(super) const HIGHER_RATE: u8 = 72; // 36 Mb/s
 
@@ -317,34 +320,7 @@ fn scan_cache(nl: &Nl80211, parent: u32) -> io::Result<Vec<u8>> {
     nl.dump(GET_SCAN, &attrs)
 }
 
-// A tie-break for unmeasured channels only. A cache miss says nothing
-// about airtime, and must never cause a scan or a connection attempt.
-fn nearby_channels(results: &[u8]) -> [u16; CHANNELS.len()] {
-    const BSS: u16 = 47;
-    const BSS_FREQUENCY: u16 = 2;
-    const BSS_SIGNAL_MBM: u16 = 7;
-    const BSS_SEEN_MS_AGO: u16 = 10;
-    let mut busy = [0u16; CHANNELS.len()];
-    for row in values(results, BSS) {
-        if !number(row, BSS_SEEN_MS_AGO).is_some_and(|ms| ms < 25_000) {
-            continue;
-        }
-        let Some(i) = number(row, BSS_FREQUENCY)
-            .and_then(|mhz| CHANNELS.iter().position(|&ch| frequency(ch) == mhz))
-        else {
-            continue;
-        };
-        let weight = match number(row, BSS_SIGNAL_MBM).map(|v| v as i32) {
-            Some(-6_500..=0) => 8,
-            Some(-8_000..=-6_501) => 3,
-            _ => 1,
-        };
-        busy[i] = busy[i].saturating_add(weight);
-    }
-    busy
-}
-
-pub(super) fn cached_channels(parent: u32) -> [u16; CHANNELS.len()] {
+pub(super) fn cached_channels(parent: u32) -> Nearby {
     Nl80211::open()
         .and_then(|nl| scan_cache(&nl, parent))
         .map(|rows| nearby_channels(&rows))
@@ -1252,7 +1228,7 @@ pub(super) struct Guard {
     pub timings: Mutex<Option<Vec<super::profiles::Sample>>>,
     pub audio: Mutex<Option<super::audio_channels::History>>,
     pub check_nearby: AtomicBool,
-    pub nearby: Mutex<[u16; CHANNELS.len()]>,
+    pub nearby: Mutex<Nearby>,
     pub confirmed_channel: AtomicU8,
     pub quality: AtomicU8,
 }

@@ -720,7 +720,7 @@ fn audio_channels_use_only_recent_cached_access_points() {
         row.number(7, signal as u32);
         rows.put(47 | 0x8000, row.bytes());
     }
-    let busy = nearby_channels(rows.bytes());
+    let busy = nearby_channels(rows.bytes()).costs;
     assert_eq!(&busy[..2], &[11, 1]);
     assert!(busy[2..].iter().all(|&n| n == 0));
 }

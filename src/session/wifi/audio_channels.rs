@@ -6,7 +6,11 @@
 use super::{Air, Bonds, Mac, Mode, Plan, Session, Start, Wifi, Wireless, interface};
 use crate::session::{ReconnectChannel, diagnostics::HEALTH_PERIOD, gamepads};
 use serde::{Deserialize, Serialize};
-use std::{io, sync::atomic::Ordering, time::Instant};
+use std::{
+    io,
+    sync::atomic::Ordering,
+    time::{Duration, Instant},
+};
 
 mod history;
 mod meter;
@@ -23,9 +27,47 @@ struct Score {
     feedback: bool,
 }
 
+pub(super) struct Trial {
+    first: u8,
+    others: Vec<u8>,
+    rotate_from: Option<u8>,
+    retry_after: Option<u8>,
+    block_search: bool,
+    original: Vec<u8>,
+}
+
+impl Trial {
+    pub(super) fn new(first: u8) -> Self {
+        Self {
+            first,
+            others: Vec::new(),
+            rotate_from: None,
+            retry_after: None,
+            block_search: false,
+            original: Vec::new(),
+        }
+    }
+
+    fn first_dwell(&self, saved: u8, remaining: &[u8]) -> ReconnectChannel {
+        if self.block_search {
+            return ReconnectChannel::AudioSearch(remaining.len());
+        }
+        // Recheck the accepted role's list. A different return channel
+        // or a withdrawn alternative invalidates the shorter wait.
+        if self.rotate_from == Some(saved)
+            && self.retry_after.is_some_and(|ch| remaining.contains(&ch))
+        {
+            ReconnectChannel::AudioRetry
+        } else {
+            ReconnectChannel::AudioTrial
+        }
+    }
+}
+
 pub(super) struct Learning {
     mode: Mode,
     history: History,
+    queued: History,
     meter: meter::Meter,
     last: Option<Instant>,
     dirty: bool,
@@ -33,7 +75,8 @@ pub(super) struct Learning {
     // cannot immediately send the empty radio round the channel list.
     armed: Option<u8>,
     idle_since: Option<Instant>,
-    trial: Option<u8>,
+    refreshed: bool,
+    trial: Option<Trial>,
 }
 
 impl Learning {
@@ -41,11 +84,13 @@ impl Learning {
         Self {
             mode,
             history: History::default(),
+            queued: History::default(),
             meter: meter::Meter::default(),
             last: None,
             dirty: false,
             armed: None,
             idle_since: None,
+            refreshed: false,
             trial: None,
         }
     }
@@ -55,7 +100,7 @@ impl Learning {
         start: Start,
         bonds: &Bonds,
         native: Mac,
-        reconnect: &mut Option<ReconnectChannel>,
+        reconnect: Option<ReconnectChannel>,
     ) -> (Option<Box<Self>>, Option<Store>) {
         if start != Start::Automatic
             || plan.wake.is_some()
@@ -70,19 +115,15 @@ impl Learning {
         let store = Store::open(plan, bonds, native);
         if let Some(file) = &store {
             learning.history = file.load().unwrap_or_default();
+            learning.queued = learning.history.clone();
         }
-        if reconnect.is_some() && plan.scan.len() > 1 {
+        if reconnect.is_some() && plan.scan.len() > 1 && plan.mode != Mode::Share {
             let previous = plan.scan[0];
             let now = history::time();
-            if learning
-                .history
-                .score(previous, now)
-                .is_some_and(|s| s.loss > CLEAN)
-            {
+            if learning.history.needs_check(previous, now) {
                 let nearby = interface::cached_channels(plan.parent);
-                if let Some(ch) = learning.choose(previous, &plan.scan, now, &nearby, |_| true) {
-                    learning.try_first(ch, &mut plan.scan);
-                    *reconnect = Some(ReconnectChannel::Candidate);
+                if let Some(trial) = learning.choose(previous, &plan.scan, now, &nearby, |_| true) {
+                    learning.try_first(trial, &mut plan.scan);
                 }
             }
         }
@@ -94,9 +135,12 @@ impl Learning {
         current: u8,
         scan: &[u8],
         now: u64,
-        nearby: &[u16; interface::CHANNELS.len()],
+        nearby: &interface::Nearby,
         allowed: impl Fn(u8) -> bool,
-    ) -> Option<u8> {
+    ) -> Option<Trial> {
+        if !matches!(self.mode, Mode::Independent | Mode::Dedicated(None)) {
+            return None;
+        }
         // Retain the disconnected sharing policy and the selected role's
         // exact list. Do not send a 5 GHz headset to an untested slower band.
         let five =
@@ -111,15 +155,36 @@ impl Learning {
         )
     }
 
-    // Keep the old first choice immediately behind the candidate.
-    fn try_first(&mut self, ch: u8, scan: &mut [u8]) {
-        let index = scan.iter().position(|&v| v == ch).unwrap();
+    // The driver gets the previous preference as its single fallback
+    // until it accepts the first trial beacon.
+    pub(super) fn try_first(&mut self, mut trial: Trial, scan: &mut [u8]) {
+        if trial.first == scan[0] {
+            // An unconfirmed channel measured poorly. Its best alternative
+            // is already the saved preference, so leave that in place.
+            self.trial = None;
+            return;
+        }
+        trial.original = scan.to_vec();
+        trial.others.retain(|&ch| ch != scan[0]);
+        let index = scan.iter().position(|&v| v == trial.first).unwrap();
         scan[..=index].rotate_right(1);
-        self.trial = Some(ch);
+        self.trial = Some(trial);
     }
 
     pub(super) fn testing(&self, channel: u8) -> bool {
-        self.trial == Some(channel)
+        self.trial
+            .as_ref()
+            .is_some_and(|t| t.first == channel || t.others.contains(&channel))
+    }
+
+    pub(super) fn left_first_dwell(&mut self, channel: u8) {
+        if let Some(trial) = &mut self.trial
+            && trial.first == channel
+            && let Some(source) = trial.rotate_from.take()
+        {
+            self.history.unanswered(source, channel);
+            self.dirty = self.history.needs_write(&self.queued);
+        }
     }
 
     pub(super) fn activity(&mut self) {
@@ -133,6 +198,7 @@ impl Learning {
             Mode::Independent
         };
         self.armed = None;
+        self.trial = None;
         self.activity();
         self.reset_sample();
     }
@@ -144,10 +210,60 @@ impl Learning {
     }
 
     fn observe(&mut self, channel: u8, score: Score, time: u64) {
-        self.dirty |= self.history.update(channel, score, time);
-        self.armed = (score.loss > CLEAN).then_some(channel);
+        self.history.update(channel, score, time);
+        self.dirty = self.history.needs_write(&self.queued);
+        self.armed = self.history.needs_check(channel, time).then_some(channel);
         if self.testing(channel) && score.loss <= CLEAN {
             self.trial = None;
+        }
+    }
+}
+
+impl<T: Air> Wifi<T> {
+    // Keep index zero for timeout, cancellation and manual pairing.
+    // The normal cyclic scan starts at the ranked suffix, then wraps
+    // to the previous preference. No extra timers or live retunes.
+    pub(super) fn begin_audio_trial(&mut self) -> ReconnectChannel {
+        let Some(learning) = &mut self.audio_channels else {
+            return ReconnectChannel::Candidate;
+        };
+        let Some(trial) = &learning.trial else {
+            return ReconnectChannel::Candidate;
+        };
+        // A driver retry can return a different role with its own list.
+        // Discard the pending plan unless both leading channels survived.
+        if self.selected != 0
+            || trial.first != self.scan[0]
+            || self.scan.get(1) != trial.original.first()
+        {
+            learning.trial = None;
+            return ReconnectChannel::Candidate;
+        }
+        self.scan.rotate_left(1);
+        self.selected = self.scan.len() - 1;
+        for &ch in &trial.others {
+            if let Some(i) = self.scan[..self.selected].iter().position(|&v| v == ch) {
+                self.scan[i..].rotate_left(1);
+                self.selected -= 1;
+            }
+        }
+        trial.first_dwell(self.scan[0], &self.scan[self.selected + 1..])
+    }
+
+    pub(super) fn cancel_audio_trial(&mut self) {
+        if let Some(trial) = self.audio_channels.as_mut().and_then(|a| a.trial.take())
+            && self.selected == 0
+            && trial.original.first() == self.scan.first()
+        {
+            // Restore normal pairing order, without reviving a refused
+            // channel or introducing a channel from another driver role.
+            self.scan.sort_by_key(|ch| {
+                trial
+                    .original
+                    .iter()
+                    .position(|v| v == ch)
+                    .unwrap_or(usize::MAX)
+            });
         }
     }
 }
@@ -171,7 +287,8 @@ impl<T: Air> Session<'_, Wifi<T>> {
         if learning.dirty
             && let Ok(mut pending) = guard.audio.try_lock()
         {
-            *pending = Some(learning.history.clone());
+            learning.queued.clone_from(&learning.history);
+            *pending = Some(learning.queued.clone());
             learning.dirty = false;
         }
         let busy = self.pair.opened_at.is_some()
@@ -248,16 +365,25 @@ impl<T: Air> Session<'_, Wifi<T>> {
         }
         let Some(since) = learning.idle_since else {
             learning.idle_since = Some(now);
+            learning.refreshed = false;
             guard.check_nearby.store(true, Ordering::Relaxed);
             return Ok(());
         };
         // Leave the whole normal reconnect grace period to the old link.
-        if now.saturating_duration_since(since) < gamepads::GRACE {
+        let elapsed = now.saturating_duration_since(since);
+        if elapsed < gamepads::GRACE {
+            // NetworkManager may still have been paused at disconnect.
+            // Give the watcher a second chance to read its cache without
+            // starting a scan or waiting for the result.
+            if !learning.refreshed && elapsed + Duration::from_secs(5) >= gamepads::GRACE {
+                learning.refreshed = true;
+                guard.check_nearby.store(true, Ordering::Relaxed);
+            }
             return Ok(());
         }
         learning.armed = None;
         let nearby = guard.nearby.try_lock().map(|v| *v).unwrap_or_default();
-        let Some(ch) = learning.choose(
+        let Some(trial) = learning.choose(
             current,
             &self.r.scan,
             history::time(),
@@ -266,13 +392,14 @@ impl<T: Air> Session<'_, Wifi<T>> {
         ) else {
             return Ok(());
         };
-        learning.try_first(ch, &mut self.r.scan);
+        let ch = trial.first;
+        learning.try_first(trial, &mut self.r.scan);
         self.r.selected = self.r.scan.iter().position(|&v| v == current).unwrap();
         self.r.retune(ch, false, true)?;
         if self.r.channel() == ch {
+            let first = self.r.begin_audio_trial();
             optimizer.audio_change(current, ch, now);
-            self.pair
-                .reconnect_scan(Instant::now(), ReconnectChannel::Candidate);
+            self.pair.reconnect_scan(Instant::now(), first);
         }
         Ok(())
     }

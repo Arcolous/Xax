@@ -9,6 +9,7 @@ pub const FULL_TX: TxCapabilities = TxCapabilities {
     ap_uapsd: true,
     basic_rates: [true; 2],
     stereo_rates: [true; 2],
+    stereo_18_5ghz: true,
     stereo_36_5ghz: true,
 };
 

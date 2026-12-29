@@ -5,7 +5,9 @@
 use super::calibration::{Meter, Play};
 use super::diagnose::SetupCommand;
 use super::recovery::Recovery;
-use super::{Air, ControllerDelivery, Mac, adaptive::Tx, ccmp, timing, tx_rejected, wire};
+use super::{
+    Air, ControllerDelivery, Mac, PlaybackRate, adaptive::Tx, ccmp, timing, tx_rejected, wire,
+};
 use crate::gip::{Delivery, SYSTEM};
 use std::{
     cell::{Cell, OnceCell, RefCell},
@@ -976,8 +978,18 @@ impl Peer {
         self.host_playback(false) && self.stereo.active(now)
     }
 
-    pub(super) fn higher_stereo_rate(&mut self, now: Instant, signal: Option<i8>) -> bool {
-        self.host_playback(false) && self.stereo.higher_rate(now, signal)
+    pub(super) fn playback_rate(
+        &mut self,
+        now: Instant,
+        current: PlaybackRate,
+        allow_lower: bool,
+        signal: Option<i8>,
+    ) -> PlaybackRate {
+        if self.host_playback(false) {
+            self.stereo.rate(now, current, allow_lower, signal)
+        } else {
+            PlaybackRate::Normal
+        }
     }
 
     fn host_playback(&self, split: bool) -> bool {
@@ -1173,7 +1185,10 @@ impl Peer {
             && pending
                 .iter()
                 .all(|cmd| cmd.endpoint == self.stereo.endpoint() && cmd.stereo())
-            && self.stereo.full(now, self.setup_contention)
+            && (self.stereo.full(now, self.setup_contention)
+                || !multiple
+                    && io.adjustable_rate() == Some(PlaybackRate::Lower)
+                    && self.stereo.assisted_in_flight(now, previous))
         {
             return Ok(());
         }
