@@ -738,9 +738,13 @@ fn playback_status_distinguishes_clean_delivery_from_an_unused_headset() -> io::
     let text = show(Some(AudioDelivery {
         submitted: 499,
         with_rumble: 123,
+        stereo_acked: 440,
+        stereo_unacked: 2,
+        stereo_assisted: 17,
         ..Default::default()
     }))?;
     assert!(text.contains("Dropped playback periods · 0 · 499 submitted · 123 with rumble"));
+    assert!(text.contains("440 acknowledged · 2 unacknowledged · 17 sent between wakes"));
     assert!(!text.contains("superseded"));
     Ok(())
 }

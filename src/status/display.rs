@@ -452,6 +452,15 @@ impl Wireless {
                 )?;
             }
             writeln!(out)?;
+            if let Some(a) = &self.audio_delivery
+                && (a.stereo_acked != 0 || a.stereo_unacked != 0)
+            {
+                writeln!(
+                    out,
+                    "      Stereo TX    {} acknowledged · {} unacknowledged · {} sent between wakes",
+                    a.stereo_acked, a.stereo_unacked, a.stereo_assisted
+                )?;
+            }
             if dropped > 0
                 && let Some(a) = &self.audio_delivery
             {

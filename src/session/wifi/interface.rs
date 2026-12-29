@@ -97,8 +97,9 @@ const P2P_GO: u32 = 9;
 pub(super) const XBOX_BEACON_TU: u16 = 100;
 // ETH_P_802_EX1, local to the private AP and its AF_PACKET metadata.
 pub(super) const GIP_PROTOCOL: u16 = 0x88b5;
-const SETUP_RATE: u8 = 12; // 6 Mb/s in 500 kb/s units
-const STEREO_RATE: u8 = 48; // 24 Mb/s
+pub(super) const SETUP_RATE: u8 = 12; // 6 Mb/s in 500 kb/s units
+pub(super) const STEREO_RATE: u8 = 48; // 24 Mb/s
+pub(super) const HIGHER_RATE: u8 = 72; // 36 Mb/s
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub(super) enum Mode {
@@ -1367,8 +1368,7 @@ impl Interfaces {
             .apply(SET_BEACON, &self.channels.beacon(channel, enabled))
     }
 
-    pub(super) fn stereo_rate(&self, active: bool) -> io::Result<()> {
-        let rate = if active { STEREO_RATE } else { SETUP_RATE };
+    pub(super) fn stereo_rate(&self, rate: u8) -> io::Result<()> {
         self.nl
             .apply_immediate(SET_BSS, &basic_rate(self.channels.ap, rate))
     }

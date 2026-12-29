@@ -185,6 +185,131 @@ fn chatpad_and_mic_do_not_train_or_confirm_the_primary_clock() -> io::Result<()>
 }
 
 #[test]
+fn stereo_can_try_direct_replies_for_the_other_pad_without_setup_samples() -> io::Result<()> {
+    for (mode, active, direct) in [
+        (recovery::Mode::Cold, true, false),
+        (recovery::Mode::Automatic, false, false),
+        (recovery::Mode::Automatic, true, true),
+    ] {
+        let mut r = radio(mt7922_card().card_policy(FULL_TX));
+        let mut s = Session::new(
+            &mut r,
+            false,
+            Instant::now(),
+            Bonds::fixture([FIRST, SECOND]),
+        );
+        let start = two_pads(&mut s, [230, 230])?;
+        s.r.wake_timing = mode;
+        update(&mut s, start)?;
+        assert!(!s.r.peers[&2].route.enabled);
+        let mut pn = 3;
+        start_headset(&mut s, &mut pn, 16, start)?;
+        s.r.io.fast_playback = active;
+        let now = start + Duration::from_millis(48);
+        update(&mut s, now)?;
+        assert!(!s.r.peers[&1].route.enabled);
+        assert_eq!(s.r.peers[&2].route.installed, direct);
+        assert!(!s.r.peers[&2].route.confirmed);
+        s.r.peers.get_mut(&2).unwrap().route.failed = true;
+        update(&mut s, now)?;
+        assert!(!s.r.peers[&2].route.installed);
+        s.r.close_reply_station()?;
+    }
+    Ok(())
+}
+
+#[test]
+fn join_gap_requires_fresh_input_and_stereo_before_one_new_attempt() -> io::Result<()> {
+    let mut r = radio(mt7922_card().card_policy(FULL_TX));
+    let mut s = Session::new(
+        &mut r,
+        false,
+        Instant::now(),
+        Bonds::fixture([FIRST, SECOND]),
+    );
+    let start = two_pads(&mut s, [230, 5500])?;
+    s.r.wake_timing = recovery::Mode::Automatic;
+    let at = |ms| start + Duration::from_millis(ms);
+    update(&mut s, start)?;
+    assert!(s.r.peers[&2].route.installed);
+    assert!(!s.r.peers[&2].route.confirmed);
+    // A different pad taking its time to join must not permanently
+    // condemn an otherwise healthy player to the slower reply path.
+    s.r.peers.get_mut(&1).unwrap().setup = true;
+    update(&mut s, at(260))?;
+    assert!(!s.r.peers[&2].route.blocked);
+    s.r.peers.get_mut(&1).unwrap().setup = false;
+    s.wifi_packet(&mut packet(SECOND, 0x11c8, &[1, 0]), at(270))?;
+    update(&mut s, at(270))?;
+    assert!(!s.r.peers[&2].route.enabled);
+    start_headset(&mut s, &mut 3, 16, at(280))?;
+    s.r.io.fast_playback = true;
+    update(&mut s, at(325))?;
+    assert!(!s.r.peers[&2].route.enabled);
+    s.wifi_packet(
+        &mut encrypted(SECOND, 2, 4, &gip::packet(0x20, 0, 2, &[0; 14])),
+        at(330),
+    )?;
+    update(&mut s, at(331))?;
+    assert!(s.r.peers[&2].route.installed);
+    update(&mut s, at(850))?;
+    assert!(s.r.peers[&2].route.failed);
+    assert!(!s.r.peers[&2].route.blocked);
+    s.r.close_reply_station()
+}
+
+#[test]
+fn stereo_idle_replies_follow_the_current_poll_and_leave_input_live() -> io::Result<()> {
+    let mut r = radio(mt7922_card().card_policy(FULL_TX));
+    let mut s = Session::new(
+        &mut r,
+        false,
+        Instant::now(),
+        Bonds::fixture([FIRST, SECOND]),
+    );
+    let start = two_pads(&mut s, [230; 2])?;
+    s.r.wake_timing = recovery::Mode::Automatic;
+    update(&mut s, start)?;
+    start_headset(&mut s, &mut 3, 16, start)?;
+    s.r.io.fast_playback = true;
+    let now = start + Duration::from_millis(100);
+    update(&mut s, now)?;
+    assert!(s.r.peers[&2].route.installed);
+    assert!(s.r.peers[&2].route.shared_stereo);
+    s.r.io.frames.take();
+    // A flagged wake gets a reply immediately. Idle polls that follow
+    // it must neither inherit that flag nor postpone the next reply.
+    for (ms, flag, reply) in [
+        (0, true, true),
+        (8, false, false),
+        (16, false, false),
+        (24, false, false),
+        (32, false, true),
+        (40, true, true),
+        (48, false, false),
+        (113, false, true),
+    ] {
+        let kind = if flag { 0x31c8 } else { 0x11c8 };
+        s.wifi_packet(
+            &mut packet(SECOND, kind, &[1, 0]),
+            now + Duration::from_millis(ms),
+        )?;
+        assert_eq!(s.r.io.frames.take().len(), usize::from(reply), "{ms} ms");
+    }
+    let input = gip::packet(0x20, 0, 2, &[0; 18]);
+    s.r.peers.get_mut(&2).unwrap().respond_to(
+        &s.r.io,
+        now + Duration::from_millis(121),
+        true,
+        false,
+        &input,
+    )?;
+    assert_eq!(s.r.io.frames.take()[0][0], 0xc8);
+    s.r.close_reply_station()?;
+    Ok(())
+}
+
+#[test]
 fn stereo_keeps_the_command_path_until_unplug_and_does_not_block_the_other_player() -> io::Result<()>
 {
     let mut r = radio(mt7922_card().card_policy(FULL_TX));
@@ -629,4 +754,56 @@ fn stalled_negotiation_discards_stale_commands_and_accepts_the_same_headset_agai
     assert!(s.clients.0[&1].endpoints[&1].audio.is_some());
     assert!(s.clients.0[&1].input_ready());
     Ok(())
+}
+
+#[test]
+fn generic_stereo_only_spaces_idle_polls_after_measured_pressure() -> io::Result<()> {
+    let mut r = radio(RadioPolicy::CARD);
+    let mut s = Session::new(
+        &mut r,
+        false,
+        Instant::now(),
+        Bonds::fixture([FIRST, SECOND]),
+    );
+    let start = two_pads(&mut s, [230; 2])?;
+    update(&mut s, start)?;
+    start_headset(&mut s, &mut 3, 16, start)?;
+    let now = start + Duration::from_millis(100);
+    update(&mut s, now)?;
+    assert!(!s.r.peers[&2].route.shared_stereo);
+    s.r.io.frames.take();
+    for n in 0..12 {
+        let at = now + crate::audio::INTERVAL * n;
+        let p = s.r.peers.get_mut(&1).unwrap();
+        for i in 0..=1 {
+            let data = gip::packet(0x60, SYSTEM | 1, (2 * n + i + 1) as u8, &[0; 1536]);
+            p.queue_at(AP, true, &data, at)?;
+        }
+        p.respond(&s.r.io, at, true, false)?;
+        let sent = s.r.io.frames.take();
+        let f = sent.iter().find(|f| f.len() > 1500).unwrap();
+        let mut status = vec![0, 0, 11, 0, 0, 128, 2, 0, 0, 0, 0];
+        status.extend_from_slice(f);
+        s.wifi_packet(&mut status, at + Duration::from_millis(6))?;
+    }
+    let at = now + Duration::from_millis(96);
+    update(&mut s, at)?;
+    assert!(s.r.peers[&1].stereo_busy(at));
+    assert!(s.r.peers[&2].route.shared_stereo);
+    assert!(!s.r.peers[&2].route.installed);
+    s.r.io.frames.take();
+    // Model a peer already replying to each wake. The ordinary 62 ms
+    // timer would otherwise mask the shorter adaptive spacing.
+    s.r.peers.get_mut(&2).unwrap().next_empty = None;
+    for (ms, flag, expected) in [(0, false, 1), (32, false, 0), (52, false, 1), (60, true, 1)] {
+        let kind = if flag { 0x31c8 } else { 0x11c8 };
+        s.wifi_packet(
+            &mut packet(SECOND, kind, &[1, 0]),
+            at + Duration::from_millis(ms),
+        )?;
+        assert_eq!(s.r.io.frames.take().len(), expected, "{ms}");
+    }
+    update(&mut s, at + Duration::from_millis(100))?;
+    assert!(!s.r.peers[&2].route.shared_stereo);
+    s.r.close_reply_station()
 }

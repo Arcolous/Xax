@@ -38,6 +38,7 @@ pub(super) struct Peer {
     pub(super) noack_refused: Cell<bool>,
     wake_reply: Option<WakeReply>,
     pub(super) next_empty: Option<Instant>,
+    last_empty: Option<Instant>,
     pub(super) play: Play,
     pub(super) meter: Option<Box<Meter>>,
     pub(super) delivery: ControllerDelivery,
@@ -55,12 +56,16 @@ pub(super) struct Peer {
     render_once_refused: Cell<bool>,
     pub(super) setup_contention: bool,
     last_render: Option<Instant>,
+    stereo: StereoPacing,
     replaced_render: Cell<Option<Instant>>,
     render_pause: Option<(Instant, Instant)>,
     pub(super) failed_accessories: Cell<u8>,
     pub(super) tx_failure: Cell<Option<&'static str>>,
     pub(super) key: Option<ccmp::Key>,
 }
+
+mod stereo;
+use stereo::{JOIN_GUARD, NORMAL as RENDER_PERIODS, StereoPacing};
 
 // Both deadlines, when present, belong to the same real wake. A new
 // wake or a change of eligibility always cancels them together.
@@ -161,6 +166,7 @@ enum CommandKind {
     AudioFormat,
     Audio {
         endpoint: u8,
+        stereo_start: Option<usize>,
         expires: Instant,
     },
     Rumble {
@@ -200,18 +206,43 @@ impl Command {
     }
 
     fn stereo(&self) -> bool {
-        let Outbound::Live { data, .. } = &self.frame else {
-            return false;
-        };
         matches!(
             self.kind,
             CommandKind::Audio {
-                endpoint: 1..=7,
+                stereo_start: Some(_),
                 ..
             }
-        ) && crate::gip::Frame::decode(data).is_some_and(|(frame, rest)| {
-            rest.is_empty() && crate::audio::is_48khz_stereo_period(frame.payload.len())
-        })
+        )
+    }
+
+    fn stereo_samples(&mut self) -> Option<&mut [u8]> {
+        match (&self.kind, &mut self.frame) {
+            (
+                CommandKind::Audio {
+                    stereo_start: Some(start),
+                    ..
+                },
+                Outbound::Live { data, .. },
+            ) => data.get_mut(*start..),
+            _ => None,
+        }
+    }
+
+    // A real cut can also occur on a card with no TX feedback. Soften
+    // it without changing how many periods that driver may hold. Only
+    // adjacent, unsealed periods of an established stream are eligible.
+    fn skip_period(pending: &mut VecDeque<Self>, index: usize, stream: &StereoPacing) {
+        let mut skipped = pending.remove(index).unwrap();
+        if skipped.endpoint != stream.endpoint() || !skipped.stereo() {
+            return;
+        }
+        stream.skipped();
+        if let Some(next) = pending.get_mut(index)
+            && next.endpoint == skipped.endpoint
+            && let (Some(from), Some(to)) = (skipped.stereo_samples(), next.stereo_samples())
+        {
+            crate::audio::join_stereo(from, to);
+        }
     }
 
     fn gamepad_rumble(&self) -> bool {
@@ -219,23 +250,27 @@ impl Command {
             && matches!(self.frame, Outbound::Live { .. })
     }
 
-    // A missed 8 ms wake can leave the third render just ahead of the
-    // next poll. Keep all three within the existing 24 ms deadline only
-    // for one stereo stream. A motor update can share the first wake.
-    fn stereo_run(&self, pending: &VecDeque<Self>, first: &Self, limit: usize) -> bool {
+    // Only one stereo stream can borrow space across missed wakes.
+    // A motor update can share the first wake.
+    fn stereo_run(&self, pending: &VecDeque<Self>, first: &Self, limit: usize, depth: u32) -> bool {
         let mut periods = 0;
         pending.iter().chain([self]).all(|cmd| {
             if cmd.gamepad_rumble() {
                 return first.fits_with(cmd, limit);
             }
             periods += 1;
-            periods <= 3 && cmd.audio_endpoint() == first.audio_endpoint() && cmd.stereo()
+            periods <= depth && cmd.audio_endpoint() == first.audio_endpoint() && cmd.stereo()
         })
     }
 
     // With unrelated commands queued, retain the newest period for
     // each endpoint so a control reply never waits behind a stream.
-    fn displaced_period(&self, pending: &VecDeque<Self>, limit: usize) -> Option<usize> {
+    fn displaced_period(
+        &self,
+        pending: &VecDeque<Self>,
+        limit: usize,
+        depth: u32,
+    ) -> Option<usize> {
         if pending.len() < 2 {
             return None;
         }
@@ -245,7 +280,8 @@ impl Command {
                 continue;
             };
             if let Some(previous) = oldest[ep as usize].replace(i) {
-                return (!self.stereo_run(pending, &pending[previous], limit)).then_some(previous);
+                return (!self.stereo_run(pending, &pending[previous], limit, depth))
+                    .then_some(previous);
             }
         }
         None
@@ -394,6 +430,7 @@ impl Peer {
             noack_refused: Cell::new(false),
             wake_reply: None,
             next_empty: None,
+            last_empty: None,
             play: Play::default(),
             meter: None,
             delivery,
@@ -412,6 +449,7 @@ impl Peer {
             render_once_refused: Cell::new(false),
             setup_contention: false,
             last_render: None,
+            stereo: StereoPacing::default(),
             replaced_render: Cell::default(),
             render_pause: None,
             failed_accessories: Cell::default(),
@@ -898,6 +936,115 @@ impl Peer {
         self.respond_to(io, now, multiple, split, &[])
     }
 
+    pub(super) fn playback_status(&mut self, sequence: u16, len: usize, acked: bool, now: Instant) {
+        let waiting = self
+            .pending
+            .get_mut()
+            .iter()
+            .filter(|cmd| cmd.endpoint == self.stereo.endpoint() && cmd.stereo())
+            .count();
+        if self.stereo.status(sequence, len, acked, now, waiting) {
+            if acked {
+                self.audio.get_mut().stereo_acked += 1;
+            } else {
+                self.audio.get_mut().stereo_unacked += 1;
+            }
+        }
+    }
+
+    pub(super) fn stereo_endpoint(&self) -> Option<u8> {
+        (self.stereo.endpoint() != 0).then_some(self.stereo.endpoint())
+    }
+
+    pub(super) fn reset_stereo(&mut self) {
+        self.stereo = StereoPacing::default();
+    }
+
+    pub(super) fn stereo_busy(&self, now: Instant) -> bool {
+        self.host_playback(false) && self.stereo.busy(now)
+    }
+
+    pub(super) fn assisting_stereo(&self, now: Instant) -> bool {
+        self.host_playback(false) && self.stereo.active(now)
+    }
+
+    pub(super) fn higher_stereo_rate(&mut self, now: Instant, signal: Option<i8>) -> bool {
+        self.host_playback(false) && self.stereo.higher_rate(now, signal)
+    }
+
+    fn host_playback(&self, split: bool) -> bool {
+        !split && !self.setup && self.delivery == ControllerDelivery::HostManaged
+    }
+
+    // Only follow a successful stereo transmission on this same link.
+    // Leave controls, rumble pairs, mixed streams and stale periods for
+    // the next real wake, which owns expiry and command ordering. A
+    // returned time only requests another eligibility check.
+    pub(super) fn service_stereo(
+        &mut self,
+        io: &impl Air,
+        now: Instant,
+        multiple: bool,
+    ) -> io::Result<Option<Instant>> {
+        use crate::audio::INTERVAL;
+        if !io.policy().observe_stereo()
+            || self.setup
+            || self.route.blocked
+            || self.tx_failure.get().is_some()
+            || self.delivery != ControllerDelivery::HostManaged
+            || now.saturating_duration_since(self.last_seen) >= INTERVAL * 9
+            || !self.stereo.follow(now)
+        {
+            return Ok(None);
+        }
+        let Some(last) = self.last_render else {
+            return Ok(None);
+        };
+        let pending = self.pending.get_mut();
+        let Some(first) = pending.front() else {
+            return Ok(None);
+        };
+        if first.endpoint != self.stereo.endpoint()
+            || first.wire_len() > self.audio_frame_limit
+            || !pending
+                .iter()
+                .all(|cmd| cmd.endpoint == first.endpoint && cmd.stereo())
+        {
+            return Ok(None);
+        }
+        let gap = if !self.stereo.active(now) {
+            // After a clean run, cover one missing wake before enabling
+            // sustained recovery. Only the last actual wake can supply
+            // this credit. Its replacement cannot start another timer.
+            if self.setup_contention || last != self.last_seen || now >= last + INTERVAL * 2 {
+                return Ok(None);
+            }
+            INTERVAL * 3 / 2
+        } else if self.setup_contention {
+            JOIN_GUARD
+        } else if pending.len() == 1 {
+            self.stereo.single_gap()
+        } else {
+            Duration::from_millis(1)
+        };
+        let due = last + gap;
+        if !matches!(first.kind, CommandKind::Audio { expires, .. } if expires > now.max(due)) {
+            return Ok(None);
+        }
+        if now < due {
+            return Ok(Some(due));
+        }
+        // A rejected write stays queued for the next real wake.
+        let command = pending.pop_front();
+        self.send_reply(io, now, multiple, false, false, command)?;
+        if self.last_render != Some(now) {
+            self.stereo.refused();
+        } else {
+            self.audio.get_mut().stereo_assisted += 1;
+        }
+        Ok(None)
+    }
+
     pub(super) fn respond_to(
         &mut self,
         io: &impl Air,
@@ -945,6 +1092,11 @@ impl Peer {
             meter.wake(now);
         }
         self.awaiting_trigger = false;
+        let host_playback = self.host_playback(split);
+        let paced = host_playback && (io.fast_playback() || self.stereo.active(now));
+        if paced {
+            self.stereo.wake(gap);
+        }
         let pending = self.pending.get_mut();
         // Check both components before combining them. A stop has no expiry.
         pending.retain(|command| {
@@ -966,13 +1118,9 @@ impl Peer {
         });
         // A microphone wake can arrive just after the next render tick.
         // Allow two consecutive fresh periods when there is still time to
-        // catch up. After missed wakes, keep the newest per endpoint.
-        // Single-player stereo and U-APSD retain their normal queues.
-        let shared_playback = multiple
-            && !split
-            && !self.setup
-            && self.delivery == ControllerDelivery::HostManaged
-            && io.policy().wake_recovery;
+        // catch up. With confirmed feedback the stereo queue can
+        // drain on completions too, up to each period's deadline.
+        let shared_playback = multiple && host_playback && io.policy().wake_recovery;
         if shared_playback && pending.iter().any(|c| c.audio_endpoint().is_some()) {
             let mut seen = 0u8;
             let jitter = pending.len() == 2
@@ -982,8 +1130,14 @@ impl Peer {
                 && matches!(pending[0].kind,CommandKind::Audio{expires,..} if expires>now+crate::audio::INTERVAL);
             for i in (0..pending.len()).rev() {
                 if let Some(index) = pending[i].audio_endpoint() {
+                    if paced
+                        && pending[i].stereo()
+                        && (io.fast_playback() || index == self.stereo.endpoint())
+                    {
+                        continue;
+                    }
                     if !jitter && seen & (1 << index) != 0 {
-                        pending.remove(i);
+                        Command::skip_period(pending, i, &self.stereo);
                         self.audio.get_mut().superseded += 1;
                         self.replaced_render.set(Some(now));
                     }
@@ -1006,6 +1160,15 @@ impl Peer {
                 return Ok(());
             }
         }
+        if paced
+            && !pending.is_empty()
+            && pending
+                .iter()
+                .all(|cmd| cmd.endpoint == self.stereo.endpoint() && cmd.stereo())
+            && self.stereo.full(now, self.setup_contention)
+        {
+            return Ok(());
+        }
         // Leave room to hear a reply by using the first two wakes after
         // a gap. If the gaps stop, release within one normal ACK interval.
         // Never reorder the queue or extend a protocol deadline.
@@ -1020,7 +1183,7 @@ impl Peer {
         }
         // Leave commands unencoded until DEL_STATION is acknowledged.
         // An encrypted retransmission here could remain buffered by the AP.
-        let mut command = if self.route.blocked {
+        let command = if self.route.blocked {
             // While the worker releases the station, continue to answer
             // live play and idle wakes. Silence here can keep the Series
             // on slow polling even after the first stick report.
@@ -1037,6 +1200,33 @@ impl Peer {
         if command.is_none() && (self.skip_empty || self.next_empty.is_some_and(|due| now < due)) {
             return Ok(());
         }
+        // Joining pads can poll every 8 ms. Space only optional replies
+        // on the slow path. A direct station can answer promptly while
+        // the controller completes its handshake.
+        if command.is_none()
+            && multiple
+            && !split
+            && self.setup
+            && (self.key.is_none() || !self.route.installed)
+            && io.fast_playback()
+            && data.is_empty()
+            && !self.more_data
+            && self
+                .last_empty
+                .is_some_and(|at| now.saturating_duration_since(at) < crate::audio::INTERVAL * 3)
+        {
+            return Ok(());
+        }
+        if command.is_none()
+            && paced
+            && pending.is_empty()
+            && !self.more_data
+            && self
+                .last_render
+                .is_some_and(|at| now.saturating_duration_since(at) < crate::audio::INTERVAL * 3)
+        {
+            return Ok(());
+        }
         if command.is_none()
             && multiple
             && !split
@@ -1045,7 +1235,9 @@ impl Peer {
             && !self.more_data
             && (data.is_empty() || primary_sequence(data).is_some())
             && (self.route.yield_fast_reply(now, gap)
-                || (!data.is_empty() && self.route.yield_during_playback(gap)))
+                || self
+                    .route
+                    .yield_during_playback(now, gap, data.is_empty(), self.last_empty))
         {
             return Ok(());
         }
@@ -1077,6 +1269,18 @@ impl Peer {
                 return Ok(());
             }
         }
+        self.send_reply(io, now, multiple, split, sample.is_some(), command)
+    }
+
+    fn send_reply(
+        &mut self,
+        io: &impl Air,
+        now: Instant,
+        multiple: bool,
+        split: bool,
+        measure: bool,
+        mut command: Option<Command>,
+    ) -> io::Result<()> {
         // Reuse the second wake window already reserved for Identify.
         // An ACK or response cancels it before a rate change is needed.
         let identify = self.tx.is_some()
@@ -1105,7 +1309,7 @@ impl Peer {
         });
         let combined = command
             .as_ref()
-            .and_then(|cmd| cmd.combined(pending, self.audio_frame_limit));
+            .and_then(|cmd| cmd.combined(self.pending.get_mut(), self.audio_frame_limit));
         let keepalive_ack = command
             .as_ref()
             .is_some_and(|c| matches!(c.kind, CommandKind::KeepaliveAck(_)));
@@ -1117,13 +1321,19 @@ impl Peer {
         });
         // Only standalone time-limited PCM can forgo radio retries.
         // Never apply this to a command or a stereo + motor pair.
+        let host_playback = self.host_playback(split);
         let payload = if combined.is_some() {
             Payload::Playback
         } else if command
             .as_ref()
             .is_some_and(|c| c.audio_endpoint().is_some())
         {
-            if shared_playback && self.setup_contention && io.policy().fixed_stereo.contains(&true)
+            if multiple
+                && host_playback
+                && io.policy().wake_recovery
+                && self.setup_contention
+                && !io.fast_playback()
+                && io.policy().fixed_stereo.contains(&true)
             {
                 Payload::PlaybackOnce
             } else {
@@ -1131,6 +1341,22 @@ impl Peer {
             }
         } else {
             Payload::Ordinary
+        };
+        // When a waiting motor update moved to the front, the stereo
+        // period comes from the queue instead of the current command.
+        let track = if payload == Payload::Playback && host_playback && io.policy().observe_stereo()
+        {
+            command
+                .as_ref()
+                .filter(|c| c.stereo())
+                .or_else(|| {
+                    combined
+                        .as_ref()
+                        .and_then(|(i, _)| self.pending.get_mut().get(*i))
+                })
+                .map(|c| c.endpoint)
+        } else {
+            None
         };
         let mut encoded;
         let frame = match command.as_mut().map(|c| &mut c.frame) {
@@ -1160,7 +1386,7 @@ impl Peer {
             rate = Some(if driver { Tx::DriverRate } else { Tx::Fixed });
             result = self.transmit_at(io, frame, driver, Payload::Ordinary);
         }
-        if sample.is_some() && frame[0] == 0xc8 && result.is_ok() && !self.single_attempt() {
+        if measure && frame[0] == 0xc8 && result.is_ok() && !self.single_attempt() {
             self.recovery
                 .sent(u16::from_le_bytes([frame[22], frame[23]]), now);
         }
@@ -1190,6 +1416,15 @@ impl Peer {
         }
         match result {
             Ok(()) => {
+                if let Some(endpoint) = track {
+                    self.stereo.submitted(
+                        endpoint,
+                        io.fast_playback(),
+                        u16::from_le_bytes([frame[22], frame[23]]),
+                        frame.len(),
+                        now,
+                    );
+                }
                 if frame[0] == 0x88
                     && io.policy().wake_recovery
                     && self.delivery == ControllerDelivery::HostManaged
@@ -1218,6 +1453,9 @@ impl Peer {
                 // A successful U-APSD submission still needs the next
                 // controller trigger before the AP can be torn down.
                 self.awaiting_trigger = self.delivery == ControllerDelivery::DriverUapsd;
+                if frame[0] == 0xc8 {
+                    self.last_empty = Some(now);
+                }
                 if frame[0] == 0xc8 && self.next_empty.is_some() {
                     self.next_empty = Some(
                         now + if self.setup {
@@ -1380,6 +1618,15 @@ impl Peer {
             return Ok(());
         }
         let identify = matches!(data, [4, SYSTEM, _, 0]);
+        // A motor command can share the active stream's next period.
+        let depth = self.stereo.depth(
+            if endpoint == 0 {
+                self.stereo.endpoint()
+            } else {
+                endpoint
+            },
+            now,
+        );
         let kind = match *data {
             // Unfragmented request, host transfer terminator or Security
             // Complete. A delivery ACK alone cannot replace the reply.
@@ -1406,9 +1653,22 @@ impl Peer {
             }
             [0x60, flags, _, _, ..] if secure && flags & !7 == SYSTEM => {
                 let endpoint = flags & 7;
+                let stereo_start = crate::gip::Frame::decode(data).and_then(|(frame, rest)| {
+                    (!self.setup
+                        && endpoint != 0
+                        && rest.is_empty()
+                        && crate::audio::is_48khz_stereo_period(frame.payload.len()))
+                    .then_some(data.len() - frame.payload.len())
+                });
+                let periods = if stereo_start.is_some() {
+                    depth
+                } else {
+                    RENDER_PERIODS
+                };
                 CommandKind::Audio {
                     endpoint,
-                    expires: now + 3 * crate::audio::INTERVAL,
+                    stereo_start,
+                    expires: now + periods * crate::audio::INTERVAL,
                 }
             }
             // A full gamepad motor update replaces all earlier levels,
@@ -1530,8 +1790,8 @@ impl Peer {
             delivery,
             kind,
         };
-        while let Some(i) = command.displaced_period(&pending, self.audio_frame_limit) {
-            pending.remove(i);
+        while let Some(i) = command.displaced_period(&pending, self.audio_frame_limit, depth) {
+            Command::skip_period(&mut pending, i, &self.stereo);
             self.replaced_render.set(Some(now));
             self.audio.update(|mut a| {
                 a.superseded += 1;

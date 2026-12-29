@@ -18,6 +18,23 @@ pub(crate) fn is_48khz_stereo_period(bytes: usize) -> bool {
     .accepts_render(bytes)
 }
 
+// The beginning of the skipped period is the natural continuation of
+// the previous one. Blend it into the next 2 ms of stereo S16LE without
+// changing the packet length, channel balance or the playback clock.
+pub(crate) fn join_stereo(skipped: &[u8], next: &mut [u8]) {
+    const FRAMES: usize = 96;
+    const LAST: i32 = (FRAMES - 1) as i32;
+    let (from, _) = skipped.as_chunks::<2>();
+    let (to, _) = next.as_chunks_mut::<2>();
+    for (i, (&a, b)) in from.iter().zip(to).take(2 * FRAMES).enumerate() {
+        let w = (i / 2) as i32; // Both channels of a frame use the same weight.
+        let prior = i32::from(i16::from_le_bytes(a));
+        let current = i32::from(i16::from_le_bytes(*b));
+        let mixed = (prior * (LAST - w) + current * w) / LAST;
+        *b = (mixed as i16).to_le_bytes();
+    }
+}
+
 #[derive(Clone, Copy)]
 struct Format {
     rate: u32,
@@ -265,8 +282,12 @@ impl Audio {
         self.started && self.selected[1] == 0
     }
 
-    pub(crate) fn use_playback_rate(&self) -> bool {
-        self.render_deadline().is_some() && (self.chat || is_48khz_stereo_period(self.flow))
+    pub(crate) fn stereo_playback(&self) -> bool {
+        self.render_deadline().is_some() && is_48khz_stereo_period(self.flow)
+    }
+
+    pub(crate) fn use_playback_rate(&self, joining: bool) -> bool {
+        self.stereo_playback() || (!joining && self.chat && self.render_deadline().is_some())
     }
 
     fn format_request(&self) -> Vec<u8> {

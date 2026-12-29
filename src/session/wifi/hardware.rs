@@ -43,6 +43,8 @@ pub(super) struct TxCapabilities {
     // Private control protocol plus 24 Mb/s support, per Xbox band.
     #[serde(default)]
     pub stereo_rates: [bool; 2],
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stereo_36_5ghz: bool,
 }
 
 impl TxCapabilities {
@@ -116,6 +118,7 @@ pub(super) struct RadioPolicy {
     pub wake_recovery: bool,
     pub series_wake_replies: bool,
     pub fixed_stereo: [bool; 2],
+    pub stereo_36_5ghz: bool,
     pub prepare_first_pairing: bool,
     pub retry_missed_pairing: bool,
     pub feedback: Feedback,
@@ -125,6 +128,12 @@ pub(super) struct RadioPolicy {
 }
 
 impl RadioPolicy {
+    // Timing feedback does not require changing the basic rate. On a
+    // capable card, the actual delivery choice is still per association.
+    pub(super) fn observe_stereo(self) -> bool {
+        self.wake_recovery && (self.adapt.timing || self.fixed_stereo.contains(&true))
+    }
+
     pub(super) fn retry_missed(self, adaptive: bool) -> bool {
         self.retry_missed_pairing || adaptive
     }
@@ -141,6 +150,7 @@ impl RadioPolicy {
         wake_recovery: false,
         series_wake_replies: false,
         fixed_stereo: [false; 2],
+        stereo_36_5ghz: false,
         prepare_first_pairing: false,
         retry_missed_pairing: false,
         feedback: Feedback::MonitorOnly,
@@ -160,6 +170,7 @@ impl RadioPolicy {
         wake_recovery: true,
         series_wake_replies: false,
         fixed_stereo: [false; 2],
+        stereo_36_5ghz: false,
         prepare_first_pairing: false,
         retry_missed_pairing: false,
         feedback: Feedback::TryNl80211,

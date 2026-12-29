@@ -1,7 +1,7 @@
 use super::*;
 
 #[test]
-fn mt7922_stereo_follows_streams_and_yields_to_setup() -> io::Result<()> {
+fn mt7922_stereo_yields_to_pairing_but_survives_a_saved_controller_join() -> io::Result<()> {
     let mut radio = Wifi::new(AP, vec![44, 1], Recording::default());
     radio.io.policy = mt7922_card().card_policy(TxCapabilities {
         stereo_rates: [false, true],
@@ -69,7 +69,7 @@ fn mt7922_stereo_follows_streams_and_yields_to_setup() -> io::Result<()> {
     s.pair.close();
     assert!(s.playback_rate_active());
     connect(&mut s, 2, SECOND, 2)?;
-    assert!(!s.playback_rate_active());
+    assert!(s.playback_rate_active());
     s.expire_wifi(Instant::now())?;
     assert!(s.playback_rate_active());
     s.clients
@@ -1876,6 +1876,363 @@ fn crowded_playback_leaves_room_for_control_and_never_bursts_on_late_wakes() -> 
             assert_eq!(p.audio.get().superseded, 2);
         }
     }
+    Ok(())
+}
+
+#[test]
+fn during_stereo_only_optional_setup_polls_are_spaced() -> io::Result<()> {
+    use crate::audio::INTERVAL;
+    let mut io = Recording {
+        policy: mt7922_card().card_policy(FULL_TX),
+        fast_playback: true,
+        ..Default::default()
+    };
+    let mut p = Peer::new(AP, SECOND, ControllerDelivery::HostManaged);
+    let now = Instant::now();
+    p.respond(&io, now, true, false)?;
+    p.respond(&io, now + INTERVAL, true, false)?;
+    assert_eq!(io.frames.take().len(), 1);
+    p.queue(AP, false, &gip::packet(4, SYSTEM, 7, &[]))?;
+    p.respond(&io, now + INTERVAL * 2, true, false)?;
+    assert_eq!(io.frames.take()[0][0], 0x88);
+    p.respond(&io, now + INTERVAL * 3, true, false)?;
+    io.fast_playback = false;
+    p.respond(&io, now + INTERVAL * 4, true, false)?;
+    assert_eq!(io.frames.take().len(), 2);
+    Ok(())
+}
+
+#[test]
+fn fast_stereo_keeps_three_fresh_periods_and_retries_during_a_join() -> io::Result<()> {
+    use crate::audio::INTERVAL;
+    let io = Recording {
+        policy: mt7922_card().card_policy(FULL_TX),
+        fast_playback: true,
+        ..Default::default()
+    };
+    let mut p = Peer::new(AP, FIRST, ControllerDelivery::HostManaged);
+    p.setup = false;
+    p.setup_contention = true;
+    p.key = Some(ccmp::Key::new(&[9; 16], 1)?);
+    let start = Instant::now();
+    let pcm = |seq| gip::packet(0x60, SYSTEM | 1, seq, &[seq; 1536]);
+    for n in 0..3 {
+        p.queue_at(AP, true, &pcm(n + 1), start + INTERVAL * u32::from(n))?;
+    }
+    // Two missed microphone wakes followed by three fresh opportunities.
+    // At an 8 ms cadence all three periods still have 8 ms to spare.
+    for n in 2..5 {
+        p.respond(&io, start + INTERVAL * n, true, false)?;
+    }
+    let key = ccmp::Key::new(&[9; 16], 1)?;
+    assert_eq!(io.playback_attempts.take(), [false; 3]);
+    for (seq, packet) in (1..=3).zip(io.frames.take().iter_mut()) {
+        let (h, b) = packet.split_first_chunk_mut::<26>().unwrap();
+        assert_eq!(key.open(h, b).unwrap().1, pcm(seq));
+    }
+    assert_eq!(p.audio.get().submitted, 3);
+    assert_eq!(p.audio.get().superseded, 0);
+    p.queue_at(AP, true, &pcm(4), start + INTERVAL * 5)?;
+    p.respond(&io, start + INTERVAL * 8, true, false)?;
+    assert_eq!(p.audio.get().expired, 1);
+    assert!(io.playback_attempts.take().is_empty());
+    Ok(())
+}
+
+#[test]
+fn stereo_feedback_is_link_specific_single_use_and_never_a_controller_wake() -> io::Result<()> {
+    use crate::audio::INTERVAL;
+    let mut radio = Wifi::new(AP, vec![44], Recording::default());
+    let mut s = Session::new(
+        &mut radio,
+        false,
+        Instant::now(),
+        Bonds::fixture([FIRST, SECOND]),
+    );
+    connect(&mut s, 1, FIRST, 1)?;
+    connect(&mut s, 2, SECOND, 2)?;
+    let start = Instant::now();
+    s.expire_wifi(start)?;
+    s.r.io.policy = mt7922_card().card_policy(FULL_TX);
+    s.r.io.fast_playback = true;
+    s.r.io.frames.take();
+    let pcm = |seq| gip::packet(0x60, SYSTEM | 1, seq, &[seq; 1536]);
+    let service = |s: &mut Session<Wifi<Recording>>, now| {
+        s.r.peers
+            .get_mut(&1)
+            .unwrap()
+            .service_stereo(&s.r.io, now, true)
+    };
+    let p = s.r.peers.get_mut(&1).unwrap();
+    p.queue_at(AP, true, &pcm(1), start)?;
+    p.respond(&s.r.io, start, true, false)?;
+    let feedback = |sent: &[u8]| {
+        let mut data = vec![0, 0, 11, 0, 0, 128, 2, 0, 0, 0, 0];
+        data.extend(sent);
+        data
+    };
+    let mut ack = feedback(&s.r.io.frames.take()[0]);
+    let at = start + INTERVAL;
+    p.queue_at(AP, true, &pcm(2), at)?;
+    for (offset, mask) in [
+        (8, 0x08),
+        (11, 4),
+        (11 + 10, 1),
+        (11 + 22, 16),
+        (11 + 24, 1),
+    ] {
+        let mut bad = ack.clone();
+        bad[offset] ^= mask;
+        s.wifi_packet(&mut bad, at)?;
+    }
+    let mut other = ack.clone();
+    other[15..21].copy_from_slice(&SECOND);
+    s.wifi_packet(&mut other, at)?;
+    s.wifi_packet(&mut ack[..ack.len() - 1].to_vec(), at)?;
+    service(&mut s, at)?;
+    assert!(s.r.io.frames.borrow().is_empty());
+    s.wifi_packet(&mut ack, at)?;
+    service(&mut s, at)?;
+    let mut sent = s.r.io.frames.take();
+    assert_eq!(sent.len(), 1);
+    let mut failed = feedback(&sent[0]);
+    let (header, body) = sent[0].split_first_chunk_mut::<26>().unwrap();
+    assert_eq!(
+        ccmp::Key::new(&[1; 16], 1)?.open(header, body).unwrap().1,
+        pcm(2)
+    );
+    let later = at + INTERVAL;
+    s.r.peers[&1].queue_at(AP, true, &pcm(3), later)?;
+    s.wifi_packet(&mut ack, later)?;
+    failed[8] = 1;
+    s.wifi_packet(&mut failed, later)?;
+    failed[8] = 0;
+    s.wifi_packet(&mut failed, later)?;
+    service(&mut s, later)?;
+    assert!(s.r.io.frames.borrow().is_empty());
+    assert_eq!(s.r.peers[&1].last_seen, start);
+    assert_eq!(s.r.peers[&1].pending.borrow().len(), 1);
+    Ok(())
+}
+
+#[test]
+fn other_pads_cannot_clock_stereo_and_feedback_stops_on_silence() -> io::Result<()> {
+    use crate::audio::INTERVAL;
+    let mut radio = Wifi::new(AP, vec![149], Recording::default());
+    let third = [0x7e, 6, 5, 4, 3, 3];
+    let mut s = Session::new(
+        &mut radio,
+        false,
+        Instant::now(),
+        Bonds::fixture([FIRST, SECOND, third]),
+    );
+    for (slot, mac) in [(1, FIRST), (2, SECOND), (3, third)] {
+        connect(&mut s, slot, mac, slot)?;
+    }
+    let start = Instant::now();
+    s.expire_wifi(start)?;
+    s.r.io.policy = mt7922_card().card_policy(FULL_TX);
+    s.r.io.fast_playback = true;
+    s.r.io.frames.take();
+    // Simulate a second of regular completions with every other mic
+    // wake missing. Then stop all uplink traffic from the speaker.
+    for n in 0..137 {
+        let at = start + INTERVAL * n;
+        let pcm = gip::packet(0x60, SYSTEM | 1, (n + 1) as u8, &[0; 1536]);
+        s.r.peers[&1].queue_at(AP, true, &pcm, at)?;
+        for mac in [SECOND, third] {
+            s.wifi_packet(&mut packet(mac, 0x11c8, &[1, 0]), at)?;
+        }
+        assert!(
+            s.r.io
+                .frames
+                .take()
+                .iter()
+                .all(|frame| frame[4..10] != FIRST)
+        );
+        if n <= 124 && n % 2 == 0 {
+            s.wifi_packet(&mut packet(FIRST, 0x11c8, &[1, 0]), at)?;
+        }
+        s.r.peers
+            .get_mut(&1)
+            .unwrap()
+            .service_stereo(&s.r.io, at, true)?;
+        let frames = s.r.io.frames.take();
+        if n >= 133 {
+            assert!(frames.is_empty());
+            continue;
+        }
+        assert_eq!(frames.len(), 1);
+        let mut ack = vec![0, 0, 11, 0, 0, 128, 2, 0, 0, 0, 0];
+        ack.extend(&frames[0]);
+        s.wifi_packet(&mut ack, at + Duration::from_micros(5750))?;
+    }
+    assert_eq!(s.r.peers[&1].last_seen, start + INTERVAL * 124);
+    assert_eq!(s.r.peers[&1].audio.get().submitted, 133);
+    for slot in [2, 3] {
+        assert_eq!(s.r.peers[&slot].last_seen, start + INTERVAL * 136);
+    }
+    Ok(())
+}
+
+#[test]
+fn delayed_stereo_completion_drains_the_reserve_in_order() -> io::Result<()> {
+    let io = Recording {
+        policy: mt7922_card().card_policy(FULL_TX),
+        fast_playback: true,
+        ..Default::default()
+    };
+    let mut p = Peer::new(AP, FIRST, ControllerDelivery::HostManaged);
+    p.setup = false;
+    p.key = Some(ccmp::Key::new(&[9; 16], 1)?);
+    let start = Instant::now();
+    let at = |ms| start + Duration::from_millis(ms);
+    let pcm = |seq| gip::packet(0x60, SYSTEM | 1, seq, &[seq; 1536]);
+    let ack = |p: &mut Peer, i: usize, ms| {
+        let frames = io.frames.borrow();
+        let frame = &frames[i];
+        p.playback_status(
+            u16::from_le_bytes([frame[22], frame[23]]),
+            frame.len(),
+            true,
+            at(ms),
+        );
+    };
+    p.queue_at(AP, true, &pcm(1), start)?;
+    p.respond(&io, start, true, false)?;
+    ack(&mut p, 0, 6);
+    p.queue_at(AP, true, &pcm(2), at(8))?;
+    p.respond(&io, at(8), true, false)?;
+    // The card takes 36 ms to report the second transmission. The next
+    // four periods arrive without a microphone packet or any TX status.
+    for n in 2..=5u8 {
+        let now = at(8 * u64::from(n));
+        p.queue_at(AP, true, &pcm(n + 1), now)?;
+        p.service_stereo(&io, now, true)?;
+    }
+    assert_eq!(io.frames.borrow().len(), 2);
+    assert_eq!(p.pending.borrow().len(), 4);
+    for (i, ms) in [44, 50, 56, 62].into_iter().enumerate() {
+        ack(&mut p, i + 1, ms);
+        p.service_stereo(&io, at(ms), true)?;
+    }
+    p.service_stereo(&io, at(64), true)?;
+    assert_eq!(p.last_seen, at(8));
+    assert_eq!(p.audio.get().dropped(), 0);
+    assert_eq!(p.audio.get().submitted, 6);
+    let key = ccmp::Key::new(&[9; 16], 1)?;
+    for (seq, packet) in (1..=6).zip(io.frames.take().iter_mut()) {
+        let (h, b) = packet.split_first_chunk_mut::<26>().unwrap();
+        assert_eq!(key.open(h, b).unwrap().1, pcm(seq));
+    }
+    Ok(())
+}
+
+#[test]
+fn missed_stereo_ack_does_not_flush_newer_audio_or_allow_a_send() -> io::Result<()> {
+    let io = Recording {
+        policy: mt7922_card().card_policy(FULL_TX),
+        fast_playback: true,
+        ..Default::default()
+    };
+    let mut p = Peer::new(AP, FIRST, ControllerDelivery::HostManaged);
+    p.setup = false;
+    p.key = Some(ccmp::Key::new(&[9; 16], 1)?);
+    let start = Instant::now();
+    let at = |ms| start + Duration::from_millis(ms);
+    let pcm = |seq| gip::packet(0x60, SYSTEM | 1, seq, &[seq; 1536]);
+    p.queue_at(AP, true, &pcm(1), start)?;
+    let stop = gip::packet(9, 0, 7, &crate::gamepad::stop_rumble());
+    p.queue_at(AP, true, &stop, start)?;
+    p.respond(&io, start, true, false)?;
+    assert_eq!(p.audio.get().with_rumble, 1);
+    let ack = |p: &mut Peer, ok, ms| {
+        let packet = &io.frames.take()[0];
+        let seq = u16::from_le_bytes([packet[22], packet[23]]);
+        p.playback_status(seq, packet.len(), ok, at(ms));
+    };
+    ack(&mut p, true, 6);
+    p.queue_at(AP, true, &pcm(2), at(8))?;
+    p.respond(&io, at(8), true, false)?;
+    for n in 2..=4u8 {
+        p.queue_at(AP, true, &pcm(n + 1), at(8 * u64::from(n)))?;
+    }
+    ack(&mut p, false, 33);
+    p.queue_at(AP, true, &pcm(6), at(40))?;
+    p.service_stereo(&io, at(40), true)?;
+    assert!(io.frames.borrow().is_empty());
+    assert_eq!(p.pending.borrow().len(), 4);
+    assert_eq!(p.audio.get().dropped(), 0);
+    p.respond(&io, at(41), true, false)?;
+    let packet = &mut io.frames.take()[0];
+    let (h, b) = packet.split_first_chunk_mut::<26>().unwrap();
+    assert_eq!(ccmp::Key::new(&[9; 16], 1)?.open(h, b).unwrap().1, pcm(3));
+    // No further feedback. The three remaining periods expire even
+    // if the next genuine wake arrives right at the last deadline.
+    p.respond(&io, at(136), true, false)?;
+    assert_eq!(p.audio.get().expired, 3);
+    assert_eq!(p.audio.get().submitted, 3);
+    Ok(())
+}
+
+#[test]
+fn overflowing_stereo_reserve_softens_the_cut_and_keeps_the_skip_count() -> io::Result<()> {
+    let io = Recording {
+        policy: mt7922_card().card_policy(FULL_TX),
+        fast_playback: true,
+        ..Default::default()
+    };
+    let mut p = Peer::new(AP, FIRST, ControllerDelivery::HostManaged);
+    p.setup = false;
+    p.key = Some(ccmp::Key::new(&[9; 16], 1)?);
+    let start = Instant::now();
+    let at = |ms| start + Duration::from_millis(ms);
+    let before = [0x00, 0x80, 0xff, 0x7f].repeat(383);
+    let after = [0xff, 0x7f, 0x00, 0x80].repeat(385);
+    let pcm = |seq, data: &[u8]| gip::packet(0x60, SYSTEM | 1, seq, data);
+    p.queue_at(AP, true, &pcm(1, &before), start)?;
+    p.respond(&io, start, true, false)?;
+    let sent = &io.frames.take()[0];
+    p.playback_status(
+        u16::from_le_bytes([sent[22], sent[23]]),
+        sent.len(),
+        true,
+        at(7),
+    );
+    p.queue_at(AP, true, &pcm(2, &before), at(8))?;
+    for n in 2..=12u8 {
+        p.queue_at(AP, true, &pcm(n + 1, &after), at(8 * u64::from(n)))?;
+    }
+    assert_eq!(p.audio.get().dropped(), 0);
+    p.queue_at(AP, true, &pcm(14, &after), at(102))?;
+    assert_eq!(p.audio.get().superseded, 1);
+    let key = ccmp::Key::new(&[9; 16], 1)?;
+    for (seq, ms) in [(3, 102), (4, 110)] {
+        p.respond(&io, at(ms), true, false)?;
+        let packet = &mut io.frames.take()[0];
+        let (h, b) = packet.split_first_chunk_mut::<26>().unwrap();
+        let (_, plain) = key.open(h, b).unwrap();
+        let (gip, rest) = gip::Frame::decode(plain).unwrap();
+        assert_eq!(gip.sequence, seq);
+        assert!(rest.is_empty());
+        let bytes = gip.payload;
+        if seq == 4 {
+            assert_eq!(bytes, after);
+            continue;
+        }
+        assert_eq!(&bytes[..4], &before[..4]);
+        assert_eq!(&bytes[95 * 4..], &after[95 * 4..]);
+        for channel in [0, 2] {
+            let sample =
+                |i: usize| i16::from_le_bytes([bytes[i * 4 + channel], bytes[i * 4 + channel + 1]]);
+            let peak = (1..=95)
+                .map(|i| sample(i).abs_diff(sample(i - 1)))
+                .max()
+                .unwrap();
+            assert!(peak <= 690, "step of {peak} in channel {}", channel / 2);
+        }
+    }
+    assert_eq!(p.audio.get().dropped(), 1);
     Ok(())
 }
 

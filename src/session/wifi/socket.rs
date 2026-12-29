@@ -3,7 +3,7 @@
 use super::{
     Air, ControllerDelivery, feedback,
     hardware::{MonitorLayout, RadioPolicy},
-    interface::{GIP_PROTOCOL, Interfaces},
+    interface::{GIP_PROTOCOL, HIGHER_RATE, Interfaces, SETUP_RATE, STEREO_RATE},
     timing::{ReceiveClock, Timing},
 };
 use crate::wire::Mac;
@@ -56,20 +56,40 @@ enum StereoRate {
     #[default]
     Idle,
     Active,
+    Higher,
+    // The higher rate was refused. Stay at 24 until playback stops.
+    Limited,
     Refused,
 }
 
 impl StereoRate {
-    fn update(self, active: bool, apply: impl FnOnce(bool) -> io::Result<()>) -> Self {
-        if matches!(
-            (self, active),
-            (Self::Idle, false) | (Self::Active | Self::Refused, true)
-        ) {
-            return self;
-        }
-        match apply(active) {
-            Ok(()) if active => Self::Active,
-            Ok(()) => Self::Idle,
+    fn playing(self) -> bool {
+        matches!(self, Self::Active | Self::Higher | Self::Limited)
+    }
+
+    fn update(
+        self,
+        active: bool,
+        higher: bool,
+        mut apply: impl FnMut(u8) -> io::Result<()>,
+    ) -> Self {
+        let (rate, next) = match (self, active, higher) {
+            (Self::Idle, false, _) => return self,
+            (_, false, _) => (SETUP_RATE, Self::Idle),
+            (Self::Idle, true, _) | (Self::Higher, true, false) => (STEREO_RATE, Self::Active),
+            (Self::Active, true, true) => (HIGHER_RATE, Self::Higher),
+            _ => return self,
+        };
+        match apply(rate) {
+            Ok(()) => next,
+            Err(err) if next == Self::Higher => {
+                // Reassert the known rate even on an ambiguous netlink error.
+                eprintln!("Could not raise Xbox headset transmit rate: {err}");
+                match apply(STEREO_RATE) {
+                    Ok(()) => Self::Limited,
+                    Err(_) => Self::Refused,
+                }
+            }
             Err(err) => {
                 // Leave input live. Never retry on every audio period.
                 eprintln!("Could not change Xbox headset transmit rate: {err}");
@@ -82,7 +102,7 @@ impl StereoRate {
         // mac80211 selects the AP basic rate for its control protocol.
         // Only the socket metadata changes. The original protected QoS
         // frame, including any coalesced rumble, stays byte-for-byte intact.
-        (self == Self::Active && playback && frame.starts_with(&[0x88, 0x42]))
+        (self.playing() && playback && frame.starts_with(&[0x88, 0x42]))
             .then(|| packet_address(monitor, GIP_PROTOCOL))
     }
 }
@@ -145,7 +165,7 @@ pub(super) fn radiotap_filter() -> Vec<libc::sock_filter> {
 }
 
 fn receive_filter(fd: &OwnedFd, mac: Mac, layout: MonitorLayout) -> io::Result<()> {
-    filtered_layout(fd, mac, layout, false)
+    filtered_layout(fd, mac, layout, false, false)
 }
 
 fn filtered_layout(
@@ -153,6 +173,7 @@ fn filtered_layout(
     mac: Mac,
     layout: MonitorLayout,
     observe_empty: bool,
+    observe_playback: bool,
 ) -> io::Result<()> {
     use libc::{
         BPF_ABS, BPF_B, BPF_H, BPF_IND, BPF_JEQ, BPF_JMP, BPF_JSET, BPF_K, BPF_LD, BPF_RET, BPF_W,
@@ -163,7 +184,7 @@ fn filtered_layout(
     };
     let observe_empty = observe_empty && layout != MonitorLayout::SlimReceiver;
     // Only accept traffic addressed to the Xbox AP, plus kernel TX status
-    // for management and identification from that AP.
+    // for management, identification and requested reply timing from that AP.
     let first = u32::from_be_bytes(mac[..4].try_into().unwrap());
     let last = u16::from_be_bytes([mac[4], mac[5]]).into();
     let accept = op(BPF_RET | BPF_K, u32::MAX, 0);
@@ -200,7 +221,13 @@ fn filtered_layout(
         ),
         op(BPF_LD | BPF_B | BPF_IND, 1, 0),
         libc::sock_filter {
-            jt: 3,
+            // Skip the cleartext Identify checks. Large protected TX
+            // copies have their own optional length check at the end.
+            jt: if observe_playback {
+                4 + u8::from(padded_identify) * 8 + u8::from(observe_empty) * 3
+            } else {
+                3
+            },
             ..op(BPF_JMP | BPF_JSET | BPF_K, 0x40, 0)
         },
         op(BPF_LD | BPF_H | BPF_IND, 26, 0),
@@ -232,6 +259,14 @@ fn filtered_layout(
     }
     if observe_empty {
         filter.extend([op(BPF_JMP | BPF_JEQ | BPF_K, 0xc8, 1), accept, reject]);
+    }
+    if observe_playback {
+        filter.extend([
+            op(BPF_LD | BPF_W | libc::BPF_LEN, 0, 0),
+            op(BPF_JMP | libc::BPF_JGT | BPF_K, 1500, 1),
+            accept,
+            reject,
+        ]);
     }
     attach_filter(fd, &mut filter)
 }
@@ -321,7 +356,7 @@ impl Socket {
     pub(super) fn observe_empty(&self, mac: Mac) -> io::Result<()> {
         let policy = self.interfaces.policy;
         if policy.adapt.timing && policy.delivery == ControllerDelivery::HostManaged {
-            filtered_layout(&self.fd, mac, policy.monitor, true)?;
+            filtered_layout(&self.fd, mac, policy.monitor, true, false)?;
         }
         Ok(())
     }
@@ -331,7 +366,12 @@ impl Socket {
     pub(super) fn observe_replies(&self, mac: Mac) -> io::Result<()> {
         let policy = self.interfaces.policy;
         if policy.wake_recovery {
-            filtered_layout(&self.fd, mac, policy.monitor, true)?;
+            if policy.observe_stereo()
+                && filtered_layout(&self.fd, mac, policy.monitor, true, true).is_ok()
+            {
+                return Ok(());
+            }
+            filtered_layout(&self.fd, mac, policy.monitor, true, false)?;
         }
         Ok(())
     }
@@ -454,11 +494,11 @@ impl Socket {
         Self::received(clock.receive(fd, buf, None), buf.len())
     }
 
-    pub(super) fn set_stereo(&self, active: bool) {
+    pub(super) fn set_stereo(&self, active: bool, higher: bool) {
         self.stereo.set(
             self.stereo
                 .get()
-                .update(active, |on| self.interfaces.stereo_rate(on)),
+                .update(active, higher, |rate| self.interfaces.stereo_rate(rate)),
         );
     }
 
@@ -589,6 +629,10 @@ impl Air for Socket {
         &self.interfaces.policy
     }
 
+    fn fast_playback(&self) -> bool {
+        self.stereo.get().playing()
+    }
+
     fn rejected(&self, reason: super::Rejection) {
         if let Some(timing) = &self.timing {
             timing.borrow_mut().rejected(reason);
@@ -597,7 +641,7 @@ impl Air for Socket {
 
     fn beacon(&self, pairing: bool) -> io::Result<()> {
         if pairing {
-            self.set_stereo(false);
+            self.set_stereo(false, false);
         }
         self.interfaces.pairing(pairing)
     }
@@ -630,7 +674,7 @@ impl Air for Socket {
     }
 
     fn management(&self, frame: &[u8]) -> io::Result<u64> {
-        self.set_stereo(false);
+        self.set_stereo(false, false);
         let result = self.interfaces.management(frame);
         if let Some(timing) = &self.timing {
             timing
@@ -689,9 +733,9 @@ mod tests {
             let mut changes = Vec::new();
             let mut rate = StereoRate::Idle;
             for active in [false, true, true, true, false, false] {
-                rate = rate.update(active, |on| {
-                    changes.push(on);
-                    if refused && on {
+                rate = rate.update(active, false, |value| {
+                    changes.push(value);
+                    if refused && value == STEREO_RATE {
                         Err(io::ErrorKind::Unsupported.into())
                     } else {
                         Ok(())
@@ -699,8 +743,41 @@ mod tests {
                 });
                 assert_eq!(rate == StereoRate::Active, active && !refused);
             }
-            assert_eq!(changes, [true, false]);
+            assert_eq!(changes, [STEREO_RATE, SETUP_RATE]);
             assert_eq!(rate, StereoRate::Idle);
+        }
+    }
+
+    #[test]
+    fn faster_rate_restores_playback_without_retrying_a_refused_upgrade() {
+        for refuse in [true, false] {
+            let mut changes = Vec::new();
+            let mut rate = StereoRate::Idle;
+            for higher in [false, true, true, false, true] {
+                rate = rate.update(true, higher, |value| {
+                    changes.push(value);
+                    if refuse && value == HIGHER_RATE {
+                        Err(io::ErrorKind::Unsupported.into())
+                    } else {
+                        Ok(())
+                    }
+                });
+                assert!(rate.playing());
+            }
+            if refuse {
+                assert_eq!(changes, [48, 72, 48]);
+                assert_eq!(rate, StereoRate::Limited);
+            } else {
+                assert_eq!(changes, [48, 72, 48, 72]);
+                assert_eq!(rate, StereoRate::Higher);
+            }
+            assert_eq!(
+                rate.update(false, true, |value| {
+                    assert_eq!(value, SETUP_RATE);
+                    Ok(())
+                }),
+                StereoRate::Idle
+            );
         }
     }
 
@@ -752,6 +829,41 @@ mod tests {
 
     #[test]
     #[ignore = "requires Linux Unix datagrams and SO_ATTACH_FILTER"]
+    fn linux_wifi_filter_only_opts_in_to_large_playback_status() -> io::Result<()> {
+        for layout in [MonitorLayout::Reference, MonitorLayout::Extended] {
+            for enabled in [false, true] {
+                let (tx, rx) = UnixDatagram::pair()?;
+                rx.set_nonblocking(true)?;
+                let fd = OwnedFd::from(rx);
+                filtered_layout(&fd, AP, layout, true, enabled)?;
+                let rx = UnixDatagram::from(fd);
+                for (sender, flags, len) in [
+                    (AP, 0x80, 1584),
+                    (AP, 0x80, 64),
+                    ([4; 6], 0x80, 1584),
+                    (AP, 0, 1584),
+                ] {
+                    let mut data = vec![0, 0, 10, 0, 0, flags, 0, 0, 0, 0];
+                    data.extend(wire::frame(0x4288, sender, [2; 6], &[6, 0]));
+                    data.resize(10 + len, 0);
+                    tx.send(&data)?;
+                    let mut bytes = [0; 1700];
+                    if enabled && sender == AP && flags != 0 && len == 1584 {
+                        assert_eq!(rx.recv(&mut bytes)?, data.len());
+                    } else {
+                        assert_eq!(
+                            rx.recv(&mut bytes).unwrap_err().kind(),
+                            io::ErrorKind::WouldBlock
+                        );
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires Linux Unix datagrams and SO_ATTACH_FILTER"]
     fn linux_wifi_filter_empty_status_is_opt_in_on_compatible_cards() -> io::Result<()> {
         for (layout, enabled, expected) in [
             (MonitorLayout::Reference, false, false),
@@ -763,7 +875,7 @@ mod tests {
             let (tx, rx) = UnixDatagram::pair()?;
             rx.set_nonblocking(true)?;
             let fd = OwnedFd::from(rx);
-            filtered_layout(&fd, AP, layout, enabled)?;
+            filtered_layout(&fd, AP, layout, enabled, false)?;
             let rx = UnixDatagram::from(fd);
             for (sender, flags, subtype) in [
                 (AP, 0x80, 0xc8),

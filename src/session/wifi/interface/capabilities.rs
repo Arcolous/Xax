@@ -16,17 +16,19 @@ pub(super) fn supports_command(data: &[u8], command: u8) -> bool {
 
 // Read the complete split dump once for vendor policy, pairing and reports.
 pub(super) fn tx_capabilities(data: &[u8]) -> TxCapabilities {
+    let stereo_rates = if get(data, CONTROL_PORT_ETHERTYPE) == Some(&[]) {
+        advertised_rate(data, STEREO_RATE).map(Option::unwrap_or_default)
+    } else {
+        [false; 2]
+    };
     TxCapabilities {
         // NEW_STATION covers station operations. DEL_STATION has no
         // separate entry in the supported command dump.
         new_station: supports_command(data, NEW_STATION),
         ap_uapsd: get(data, SUPPORT_AP_UAPSD) == Some(&[]),
         basic_rates: advertised_rate(data, SETUP_RATE).map(Option::unwrap_or_default),
-        stereo_rates: if get(data, CONTROL_PORT_ETHERTYPE) == Some(&[]) {
-            advertised_rate(data, STEREO_RATE).map(Option::unwrap_or_default)
-        } else {
-            [false; 2]
-        },
+        stereo_rates,
+        stereo_36_5ghz: stereo_rates[1] && advertised_rate(data, HIGHER_RATE)[1] == Some(true),
     }
 }
 
@@ -620,6 +622,11 @@ pub(super) mod tests {
             [Some(false), Some(true)]
         );
         assert_eq!(tx.stereo_rates, [false, true]);
+        assert!(!tx.stereo_36_5ghz);
+        band(&mut phy, 0, 360);
+        assert!(!tx_capabilities(phy.bytes()).stereo_36_5ghz);
+        band(&mut phy, 1, 360);
+        assert!(tx_capabilities(phy.bytes()).stereo_36_5ghz);
         assert_eq!(
             Support::select(DEDICATED, tx)[pairing::band(6)],
             Support::ApOnly

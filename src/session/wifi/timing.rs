@@ -131,7 +131,7 @@ impl Tx {
             Reply::Pairing(_) => Self::Pairing,
             Reply::Encryption | Reply::PaddedEncryptionFailure => Self::Encryption,
             Reply::Association | Reply::Reassociation => Self::Association,
-            Reply::Metadata { .. } => Self::Other,
+            Reply::Metadata { .. } | Reply::Playback { .. } => Self::Other,
         }
     }
 }

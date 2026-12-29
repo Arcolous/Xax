@@ -73,17 +73,28 @@ pub(super) enum Reply {
     Encryption,
     PaddedEncryptionFailure,
     Metadata { sequence: u16, request: u8 },
+    Playback { sequence: u16, len: usize },
 }
 
 pub(super) enum Kind<'a> {
     Sent(Reply, bool),
-    Pair { sequence: u16, retry: bool },
-    Associate { power_on: bool },
+    Pair {
+        sequence: u16,
+        retry: bool,
+    },
+    Associate {
+        power_on: bool,
+    },
     Reassociate,
     Probe,
     Disconnect,
     Confirm,
-    Poll { tid: u8, seq: u16, retry: bool },
+    Poll {
+        tid: u8,
+        seq: u16,
+        retry: bool,
+        more_data: bool,
+    },
     Data(&'a [u8; 26], &'a mut [u8]),
 }
 
@@ -293,6 +304,19 @@ pub(super) fn tx_reply(mpdu: &[u8], mac: Mac, data_pad: bool) -> Option<(Mac, Re
         }
         0x10 if body == crate::wire::ASSOC_RESPONSE => Reply::Association,
         0x30 if body == crate::wire::ASSOC_RESPONSE => Reply::Reassociation,
+        // A large protected copy is only a candidate. The sender must
+        // match it to an outstanding stereo submission on this link.
+        0x88 if header[1] == 0x42
+            && sequence & 15 == 0
+            && mpdu.len() > 1500
+            && body.starts_with(&[super::COMMAND_TID, 0]) =>
+        {
+            Reply::Playback {
+                sequence,
+                // DATAPAD aligns the 26-byte QoS header to four bytes.
+                len: mpdu.len() - if data_pad { 2 } else { 0 },
+            }
+        }
         0x88 if header[1] & 0x43 == 2 => {
             // Only the 26-byte QoS header needs alignment. Never search
             // a payload for Identify or infer padding from the length.
@@ -420,6 +444,7 @@ pub(super) fn parse(
             tid: mpdu[24] & 15,
             seq: u16::from_le_bytes([header[22], header[23]]) >> 4,
             retry: header[1] & 8 != 0,
+            more_data: header[1] & 0x20 != 0,
         },
         (0xc8, 1) => return Err(Rejection::PollLength),
         (0x88, 1 | 0x41) => {

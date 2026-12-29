@@ -125,6 +125,11 @@ impl Reception {
         self.signal.back().map(|&(_, dbm)| dbm)
     }
 
+    pub fn recent_dbm(&self, now: Instant, max_age: Duration) -> Option<i8> {
+        let &(at, dbm) = self.signal.back()?;
+        (now.checked_duration_since(at)? < max_age).then_some(dbm)
+    }
+
     pub fn rates(&self, now: Instant) -> Option<super::snapshot::Rates> {
         let (_, wake, input) = self.wifi.as_ref()?.rates(now, self.reports.count)?;
         Some(super::snapshot::Rates {

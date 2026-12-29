@@ -13,6 +13,7 @@ mod reconnect;
 mod reply_routing;
 mod return_timing;
 mod shutdown;
+mod stereo;
 mod tx_status;
 mod uapsd;
 
@@ -34,6 +35,7 @@ use std::cell::{Cell, RefCell};
 
 struct Recording {
     policy: RadioPolicy,
+    fast_playback: bool,
     rejections: RefCell<Vec<Rejection>>,
     cookie: Cell<u64>,
     last_setup: Cell<bool>,
@@ -56,6 +58,7 @@ impl Default for Recording {
     fn default() -> Self {
         Self {
             policy: RadioPolicy::REFERENCE,
+            fast_playback: false,
             rejections: RefCell::default(),
             cookie: Cell::default(),
             last_setup: Cell::default(),
@@ -80,6 +83,10 @@ impl Default for Recording {
 impl Air for Recording {
     fn policy(&self) -> &RadioPolicy {
         &self.policy
+    }
+
+    fn fast_playback(&self) -> bool {
+        self.fast_playback
     }
 
     fn rejected(&self, reason: Rejection) {

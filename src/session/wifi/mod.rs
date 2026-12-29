@@ -129,6 +129,7 @@ impl Start {
 // no network devices, permissions or radio transmissions.
 trait Air {
     fn policy(&self) -> &RadioPolicy;
+    fn fast_playback(&self) -> bool;
     fn rejected(&self, reason: Rejection);
     fn beacon(&self, pairing: bool) -> io::Result<()>;
     fn tune(&self, channel: u8, pairing: bool, scan: &[u8]) -> io::Result<interface::Tuned>;
@@ -705,7 +706,12 @@ impl<T: Air> Session<'_, Wifi<T>> {
         let event = match kind {
             // The first TID 7 frame precedes the discovery probe. The
             // adapter starts its replies at the regular TID 1 polls.
-            Kind::Poll { tid, seq, retry } => {
+            Kind::Poll {
+                tid,
+                seq,
+                retry,
+                more_data,
+            } => {
                 // One poll grants one receive window, even if the radio
                 // sends several copies before hearing our ACK.
                 if station.last_poll.replace((tid, seq)) == Some((tid, seq)) && retry {
@@ -778,6 +784,11 @@ impl<T: Air> Session<'_, Wifi<T>> {
                     let last = station.last_seen;
                     let sequence = station.sequence.get();
                     let rate = station.tx;
+                    // The last input before rest can have More Data set.
+                    // Use the current poll's flag for idle reply spacing.
+                    if station.route.shared_stereo && !station.setup {
+                        station.more_data = more_data;
+                    }
                     station.respond(&self.r.io, now, multiple, self.r.split && !self.r.stopping)?;
                     // Only a saved pad with pairing closed can start a trial.
                     // U-APSD answers empty polls without a host submission.
@@ -1468,6 +1479,16 @@ impl<T: Air> Session<'_, Wifi<T>> {
                 }
                 None
             }
+            Kind::Sent(Reply::Playback { sequence, len }, acked) => {
+                if self.can_time_replies()
+                    && self.r.io.policy().observe_stereo()
+                    && let Some(id) = self.clients.existing_slot(peer)
+                    && let Some(station) = self.r.peers.get_mut(&id)
+                {
+                    station.playback_status(sequence, len, acked, now);
+                }
+                return Ok(());
+            }
             Kind::Sent(Reply::Metadata { sequence, request }, acked) => {
                 if let Some(id) = self.clients.existing_slot(peer)
                     && let Some(station) = self.r.peers.get_mut(&id)
@@ -1620,31 +1641,112 @@ impl<T: Air> Session<'_, Wifi<T>> {
         Ok(())
     }
 
-    // The basic rate belongs to the whole Xbox AP. Keep discovery at
-    // 6 Mb/s, including when another player already has a headset.
+    // The basic rate belongs to the whole Xbox AP. Pairing still uses
+    // 6 Mb/s. A saved controller joining must not slow an established
+    // headset's full-size packets for the duration of its setup.
     fn playback_rate_active(&self) -> bool {
+        let joining = self.r.peers.values().any(|peer| peer.setup);
         self.r.io.policy().fixed_stereo[pairing::band(self.r.channel())]
             && self.pair.opened_at.is_none()
             && self.pair.candidate.is_none()
-            && !self.r.peers.values().any(|peer| peer.setup)
-            && self.clients.0.values().any(|client| {
+            && self.clients.0.iter().any(|(id, client)| {
                 client.connected()
+                    && self.r.peers.get(id).is_some_and(|peer| !peer.setup)
                     && client.endpoints.values().any(|ep| {
                         ep.audio
                             .as_ref()
-                            .is_some_and(crate::audio::Audio::use_playback_rate)
+                            .is_some_and(|audio| audio.use_playback_rate(joining))
                     })
             })
     }
 
+    // Changing the Xbox AP's basic rate affects every playback packet.
+    // Require just one playing endpoint and no competing setup exchanges.
+    fn higher_playback_rate(&mut self, now: Instant) -> bool {
+        if !self.r.io.policy().stereo_36_5ghz
+            || pairing::band(self.r.channel()) != 1
+            || !self.r.io.fast_playback()
+            || !self.can_time_replies()
+            || self.r.peers.values().any(|p| p.setup)
+        {
+            return false;
+        }
+        let mut streams = self.clients.0.iter().flat_map(|(id, c)| {
+            c.endpoints.iter().filter_map(move |(index, ep)| {
+                let audio = ep.audio.as_ref()?;
+                audio.render_deadline()?;
+                Some((id, c, index, audio))
+            })
+        });
+        let Some((id, client, index, audio)) = streams.next() else {
+            return false;
+        };
+        streams.next().is_none()
+            && client.connected()
+            && audio.stereo_playback()
+            && self.r.peers.get_mut(id).is_some_and(|peer| {
+                peer.stereo_endpoint() == Some(*index)
+                    && peer.higher_stereo_rate(
+                        now,
+                        client.rx_stats.recent_dbm(now, crate::audio::INTERVAL * 9),
+                    )
+            })
+    }
+
+    fn service_playback(&mut self, now: Instant) -> io::Result<Option<Instant>> {
+        if !self.r.io.policy().observe_stereo() {
+            return Ok(None);
+        }
+        let mut next: Option<Instant> = None;
+        let multiple = self.r.peers.len() > 1;
+        let enabled = self.can_time_replies();
+        let joining = multiple && self.r.peers.values().any(|peer| peer.setup);
+        for (&id, peer) in &mut self.r.peers {
+            let Some(index) = peer.stereo_endpoint() else {
+                continue;
+            };
+            // Without a reply station there is no routing pass to
+            // tell the stream about a competing setup exchange.
+            if !self.r.stations.replies.supported {
+                peer.setup_contention = enabled && joining && peer.assisting_stereo(now);
+            }
+            if enabled
+                && self
+                    .clients
+                    .0
+                    .get(&id)
+                    .and_then(|c| c.endpoints.get(&index))
+                    .and_then(|ep| ep.audio.as_ref())
+                    .is_some_and(crate::audio::Audio::stereo_playback)
+            {
+                // A join can start while a one-shot deadline is pending,
+                // even on cards with no station worker to flag contention.
+                // Only established recovery can share the setup windows.
+                if joining && !peer.assisting_stereo(now) {
+                    continue;
+                }
+                if let Some(due) = peer.service_stereo(&self.r.io, now, multiple)? {
+                    next = Some(next.map_or(due, |at| at.min(due)));
+                }
+            } else {
+                peer.reset_stereo();
+            }
+        }
+        Ok(next)
+    }
+
     fn can_recover_replies(&self) -> bool {
+        self.can_time_replies() && (self.r.peers.len() == 1 || self.r.stations.replies.supported)
+    }
+
+    // Stereo feedback does not need a direct station for empty replies.
+    fn can_time_replies(&self) -> bool {
         self.r.io.policy().wake_recovery
             && self.r.wake_timing != recovery::Mode::Fixed
             && !self.r.stopping
             && !self.r.diagnostic
             && !self.r.calibrate
             && !self.r.split
-            && (self.r.peers.len() == 1 || self.r.stations.replies.supported)
             && self.pair.opened_at.is_none()
             && self.pair.candidate.is_none()
     }
@@ -1865,6 +1967,7 @@ impl Session<'_, Wifi<socket::Socket>> {
     ) -> io::Result<()> {
         let mut maintenance = super::Maintenance::start(&self.bonds, None)?;
         let mut next_power = Instant::now();
+        let mut next_playback: Option<Instant> = None;
         let mut data = [0; 4096];
         while !stop.load(Ordering::Relaxed) && !guard.ended() {
             let now = Instant::now();
@@ -1927,6 +2030,16 @@ impl Session<'_, Wifi<socket::Socket>> {
                     }
                 }
             }
+            // A confirmed packet can finish just before the next stereo
+            // slot. Recheck then, even if the radio stays quiet. As usual
+            // any incoming controller frame gets the first turn.
+            if let Some(due) = next_playback {
+                let wait = due.saturating_duration_since(Instant::now());
+                if wait < timeout {
+                    timeout = wait;
+                    precise = true;
+                }
+            }
             let (waited, input) = self.r.io.read_input(&mut data, timeout, precise)?;
             let dispatch = Instant::now();
             match input {
@@ -1943,7 +2056,10 @@ impl Session<'_, Wifi<socket::Socket>> {
             maintenance.poll(&mut self.bonds)?;
             self.tick()?;
             self.service(control.as_deref_mut(), Some(status), Instant::now())?;
-            self.r.io.set_stereo(self.playback_rate_active());
+            let active = self.playback_rate_active();
+            let higher = active && self.higher_playback_rate(Instant::now());
+            self.r.io.set_stereo(active, higher);
+            next_playback = self.service_playback(Instant::now())?;
             // Process disconnects, expired invitations and control commands
             // before admitting a peer whose station ACK just arrived.
             if self.r.stations.installing() && !stop.load(Ordering::Relaxed) && !guard.ended() {

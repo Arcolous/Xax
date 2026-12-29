@@ -80,6 +80,13 @@ pub struct Wireless {
 pub struct AudioDelivery {
     pub submitted: u64,
     pub with_rumble: u64,
+    // Matched reports only. Drivers can omit statuses altogether.
+    #[serde(default)]
+    pub stereo_acked: u64,
+    #[serde(default)]
+    pub stereo_unacked: u64,
+    #[serde(default)]
+    pub stereo_assisted: u64,
     pub superseded: u64,
     pub expired: u64,
     pub queue_full: u64,

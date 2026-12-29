@@ -200,7 +200,13 @@ pub(in crate::session::wifi) fn radio_fingerprint(
         fs::read_to_string("/proc/sys/kernel/osrelease").ok()?,
         firmware,
         boot,
-        caps,
+        // The optional 36 Mb/s rate is rechecked on each stream. It
+        // cannot select a setup or reply profile. Preserve the v1 bytes
+        // so an upgrade doesn't discard working timings on every card.
+        hardware::TxCapabilities {
+            stereo_36_5ghz: false,
+            ..caps
+        },
     );
     Some(openssl::sha::sha256(&serde_json::to_vec(&values).ok()?))
 }
@@ -820,6 +826,15 @@ mod tests {
         symlink("../driver-one", dir.join("driver"))?;
         let initial = id();
         assert_eq!(id(), initial);
+        let previous = r#"{"new_station":true,"ap_uapsd":true,"basic_rates":[true,true],"stereo_rates":[true,true]}"#;
+        let legacy: hardware::TxCapabilities = serde_json::from_str(previous)?;
+        assert!(!legacy.stereo_36_5ghz);
+        assert_eq!(serde_json::to_string(&legacy)?, previous);
+        assert_eq!(fingerprint(&dir, legacy), Some(initial));
+        assert_eq!(
+            radio_fingerprint(&dir, legacy, false),
+            radio_fingerprint(&dir, FULL_TX, false)
+        );
         fs::write(dir.join("firmware_version"), "1.0")?;
         let firmware = id();
         assert_ne!(firmware, initial);

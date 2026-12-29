@@ -178,6 +178,9 @@ enum PlaybackRetry {
     #[default]
     Available,
     AwaitingInput(u64),
+    // The unconfirmed route went silent while a different pad joined.
+    // Require fresh authenticated input and an established stream.
+    JoinGap(u64),
     Used,
 }
 
@@ -202,6 +205,8 @@ pub(super) struct Route {
     quiet_until: Option<Instant>,
     after_ack: Option<(Instant, Duration)>,
     render_busy: bool,
+    pub shared_stereo: bool,
+    stereo_busy: bool,
     yielded: bool,
 }
 
@@ -209,7 +214,10 @@ impl Route {
     pub fn clear_accessory_hint(&mut self) {
         self.resume = false;
         self.last_primary_wake = None;
-        if matches!(self.playback_retry, PlaybackRetry::AwaitingInput(_)) {
+        if matches!(
+            self.playback_retry,
+            PlaybackRetry::AwaitingInput(_) | PlaybackRetry::JoinGap(_)
+        ) {
             self.playback_retry = PlaybackRetry::Used;
             self.failed = true;
         }
@@ -310,14 +318,30 @@ impl Route {
         false
     }
 
-    // A recently submitted speaker period and an optional fast reply
-    // can compete for the same wake. Never skip consecutive replies,
-    // a slow return, a command, or a wake indicating more queued data.
-    pub fn yield_during_playback(&mut self, gap: Duration) -> bool {
-        self.yielded = self.render_busy
-            && !self.yielded
+    // Measure idle spacing from the last successful reply. Using the
+    // previous poll instead can starve a pad that keeps polling at 8 ms.
+    // Never yield two consecutive input replies. During sustained stereo
+    // pressure we can also spare a reply just after a successful write.
+    pub fn yield_during_playback(
+        &mut self,
+        now: Instant,
+        gap: Duration,
+        idle: bool,
+        last_empty: Option<Instant>,
+    ) -> bool {
+        if idle {
+            return self.shared_stereo
+                && last_empty.is_some_and(|at| {
+                    let gap = if self.stereo_busy { 52 } else { 28 };
+                    now.saturating_duration_since(at) < Duration::from_millis(gap)
+                });
+        }
+        let recent = self.stereo_busy
+            && last_empty
+                .is_some_and(|at| now.saturating_duration_since(at) < crate::audio::INTERVAL * 2);
+        self.yielded = (recent || self.render_busy && self.confirmed)
             && self.installed
-            && self.confirmed
+            && !self.yielded
             && (Duration::from_millis(6)..=Duration::from_millis(10)).contains(&gap);
         self.yielded
     }
@@ -359,6 +383,7 @@ impl Route {
         last_seen: Instant,
         setup: bool,
         playback: bool,
+        joining: bool,
         reports: u64,
     ) {
         // Fail back well before encryption or link timeouts. A card
@@ -374,6 +399,16 @@ impl Route {
                     && matches!(self.playback_retry, PlaybackRetry::Available)
                 {
                     self.playback_retry = PlaybackRetry::AwaitingInput(reports);
+                } else if joining
+                    && !rejoin
+                    && !self.failed
+                    && !setup
+                    && !playback
+                    && !self.confirmed
+                    && self.access == Access::Alone
+                    && matches!(self.playback_retry, PlaybackRetry::Available)
+                {
+                    self.playback_retry = PlaybackRetry::JoinGap(reports);
                 } else {
                     self.failed = true;
                 }
@@ -466,6 +501,32 @@ impl<T: Air> Session<'_, Wifi<T>> {
             .any(|p| p.route.access == Access::Playback);
         let joining = self.r.peers.values().any(|p| p.setup);
         let competing = playback && eligible && self.r.peers.len() > 1;
+        let shared_stereo = competing
+            && self.clients.0.iter().any(|(id, c)| {
+                self.r.peers.get(id).is_some_and(|p| {
+                    p.delivery == ControllerDelivery::HostManaged
+                        && (self.r.io.fast_playback() || p.assisting_stereo(now))
+                }) && c.endpoints.values().any(|ep| {
+                    ep.audio
+                        .as_ref()
+                        .is_some_and(crate::audio::Audio::stereo_playback)
+                })
+            });
+        // Setup retries can switch to single-attempt nulls before this
+        // controller has enough TX samples to qualify. On the affected
+        // MT7922, try the fast path for the other saved gamepads as well.
+        // All the normal station, command and fallback checks still apply.
+        let stereo_preset = shared_stereo
+            && self.r.io.fast_playback()
+            && self.r.io.policy().series_wake_replies
+            && self.r.wake_timing == super::recovery::Mode::Automatic;
+        let stereo_busy = shared_stereo
+            && !joining
+            && self
+                .r
+                .peers
+                .values()
+                .any(|p| p.route.access == Access::Playback && p.stereo_busy(now));
         let render_busy = competing
             && self
                 .r
@@ -476,6 +537,8 @@ impl<T: Air> Session<'_, Wifi<T>> {
         for (&id, p) in &mut self.r.peers {
             p.setup_contention = competing && joining && !p.setup;
             p.route.render_busy = render_busy && !joining && p.route.access == Access::Alone;
+            p.route.shared_stereo = shared_stereo && p.route.access == Access::Alone;
+            p.route.stereo_busy = stereo_busy && p.route.shared_stereo;
             p.route.failed |= refused == Some(p.mac);
             let client = self.clients.0.get(&id);
             // Check on each wake, not just at the 100 ms maintenance tick.
@@ -483,6 +546,7 @@ impl<T: Air> Session<'_, Wifi<T>> {
             // the direct entry times out, or during a live, saved controller's
             // Identify and retried fragment ACKs, before protected setup.
             if competing
+                && !shared_stereo
                 && let Some(c) = client
                 && p.delivery == ControllerDelivery::HostManaged
             {
@@ -503,8 +567,23 @@ impl<T: Air> Session<'_, Wifi<T>> {
                 }
             }
             let reports = client.map_or(0, |c| c.rx_stats.report_count());
-            p.route.check(now, p.last_seen, p.setup, playback, reports);
+            p.route.check(
+                now,
+                p.last_seen,
+                p.setup,
+                playback,
+                joining && self.r.io.policy().series_wake_replies,
+                reports,
+            );
             let access = client.map_or(Access::Busy, super::super::Client::reply_access);
+            if let PlaybackRetry::JoinGap(before) = p.route.playback_retry
+                && stereo_preset
+                && !joining
+                && access == Access::Alone
+                && reports > before
+            {
+                p.route.playback_retry = PlaybackRetry::Used;
+            }
             let candidate = eligible
                 && !self.r.stations.owned.contains_key(&p.mac)
                 && !self.r.stations.power_offs.contains_key(&p.mac)
@@ -515,6 +594,7 @@ impl<T: Air> Session<'_, Wifi<T>> {
                     || p.route.resume
                     || p.route.retry_late
                     || p.series_default
+                    || (stereo_preset && access == Access::Alone)
                     || p.recovery.late_replies());
             // A new accessory must finish protected discovery before
             // borrowing the command path. Keep only this association's
@@ -524,7 +604,10 @@ impl<T: Air> Session<'_, Wifi<T>> {
             // still associating. Existing stations stay independent.
             let hold_resume = joining && !p.setup && !p.route.enabled && p.route.resume;
             let available = !hold_resume
-                && !matches!(p.route.playback_retry, PlaybackRetry::AwaitingInput(_))
+                && !matches!(
+                    p.route.playback_retry,
+                    PlaybackRetry::AwaitingInput(_) | PlaybackRetry::JoinGap(_)
+                )
                 && match access {
                     Access::Alone => true,
                     Access::Input => client.is_some_and(super::super::Client::input_ready),
@@ -604,5 +687,36 @@ impl<T: Air> Session<'_, Wifi<T>> {
             timeout = timeout.min(Duration::from_millis(1));
         }
         Ok(timeout)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unconfirmed_route_only_yields_after_recent_success_during_stereo_pressure() {
+        let mut route = Route {
+            installed: true,
+            shared_stereo: true,
+            ..Default::default()
+        };
+        let sent = Instant::now();
+        let fast = crate::audio::INTERVAL;
+        let recent = sent + fast;
+        assert!(!route.yield_during_playback(recent, fast, false, Some(sent)));
+        route.stereo_busy = true;
+        assert!(!route.yield_during_playback(recent, fast, false, None));
+        assert!(!route.yield_during_playback(recent + fast, fast, false, Some(sent)));
+        assert!(!route.yield_during_playback(recent, fast * 2, false, Some(sent)));
+        assert!(route.yield_during_playback(recent, fast, false, Some(sent)));
+        assert!(!route.yield_during_playback(
+            recent + fast * 3 / 4,
+            fast * 3 / 4,
+            false,
+            Some(sent)
+        ));
+        route.installed = false;
+        assert!(!route.yield_during_playback(recent, fast, false, Some(sent)));
     }
 }
