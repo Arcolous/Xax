@@ -194,6 +194,11 @@ impl Radio<'_> {
     }
 }
 
+pub struct DiscoveryStatus {
+    pub before_hello: &'static str,
+    pub stalled: bool,
+}
+
 // Only the controller session is shared. Hardware setup and packet I/O stay
 // with their respective transports. Static dispatch keeps USB input monomorphic.
 pub trait Wireless {
@@ -225,7 +230,7 @@ pub trait Wireless {
     // For handshake replies, false means submission was not confirmed.
     // Leave the current step intact for the controller's next request.
     fn pair(&mut self, peer: Mac) -> io::Result<bool>;
-    fn release_pairing_peer(&mut self, _candidate: Option<Mac>) -> io::Result<()> {
+    fn reset_pairing(&mut self, _opening: bool, _candidate: Option<Mac>) -> io::Result<()> {
         Ok(())
     }
     fn associate(&mut self, id: u8, peer: Mac) -> io::Result<bool>;
@@ -237,8 +242,13 @@ pub trait Wireless {
         self.gip(id, peer, true, packet)?;
         self.disassociate(peer)
     }
-    // Optional transport feedback before an unprotected discovery timeout.
-    fn identify_timeout(&mut self, _id: u8) {}
+    // Native firmware has no per-association wake or submission evidence.
+    fn discovery_status(&self, _id: u8) -> Option<DiscoveryStatus> {
+        None
+    }
+    fn identify_timeout(&mut self, _id: u8) -> Option<&'static str> {
+        None
+    }
     // A transport may hold delivery hints even for disconnected controllers.
     fn forget(&mut self, _peer: Mac) {}
     fn remove(&mut self, id: u8) -> io::Result<()>;

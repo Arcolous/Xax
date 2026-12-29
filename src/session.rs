@@ -349,7 +349,7 @@ struct Client {
 enum Retirement {
     Reset,
     InactiveStatus,
-    Authentication,
+    OpenTimeout,
     SecurityTimeout,
     SecurityFailed,
     ActiveStatus,
@@ -367,7 +367,7 @@ impl Retirement {
         match self {
             Self::Reset => "controller session reset",
             Self::InactiveStatus => "controller reported inactive status",
-            Self::Authentication => "controller authentication timed out",
+            Self::OpenTimeout => "controller authentication timed out",
             Self::SecurityTimeout => "security exchange timed out",
             Self::SecurityFailed => "security exchange failed",
             Self::ActiveStatus => "timed out awaiting active status before authentication",
@@ -2290,7 +2290,7 @@ impl<'a, R: Wireless> Session<'a, R> {
         }
         if self.pair.start(now) {
             // A command can arrive after expiry but before the next tick.
-            self.r.release_pairing_peer(None)?;
+            self.r.reset_pairing(true, None)?;
             // A manual request can interrupt a closed startup scan on an
             // arbitrary channel. Keep active players on their channel.
             if self.clients.0.is_empty() {
@@ -2308,7 +2308,7 @@ impl<'a, R: Wireless> Session<'a, R> {
         self.pair.close();
         self.pair.finish(feedback);
         self.bonds.cancel_invitation();
-        self.r.release_pairing_peer(candidate)?;
+        self.r.reset_pairing(false, candidate)?;
         if let Some(mac) = candidate {
             self.disconnect_unpaired(mac, "pairing ended")?;
         }
@@ -2880,18 +2880,36 @@ impl<'a, R: Wireless> Session<'a, R> {
         // A saved pad can keep polling a dead association after failed
         // discovery or authentication. A real power-off needs no reply.
         let client = &self.clients.0[&id];
-        if reason == Retirement::Metadata && matches!(client.link, Link::Open { .. }) {
-            self.r.identify_timeout(id);
+        let mut message = reason.message(client.link == Link::Encrypted);
+        if matches!(client.link, Link::Open { .. }) {
+            let mut reconnect = matches!(
+                reason,
+                Retirement::Metadata | Retirement::SecurityTimeout | Retirement::SecurityFailed
+            );
+            if reason == Retirement::Metadata {
+                message = self.r.identify_timeout(id).unwrap_or(message);
+            } else if reason == Retirement::OpenTimeout
+                && let Some(status) = self.r.discovery_status(id)
+            {
+                // A repeat association inherits this outer deadline. Expiry
+                // cannot count as a failed Identify delivery attempt.
+                message = match client.endpoints.get(&0) {
+                    Some(ep) if ep.auth_deadline.is_some() => message,
+                    Some(ep) if ep.start_request.is_some() => {
+                        Retirement::ActiveStatus.message(false)
+                    }
+                    Some(ep) if ep.identity.is_some() => Retirement::Metadata.message(false),
+                    _ => {
+                        reconnect = status.stalled;
+                        status.before_hello
+                    }
+                };
+            }
+            if reconnect && self.bonds.paired().contains_key(&client.mac) {
+                self.r.disassociate(client.mac)?;
+            }
         }
-        if matches!(
-            reason,
-            Retirement::Metadata | Retirement::SecurityTimeout | Retirement::SecurityFailed
-        ) && matches!(client.link, Link::Open { .. })
-            && self.bonds.paired().contains_key(&client.mac)
-        {
-            self.r.disassociate(client.mac)?;
-        }
-        self.link_lost(id, reason.message(client.link == Link::Encrypted))
+        self.link_lost(id, message)
     }
     fn link_lost(&mut self, id: u8, reason: &'static str) -> io::Result<()> {
         if let Some(client) = self.clients.0.get_mut(&id)
@@ -2975,7 +2993,7 @@ impl<'a, R: Wireless> Session<'a, R> {
     fn tick(&mut self) -> io::Result<()> {
         match self.pair.tick(Instant::now(), &self.clients) {
             Tick::Close => {
-                self.r.release_pairing_peer(None)?;
+                self.r.reset_pairing(false, None)?;
                 self.finish_scan()?;
             }
             Tick::VerificationExpired => self.end_pairing(PairingFeedback::TimedOut)?,
@@ -3018,7 +3036,7 @@ impl<'a, R: Wireless> Session<'a, R> {
         let mut abandoned = Vec::new();
         for (&id, client) in &mut self.clients.0 {
             if matches!(client.link, Link::Open { deadline } if now >= deadline) {
-                abandoned.push((id, Retirement::Authentication));
+                abandoned.push((id, Retirement::OpenTimeout));
                 continue;
             }
             let mac = client.mac;
@@ -3660,19 +3678,31 @@ mod tests {
 
             s.event(&packet(1, 0, &[]))?;
             s.clients.0.get_mut(&1).unwrap().link = Link::Encrypted;
-            s.event(&packet(2, 0, &[]))?;
-            s.clients.0.get_mut(&2).unwrap().link = Link::Open {
-                deadline: Instant::now(),
-            };
-            s.event(&packet(2, 0, &[]))?; // duplicates cannot extend the deadline
-            s.tick()?;
-            assert!(
-                s.last_disconnect
-                    .as_ref()
-                    .unwrap()
-                    .ends_with("(controller authentication timed out)")
-            );
-            assert_eq!(s.clients.slot([4; 6], &s.reconnects), Some(2));
+            for announced in [false, true] {
+                s.event(&packet(2, 0, &[]))?;
+                if announced {
+                    s.event(&packet(2, 0x88, &announce))?;
+                }
+                s.clients.0.get_mut(&2).unwrap().link = Link::Open {
+                    deadline: Instant::now(),
+                };
+                s.event(&packet(2, 0, &[]))?; // duplicates cannot extend the deadline
+                writes.try_iter().for_each(drop);
+                s.tick()?;
+                assert!(
+                    s.last_disconnect
+                        .as_ref()
+                        .unwrap()
+                        .ends_with("(controller authentication timed out)")
+                );
+                let retry = wire::frame(0xa0, ap, [2, 0, 0, 0, 0, 2], &[1, 0]);
+                assert!(
+                    !writes
+                        .try_iter()
+                        .any(|p| p.get(24..24 + retry.len()) == Some(&retry))
+                );
+                assert_eq!(s.clients.slot([4; 6], &s.reconnects), Some(2));
+            }
 
             s.event(&packet(2, 0, &[]))?;
             s.event(&packet(2, 0x88, &announce))?;

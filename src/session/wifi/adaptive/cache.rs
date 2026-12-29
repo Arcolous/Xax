@@ -287,7 +287,7 @@ impl Cache {
                 let p = entry.profile;
                 if !p.play.valid(p.tx)
                     || !super::super::interface::CHANNELS.contains(&p.channel)
-                    || (p.tx == Tx::Uapsd && !(caps.new_station && caps.ap_uapsd))
+                    || (p.tx == Tx::Uapsd && !caps.can_use_uapsd())
                     || (p.reply != Reply::Ap
                         && !caps.basic_rates[super::super::pairing::band(p.channel)])
                     || (p.reply == Reply::Prepared && !caps.new_station)

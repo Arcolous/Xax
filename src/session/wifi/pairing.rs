@@ -319,8 +319,7 @@ impl<T: Air> Session<'_, Wifi<T>> {
             || received < client.last_association
             || !matches!(client.link, crate::session::Link::Open { deadline } if now < deadline)
             || !client.endpoints.is_empty()
-            || peer.key.is_some()
-            || peer.last_setup_seq.iter().any(Option::is_some)
+            || !peer.no_setup_data()
             || peer.shutdown_pending()
         {
             return None;

@@ -397,6 +397,16 @@ impl Peer {
         }
     }
 
+    pub(super) fn no_setup_data(&self) -> bool {
+        self.key.is_none() && self.last_setup_seq.iter().all(Option::is_none)
+    }
+
+    pub(super) fn sustained_polls(&self) -> bool {
+        self.before_hello.is_some_and(|(start, count)| {
+            poll_stall(self.last_seen.saturating_duration_since(start), count)
+        }) && !self.shutdown_pending()
+    }
+
     // Summarize evidence already collected during setup. A successful
     // submission alone cannot establish that the controller heard us.
     pub(super) fn setup_stage(&self) -> &'static str {
@@ -404,12 +414,14 @@ impl Peer {
             "installed link key"
         } else if self.start_sent {
             "submitted START"
-        } else if self.last_setup_seq.iter().any(Option::is_some) {
+        } else if self.identify_sent.is_some() {
+            "submitted Identify after Hello"
+        } else if !self.no_setup_data() {
             "received setup data"
         } else if self.polls != 0 {
-            "received QoS polls without setup data"
+            "received QoS polls but no controller Hello"
         } else {
-            "submitted association reply without receiving polls or setup data"
+            "submitted association reply but received no QoS polls or controller Hello"
         }
     }
 

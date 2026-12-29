@@ -169,6 +169,7 @@ enum Miss {
     PowerOn,
     PollStall,
     GenericPollStall,
+    HostReplies,
     Encryption,
 }
 
@@ -229,15 +230,17 @@ fn enrollment(
         // both on enrollment and after a restart with the saved profile.
         let tx = TxCapabilities {
             basic_rates: [true; 2],
-            new_station: intel || poll_stall || matches!(miss, Miss::Station | Miss::PowerOn),
-            ap_uapsd: intel || miss == Miss::PowerOn,
+            new_station: intel
+                || poll_stall
+                || matches!(miss, Miss::Station | Miss::PowerOn | Miss::HostReplies),
+            ap_uapsd: intel || matches!(miss, Miss::PowerOn | Miss::HostReplies),
             ..TxCapabilities::default()
         };
         if let Some((_, go)) = shared_plan {
             radio.shared = true;
             radio.io.policy = hardware::Device::default().card_policy(tx);
             radio.adaptive = Some(adaptive::Adaptive::new(Mode::Share, tx, go, false, None));
-        } else if miss == Miss::GenericPollStall {
+        } else if matches!(miss, Miss::GenericPollStall | Miss::HostReplies) {
             radio.io.policy = hardware::Device::default().card_policy(tx);
             radio.adaptive = Some(adaptive::Adaptive::new(
                 Mode::Dedicated(None),
@@ -317,7 +320,34 @@ fn enrollment(
                 assert_eq!(s.pair.retry_beacon.is_some(), poll_stall);
             }
         }
+        let needs_queue = reconnect && miss == Miss::HostReplies;
+        if needs_queue {
+            use adaptive::Tx;
+            for expected in [Tx::Fixed, Tx::Fixed, Tx::DriverRate] {
+                adaptation::stall_before_hello(&mut s, FIRST, expected, 260)?;
+                s.wifi_packet(&mut packet(FIRST, 0xa0, &[1, 0]), Instant::now())?;
+                assert!(s.r.peers.is_empty());
+            }
+            let guard = interface::Guard::default();
+            s.confirm_channel(&guard);
+            let failed = guard.observations.lock().unwrap();
+            assert_eq!(failed.len(), 3);
+            assert!(
+                failed
+                    .iter()
+                    .all(|o| o.outcome == adaptive::Outcome::Failed)
+            );
+        }
         s.wifi_packet(&mut packet(FIRST, 0, &[0; 14]), Instant::now())?;
+        if needs_queue {
+            // The simulated pad only hears driver-managed replies. Require
+            // an admitted station and a real wake before sending Hello.
+            assert_eq!(s.r.peers[&1].tx, Some(adaptive::Tx::Uapsd));
+            assert_eq!(*s.r.io.stations.borrow(), [(FIRST, true)]);
+            let before = s.r.io.frames.borrow().len();
+            poll(&mut s, FIRST)?;
+            assert_eq!(s.r.io.frames.borrow().len(), before);
+        }
         if poll_stall && !reconnect {
             let association = s.clients.0[&1].last_association;
             for i in 1..=252 {
@@ -519,6 +549,10 @@ fn enrollment(
             assert_eq!(obs.len(), 1);
             assert_eq!(obs[0].profile.go, go);
             assert_eq!(obs[0].profile.channel, ch);
+            if needs_queue {
+                assert_eq!(obs[0].profile.tx, adaptive::Tx::Uapsd);
+                assert!(matches!(obs[0].outcome, adaptive::Outcome::Input(_)));
+            }
         }
         let view = s.snapshot(Instant::now());
         assert_eq!(view.connected, 1);
@@ -529,7 +563,7 @@ fn enrollment(
         assert_eq!(view.pairing_feedback.is_none(), reconnect);
         assert_eq!(
             s.r.stations.owned.contains_key(&FIRST),
-            miss == Miss::PowerOn
+            miss == Miss::PowerOn || needs_queue
         );
         if reconnect {
             let mut reply = Vec::new();
@@ -700,15 +734,12 @@ fn generic_poll_recovery_enrolls_and_reconnects_every_gamepad() -> io::Result<()
         metadata::gamepad_example((1, 1), 14, false),
     );
     for case in std::iter::once(original).chain(v2_gamepads()) {
-        enrollment(
-            None,
-            crate::trust::Issuer::Microsoft,
-            case.clone(),
-            Miss::GenericPollStall,
-        )?;
+        for miss in [Miss::GenericPollStall, Miss::HostReplies] {
+            enrollment(None, crate::trust::Issuer::Microsoft, case.clone(), miss)?;
+        }
         for channel in [6, 36, 161] {
             for go in [false, true] {
-                for miss in [Miss::None, Miss::GenericPollStall] {
+                for miss in [Miss::None, Miss::GenericPollStall, Miss::HostReplies] {
                     enrollment(
                         Some((channel, go)),
                         crate::trust::Issuer::Microsoft,

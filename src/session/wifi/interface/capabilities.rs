@@ -5,6 +5,7 @@ use crate::power;
 
 pub(super) const SUPPORTED_COMMANDS: u16 = 50;
 const SUPPORT_AP_UAPSD: u16 = 130;
+const BSS_PARAM: u16 = 341;
 
 // Merge command attributes from all parts of a split wiphy dump.
 pub(super) fn supports_command(data: &[u8], command: u8) -> bool {
@@ -20,9 +21,9 @@ pub(super) fn tx_capabilities(data: &[u8]) -> TxCapabilities {
         // separate entry in the supported command dump.
         new_station: supports_command(data, NEW_STATION),
         ap_uapsd: get(data, SUPPORT_AP_UAPSD) == Some(&[]),
-        basic_rates: supports_rate(data, SETUP_RATE),
+        basic_rates: advertised_rate(data, SETUP_RATE).map(Option::unwrap_or_default),
         stereo_rates: if get(data, CONTROL_PORT_ETHERTYPE) == Some(&[]) {
-            supports_rate(data, STEREO_RATE)
+            advertised_rate(data, STEREO_RATE).map(Option::unwrap_or_default)
         } else {
             [false; 2]
         },
@@ -32,17 +33,31 @@ pub(super) fn tx_capabilities(data: &[u8]) -> TxCapabilities {
 // Wiphy dumps can split a band's rates and frequencies across messages.
 // NL80211_BAND_ATTR_RATES / NL80211_BITRATE_ATTR_RATE uses 100 kb/s units.
 // There is no capability bit guaranteeing monitor TX for this subtype.
-fn supports_rate(data: &[u8], rate: u8) -> [bool; 2] {
-    let mut rates = [false; 2]; // NL80211_BAND_2GHZ, NL80211_BAND_5GHZ
+pub(super) fn advertised_rate(data: &[u8], rate: u8) -> [Option<bool>; 2] {
+    let mut rates = [None; 2]; // NL80211_BAND_2GHZ, NL80211_BAND_5GHZ
     for (band, info) in values(data, BANDS).flat_map(attributes) {
-        if let Some(available) = rates.get_mut(usize::from(band))
-            && let Some(list) = get(info, 2)
-        {
-            *available |=
-                attributes(list).any(|(_, entry)| number(entry, 1) == Some(u32::from(rate) * 5));
+        let Some(available) = rates.get_mut(usize::from(band)) else {
+            continue;
+        };
+        for (_, entry) in values(info, 2).flat_map(attributes) {
+            if let Some(value) = number(entry, 1) {
+                *available.get_or_insert(false) |= value == u32::from(rate) * 5;
+            }
         }
     }
     rates
+}
+
+// Older kernels omit this list. SET_BSS alone does not guarantee that
+// the driver can change the basic rate set.
+pub(super) fn basic_rates_writable(data: &[u8]) -> Option<bool> {
+    let mut lists = values(data, BSS_PARAM).peekable();
+    lists.peek()?;
+    Some(
+        lists
+            .flat_map(|list| values(list, BASIC_RATES))
+            .any(|flag| flag.is_empty()),
+    )
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -418,6 +433,20 @@ impl Survey {
             dedicated.monitor,
             dedicated.missing_reply.is_none()
         );
+        let yes_no = |value| match value {
+            Some(true) => "yes",
+            Some(false) => "no",
+            None => "unknown",
+        };
+        let [low, high] = advertised_rate(data, SETUP_RATE).map(yes_no);
+        println!(
+            "  6 Mb/s            2.4 GHz {low} · 5 GHz {high} · writable basic rates {}",
+            yes_no(basic_rates_writable(data))
+        );
+        println!(
+            "  Driver queues     AP U-APSD {} · station creation {}",
+            self.tx.ap_uapsd, self.tx.new_station
+        );
         println!("  Dedicated mode    {}", dedicated.describe());
         if mode == Mode::Share
             && matches!(self.current, Some(2400..=2500))
@@ -478,12 +507,14 @@ impl Survey {
             } else if self.policy.driver_rate {
                 println!("  Controller TX     Host replies · driver-selected rates");
             } else if self.policy.adapt.for_mode(mode).delivery {
-                let fallback = if self.tx.new_station && self.tx.ap_uapsd {
+                let fallback = if self.tx.can_use_uapsd() {
                     " · U-APSD eligible on reconnect"
                 } else {
                     ""
                 };
                 println!("  Controller TX     Host replies · adaptive setup rates{fallback}");
+            } else {
+                println!("  Controller TX     Host replies · requested rates");
             }
         }
         let wake = self.wake(mode);
@@ -565,9 +596,14 @@ pub(super) mod tests {
         }
         let mut phy = Attributes::default();
         assert_eq!(tx_capabilities(phy.bytes()).basic_rates, [false, false]);
+        assert_eq!(advertised_rate(phy.bytes(), SETUP_RATE), [None, None]);
         band(&mut phy, 0, 10);
         band(&mut phy, 3, 60); // 6 GHz is not an Xbox channel
         assert_eq!(tx_capabilities(phy.bytes()).basic_rates, [false, false]);
+        assert_eq!(
+            advertised_rate(phy.bytes(), SETUP_RATE),
+            [Some(false), None]
+        );
         band(&mut phy, 1, 60);
         band(&mut phy, 1, 120);
         band(&mut phy, 1, 240);
@@ -579,6 +615,10 @@ pub(super) mod tests {
         assert_eq!(tx_capabilities(&malformed).stereo_rates, [false; 2]);
         phy.put(CONTROL_PORT_ETHERTYPE, &[]);
         let tx = tx_capabilities(phy.bytes());
+        assert_eq!(
+            advertised_rate(phy.bytes(), SETUP_RATE),
+            [Some(false), Some(true)]
+        );
         assert_eq!(tx.stereo_rates, [false, true]);
         assert_eq!(
             Support::select(DEDICATED, tx)[pairing::band(6)],
@@ -671,11 +711,52 @@ pub(super) mod tests {
             }
             let report = report::build(profile(phy.bytes()), &dir);
             assert_eq!(report["new_station"], enabled);
+            assert_eq!(report["ap_uapsd"], true);
             assert_eq!(report["controller_uapsd"], enabled);
             let policy = Device::read(&dir).card_policy(tx_capabilities(phy.bytes()));
             assert_eq!(policy.delivery == ControllerDelivery::DriverUapsd, enabled);
             assert_eq!(policy.shared_role, SharedRole::Automatic);
         }
+        fs::remove_dir_all(dir)
+    }
+
+    #[test]
+    fn report_separates_monitor_tx_basic_rate_control_and_driver_queues() -> io::Result<()> {
+        let dir = nix::unistd::mkdtemp("/tmp/xax-monitor-XXXXXX")?;
+        std::os::unix::fs::symlink("../../drivers/brcmfmac", dir.join("driver"))?;
+        let mut phy = advertise(radio(&[], true), &[AP, MONITOR], None);
+        let read = |phy: &Attributes| report::build(profile(phy.bytes()), &dir);
+        let missing = read(&phy);
+        assert_eq!(missing["monitor"], true);
+        assert!(
+            missing["monitor_tx_warning"]
+                .as_str()
+                .unwrap()
+                .contains("discards monitor")
+        );
+        assert_eq!(missing["basic_rates_writable"], serde_json::Value::Null);
+        assert_eq!(
+            missing["basic_6mbps"],
+            serde_json::json!({"2.4GHz": null, "5GHz": null})
+        );
+        let mut list = Attributes::default();
+        list.put(96, &[]); // AP isolation only
+        phy.put(BSS_PARAM | 0x8000, list.bytes());
+        assert_eq!(read(&phy)["basic_rates_writable"], false);
+        let mut commands = Attributes::default();
+        commands.number(1, u32::from(NEW_STATION));
+        commands.number(2, u32::from(SET_BSS));
+        phy.put(SUPPORTED_COMMANDS, commands.bytes());
+        phy.put(SUPPORT_AP_UAPSD, &[]);
+        let mut rates = Attributes::default();
+        rates.put(BASIC_RATES, &[]);
+        phy.put(BSS_PARAM | 0x8000, rates.bytes());
+        let split = read(&phy);
+        assert_eq!(split["basic_rates_writable"], true);
+        assert_eq!(split["new_station"], true);
+        assert_eq!(split["ap_uapsd"], true);
+        assert_eq!(split["controller_uapsd"], false);
+        assert_eq!(split["adaptive_setup"], true);
         fs::remove_dir_all(dir)
     }
 

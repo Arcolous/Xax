@@ -40,7 +40,7 @@ mod watcher;
 use super::{Bonds, Event, Mac, RetryBeacon, Session, Wireless, control_socket, wire};
 #[cfg(test)]
 use crate::gip::SYSTEM;
-use crate::{power, status, usb};
+use crate::{power, radio::DiscoveryStatus, status, usb};
 pub(crate) use command::{command, port};
 use diagnose::{Confirmation, Evidence, ReplyKind, SetupRx, Step, mark, step};
 use frames::{Incoming, Kind, Rejection, Reply};
@@ -758,19 +758,22 @@ impl<T: Air> Session<'_, Wifi<T>> {
                     {
                         station.queue(self.r.mac, protected, &ack)?;
                     }
-                    let previous = (station.last_seen, station.sequence.get());
+                    let last = station.last_seen;
+                    let sequence = station.sequence.get();
+                    let rate = station.tx;
                     station.respond(&self.r.io, now, multiple, self.r.split && !self.r.stopping)?;
                     // Only a saved pad with pairing closed can start a trial.
                     // U-APSD answers empty polls without a host submission.
-                    if station.tx.is_some()
-                        && station.key.is_none()
-                        && station.last_setup_seq.iter().all(Option::is_none)
-                    {
-                        if now.saturating_duration_since(previous.0) >= Duration::from_millis(100)
+                    if station.tx.is_some() && station.no_setup_data() {
+                        if now.saturating_duration_since(last) >= Duration::from_millis(100)
+                            || station.tx != rate
                             || (station.delivery == ControllerDelivery::HostManaged
-                                && previous.1 == station.sequence.get())
+                                && sequence == station.sequence.get())
                             || self.pair.opened_at.is_some()
                             || self.pair.candidate.is_some()
+                            || self.r.diagnostic
+                            || self.r.calibrate
+                            || self.r.stopping
                             || !self.bonds.paired().contains_key(&peer)
                         {
                             station.before_hello = None;
@@ -998,7 +1001,15 @@ impl<T: Air> Wireless for Wifi<T> {
     fn pair(&mut self, peer: Mac) -> io::Result<bool> {
         self.submit_pairing(peer)
     }
-    fn release_pairing_peer(&mut self, candidate: Option<Mac>) -> io::Result<()> {
+    fn reset_pairing(&mut self, opening: bool, candidate: Option<Mac>) -> io::Result<()> {
+        // Cancel on opening, even if no packet arrives before expiry or
+        // a pending station install completes after the invitation closes.
+        if opening && let Some(adaptive) = &mut self.adaptive {
+            adaptive.cancel_poll_trials();
+            for peer in self.peers.values_mut() {
+                peer.before_hello = None;
+            }
+        }
         // A saved pad still passes normal admission after an invitation
         // closes. It must send a new request before reconnecting.
         if let Some(peer) = candidate {
@@ -1111,19 +1122,41 @@ impl<T: Air> Wireless for Wifi<T> {
             adaptive.forget(peer);
         }
     }
-    fn identify_timeout(&mut self, id: u8) {
+    fn discovery_status(&self, id: u8) -> Option<DiscoveryStatus> {
+        if !self.adaptive.as_ref()?.permissions.pre_hello_recovery {
+            return None;
+        }
+        let peer = self.peers.get(&id)?;
+        let no_data = peer.no_setup_data();
+        Some(DiscoveryStatus {
+            before_hello: if no_data {
+                peer.setup_stage()
+            } else {
+                "received setup data without a valid controller Hello"
+            },
+            stalled: no_data && peer.sustained_polls(),
+        })
+    }
+    fn identify_timeout(&mut self, id: u8) -> Option<&'static str> {
         let current = self.channel();
-        if let Some(adaptive) = &mut self.adaptive
-            && let Some(peer) = self.peers.get(&id)
-            && peer.key.is_none()
-            && let Some(tx) = peer.identify_sent
-            && adaptive.timeout(peer.mac, current, tx)
+        let adaptive = self.adaptive.as_mut()?;
+        let peer = self.peers.get(&id)?;
+        // The OEM MT7922 already has Identify retries. Keep those
+        // independent of the new discovery reporting and poll recovery.
+        let detailed = adaptive.permissions.pre_hello_recovery;
+        let Some(tx) = peer.identify_sent else {
+            return detailed
+                .then_some("received Hello but no Identify was submitted before timeout");
+        };
+        if peer.key.is_none()
+            && adaptive.identify_timeout(peer.mac, current, tx)
             && self.peers.len() == 1
         {
             // Only reorder a future idle scan. Never move a live link,
             // shorten the dwell or displace the preferred return channel.
             self.prioritize_other_band();
         }
+        detailed.then_some("submitted Identify after Hello but initial metadata did not complete")
     }
     fn remove(&mut self, id: u8) -> io::Result<()> {
         let Some(mut peer) = self.peers.remove(&id) else {
@@ -1144,10 +1177,13 @@ impl<T: Air> Wireless for Wifi<T> {
             adaptive.finish_poll_trial(&peer, channel);
         }
         if self.io.policy().diagnostics && peer.setup && !self.stopping {
+            let stage = match peer.tx {
+                Some(tx) if peer.no_setup_data() => tx.description(),
+                _ => peer.setup_stage(),
+            };
             eprintln!(
-                "Slot {id} · Wi-Fi setup ended on channel {} · {} · {} polls",
+                "Slot {id} · Wi-Fi setup ended on channel {} · {stage} · {} polls",
                 self.channel(),
-                peer.setup_stage(),
                 peer.polls
             );
         }
@@ -1430,19 +1466,6 @@ impl<T: Air> Session<'_, Wifi<T>> {
                 return self.prepare_early_reply(peer, now);
             }
             Kind::Associate { .. } => {
-                // A saved reconnect can end just as the user opens pairing.
-                // Drop only its pre-Hello evidence, preserving proven settings
-                // and the normal Identify policy for this controller.
-                if self.pair.opened_at.is_some() || self.pair.candidate.is_some() {
-                    let channel = self.r.channel();
-                    if let Some(id) = self.clients.existing_slot(peer)
-                        && let Some(station) = self.r.peers.get_mut(&id)
-                    {
-                        station.before_hello = None;
-                    } else if let Some(adaptive) = &mut self.r.adaptive {
-                        adaptive.cancel_poll_trial(peer, channel);
-                    }
-                }
                 // Until the first poll or Hello, a duplicate can mean the
                 // AP reply was lost. Answer without renewing the slot or
                 // resetting discovery. Later requests use normal admission.
@@ -1630,21 +1653,22 @@ impl<T: Air> Session<'_, Wifi<T>> {
                 // Before Hello there is no metadata or handshake timer.
                 // A silent association would block discovery for a minute.
                 let mac = peer.mac;
-                if peer.tx == Some(adaptive::Tx::Uapsd)
-                    && peer.polls == 0
-                    && peer.last_setup_seq.iter().all(Option::is_none)
-                {
+                if peer.tx == Some(adaptive::Tx::Uapsd) && peer.polls == 0 && peer.no_setup_data() {
                     let channel = self.r.channel();
                     if let Some(adaptive) = &mut self.r.adaptive {
                         adaptive.silent_uapsd(mac, channel);
                     }
                 }
+                let reason = self
+                    .r
+                    .discovery_status(slot)
+                    .map_or("Wi-Fi controller silent before Hello", |s| s.before_hello);
                 self.r.disassociate(mac)?;
                 let resync = self
                     .start_resync(mac, now, pairing::ResyncTrigger::LinkLost)
                     .is_some();
                 diagnose::silent();
-                self.remove(slot, "Wi-Fi controller silent before Hello")?;
+                self.remove(slot, reason)?;
                 if resync && self.pair.candidate == Some(mac) {
                     self.prepare_pairing_retry(mac, now)?;
                 }

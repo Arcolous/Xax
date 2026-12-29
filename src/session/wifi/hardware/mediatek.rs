@@ -28,6 +28,12 @@ pub(super) fn policy(device: &Device, tx: TxCapabilities) -> Option<RadioPolicy>
             ..RadioPolicy::REFERENCE
         },
         Some(("0b48", "7922")) => RadioPolicy {
+            // Keep this variant's existing host rate comparison and
+            // Identify retries, without a new pre-Hello delivery change.
+            adapt: super::Permissions {
+                pre_hello_recovery: false,
+                ..super::Permissions::CARD
+            },
             fixed_stereo: tx.stereo_rates,
             ..RadioPolicy::CARD
         },

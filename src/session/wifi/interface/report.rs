@@ -120,7 +120,7 @@ pub(super) fn build_for(radio: Radio<'_>, device: &Path, mode: Mode) -> Value {
     });
     let kernel = fs::read_to_string("/proc/sys/kernel/osrelease").ok();
     let firmware = fs::read_to_string(device.join("firmware_version")).ok();
-    let [low, high] = tx.basic_rates;
+    let [low, high] = capabilities::advertised_rate(radio.data, SETUP_RATE);
     let setup = plan::Setup::resolve(mode, policy, tx);
     // Evaluate the station slot and radio mask across permitted channels
     // without recording the active frequency or asking to roam.
@@ -134,8 +134,10 @@ pub(super) fn build_for(radio: Radio<'_>, device: &Path, mode: Mode) -> Value {
         "firmware": firmware.as_deref().and_then(version),
         "multiple_radios": radio.multi(),
         "monitor": radio.advertises(MONITOR),
+        "monitor_tx_warning": identity.monitor_tx_warning(),
         "software_monitor": values(radio.data, SOFTWARE).any(|s| get(s, MONITOR as u16).is_some()),
         "new_station": tx.new_station,
+        "ap_uapsd": tx.ap_uapsd,
         "controller_uapsd": policy.delivery == ControllerDelivery::DriverUapsd,
         "driver_selected_rates": policy.driver_rate,
         "prepare_first_pairing": policy.prepare_first_pairing,
@@ -144,6 +146,7 @@ pub(super) fn build_for(radio: Radio<'_>, device: &Path, mode: Mode) -> Value {
         "host_managed_timing_recovery": policy.wake_recovery,
         "adaptation": setup.adapt,
         "basic_6mbps": {"2.4GHz":low,"5GHz":high},
+        "basic_rates_writable": capabilities::basic_rates_writable(radio.data),
         "dedicated_ap": role(radio, mode, AP, policy.shared_role),
         "dedicated_go": role(radio, Mode::Dedicated(None), P2P_GO, policy.shared_role),
         "shared_ap": role(radio, Mode::Independent, AP, policy.shared_role),
@@ -189,6 +192,8 @@ mod tests {
         };
         let report = build(view, &device);
         assert_eq!(report["driver"], "rtw89_8852ce");
+        assert_eq!(report["adaptation"]["pre_hello_recovery"], true);
+        assert!(report["monitor_tx_warning"].is_null());
         assert_eq!(report["host_managed_timing_recovery"], true);
         assert_eq!(
             report["hardware"],
@@ -212,6 +217,7 @@ mod tests {
             json!({"bus":"pci","vendor":"14c3","product":"0616"})
         );
         assert_eq!(guarded["controller_uapsd"], false);
+        assert_eq!(guarded["adaptation"]["pre_hello_recovery"], false);
         assert_eq!(guarded["host_managed_timing_recovery"], true);
         assert_eq!(
             guarded["shared_ap"]["unavailable"],

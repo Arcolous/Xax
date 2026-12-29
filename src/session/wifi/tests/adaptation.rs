@@ -40,6 +40,21 @@ fn panda() -> hardware::Device {
     }
 }
 
+fn policy_radio(mode: Mode, channel: u8, policy: RadioPolicy) -> Wifi<Recording> {
+    let io = Recording {
+        policy,
+        ..Recording::default()
+    };
+    let mut r = Wifi::new(AP, vec![channel], io);
+    r.shared = mode == Mode::Share;
+    r.pairing_support = pairing::Support::select(mode, FULL_TX);
+    if policy.adapt.for_mode(mode).delivery {
+        let down = matches!(mode, Mode::Dedicated(_));
+        r.adaptive = Some(Adaptive::for_card(mode, policy, FULL_TX, false, down, None));
+    }
+    r
+}
+
 #[test]
 fn successful_first_identify_keeps_measured_card_and_receiver_rates() -> io::Result<()> {
     let receiver = Mode::Receiver {
@@ -57,15 +72,7 @@ fn successful_first_identify_keeps_measured_card_and_receiver_rates() -> io::Res
         (Mode::Dedicated(None), 36, panda, false),
         (Mode::Dedicated(None), 1, panda, false),
     ] {
-        let io = Recording {
-            policy,
-            ..Recording::default()
-        };
-        let mut r = Wifi::new(AP, vec![channel], io);
-        r.pairing_support = pairing::Support::select(mode, FULL_TX);
-        if policy.adapt.for_mode(mode).delivery {
-            r.adaptive = Some(Adaptive::new(mode, FULL_TX, false, true, None));
-        }
+        let mut r = policy_radio(mode, channel, policy);
         let now = Instant::now();
         let mut s = Session::new(&mut r, false, now, Bonds::fixture([FIRST]));
         s.wifi_packet(&mut packet(FIRST, 0, &[0; 14]), now)?;
@@ -260,7 +267,7 @@ fn expire_identify(s: &mut Session<Wifi<Recording>>, slot: u8, mac: Mac) -> io::
 }
 
 #[test]
-fn only_repeated_plain_identify_timeouts_enable_uapsd_on_a_fresh_association() -> io::Result<()> {
+fn plain_identify_timeouts_compare_rates_before_uapsd_on_a_fresh_association() -> io::Result<()> {
     for caps in [
         FULL_TX,
         TxCapabilities {
@@ -296,6 +303,12 @@ fn only_repeated_plain_identify_timeouts_enable_uapsd_on_a_fresh_association() -
                 assert_eq!(*s.r.io.async_stations.lock().unwrap(), [(SECOND, 1)]);
             }
             expire_identify(&mut s, 2, SECOND)?;
+            assert!(
+                s.last_disconnect
+                    .as_deref()
+                    .unwrap()
+                    .contains("submitted Identify after Hello")
+            );
             assert!(s.r.stations.owned.is_empty());
             assert!(s.clients.0[&1].input_ready());
             assert_eq!(s.r.peers[&1].tx, other);
@@ -620,6 +633,508 @@ fn connected_shared_card(go: bool) -> Wifi<Recording> {
     r.adaptive = Some(Adaptive::new(Mode::Share, FULL_TX, go, false, None));
     r.pairing_support = pairing::Support::select(Mode::Share, FULL_TX);
     r
+}
+
+// Deliver real poll frames with distinct sequence numbers. All host writes
+// succeed locally, but the simulated controller never hears a host reply.
+pub(super) fn stall_before_hello(
+    s: &mut Session<Wifi<Recording>>,
+    mac: Mac,
+    expected: impl Into<Option<Tx>>,
+    polls: u16,
+) -> io::Result<()> {
+    let expected = expected.into();
+    let mut now = Instant::now();
+    s.wifi_packet(&mut packet(mac, 0, &[0; 14]), now)?;
+    finish_install(s, now)?;
+    let slot = s.clients.existing_slot(mac).unwrap();
+    let before = s.r.io.frames.borrow().len();
+    let mut wake = packet(mac, 0x11c8, &[1, 0]);
+    for n in 1..=polls {
+        now += Duration::from_millis(8);
+        wake[30..32].copy_from_slice(&(n << 4).to_le_bytes());
+        s.wifi_packet(&mut wake, now)?;
+    }
+    let p = &s.r.peers[&slot];
+    assert_eq!(p.polls, u32::from(polls));
+    assert_eq!(p.tx, expected);
+    assert!(p.key.is_none() && p.identify_sent.is_none());
+    let driver = expected == Some(Tx::Uapsd);
+    assert_eq!(s.r.stations.owned.contains_key(&mac), driver);
+    assert_eq!(s.r.io.frames.borrow().len() == before, polls == 0 || driver);
+    Ok(())
+}
+
+// Expire only the outer setup deadline. Check the exact traffic it caused.
+fn expire_open(s: &mut Session<Wifi<Recording>>, reconnect: bool) -> io::Result<()> {
+    let before = s.r.io.frames.borrow().len();
+    s.clients.0.get_mut(&1).unwrap().link = Link::Open {
+        deadline: Instant::now(),
+    };
+    s.tick()?;
+    let expected = reconnect.then(|| wire::frame(0xa0, AP, FIRST, &[1, 0]));
+    assert_eq!(&s.r.io.frames.borrow()[before..], expected.as_slice());
+    assert!(!s.r.peers.contains_key(&1));
+    Ok(())
+}
+
+#[test]
+fn pre_hello_mt7922_and_xbox_receivers_keep_their_existing_delivery() -> io::Result<()> {
+    let receiver_mode = Mode::Receiver {
+        ifindex: 42,
+        resume: None,
+    };
+    let mt = |vendor: &str, product: &str| {
+        hardware::Device {
+            vendor: Some(vendor.into()),
+            product: Some(product.into()),
+            ..mt7922_card()
+        }
+        .card_policy(FULL_TX)
+    };
+    for (mode, policy, oem) in [
+        (
+            receiver_mode,
+            receiver("02e6").receiver_policy(42, 42)?,
+            false,
+        ),
+        (
+            receiver_mode,
+            receiver("02fe").receiver_policy(42, 42)?,
+            false,
+        ),
+        (Mode::Share, mt("0x14c3", "0x0616"), false),
+        (Mode::Dedicated(None), mt("0x14c3", "0x7922"), false),
+        (Mode::Share, mt("0x0b48", "0x7922"), true),
+    ] {
+        let mut r = policy_radio(mode, 36, policy);
+        let mut s = Session::new(&mut r, false, Instant::now(), Bonds::fixture([FIRST]));
+        let initial = oem.then_some(Tx::Fixed);
+        stall_before_hello(&mut s, FIRST, initial, 0)?;
+        s.expire_wifi(s.r.peers[&1].last_seen + Duration::from_secs(4))?;
+        assert_eq!(
+            s.r.io.frames.borrow()[1..],
+            [wire::frame(0xa0, AP, FIRST, &[1, 0])]
+        );
+        assert!(
+            s.last_disconnect
+                .as_ref()
+                .unwrap()
+                .ends_with("(Wi-Fi controller silent before Hello)")
+        );
+        // Only the OEM 7922 already compared host rates. Neither path
+        // requested a driver station or an extra disconnect on expiry.
+        for attempt in 0..5 {
+            let expected = if oem && attempt == 2 {
+                Some(Tx::DriverRate)
+            } else {
+                initial
+            };
+            let from = s.r.io.rates.borrow().len();
+            stall_before_hello(&mut s, FIRST, expected, 260)?;
+            assert!(
+                s.r.io.rates.borrow()[from + 1..]
+                    .iter()
+                    .all(|&driver| driver == (expected == Some(Tx::DriverRate)))
+            );
+            if attempt == 4 {
+                let data = hello(0, 0x045e, 0x02d1, [1, 1, 279, 2]);
+                s.wifi_packet(&mut packet(FIRST, 0x1188, &data), Instant::now())?;
+            }
+            expire_open(&mut s, false)?;
+            assert!(
+                s.last_disconnect
+                    .as_ref()
+                    .unwrap()
+                    .ends_with("(controller authentication timed out)")
+            );
+        }
+        stall_before_hello(&mut s, FIRST, initial, 0)?;
+        expire_identify(&mut s, 1, FIRST)?;
+        assert!(
+            s.last_disconnect
+                .as_deref()
+                .unwrap()
+                .ends_with("(timed out waiting for initial metadata)")
+        );
+        connect(&mut s, 1, FIRST, 7)?;
+        assert_eq!(s.r.peers[&1].tx, oem.then_some(Tx::DriverRate));
+        assert!(s.r.io.stations.borrow().is_empty() && s.r.io.changes.borrow().is_empty());
+    }
+    Ok(())
+}
+
+#[test]
+fn pre_hello_stalls_recover_with_one_driver_queue_and_verify_encrypted_input() -> io::Result<()> {
+    let mut radio = connected_shared_card(true);
+    let mut s = Session::new(
+        &mut radio,
+        false,
+        Instant::now(),
+        Bonds::fixture([FIRST, SECOND]),
+    );
+    let guard = interface::Guard::default();
+    for expected in [Tx::Fixed, Tx::Fixed, Tx::DriverRate] {
+        stall_before_hello(&mut s, FIRST, expected, 7400)?;
+        s.expire_wifi(s.r.peers[&1].last_seen)?;
+        // 59.2 seconds of polling prevented the silence timer. Advance the
+        // outer deadline without sleeping or touching the wireless hardware.
+        expire_open(&mut s, true)?;
+        assert!(
+            s.last_disconnect
+                .as_deref()
+                .unwrap()
+                .contains("QoS polls but no controller Hello")
+        );
+        assert!(s.r.peers.is_empty() && s.r.io.stations.borrow().is_empty());
+        assert!(
+            s.r.adaptive
+                .as_ref()
+                .unwrap()
+                .feedback
+                .iter()
+                .all(|o| o.outcome == adaptive::Outcome::Failed)
+        );
+    }
+    let settings = s.r.adaptive.as_ref().unwrap();
+    assert_eq!(settings.select(FIRST, 36), Tx::Uapsd);
+    assert_eq!(settings.select(FIRST, 1), Tx::Fixed);
+    assert_eq!(settings.select(SECOND, 36), Tx::Fixed);
+    // Only the queued path elicits Hello in this simulation.
+    stall_before_hello(&mut s, FIRST, Tx::Uapsd, 4)?;
+    assert_eq!(*s.r.io.stations.borrow(), [(FIRST, true)]);
+    identify(&mut s, 1, FIRST, 7)?;
+    s.confirm_channel(&guard);
+    assert!(!s.r.peers[&1].reported);
+    let input = gip::packet(0x20, 0, 1, &[0; 14]);
+    s.wifi_packet(&mut encrypted(FIRST, 7, 2, &input), Instant::now())?;
+    s.confirm_channel(&guard);
+    assert!(s.clients.0[&1].input_ready() && s.r.peers[&1].reported);
+    let observations = guard.observations.lock().unwrap();
+    let verified = observations.last().unwrap();
+    assert!(matches!(verified.outcome, adaptive::Outcome::Input(_)));
+    assert_eq!(verified.profile.tx, Tx::Uapsd);
+    drop(observations);
+    s.remove(1, "saved reconnect")?;
+    connect(&mut s, 1, FIRST, 8)?;
+    assert_eq!(s.r.peers[&1].tx, Some(Tx::Uapsd));
+    assert!(s.r.io.changes.borrow().is_empty());
+    Ok(())
+}
+
+#[test]
+fn pre_hello_timeouts_report_only_this_attempt_and_skip_inconclusive_trials() -> io::Result<()> {
+    let mut r = connected_shared_card(false);
+    let mut s = Session::new(&mut r, false, Instant::now(), Bonds::fixture([FIRST]));
+    for outer in [false, true] {
+        for (polls, data, message) in [
+            (0, false, "no QoS polls or controller Hello"),
+            (3, false, "QoS polls but no controller Hello"),
+            (3, true, "setup data without a valid controller Hello"),
+        ] {
+            stall_before_hello(&mut s, FIRST, Tx::Fixed, polls)?;
+            if data {
+                s.wifi_packet(&mut packet(FIRST, 0x1188, &[]), Instant::now())?;
+            }
+            if outer {
+                expire_open(&mut s, false)?;
+            } else {
+                s.expire_wifi(s.r.peers[&1].last_seen + Duration::from_secs(4))?;
+            }
+            assert!(s.last_disconnect.as_deref().unwrap().contains(message));
+            assert!(s.r.peers.is_empty());
+        }
+    }
+    // Hello alone queues Identify. With no further wake, no rate was tested.
+    s.wifi_packet(&mut packet(FIRST, 0, &[0; 14]), Instant::now())?;
+    let data = hello(0, 0x045e, 0x02d1, [1, 1, 279, 2]);
+    s.wifi_packet(&mut packet(FIRST, 0x1188, &data), Instant::now())?;
+    assert!(s.r.peers[&1].identify_sent.is_none());
+    s.clients
+        .0
+        .get_mut(&1)
+        .unwrap()
+        .endpoints
+        .get_mut(&0)
+        .unwrap()
+        .request = Some(expired_request());
+    s.tick()?;
+    assert!(
+        s.last_disconnect
+            .as_deref()
+            .unwrap()
+            .contains("no Identify was submitted")
+    );
+    // Re-association can leave less time than a full Identify exchange.
+    // The outer limit must not consume the delivery retry or mislabel it.
+    s.wifi_packet(&mut packet(FIRST, 0, &[0; 14]), Instant::now())?;
+    s.wifi_packet(&mut packet(FIRST, 0x1188, &data), Instant::now())?;
+    poll(&mut s, FIRST)?;
+    assert_eq!(s.r.peers[&1].identify_sent, Some(Tx::Fixed));
+    expire_open(&mut s, false)?;
+    assert!(
+        s.last_disconnect
+            .as_deref()
+            .unwrap()
+            .contains("initial metadata")
+    );
+    let settings = s.r.adaptive.as_ref().unwrap();
+    assert!(settings.feedback.is_empty());
+    assert_eq!(settings.select(FIRST, 36), Tx::Fixed);
+    assert!(s.r.io.stations.borrow().is_empty());
+    Ok(())
+}
+
+#[test]
+fn pre_hello_driver_trial_is_bounded_and_restores_the_original_host_setting() -> io::Result<()> {
+    for (initial, alternate) in [(Tx::Fixed, Tx::DriverRate), (Tx::DriverRate, Tx::Fixed)] {
+        for (refused, silent) in [(false, false), (true, false), (false, true)] {
+            let mut r = card(FULL_TX, Some(preference(initial, Reply::Ap)));
+            let mut s = Session::new(&mut r, false, Instant::now(), Bonds::fixture([FIRST]));
+            for expected in [initial, initial, alternate] {
+                stall_before_hello(&mut s, FIRST, expected, 260)?;
+                s.remove(1, "disconnected")?;
+            }
+            if refused {
+                s.r.io.station_error.set(Some(EOPNOTSUPP));
+            }
+            let trial = if refused { initial } else { Tx::Uapsd };
+            if silent {
+                stall_before_hello(&mut s, FIRST, trial, 0)?;
+                s.start_pairing(Instant::now())?;
+                s.expire_wifi(s.r.peers[&1].last_seen + Duration::from_secs(4))?;
+                s.end_pairing(status::PairingFeedback::Cancelled)?;
+            } else {
+                stall_before_hello(&mut s, FIRST, trial, 260)?;
+                s.remove(1, "disconnected")?;
+            }
+            for _ in 0..3 {
+                stall_before_hello(&mut s, FIRST, initial, 260)?;
+                s.remove(1, "disconnected")?;
+                assert!(s.r.stations.owned.is_empty());
+            }
+            assert_eq!(
+                s.r.io
+                    .stations
+                    .borrow()
+                    .iter()
+                    .filter(|(_, add)| *add)
+                    .count(),
+                1
+            );
+            assert!(s.r.io.changes.borrow().is_empty());
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn pre_hello_driver_trial_requires_capabilities_and_a_sustained_alternate() -> io::Result<()> {
+    for (caps, polls) in [
+        (
+            TxCapabilities {
+                new_station: false,
+                ..FULL_TX
+            },
+            260,
+        ),
+        (
+            TxCapabilities {
+                ap_uapsd: false,
+                ..FULL_TX
+            },
+            260,
+        ),
+        (FULL_TX, 0),
+        (FULL_TX, 250), // 249 intervals of 8 ms fall just short of two seconds.
+    ] {
+        let mut r = card(caps, None);
+        let mut s = Session::new(&mut r, false, Instant::now(), Bonds::fixture([FIRST]));
+        for (expected, count) in [
+            (Tx::Fixed, 260),
+            (Tx::Fixed, 260),
+            (Tx::DriverRate, polls),
+            (Tx::Fixed, 260),
+        ] {
+            stall_before_hello(&mut s, FIRST, expected, count)?;
+            s.remove(1, "disconnected")?;
+        }
+        assert!(s.r.io.stations.borrow().is_empty());
+    }
+    Ok(())
+}
+
+#[test]
+fn pre_hello_driver_trial_respects_a_recent_failure_on_the_same_controller() -> io::Result<()> {
+    let mut r = card(FULL_TX, None);
+    let cooling = (
+        FIRST,
+        preference(Tx::Uapsd, Reply::Ap),
+        Instant::now() + Duration::from_secs(30),
+    );
+    r.adaptive = r.adaptive.map(|a| a.with_cooling(vec![cooling]));
+    let mut s = Session::new(
+        &mut r,
+        false,
+        Instant::now(),
+        Bonds::fixture([FIRST, SECOND]),
+    );
+    for mac in [FIRST, SECOND] {
+        for expected in [Tx::Fixed, Tx::Fixed, Tx::DriverRate] {
+            stall_before_hello(&mut s, mac, expected, 260)?;
+            s.remove(1, "disconnected")?;
+        }
+    }
+    let settings = s.r.adaptive.as_ref().unwrap();
+    assert_eq!(settings.select(FIRST, 36), Tx::Fixed);
+    assert_eq!(settings.select(SECOND, 36), Tx::Uapsd);
+    // A later Identify timeout must respect the same queue cooldown.
+    for expected in [Tx::Fixed, Tx::DriverRate] {
+        stall_before_hello(&mut s, FIRST, expected, 0)?;
+        expire_identify(&mut s, 1, FIRST)?;
+    }
+    assert_eq!(s.r.adaptive.as_ref().unwrap().select(FIRST, 36), Tx::Fixed);
+    Ok(())
+}
+
+#[test]
+fn pre_hello_failed_driver_queue_is_not_retried_by_identify() -> io::Result<()> {
+    let mut r = connected_shared_card(false);
+    let mut s = Session::new(&mut r, false, Instant::now(), Bonds::fixture([FIRST]));
+    for expected in [Tx::Fixed, Tx::Fixed, Tx::DriverRate, Tx::Uapsd] {
+        stall_before_hello(&mut s, FIRST, expected, 260)?;
+        s.remove(1, "disconnected")?;
+    }
+    for expected in [Tx::Fixed, Tx::DriverRate] {
+        stall_before_hello(&mut s, FIRST, expected, 0)?;
+        expire_identify(&mut s, 1, FIRST)?;
+    }
+    connect(&mut s, 1, FIRST, 7)?;
+    assert_eq!(*s.r.io.stations.borrow(), [(FIRST, true), (FIRST, false)]);
+    Ok(())
+}
+
+#[test]
+fn pre_hello_polls_cannot_restart_identify_retries_after_a_verified_connection() -> io::Result<()> {
+    let mut r = connected_shared_card(false);
+    let mut s = Session::new(&mut r, false, Instant::now(), Bonds::fixture([FIRST]));
+    connect(&mut s, 1, FIRST, 7)?;
+    s.confirm_channel(&interface::Guard::default());
+    s.remove(1, "saved reconnect")?;
+    stall_before_hello(&mut s, FIRST, Tx::Fixed, 0)?;
+    expire_identify(&mut s, 1, FIRST)?;
+    for _ in 0..3 {
+        stall_before_hello(&mut s, FIRST, Tx::DriverRate, 260)?;
+        s.remove(1, "disconnected")?;
+    }
+    assert!(s.r.io.stations.borrow().is_empty());
+    Ok(())
+}
+
+#[test]
+fn pre_hello_pairing_cancels_an_active_trial_on_the_next_association() -> io::Result<()> {
+    for active in [Tx::DriverRate, Tx::Uapsd] {
+        let mut r = connected_shared_card(false);
+        let mut s = Session::new(&mut r, false, Instant::now(), Bonds::fixture([FIRST]));
+        for expected in [Tx::Fixed, Tx::Fixed, Tx::DriverRate, Tx::Uapsd] {
+            stall_before_hello(&mut s, FIRST, expected, 260)?;
+            if expected == active {
+                break;
+            }
+            s.remove(1, "disconnected")?;
+        }
+        let now = s.r.peers[&1].last_seen;
+        s.start_pairing(now)?;
+        assert_eq!(s.r.peers[&1].tx, Some(active));
+        s.wifi_packet(&mut packet(FIRST, 0, &[0; 14]), now)?;
+        assert_eq!(s.r.peers[&1].tx, Some(Tx::Fixed));
+        assert!(s.r.stations.owned.is_empty());
+    }
+    Ok(())
+}
+
+#[test]
+fn pre_hello_opening_pairing_discards_stalls_even_without_another_packet() -> io::Result<()> {
+    let mut r = connected_shared_card(false);
+    let mut s = Session::new(&mut r, false, Instant::now(), Bonds::fixture([FIRST]));
+    for _ in 0..2 {
+        stall_before_hello(&mut s, FIRST, Tx::Fixed, 260)?;
+        s.remove(1, "disconnected")?;
+    }
+    stall_before_hello(&mut s, FIRST, Tx::DriverRate, 260)?;
+    s.start_pairing(Instant::now())?;
+    expire_open(&mut s, false)?;
+    s.end_pairing(status::PairingFeedback::Cancelled)?;
+    assert_eq!(s.r.adaptive.as_ref().unwrap().select(FIRST, 36), Tx::Fixed);
+    Ok(())
+}
+
+#[test]
+fn pre_hello_driver_trial_skips_late_progress_and_failed_host_submissions() -> io::Result<()> {
+    for error in [None, Some(EBUSY), Some(EOPNOTSUPP)] {
+        let mut r = connected_shared_card(false);
+        let mut s = Session::new(&mut r, false, Instant::now(), Bonds::fixture([FIRST]));
+        for _ in 0..2 {
+            stall_before_hello(&mut s, FIRST, Tx::Fixed, 260)?;
+            s.remove(1, "disconnected")?;
+        }
+        stall_before_hello(&mut s, FIRST, Tx::DriverRate, 260)?;
+        let mut now = s.r.peers[&1].last_seen + Duration::from_millis(8);
+        if let Some(errno) = error {
+            s.r.io.error.set(Some(errno));
+            s.wifi_packet(&mut packet(FIRST, 0x11c8, &[1, 0]), now)?;
+            assert!(s.r.peers[&1].before_hello.is_none());
+            if errno == EOPNOTSUPP {
+                // The driver rejected the comparison. Stalling again at
+                // the original rate still gives only one tested rate.
+                assert_eq!(s.r.peers[&1].tx, Some(Tx::Fixed));
+                for _ in 0..260 {
+                    now += Duration::from_millis(8);
+                    s.wifi_packet(&mut packet(FIRST, 0x11c8, &[1, 0]), now)?;
+                }
+            }
+        } else {
+            let frame = hello(0, 0x045e, 0x02d1, [1, 1, 279, 2]);
+            s.wifi_packet(&mut packet(FIRST, 0x1188, &frame), now)?;
+            assert!(s.clients.0[&1].endpoints[&0].identity.is_some());
+        }
+        s.remove(1, "disconnected")?;
+        assert_eq!(s.r.adaptive.as_ref().unwrap().select(FIRST, 36), Tx::Fixed);
+        assert!(s.r.io.stations.borrow().is_empty());
+    }
+    Ok(())
+}
+
+#[test]
+fn pre_hello_pending_install_checks_pairing_again_and_preserves_other_input() -> io::Result<()> {
+    let mut r = connected_shared_card(false);
+    let mut s = Session::new(
+        &mut r,
+        false,
+        Instant::now(),
+        Bonds::fixture([FIRST, SECOND]),
+    );
+    connect(&mut s, 1, FIRST, 1)?;
+    for expected in [Tx::Fixed, Tx::Fixed, Tx::DriverRate] {
+        stall_before_hello(&mut s, SECOND, expected, 260)?;
+        s.remove(2, "disconnected")?;
+    }
+    let now = Instant::now();
+    s.wifi_packet(&mut packet(SECOND, 0, &[0; 14]), now)?;
+    assert!(s.r.stations.installing());
+    s.start_pairing(now)?;
+    s.end_pairing(status::PairingFeedback::Cancelled)?;
+    finish_install(&mut s, now)?;
+    assert!(!s.r.peers.contains_key(&2));
+    assert_eq!(*s.r.io.stations.borrow(), [(SECOND, false)]);
+    assert!(s.r.stations.owned.is_empty());
+    s.wifi_packet(&mut packet(SECOND, 0, &[0; 14]), now)?;
+    assert_eq!(s.r.peers[&2].tx, Some(Tx::Fixed));
+    let input = gip::packet(0x20, 0, 2, &[1; 14]);
+    s.wifi_packet(&mut encrypted(FIRST, 1, 3, &input), Instant::now())?;
+    assert_eq!(s.clients.0[&1].rx_stats.report_count(), 2);
+    assert!(s.r.io.changes.borrow().is_empty());
+    Ok(())
 }
 
 #[test]

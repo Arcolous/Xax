@@ -84,7 +84,7 @@ pub(in crate::session) fn failure(reason: crate::session::Retirement) {
     let reason = match reason {
         Reset => Reason::Reset,
         InactiveStatus => Reason::Inactive,
-        Authentication | SecurityTimeout => Reason::Timeout,
+        OpenTimeout | SecurityTimeout => Reason::Timeout,
         SecurityFailed => Reason::AuthenticationFailed,
         ActiveStatus => Reason::NoActiveStatus,
         FirstInput => Reason::NoInput,

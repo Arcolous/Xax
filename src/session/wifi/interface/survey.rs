@@ -146,6 +146,9 @@ impl Survey {
         };
         if !receiver || cfg!(xax_wake_lab) {
             session_info!("{name} · phy{phy} · {driver}");
+            if let Some(warning) = device.monitor_tx_warning() {
+                eprintln!("Wi-Fi warning · {warning}.");
+            }
             if probe {
                 survey.report(mode);
             }

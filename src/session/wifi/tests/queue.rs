@@ -1604,7 +1604,7 @@ fn presets_off_restores_only_after_verified_gamepad_input_and_unloads_on_handoff
     assert_eq!(restored.context.mode, TimingMode::Independent);
     assert_eq!(restored.replies, replies);
     assert!(guard.timings.lock().unwrap().is_none());
-    s.r.release_pairing_peer(Some(FIRST))?;
+    s.r.reset_pairing(false, Some(FIRST))?;
     assert_eq!(
         s.r.profiles
             .as_ref()

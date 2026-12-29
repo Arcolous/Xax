@@ -34,8 +34,7 @@ impl Station {
             supported: policy.wake_recovery
                 && policy.delivery == ControllerDelivery::HostManaged
                 && !policy.prepare_first_pairing
-                && tx.new_station
-                && tx.ap_uapsd,
+                && tx.can_use_uapsd(),
             ..Self::default()
         }
     }

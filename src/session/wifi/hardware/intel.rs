@@ -17,7 +17,7 @@ pub(super) fn policy(device: &Device, tx: TxCapabilities) -> Option<RadioPolicy>
         // The selected band must also support pairing::Support::Station.
         policy.prepare_first_pairing = tx.new_station;
         policy.retry_missed_pairing = true;
-    } else if tx.new_station && tx.ap_uapsd {
+    } else if tx.can_use_uapsd() {
         policy.delivery = ControllerDelivery::DriverUapsd;
         policy.driver_rate = true;
         policy.lower_idle_station = false;

@@ -45,6 +45,12 @@ pub(super) struct TxCapabilities {
     pub stereo_rates: [bool; 2],
 }
 
+impl TxCapabilities {
+    pub fn can_use_uapsd(self) -> bool {
+        self.new_station && self.ap_uapsd
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum SharedRole {
     Automatic,
@@ -169,6 +175,14 @@ type CardRule = fn(&Device, TxCapabilities) -> Option<RadioPolicy>;
 const CARD_RULES: &[CardRule] = &[intel::policy, mediatek::policy, qualcomm::policy];
 
 impl Device {
+    pub fn monitor_tx_warning(&self) -> Option<&'static str> {
+        // Upstream brcmf_net_mon_start_xmit frees the frame and returns
+        // NETDEV_TX_OK. Monitor RX support tells us nothing about this.
+        (self.driver.as_deref() == Some("brcmfmac")).then_some(
+            "Upstream brcmfmac discards monitor transmissions, including Xbox controller commands",
+        )
+    }
+
     pub fn card_policy(&self, tx: TxCapabilities) -> RadioPolicy {
         CARD_RULES
             .iter()

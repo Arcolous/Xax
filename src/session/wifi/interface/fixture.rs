@@ -379,7 +379,7 @@ impl Fixture {
             driver_rate: policy.driver_rate,
             prepare_first_pairing: policy.prepare_first_pairing,
             retry_missed_pairing: policy.retry_missed(setup.adapt.pairing),
-            can_test_uapsd: policy.diagnostics && self.tx.new_station && self.tx.ap_uapsd,
+            can_test_uapsd: policy.diagnostics && self.tx.can_use_uapsd(),
             require_go: matches!(policy.shared_role, SharedRole::RequireGroupOwner(_)),
             shared_go: if self.receiver { None } else { shared_go },
             separate_channel: if self.receiver {
