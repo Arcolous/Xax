@@ -41,6 +41,7 @@ pub struct ChannelChange {
 pub enum ChannelReason {
     RepeatedLoss,
     WakeGaps,
+    AudioDelivery,
 }
 
 #[derive(Serialize, Deserialize)]

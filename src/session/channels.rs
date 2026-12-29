@@ -169,13 +169,35 @@ impl Passive {
         }
     }
 
-    fn degraded(&mut self, now: Instant) {
+    pub(super) fn degraded(&mut self, now: Instant) {
         self.last_degraded = Some(now);
         self.stats.quality = Some(ChannelQuality::Degraded);
     }
 }
 
 impl Optimizer {
+    pub(super) fn available(&self, channel: u8, now: Instant) -> bool {
+        self.losses
+            .get(&channel)
+            .is_none_or(|&at| now.saturating_duration_since(at) > RECENT)
+            && self
+                .last_change
+                .is_none_or(|(at, _)| now.saturating_duration_since(at) >= COOLDOWN)
+    }
+
+    pub(super) fn audio_change(&mut self, from_channel: u8, to_channel: u8, now: Instant) {
+        self.last_change = Some((
+            now,
+            ChannelChange {
+                ms_ago: 0,
+                from_channel,
+                to_channel,
+                reason: ChannelReason::AudioDelivery,
+            },
+        ));
+        println!("Trying channel {to_channel} after audio skips on channel {from_channel}.");
+    }
+
     fn choose(
         &mut self,
         now: Instant,

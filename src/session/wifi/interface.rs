@@ -317,6 +317,40 @@ fn scan_cache(nl: &Nl80211, parent: u32) -> io::Result<Vec<u8>> {
     nl.dump(GET_SCAN, &attrs)
 }
 
+// A tie-break for unmeasured channels only. A cache miss says nothing
+// about airtime, and must never cause a scan or a connection attempt.
+fn nearby_channels(results: &[u8]) -> [u16; CHANNELS.len()] {
+    const BSS: u16 = 47;
+    const BSS_FREQUENCY: u16 = 2;
+    const BSS_SIGNAL_MBM: u16 = 7;
+    const BSS_SEEN_MS_AGO: u16 = 10;
+    let mut busy = [0u16; CHANNELS.len()];
+    for row in values(results, BSS) {
+        if !number(row, BSS_SEEN_MS_AGO).is_some_and(|ms| ms < 25_000) {
+            continue;
+        }
+        let Some(i) = number(row, BSS_FREQUENCY)
+            .and_then(|mhz| CHANNELS.iter().position(|&ch| frequency(ch) == mhz))
+        else {
+            continue;
+        };
+        let weight = match number(row, BSS_SIGNAL_MBM).map(|v| v as i32) {
+            Some(-6_500..=0) => 8,
+            Some(-8_000..=-6_501) => 3,
+            _ => 1,
+        };
+        busy[i] = busy[i].saturating_add(weight);
+    }
+    busy
+}
+
+pub(super) fn cached_channels(parent: u32) -> [u16; CHANNELS.len()] {
+    Nl80211::open()
+        .and_then(|nl| scan_cache(&nl, parent))
+        .map(|rows| nearby_channels(&rows))
+        .unwrap_or_default()
+}
+
 fn observations<'a>(
     results: &'a [u8],
     mac: &'a Mac,
@@ -1089,6 +1123,18 @@ impl Channels {
                 {
                     channel.remember(guard.confirmed_channel.load(Ordering::Relaxed));
                 }
+                if let Some(store) = &writer.audio {
+                    let pending = guard.audio.lock().unwrap().take();
+                    if let Some(history) = pending
+                        && let Err(e) = store.save(history)
+                    {
+                        eprintln!("Cannot save Wi-Fi audio history: {e}");
+                    }
+                }
+                if guard.check_nearby.swap(false, Ordering::Relaxed) && !self.station.sharing() {
+                    let nearby = cached_channels(self.parent);
+                    *guard.nearby.lock().unwrap() = nearby;
+                }
                 if let Some(store) = &writer.timings {
                     let pending = guard.timings.lock().unwrap().take();
                     if let Some(samples) = pending
@@ -1204,6 +1250,9 @@ pub(super) struct Guard {
     transitioned: AtomicBool,
     pub observations: Mutex<Vec<super::adaptive::Observation>>,
     pub timings: Mutex<Option<Vec<super::profiles::Sample>>>,
+    pub audio: Mutex<Option<super::audio_channels::History>>,
+    pub check_nearby: AtomicBool,
+    pub nearby: Mutex<[u16; CHANNELS.len()]>,
     pub confirmed_channel: AtomicU8,
     pub quality: AtomicU8,
 }

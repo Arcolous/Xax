@@ -2098,3 +2098,33 @@ fn protected_identify_uses_distinct_nonces_even_if_retry_is_cancelled() -> io::R
     send(1, true)?;
     send(2, false)
 }
+
+#[test]
+fn audio_channels_measure_a_resting_authenticated_headset_without_faking_input() -> io::Result<()> {
+    let mut radio = Wifi::new(AP, vec![36, 44], Recording::default());
+    radio.audio_channels = Some(Box::new(audio_channels::Learning::new(Mode::Independent)));
+    let mut s = Session::new(&mut radio, false, Instant::now(), Bonds::fixture([FIRST]));
+    let guard = interface::Guard::default();
+    start_gamepad(&mut s, 2, &metadata::series_example((5, 9), true))?;
+    let mut status = [0; 35];
+    status[..6].copy_from_slice(&[0x8b, 2, 0, 0, 1, 0x42]);
+    let active = gip::packet(3, SYSTEM | gip::ACME, 8, &status);
+    s.wifi_packet(&mut encrypted(FIRST, 9, 2, &active), Instant::now())?;
+    drain(&mut s, 1)?;
+    let now = Instant::now();
+    s.expire_wifi(now)?;
+    assert!(s.clients.0[&1].gamepad_ready() && !s.clients.0[&1].input_ready());
+    for n in 0..=13 {
+        s.r.peers[&1].audio.set(status::AudioDelivery {
+            submitted: 615 * n,
+            superseded: 10 * n,
+            ..Default::default()
+        });
+        s.confirm_channel(&guard);
+        s.audio_maintenance(&guard, now + Duration::from_secs(n * 5))?;
+    }
+    assert!(guard.audio.lock().unwrap().is_some());
+    assert_eq!(guard.confirmed_channel.load(Ordering::Relaxed), 0);
+    assert!(s.r.io.changes.borrow().is_empty());
+    Ok(())
+}

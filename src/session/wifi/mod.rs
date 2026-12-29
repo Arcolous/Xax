@@ -9,6 +9,7 @@
 //! and owns Linux interfaces. The socket module handles packet I/O.
 //! Stations tracks kernel AP entries independently of each peer's queue.
 mod adaptive;
+mod audio_channels;
 mod calibration;
 mod ccmp;
 mod command;
@@ -204,6 +205,7 @@ struct Wifi<T> {
     calibrate: bool,
     wake_timing: recovery::Mode,
     profiles: Option<profiles::Profiles>,
+    audio_channels: Option<Box<audio_channels::Learning>>,
     // One retry per saved peer on this radio after a failure to confirm
     // encryption. Never persisted or used for admission.
     setup_retry: BTreeMap<Mac, SetupRetry>,
@@ -256,6 +258,7 @@ impl<T: Air> Wifi<T> {
             calibrate: false,
             wake_timing: recovery::Mode::Automatic,
             profiles: None,
+            audio_channels: None,
             setup_retry: BTreeMap::new(),
             trial_play: calibration::Play::default(),
             defer_elite_poll: std::env::var("XAX_WIFI_DEFER_ELITE").as_deref() == Ok("1"),
@@ -278,7 +281,14 @@ impl<T: Air> Wifi<T> {
         self.close_reply_station()?;
         self.stations.cancel_install(&self.io)?;
         self.stations.release_hint(&self.io)?;
-        let retry = scanning && !self.shared && !self.diagnostic && self.adaptive.is_some();
+        let retry = scanning
+            && !self.shared
+            && !self.diagnostic
+            && (self.adaptive.is_some()
+                || self
+                    .audio_channels
+                    .as_ref()
+                    .is_some_and(|a| a.testing(channel)));
         let tuned = self
             .io
             .tune(channel, pairing, if retry { &self.scan } else { &[] })?;
@@ -506,6 +516,9 @@ impl<T: Air> Session<'_, Wifi<T>> {
 
     fn confirm_channel(&mut self, guard: &interface::Guard) {
         if let Some(next) = guard.take_transition() {
+            if let Some(learning) = &mut self.r.audio_channels {
+                learning.handoff(matches!(next, interface::Transition::Shared));
+            }
             // The station context changed. Never attribute live handoff
             // results to the previous mode's startup settings.
             if let Some(adaptive) = &mut self.r.adaptive {
@@ -592,6 +605,11 @@ impl<T: Air> Session<'_, Wifi<T>> {
         let confirmed = &guard.confirmed_channel;
         let channel = self.r.channel();
         if confirmed.load(Ordering::Relaxed) != channel
+            && !self
+                .r
+                .audio_channels
+                .as_ref()
+                .is_some_and(|a| a.testing(channel))
             && self.clients.0.values().any(super::Client::input_ready)
         {
             self.r.scan[..=self.r.selected].rotate_right(1);
@@ -1584,6 +1602,9 @@ impl<T: Air> Session<'_, Wifi<T>> {
                 // Unpaired probes cannot hold the scan on one channel.
                 if self.r.reply(peer, 0x50, &beacon[24..])?.is_some() && admitted {
                     self.pair.activity(now);
+                    if let Some(learning) = &mut self.r.audio_channels {
+                        learning.activity();
+                    }
                 }
                 None
             }
@@ -2004,6 +2025,7 @@ impl Session<'_, Wifi<socket::Socket>> {
                     maintenance.update(self, now, None)?;
                 }
                 self.confirm_channel(guard);
+                self.audio_maintenance(guard, now)?;
                 next_power = now + power::POLL;
             }
             // Give one already queued packet its wake window before

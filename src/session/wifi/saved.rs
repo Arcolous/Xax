@@ -12,6 +12,7 @@ pub(super) struct Writer {
     pub channel: Option<Channel>,
     pub cache: Option<super::adaptive::Cache>,
     pub timings: Option<super::profiles::Store>,
+    pub audio: Option<super::audio_channels::Store>,
     pub history: Option<passive::History>,
 }
 

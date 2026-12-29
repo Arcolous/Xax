@@ -736,6 +736,7 @@ impl Plan {
     pub fn start_card(
         self,
         native: Mac,
+        audio_fallback: Option<u8>,
         cancelled: impl Fn() -> io::Result<bool>,
     ) -> io::Result<(Interfaces, Vec<u8>, bool)> {
         let (name, mode, phy, parent, mac) = (
@@ -779,7 +780,29 @@ impl Plan {
         {
             return Err(station_changed());
         }
-        if let Some(other) = retry.independent.take().filter(|_| adapt.role) {
+        if let Some(ch) = audio_fallback {
+            // A refused audio candidate gets one retry on the original
+            // channel. Recheck it against the current role and permissions.
+            if !matches!(mode, Mode::Independent | Mode::Dedicated(None))
+                || !scan.contains(&ch)
+                || ch == scan[0]
+            {
+                return Err(first);
+            }
+            if let Some(other) = retry.independent.take()
+                && let Some((role, handoff)) = other.choose(&mut retry.scan, Some(ch))
+            {
+                retry.ap_role = role;
+                retry.handoff = handoff;
+            }
+            if !retry.scan.contains(&ch) {
+                return Err(station_changed());
+            }
+            prefer_channel(&mut retry.scan, ch);
+            if retry.is_go() != go {
+                retry.alternate_role()?;
+            }
+        } else if let Some(other) = retry.independent.take().filter(|_| adapt.role) {
             if let Some((role, handoff)) = other.after_refusal(&mut retry.scan, go, scan[0])? {
                 retry.ap_role = role;
                 retry.handoff = handoff;
@@ -797,8 +820,10 @@ impl Plan {
         prefer_channel(&mut retry.scan, scan[0]);
         // A refused beacon or basic rate can be band-specific. Keep
         // the proven interface combination if a different band is legal.
-        let channel = alternate_channel(mode, &retry.scan, &first)
-            .filter(|_| adapt.channel && retry.is_go() == go);
+        let channel = audio_fallback.or_else(|| {
+            alternate_channel(mode, &retry.scan, &first)
+                .filter(|_| adapt.channel && retry.is_go() == go)
+        });
         if let Some(channel) = channel {
             retry.scan.retain(|&ch| ch != scan[0]);
             prefer_channel(&mut retry.scan, channel);

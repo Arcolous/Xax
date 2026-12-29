@@ -35,6 +35,7 @@ impl fmt::Display for super::ChannelReason {
         f.write_str(match self {
             Self::RepeatedLoss => "repeated link loss",
             Self::WakeGaps => "wake gaps before link loss",
+            Self::AudioDelivery => "sustained audio loss",
         })
     }
 }

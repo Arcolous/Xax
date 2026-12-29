@@ -273,8 +273,13 @@ pub(super) fn run(
     {
         reconnect = Some(ReconnectChannel::Confirmed);
     }
+    let previous_channel = plan.scan[0];
+    let (audio_channels, audio) =
+        audio_channels::Learning::open(&mut plan, start, &bonds, native, &mut reconnect);
+    let audio_fallback = (plan.scan[0] != previous_channel).then_some(previous_channel);
     let saved = (!start.read_only() && (channel.is_some() || cache.is_some() || timings.is_some()))
         .then(|| saved::Writer {
+            audio,
             timings,
             channel,
             cache,
@@ -293,17 +298,19 @@ pub(super) fn run(
     let yield_card = || -> io::Result<bool> {
         Ok(cancelled() || (supplement && crate::watch::dongle_present(&usb::adapters()?)))
     };
-    let (interfaces, scan, go) = if adapt.role || adapt.channel {
+    let (interfaces, scan, go) = if adapt.role || adapt.channel || audio_fallback.is_some() {
         if yield_card()? {
             return Ok(None);
         }
-        let started = plan.start_card(native, yield_card).inspect_err(|e| {
-            if (reception_stalled(e) || is_station_change(e))
-                && let Some(guard) = &mut shared
-            {
-                guard.suppress_return();
-            }
-        });
+        let started = plan
+            .start_card(native, audio_fallback, yield_card)
+            .inspect_err(|e| {
+                if (reception_stalled(e) || is_station_change(e))
+                    && let Some(guard) = &mut shared
+                {
+                    guard.suppress_return();
+                }
+            });
         match started {
             Err(e) if e.kind() == io::ErrorKind::Interrupted && yield_card()? => return Ok(None),
             other => other?,
@@ -323,6 +330,7 @@ pub(super) fn run(
     let mut control = control_socket::Server::new(control_socket::adapter(port)?)?;
     let channels = io.interfaces.channels.clone();
     let mut radio = Wifi::new(mac, scan, io);
+    radio.audio_channels = audio_channels;
     if recover {
         radio.stations.replies = reply_station::Station::new(policy, tx);
         radio.profiles = Some(profiles::Profiles::new(mode, go, down, samples));
@@ -354,6 +362,12 @@ pub(super) fn run(
     }
     let now = Instant::now();
     let mut session = Session::new(&mut radio, start == Start::Triggers, now, bonds);
+    if let Some(previous) = audio_fallback
+        && channel == planned_channel
+        && let Some(opt) = &mut session.optimizer
+    {
+        opt.audio_change(previous, channel, now);
+    }
     let mut trial = (start == Start::TestWake).then(|| wake::Trial::new(now));
     session.read_only = start.read_only();
     if shared_radio && trial.is_none() {

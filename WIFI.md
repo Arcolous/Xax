@@ -95,6 +95,18 @@ The scan starts with pairing closed and stops on successful input. An empty scan
 
 Use `xax status SLOT` to see the last automatic change and [connection health history](README.md#connection-health-history). The reported change is the first channel tried. Check **Channel** for the current one.
 
+### Automatic audio channel selection
+
+The automatic Wi-Fi service learns from ordinary headset playback. It sends no test audio, requests no network scan and adds no buffering. A controller at rest still counts as connected. **Xax never changes channels for audio while any controller is connected, joining or pairing.** A better channel can help on a later connection. It cannot repair a cutout already in progress.
+
+On a dedicated card or a disconnected card in shared mode, Xax can use recent audio measurements at startup or after all controllers have been gone for 30 seconds. A saved controller’s probe restarts that wait. The current channel stays first when playback is healthy. After repeated trouble Xax prefers a measurably better channel on the permitted list for the current interface role. If none has a good record, it can try an unmeasured channel, using recent access points in the kernel cache to break ties. A 5 GHz session stays on 5 GHz for this choice. A card limited to 2.4 GHz can compare its permitted channels.
+
+Xax compares the local drop rate and the fraction of transmissions with reported failures for each headset. The worse rate determines the score. A second headset cannot hide the first one's losses. Xax uses about a minute of continuous playback, excludes setup and ignores a single burst. To try an unknown channel it needs at least 1% loss, with problems in at least three five-second intervals. A known alternative must improve the score by at least 0.25 percentage points. Scores at or below 0.5% are healthy.
+
+The previous preference stays available during a trial. Saving the candidate requires healthy playback and encrypted gamepad input. If the driver reports fewer than 98% of submissions, Xax requires about two minutes of playback to confirm a healthy channel. Missing reports alone never count as failures. The interface watcher saves scores separately for each physical card and mode. They expire after 24 hours. The files contain no audio, network names or controller addresses.
+
+While the card carries internet traffic on the same channel, sustained audio trouble can lower the [passive rating](#passive-optimization-in-shared-mode) for a future connection. It never requests a roam. Split-channel operation, fixed channels, pinned wake sessions and Xbox receivers keep their existing behavior. Changing network modes clears the measurement window.
+
 ## Passive optimization in shared mode
 
 While connected, shared mode learns from existing controller traffic without sending probes, requesting scans, changing the router’s channel or asking Wi-Fi to roam. A degraded rating allows one extra check of the [background scan policy](#background-scans-during-play) during play. The rating never triggers a channel change or a roam. If Wi-Fi and the controllers use separate channels, measurements stay in memory because the radio divides its time between them.

@@ -703,3 +703,24 @@ fn scan_restart_after_partial_start_requires_cleanup_and_prunes_revoked_channels
     let uncertain = rate_error(40, io::Error::from_raw_os_error(ETIMEDOUT), || panic!());
     assert!(rejection(&uncertain).is_none());
 }
+
+#[test]
+fn audio_channels_use_only_recent_cached_access_points() {
+    let mut rows = Attributes::default();
+    for (freq, age, signal) in [
+        (5180, 10, -5_700i32),
+        (5180, 11, -7_500),
+        (2412, 20, -8_100),
+        (5200, 25_000, -4_000),
+        (6000, 0, -4_000),
+    ] {
+        let mut row = Attributes::default();
+        row.number(2, freq);
+        row.number(10, age);
+        row.number(7, signal as u32);
+        rows.put(47 | 0x8000, row.bytes());
+    }
+    let busy = nearby_channels(rows.bytes());
+    assert_eq!(&busy[..2], &[11, 1]);
+    assert!(busy[2..].iter().all(|&n| n == 0));
+}
