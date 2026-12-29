@@ -9,7 +9,7 @@ use crate::{
 pub(super) use icons::Icons;
 use ksni::{
     Category, Icon, MenuItem, ToolTip,
-    menu::{CheckmarkItem, RadioGroup, RadioItem, StandardItem, SubMenu},
+    menu::{CheckmarkItem, RadioGroup, RadioItem, StandardItem, Submenu},
 };
 use std::sync::atomic::Ordering;
 
@@ -88,7 +88,7 @@ fn notice(items: &mut Vec<Item>, mut icon: &[u8], radio: Option<(&[u8], &str)>, 
 }
 
 fn submenu(icon: &[u8], label: impl AsRef<str>, items: Vec<Item>) -> Item {
-    SubMenu {
+    Submenu {
         label: menu_label(label.as_ref()),
         icon_data: icon.to_vec(),
         submenu: items,
@@ -102,7 +102,7 @@ fn button(icon: &[u8], label: impl AsRef<str>, action: Action, enabled: bool) ->
         label: menu_label(label.as_ref()),
         icon_data: icon.to_vec(),
         enabled,
-        activate: Box::new(move |tray: &mut Tray| {
+        activate: Box::new(move |tray: &mut Tray, _| {
             if enabled {
                 let _ = tray.actions.try_send(action.clone());
             }
@@ -140,7 +140,7 @@ fn checkbox(icon: &[u8], label: &str, checked: bool, editable: bool, action: Act
         icon_data: icon.to_vec(),
         checked,
         enabled: editable,
-        activate: Box::new(move |tray: &mut Tray| {
+        activate: Box::new(move |tray: &mut Tray, _| {
             if editable {
                 let _ = tray.actions.try_send(action.clone());
             }
@@ -214,7 +214,7 @@ fn wifi_menu(icons: &Icons, settings: Option<&wifi::Settings>, busy: bool, usb: 
                     ..Default::default()
                 })
                 .collect(),
-            select: Box::new(move |tray: &mut Tray, index| {
+            select: Box::new(move |tray: &mut Tray, index, _| {
                 if !busy && index != selected {
                     let mode = if index == 0 { Shared } else { Dedicated };
                     let _ = tray.actions.try_send(Action::Wifi(WifiChange::Mode(mode)));
@@ -377,11 +377,11 @@ impl ksni::Tray for Tray {
         }
     }
 
-    fn watcher_online(&self) {
+    fn tray_available(&self) {
         self.online.store(true, Ordering::Relaxed);
     }
 
-    fn watcher_offline(&self, _: ksni::OfflineReason) -> bool {
+    fn tray_unavailable(&self, _: ksni::Error) -> bool {
         self.online.store(false, Ordering::Relaxed);
         true
     }

@@ -32,7 +32,7 @@ use std::{
     },
     time::{Duration, Instant},
 };
-use tray_zbus::{Connection, Proxy, zvariant::OwnedValue};
+use zbus::{Connection, OwnedVariant, Proxy};
 
 const HELP: &str = "Usage: xax tray [show|hide|status]
 
@@ -269,7 +269,7 @@ impl Theme {
 
 // The appearance portal is optional. Subscribe before the initial read so a
 // change during login isn't lost, and keep it off the adapter polling loop.
-async fn watch_theme(scheme: Arc<AtomicU32>) -> tray_zbus::Result<()> {
+async fn watch_theme(scheme: Arc<AtomicU32>) -> zbus::Result<()> {
     const NAMESPACE: &str = "org.freedesktop.appearance";
     const KEY: &str = "color-scheme";
     let bus = Connection::session().await?;
@@ -283,14 +283,14 @@ async fn watch_theme(scheme: Arc<AtomicU32>) -> tray_zbus::Result<()> {
     let mut changes = settings
         .receive_signal_with_args("SettingChanged", &[(0, NAMESPACE), (1, KEY)])
         .await?;
-    let apply = |value: OwnedValue| {
+    let apply = |value: OwnedVariant| {
         scheme.store(u32::try_from(value).unwrap_or_default(), Ordering::Relaxed);
     };
     if let Ok(value) = settings.call("ReadOne", &(NAMESPACE, KEY)).await {
         apply(value);
     }
     while let Some(message) = changes.next().await {
-        if let Ok((_, _, value)) = message.body().deserialize::<(&str, &str, OwnedValue)>() {
+        if let Ok((_, _, value)) = message.body().deserialize::<(&str, &str, OwnedVariant)>() {
             apply(value);
         }
     }
@@ -330,8 +330,12 @@ fn run(hidden: &Path) -> io::Result<()> {
     let scheme = Arc::new(AtomicU32::new(0));
     runtime.spawn(watch_theme(scheme.clone()));
     // The panel can appear after XDG autostart or restart during the session.
+    // Menu actions don't use activation tokens, so don't delay clicks waiting for one.
+    let service = tray
+        .assume_sni_available(true)
+        .xdg_token_timeout(Duration::ZERO);
     let handle = runtime
-        .block_on(tray.assume_sni_available(true).spawn())
+        .block_on(service.spawn())
         .map_err(io::Error::other)?;
     let mut failure: Option<(Instant, String)> = None;
     type Worker = Option<std::thread::JoinHandle<io::Result<()>>>;

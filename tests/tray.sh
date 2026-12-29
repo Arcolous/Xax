@@ -56,6 +56,11 @@ class Watcher(dbus.service.Object):
     def RegisterStatusNotifierItem(self, service):
         registrations.append(service)
 
+    @dbus.service.method(dbus.PROPERTIES_IFACE, "ss", "v")
+    def Get(self, interface, name):
+        assert (interface, name) == (watcher_name, "IsStatusNotifierHostRegistered")
+        return dbus.Boolean(True)
+
 def wait_for(check):
     deadline = time.monotonic() + 6
     while not check():
@@ -579,7 +584,8 @@ wait_for(lambda: setting("Enable Wi-Fi mode", 1))
 assert (wants / "xax-wifi@wl0.service").is_symlink()
 click("Wi-Fi", "Shared")
 wait_for(lambda: setting("Shared", 1))
-assert ("Wi-Fi", "Works offline and keeps auto-connect enabled") in layout()
+assert ("Wi-Fi", "On Ethernet, play can pause Wi-Fi auto-connect") in layout()
+assert ("Wi-Fi", "Sharing a connection may interrupt Wi-Fi") in layout()
 assert ("Wi-Fi", "Waiting for a Wi-Fi connection") not in layout()
 click("Wi-Fi", "Enable Wi-Fi mode")
 wait_for(lambda: setting("Enable Wi-Fi mode", 0))

@@ -21,7 +21,7 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
-use tray_zbus::{Proxy, fdo, zvariant::OwnedObjectPath};
+use zbus::{OwnedObjectPath, Proxy, fdo};
 
 fn network_manager_present() -> bool {
     Path::new("/run/NetworkManager/devices").is_dir()
@@ -484,15 +484,15 @@ struct State {
 // Use the device's current selection, never a saved network, an earlier
 // scan result or the previous activation. Read both properties afresh from
 // the same NetworkManager owner that sent StateChanged.
-async fn target_frequency(device: &Proxy<'static>) -> tray_zbus::Result<Option<u32>> {
-    use tray_zbus::proxy::{Builder, CacheProperties};
+async fn target_frequency(device: &Proxy<'static>) -> zbus::Result<Option<u32>> {
+    use zbus::proxy::{Builder, CacheProperties};
     let base = Builder::<Proxy<'_>>::new(device.connection())
-        .destination(device.destination().clone())?
+        .destination(device.destination().clone())
         .cache_properties(CacheProperties::No);
     let wifi = base
         .clone()
-        .path(device.path().clone())?
-        .interface("org.freedesktop.NetworkManager.Device.Wireless")?
+        .path(device.path().clone())
+        .interface("org.freedesktop.NetworkManager.Device.Wireless")
         .build()
         .await?;
     let ap: OwnedObjectPath = wifi.get_property("ActiveAccessPoint").await?;
@@ -500,8 +500,8 @@ async fn target_frequency(device: &Proxy<'static>) -> tray_zbus::Result<Option<u
         return Ok(None);
     }
     let access = base
-        .path(ap)?
-        .interface("org.freedesktop.NetworkManager.AccessPoint")?
+        .path(ap)
+        .interface("org.freedesktop.NetworkManager.AccessPoint")
         .build()
         .await?;
     access.get_property::<u32>("Frequency").await.map(Some)
@@ -715,9 +715,9 @@ impl StationWatch {
         Ok(())
     }
 
-    async fn subscribe(name: &str, state: Arc<State>) -> tray_zbus::Result<bool> {
+    async fn subscribe(name: &str, state: Arc<State>) -> zbus::Result<bool> {
         const NM: &str = "org.freedesktop.NetworkManager";
-        let bus = tray_zbus::Connection::system().await?;
+        let bus = zbus::Connection::system().await?;
         let dbus = fdo::DBusProxy::new(&bus).await?;
         let mut owner = dbus
             .receive_name_owner_changed_with_args(&[(0, NM)])
@@ -1370,7 +1370,7 @@ mod tests {
             .enable_all()
             .build()?
             .block_on(async {
-                let bus = tray_zbus::Connection::system().await?;
+                let bus = zbus::Connection::system().await?;
                 let service = "org.freedesktop.NetworkManager";
                 let manager =
                     Proxy::new(&bus, service, "/org/freedesktop/NetworkManager", service).await?;
