@@ -24,7 +24,7 @@ signal-hook = { version = "0.4.7", default-features = false }
 tokio = { version = "1.55.1", features = ["rt-multi-thread", "time"] }
 # Share ksni's D-Bus stack. The notification test must keep serving requests
 # while its main thread waits for the driver process.
-zbus = { version = "6.9.0", default-features = false, features = ["tokio-multithread", "proxy", "service"] }
+zbus = { version = "6.11.0", default-features = false, features = ["tokio-multithread", "proxy", "service"] }
 zeno = "0.3.3"
 zeroize = "1.9.2"
 

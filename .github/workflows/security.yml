@@ -31,7 +31,7 @@ jobs:
           cd "$GITHUB_WORKSPACE"
           export PATH="$RUNNER_TEMP:$PATH"
           cargo audit
-          cargo audit --no-fetch --file fuzz/Cargo.lock
+          cargo audit --file fuzz/Cargo.lock
 
   fuzz:
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
