@@ -36,6 +36,7 @@ pub(super) struct StereoPacing {
     endpoint: u8,
     preset: bool,
     pub(super) competing_input: bool,
+    pub(super) comparison: Option<Box<super::airtime::Comparison>>,
     // More slots for matching delayed reports than for scheduling.
     // Wakes can still submit after feedback has stalled for 16–24 ms.
     outstanding: [Option<(u16, usize, Instant)>; 6],
@@ -64,7 +65,7 @@ impl StereoPacing {
         self.missed.set(true);
     }
 
-    fn recent(&self, now: Instant, periods: u32) -> bool {
+    pub(super) fn recent(&self, now: Instant, periods: u32) -> bool {
         self.ack_within(now, INTERVAL * periods)
     }
 
@@ -109,6 +110,12 @@ impl StereoPacing {
             .iter_mut()
             .min_by_key(|tx| tx.map(|t| t.2))
             .unwrap();
+        if let Some(trial) = &mut self.comparison {
+            if slot.is_some() {
+                trial.missing();
+            }
+            trial.submitted(seq);
+        }
         *slot = Some((seq, len, now));
         self.can_follow = false;
     }
@@ -118,6 +125,9 @@ impl StereoPacing {
             if tx.is_some_and(|(_, _, at)| {
                 now.saturating_duration_since(at) >= INTERVAL * REPORT_WINDOW
             }) {
+                if let Some(trial) = &mut self.comparison {
+                    trial.missing();
+                }
                 *tx = None;
             }
         }
@@ -138,6 +148,9 @@ impl StereoPacing {
             return false;
         };
         let (_, _, sent) = tx.take().unwrap();
+        if let Some(trial) = &mut self.comparison {
+            trial.completion(sequence, sent, now, acked);
+        }
         self.can_follow = acked;
         self.failures = (self.failures << 1) | u128::from(!acked);
         if !acked {
@@ -432,6 +445,26 @@ impl StereoPacing {
                         .iter()
                         .flatten()
                         .any(|&(_, _, at)| now.saturating_duration_since(at) < JOIN_GUARD))
+    }
+
+    // Called after full() has expired old reports, only for one fresh
+    // period on a real wake. A successful status can service it directly.
+    pub(super) fn yield_to_input(&mut self, now: Instant, expires: Instant) -> bool {
+        if self.comparison.is_none()
+            || self.preset
+            || self.successes < CLEAN_RUN
+            || !self.recent(now, 2)
+            || !self.outstanding.iter().flatten().any(|&(_, _, sent)| {
+                // The existing completion path must be able to send
+                // immediately. Don't wait for a timer or a stale report.
+                (self.single_gap()..INTERVAL * 3 / 2).contains(&now.saturating_duration_since(sent))
+            })
+        {
+            return false;
+        }
+        self.comparison
+            .as_mut()
+            .is_some_and(|c| c.opportunity(now, expires))
     }
 
     pub(super) fn follow(&mut self, now: Instant) -> bool {

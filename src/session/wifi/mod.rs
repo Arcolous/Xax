@@ -952,8 +952,11 @@ impl<T: Air> Session<'_, Wifi<T>> {
                     let sequence = station.sequence.get();
                     let rate = station.tx;
                     // The last input before rest can have More Data set.
-                    // Use the current poll's flag for idle reply spacing.
-                    if station.route.shared_stereo && !station.setup {
+                    // Use the current poll's flag for idle reply spacing
+                    // and for deciding whether this wake can yield audio.
+                    if !station.setup
+                        && (station.route.shared_stereo || station.tracking_stereo_input())
+                    {
                         station.more_data = more_data;
                     }
                     station.respond(&self.r.io, now, multiple, self.r.split && !self.r.stopping)?;
@@ -1900,6 +1903,51 @@ impl<T: Air> Session<'_, Wifi<T>> {
         PlaybackSettings::default()
     }
 
+    // Compare host scheduling only. A driver-owned queue, a rate preset,
+    // setup or another output stream would change what the sample measures.
+    fn can_compare_stereo(&self, now: Instant) -> bool {
+        let policy = self.r.io.policy();
+        if !policy.adapt.timing
+            || policy.fixed_stereo.contains(&true)
+            || self.r.io.fast_playback()
+            || self.r.split
+            || self.r.wake_timing != recovery::Mode::Automatic
+            || !self
+                .r
+                .peers
+                .values()
+                .any(|p| p.tracking_stereo_input() || p.assisting_stereo(now))
+            || self.clients.0.len() != self.r.peers.len()
+        {
+            return false;
+        }
+        let mut playing = false;
+        for (&id, p) in &self.r.peers {
+            let Some(c) = self.clients.0.get(&id) else {
+                return false;
+            };
+            if p.delivery != ControllerDelivery::HostManaged
+                || !c.gamepad_ready()
+                || !c.primary_gamepad()
+                || c.retirement().is_some()
+                || !self.bonds.paired().contains_key(&p.mac)
+            {
+                return false;
+            }
+            for ep in c.endpoints.values() {
+                if let Some(audio) = &ep.audio
+                    && audio.render_deadline().is_some()
+                {
+                    if playing || !audio.stereo_playback() {
+                        return false;
+                    }
+                    playing = true;
+                }
+            }
+        }
+        playing
+    }
+
     fn service_playback(&mut self, now: Instant) -> io::Result<Option<Instant>> {
         if !self.r.io.policy().observe_stereo() {
             return Ok(None);
@@ -1908,6 +1956,7 @@ impl<T: Air> Session<'_, Wifi<T>> {
         let multiple = self.r.peers.len() > 1;
         let enabled = self.can_time_playback();
         let joining = multiple && self.r.peers.values().any(|peer| peer.setup);
+        let compare = enabled && multiple && !joining && self.can_compare_stereo(now);
         for (&id, peer) in &mut self.r.peers {
             let Some(index) = peer.stereo_endpoint() else {
                 continue;
@@ -1926,6 +1975,7 @@ impl<T: Air> Session<'_, Wifi<T>> {
                     .and_then(|ep| ep.audio.as_ref())
                     .is_some_and(crate::audio::Audio::stereo_playback)
             {
+                peer.compare_stereo(now, id, compare.then_some(&self.clients));
                 // A join can start while a one-shot deadline is pending,
                 // even on cards with no station worker to flag contention.
                 // Only established recovery can share the setup windows.

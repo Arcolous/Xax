@@ -71,6 +71,7 @@ pub(super) struct Peer {
     pub(super) key: Option<ccmp::Key>,
 }
 
+mod airtime;
 mod stereo;
 use stereo::{JOIN_GUARD, NORMAL as RENDER_PERIODS, StereoPacing};
 
@@ -1035,7 +1036,8 @@ impl Peer {
         !split && !self.setup && self.delivery == ControllerDelivery::HostManaged
     }
 
-    // Only follow a successful stereo transmission on this same link.
+    // Only a successful stereo transmission can grant an extra send.
+    // An existing real wake may also be finishing its short deferral.
     // Leave controls, rumble pairs, mixed streams and stale periods for
     // the next real wake, which owns expiry and command ordering. A
     // returned time only requests another eligibility check.
@@ -1052,8 +1054,11 @@ impl Peer {
             || self.tx_failure.get().is_some()
             || self.delivery != ControllerDelivery::HostManaged
             || now.saturating_duration_since(self.last_seen) >= INTERVAL * 9
-            || !self.stereo.follow(now)
         {
+            return Ok(None);
+        }
+        let confirmed = self.stereo.follow(now);
+        if !confirmed && self.stereo.comparison.is_none() {
             return Ok(None);
         }
         let Some(last) = self.last_render else {
@@ -1071,23 +1076,34 @@ impl Peer {
         {
             return Ok(None);
         }
-        let gap = if !self.stereo.active(now) {
+        let CommandKind::Audio { expires, .. } = first.kind else {
+            return Ok(None);
+        };
+        let release = self
+            .stereo
+            .comparison
+            .as_mut()
+            .and_then(|trial| trial.release(now, self.last_seen, expires, confirmed));
+        let due = if let Some(due) = release {
+            due
+        } else if !confirmed {
+            return Ok(None);
+        } else if !self.stereo.active(now) {
             // After a clean run, cover one missing wake before enabling
             // sustained recovery. Only the last actual wake can supply
             // this credit. Its replacement cannot start another timer.
             if self.setup_contention || last != self.last_seen || now >= last + INTERVAL * 2 {
                 return Ok(None);
             }
-            INTERVAL * 3 / 2
+            last + INTERVAL * 3 / 2
         } else if self.setup_contention {
-            JOIN_GUARD
+            last + JOIN_GUARD
         } else if pending.len() == 1 {
-            self.stereo.single_gap()
+            last + self.stereo.single_gap()
         } else {
-            Duration::from_millis(1)
+            last + Duration::from_millis(1)
         };
-        let due = last + gap;
-        if !matches!(first.kind, CommandKind::Audio { expires, .. } if expires > now.max(due)) {
+        if expires <= now.max(due) {
             return Ok(None);
         }
         if now < due {
@@ -1098,6 +1114,9 @@ impl Peer {
         self.send_reply(io, now, multiple, false, false, command)?;
         if self.last_render != Some(now) {
             self.stereo.refused();
+            if let Some(trial) = &mut self.stereo.comparison {
+                trial.cancel_hold(now);
+            }
         } else {
             self.audio.get_mut().stereo_assisted += 1;
         }
@@ -1242,6 +1261,15 @@ impl Peer {
             && (self
                 .stereo
                 .full(now, self.setup_contention, !multiple && !split)
+                || (multiple
+                    && !split
+                    && !self.setup_contention
+                    && !self.more_data
+                    && !self.route.blocked
+                    && pending.len() == 1
+                    && matches!(pending[0].kind, CommandKind::Audio { expires, .. }
+                        if expires > now + crate::audio::INTERVAL
+                            && self.stereo.yield_to_input(now, expires)))
                 || !multiple
                     && io.adjustable_rate() == Some(PlaybackRate::Lower)
                     && self.stereo.assisted_in_flight(now, previous))

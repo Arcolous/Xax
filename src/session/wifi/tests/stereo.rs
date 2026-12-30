@@ -5,6 +5,7 @@
 //! card's stereo delivery. No timing device or actual radio required.
 use super::*;
 use crate::audio::INTERVAL;
+mod airtime;
 
 fn headset() -> io::Result<Peer> {
     let mut p = Peer::new(AP, FIRST, ControllerDelivery::HostManaged);

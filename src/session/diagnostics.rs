@@ -71,6 +71,17 @@ impl Reception {
         self.reports.count
     }
 
+    pub(super) fn last_report(&self) -> Option<Instant> {
+        self.reports.last
+    }
+
+    // The simulated radio advances a virtual clock between packet reads.
+    // The gamepad write itself uses the system clock.
+    #[cfg(test)]
+    pub(super) fn set_test_report_time(&mut self, at: Instant) {
+        assert!(self.reports.last.replace(at).is_some());
+    }
+
     pub fn rejected_size(&mut self, advertised: usize, received: usize) {
         let mismatch = self.reports.mismatch.get_or_insert_with(|| {
             // A persistent mismatch can arrive on every wake. Log only
