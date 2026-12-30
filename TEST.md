@@ -391,6 +391,42 @@ The next startup selected 149 + 48. In 17 seconds with at least 30 Xbox One repo
 
 Run `cargo test --offline --locked --bin xax -- audio_split_failed_setup_preserves audio_split_keeps_setup_cooldowns` to check the effect of a silent startup and an unsuccessful controller join on a previous measurement. The replay uses representative loss rates of 1.98% on 36 and 6.56% on 40 and equal scan results. Check selection just before and after the 30-minute cooldown, then verify the original playback observations still expire on time. The recording has no copy of the exact score saved for 36 before the unsuccessful starts.
 
+### Separate-channel stereo timing
+
+On the MT7922 (`14c3:0616`, `mt7921e`), Wi-Fi stayed on 149 and Xbox Wireless on 44. A Series X|S played 48 kHz stereo through the jack while the player moved the original Xbox One stick. Both pads stayed connected through eight ten-second sections. A temporary build ran A B D C C D B A with automatic playback rates. A used ordinary timing. B allowed a wait of up to 2 ms for a previous stereo transmission. C shortened the other pad's optional empty reply interval from 62 to 24 ms and requested single attempts. D combined the changes.
+
+| Schedule | Xbox One reports/s | p95 gap | p99 gap | Skipped periods | Negative / matched TX reports |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| A | 59.89 | 35.26 ms | 56.72 ms | 40/2,492 | 9/2,453 |
+| B | 60.34 | 35.29 ms | 59.93 ms | 18/2,519 | 12/2,501 |
+| C | 55.85 | 41.65 ms | 59.94 ms | 240/2,494 | 4/2,244 |
+| D | 59.56 | 36.09 ms | 53.51 ms | 218/2,501 | 6/2,278 |
+
+Input excludes the first 200 ms and last 50 ms of each section. Audio uses whole sections. B held only 39 periods in the sampled interiors. The shorter reply interval coincided with 458 skips in 4,995 periods versus 58 in 5,011 at ordinary spacing. Xax retains both stereo slots and the original reply spacing on this card.
+
+Within A and B, separate runs by requested rate and exclude 130 ms at each end of each run to allow for the 100 ms sampling interval. At 24 Mb/s the Xbox One delivered 52.24 reports/s with a 43.03 ms p95 gap over 14.72 seconds. At 36 Mb/s it delivered 65.30 reports/s with a 33.67 ms p95 gap over 23.57 seconds. The driver reported 0/1,783 and 18/2,943 negative statuses respectively. Xax selected rates in response to conditions. These observations informed the [guarded retry](WIFI.md#stereo-on-the-mt7922). They do not measure its effect, button-to-screen latency or audible quality.
+
+Run `cargo test --offline --locked --bin xax -- stereo::airtime peer::stereo split_stereo` to check the retry, feedback loss, renewed skips, idle input, rejoining and both driver slots. Generic and Intel host-managed simulations supply input and TX timings independently. They check that adaptive timing on a monitored second channel requires measured input improvement, reverts on regression and preserves all 125 periods per simulated second. For hardware verification, compare several minutes on the same channels with the same movement and playback. Count active report gaps, audio skips, negative and missing TX feedback and disconnects separately. Check the sound at the jack.
+
+### Xbox One rumble during Series stereo
+
+On the MT7922 (`14c3:0616`, `mt7921e`), Wi-Fi and Xbox Wireless shared channel 149. A Series X|S (`045e:0b12`) played stereo through its jack. The player circled the stick on an original Xbox One (`045e:02d1`). A temporary build alternated six schedules and then reversed their order during the same 90-second connection. Each schedule had two 2.2-second sustained effects and two bursts of identical 120 ms effects restarted every 25 ms. Both controllers stayed connected. The Series sent no gamepad input.
+
+| Schedule | Motor writes | Empty replies | Skipped stereo periods | Negative / matched stereo TX reports | Linux input frames/s | p95 gap | p99 gap | Gaps over 50 ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Previous behavior | 188 | 369 | 396/1,003 (39.5%) | 1/546 | 68.0 | 32.72 ms | 45.23 ms | 2 |
+| Keep headset pacing, space optional replies by 27 ms | 195 | 110 | 197/998 (19.7%) | 2/791 | 77.3 | 26.76 ms | 35.18 ms | 0 |
+| Keep pacing, 62 ms, combine identical extensions | 102 | 24 | 73/1,002 (7.3%) | 4/928 | 75.7 | 25.99 ms | 35.21 ms | 0 |
+| Keep pacing, 112 ms, combine identical extensions | 103 | 16 | 79/989 (8.0%) | 3/905 | 73.8 | 27.85 ms | 40.70 ms | 2 |
+| Ordinary headset pacing during removal, 112 ms, combine extensions | 97 | 15 | 88/994 (8.9%) | 2/907 | 66.7 | 32.68 ms | 51.16 ms | 7 |
+| Keep pacing, 112 ms, send all extensions | 189 | 28 | 150/979 (15.3%) | 4/828 | 79.2 | 25.08 ms | 34.75 ms | 0 |
+
+The selected 62 ms schedule reduced skips during sustained rumble from 179/508 to 21/495 and during rapid refreshes from 217/495 to 52/507. Across all schedules the quiet windows before the bursts had 63 skips in 2,453 periods (2.6%). The 112 ms schedules offered no consistent advantage. Keep normal radio retries on motor commands and the existing automatic playback rates.
+
+Count from 150 ms to 2,150 ms after onset, rounded to the nearest 100 ms sample. Count gaps between consecutive Xbox One `SYN_REPORT` timestamps within each window. Skips are superseded or expired periods divided by those periods plus submissions. TX reports can arrive in a different window or be missing. The samples cover about eight seconds of rumble per schedule. They measure local delivery and input cadence. They cannot establish physical input latency, vibration continuity, audible quality or performance on other cards and channels.
+
+Run `cargo test --offline --locked --bin xax -- reply_routing::accessories::rumble motor_renewal shared_xbox_one_input` for simulated input delivery, command expiry, retries, motor patterns, station restoration and headset removal. Repeat the hardware comparison with the game closed so it releases the force-feedback slot. Check the sound at the jack and the motor response to changes and stops. Record separate-channel results independently.
+
 ### MT7922 channel proximity
 
 On Fedora kernel `7.3.11-300.fc45.x86_64`, the MT7922 (`14c3:0616`, `mt7921e`) kept an 80 MHz station on 149 and a 20 MHz Xbox group owner on either 165 or 36. One Series X|S (`045e:0b12`, firmware 5.9.2709.0) used a saved pairing. A temporary instrumented build recorded monotonic timestamps in memory and restricted the experiment to permitted channels. Checks of both operating frequencies and station carrier ran once per second. Ethernet carried the default route. Probes used 256-byte payloads through the Wi-Fi gateway every 53 ms.

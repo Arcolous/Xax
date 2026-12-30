@@ -46,6 +46,7 @@ pub(super) struct Peer {
     wake_reply: Option<WakeReply>,
     pub(super) next_empty: Option<Instant>,
     last_empty: Option<Instant>,
+    shared_rumble: Option<rumble::SharedRumble>,
     pub(super) play: Play,
     pub(super) meter: Option<Box<Meter>>,
     pub(super) delivery: ControllerDelivery,
@@ -72,6 +73,7 @@ pub(super) struct Peer {
 }
 
 mod airtime;
+mod rumble;
 mod stereo;
 use stereo::{JOIN_GUARD, NORMAL as RENDER_PERIODS, StereoPacing};
 
@@ -182,6 +184,8 @@ enum CommandKind {
     Rumble {
         endpoint: u8,
         expires: Option<Instant>,
+        steady: Option<[u8; 4]>,
+        held: bool,
     },
     SetupAck {
         command: u8,
@@ -476,6 +480,7 @@ impl Peer {
             wake_reply: None,
             next_empty: None,
             last_empty: None,
+            shared_rumble: None,
             play: Play::default(),
             meter: None,
             delivery,
@@ -1184,9 +1189,7 @@ impl Peer {
             let prior = expired_join.take();
             !matches!(command.delivery, Delivery::Query { expires, .. } if now >= expires)
                 && match command.kind {
-                    CommandKind::Rumble {
-                        expires: Some(end), ..
-                    } => now < end,
+                    CommandKind::Rumble { .. } => command.refresh_rumble(now),
                     CommandKind::Audio { expires, .. } if now >= expires => {
                         self.audio.get_mut().expired += 1;
                         if command.endpoint == self.stereo.endpoint()
@@ -1262,7 +1265,7 @@ impl Peer {
                 .stereo
                 .full(now, self.setup_contention, !multiple && !split)
                 || (multiple
-                    && !split
+                    && (!split || io.policy().split_stereo)
                     && !self.setup_contention
                     && !self.more_data
                     && !self.route.blocked
@@ -1285,6 +1288,19 @@ impl Peer {
         }) && pending
             .front()
             .is_some_and(|cmd| cmd.needs_response(self.terminator))
+        {
+            return Ok(());
+        }
+        // The input has already arrived. Only an extension of an already
+        // running effect can wait here, never another queued command.
+        if multiple
+            && !self.setup
+            && !self.setup_contention
+            && !self.route.blocked
+            && !self.more_data
+            && pending.len() == 1
+            && let Some(rumble) = &self.shared_rumble
+            && rumble.hold_renewal(&mut pending[0], now)
         {
             return Ok(());
         }
@@ -1342,6 +1358,7 @@ impl Peer {
             && !self.more_data
             && (data.is_empty() || primary_sequence(data).is_some())
             && (self.route.yield_fast_reply(now, gap)
+                || (!data.is_empty() && self.yield_after_motor(now))
                 || self
                     .route
                     .yield_during_playback(now, gap, data.is_empty(), self.last_empty))
@@ -1594,6 +1611,9 @@ impl Peer {
                 }
                 if let Some(cmd) = &command {
                     cmd.delivery.submitted(now);
+                    if let Some(rumble) = &mut self.shared_rumble {
+                        rumble.submitted(cmd, now, combined.is_some());
+                    }
                 }
                 if let Some((index, _)) = combined {
                     self.last_render = Some(now);
@@ -1807,7 +1827,7 @@ impl Peer {
             // A full gamepad motor update replaces all earlier levels,
             // including a failed submission still awaiting a wake window.
             // A stop never expires. Other endpoints keep their own output.
-            [9, flags, _, 9, 0, 15, _, _, _, _, length, delay, repeats]
+            [9, flags, _, 9, 0, 15, a, b, c, d, length, delay, repeats]
                 if secure && flags & !(7 | crate::gip::ACME) == 0 =>
             {
                 let endpoint = flags & 7;
@@ -1816,7 +1836,22 @@ impl Peer {
                     let ticks = (u64::from(length) + u64::from(delay)) * (1 + u64::from(repeats));
                     now + Duration::from_millis(ticks * crate::gamepad::RUMBLE_TICK_MS)
                 });
-                CommandKind::Rumble { endpoint, expires }
+                // Only plain, continuous primary motor pulses can overlap.
+                // Preserve short taps, timed patterns and ACK requests.
+                let levels = [a, b, c, d];
+                let steady = (!self.setup
+                    && flags == 0
+                    && delay == 0
+                    && repeats == 0
+                    && (8..=20).contains(&length)
+                    && levels != [0; 4])
+                    .then_some(levels);
+                CommandKind::Rumble {
+                    endpoint,
+                    expires,
+                    steady,
+                    held: false,
+                }
             }
             [
                 1,

@@ -34,9 +34,10 @@ enum RateRetry {
 #[derive(Default)]
 pub(super) struct StereoPacing {
     endpoint: u8,
-    preset: bool,
+    pub(super) preset: bool,
     pub(super) competing_input: bool,
     pub(super) comparison: Option<Box<super::airtime::Comparison>>,
+    pub(super) rate_input: Option<Box<super::airtime::RateInput>>,
     // More slots for matching delayed reports than for scheduling.
     // Wakes can still submit after feedback has stalled for 16–24 ms.
     outstanding: [Option<(u16, usize, Instant)>; 6],
@@ -110,6 +111,9 @@ impl StereoPacing {
             .iter_mut()
             .min_by_key(|tx| tx.map(|t| t.2))
             .unwrap();
+        if slot.is_some() {
+            self.rate_input = None;
+        }
         if let Some(trial) = &mut self.comparison {
             if slot.is_some() {
                 trial.missing();
@@ -125,6 +129,9 @@ impl StereoPacing {
             if tx.is_some_and(|(_, _, at)| {
                 now.saturating_duration_since(at) >= INTERVAL * REPORT_WINDOW
             }) {
+                // Unreported transmissions cannot qualify a clean run
+                // for an early split-channel retry, or keep one going.
+                self.rate_input = None;
                 if let Some(trial) = &mut self.comparison {
                     trial.missing();
                 }
@@ -247,6 +254,14 @@ impl StereoPacing {
     ) -> PlaybackRate {
         use PlaybackRate::{Higher, Highest, Lower, Normal};
         let balanced = queue == PlaybackQueue::Balanced;
+        // A monitored two-channel session uses the ordinary queue. Only
+        // measured contention can qualify it for one early retry. Do not
+        // enable the single-channel queue limit or the 54 Mb/s preset.
+        let split = self
+            .rate_input
+            .as_ref()
+            .is_some_and(|input| input.competing(now, self.retry == RateRetry::Trying36));
+        let can_retry = queue != PlaybackQueue::Standard || split;
         // On a busy shared radio a single 40 ms gap can repeatedly cancel
         // a well-acknowledged run. With the balanced queue, keep
         // that rate on a strong link until assistance expires (96 ms).
@@ -265,7 +280,7 @@ impl StereoPacing {
                 // Requalify at 24 Mb/s first. A negative report at a
                 // faster rate resets the success run, as does a stall.
                 if self.retry == RateRetry::Trying36
-                    || queue == PlaybackQueue::Standard
+                    || !can_retry
                     || signal.is_none_or(|dbm| dbm < -60)
                     || (self.retry == RateRetry::FeedbackGap && !balanced)
                     || (self.retry == RateRetry::MissedAck && !live)
@@ -294,10 +309,16 @@ impl StereoPacing {
                     && self.successes >= 64
                     && self.failures.count_ones() <= 1
                     && (cuts >= 4
-                        || (self.competing_input && cuts >= 2 && self.strong_link(signal)))
+                        || (self.competing_input && cuts >= 2 && self.strong_link(signal))
+                        || (split && recovered))
                     && signal.is_some_and(|dbm| dbm >= -64)
                 {
                     self.retry = if self.retry == RateRetry::MissedAck {
+                        // Measure new cuts separately from the pressure
+                        // at 24 Mb/s which qualified the split retry.
+                        if split {
+                            self.cuts = 0;
+                        }
                         RateRetry::Trying36
                     } else {
                         RateRetry::None
@@ -310,8 +331,9 @@ impl StereoPacing {
             Higher if self.retry == RateRetry::Trying36 => {
                 // Leave 54 Mb/s off for the entire cooldown. This trial
                 // ends even on a single new negative report at 36.
-                queue == PlaybackQueue::Standard
+                !can_retry
                     || self.failures != 0
+                    || (split && self.cuts.count_ones() >= 2)
                     || !self.recent(now, REPORT_WINDOW)
                     || signal.is_none_or(|dbm| dbm < -60)
                     || (self.cuts == 0 && !self.busy(now))
@@ -352,8 +374,7 @@ impl StereoPacing {
                 && self.ack_within(now, RATE_RECOVERY_GAP)
             {
                 RateRetry::FeedbackGap
-            } else if (current == Higher && queue != PlaybackQueue::Standard
-                || current == Highest && balanced)
+            } else if (current == Higher && can_retry || current == Highest && balanced)
                 && live
                 && self.failures != 0
                 && self.busy(now)

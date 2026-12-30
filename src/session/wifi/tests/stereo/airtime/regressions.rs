@@ -6,11 +6,11 @@ use super::*;
 fn first_send(s: &mut Sim<'_>, t: Instant) -> io::Result<Vec<u8>> {
     let p = s.r.peers.get_mut(&1).unwrap();
     p.queue_at(AP, true, &pcm(1), t)?;
-    p.respond(&s.r.io, t, true, false)?;
+    p.respond(&s.r.io, t, true, s.r.split)?;
     Ok(s.r.io.frames.take().pop().unwrap())
 }
 
-fn status(s: &mut Sim<'_>, frame: &[u8], t: Instant, ack: bool) {
+pub(super) fn status(s: &mut Sim<'_>, frame: &[u8], t: Instant, ack: bool) {
     let seq = u16::from_le_bytes([frame[22], frame[23]]);
     s.r.peers
         .get_mut(&1)
@@ -23,15 +23,19 @@ fn hold(s: &mut Sim<'_>, t: Instant) -> io::Result<Vec<u8>> {
     input(s, 2, t + Duration::from_millis(1))?;
     let p = s.r.peers.get_mut(&1).unwrap();
     p.queue_at(AP, true, &pcm(2), t + INTERVAL)?;
-    p.respond(&s.r.io, t + INTERVAL, true, false)?;
+    p.respond(&s.r.io, t + INTERVAL, true, s.r.split)?;
     assert!(s.r.io.frames.borrow().is_empty());
     Ok(first)
 }
 
 #[test]
 fn absent_or_negative_status_cannot_strand_a_held_period() -> io::Result<()> {
-    for negative in [false, true] {
-        let mut r = radio();
+    for (split, negative) in [(false, false), (false, true), (true, false), (true, true)] {
+        let mut r = if split {
+            split::shared(RadioPolicy::CARD)
+        } else {
+            radio()
+        };
         let mut s = two_pads(&mut r);
         let t = trial(&mut s)?;
         let at = |n| t + Duration::from_millis(n);
@@ -72,8 +76,19 @@ fn absent_or_negative_status_cannot_strand_a_held_period() -> io::Result<()> {
 
 #[test]
 fn current_poll_and_authenticated_more_data_get_an_immediate_reply() -> io::Result<()> {
-    for (poll, more) in [(false, true), (true, true), (true, false)] {
-        let mut r = radio();
+    for (split, poll, more) in [
+        (false, false, true),
+        (false, true, true),
+        (false, true, false),
+        (true, false, true),
+        (true, true, true),
+        (true, true, false),
+    ] {
+        let mut r = if split {
+            split::shared(RadioPolicy::CARD)
+        } else {
+            radio()
+        };
         let mut s = two_pads(&mut r);
         let t = trial(&mut s)?;
         let first = first_send(&mut s, t)?;

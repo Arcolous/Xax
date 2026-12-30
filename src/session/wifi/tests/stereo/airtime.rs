@@ -6,6 +6,7 @@
 use super::*;
 
 mod regressions;
+mod split;
 
 type Sim<'a> = Session<'a, Wifi<Recording>>;
 const THIRD: Mac = [0x7e, 8, 9, 10, 11, 12];
@@ -26,7 +27,7 @@ fn setup(s: &mut Sim<'_>, three: bool) -> io::Result<Instant> {
     p.queue_at(AP, true, &pcm(1), t)?;
     for n in 0..4 {
         let at = t + INTERVAL * 2 * n;
-        p.respond(&s.r.io, at, true, false)?;
+        p.respond(&s.r.io, at, true, s.r.split)?;
         if n != 3 {
             p.queue_at(AP, true, &pcm(2 + n as u8), at + INTERVAL)?;
         }
@@ -95,7 +96,7 @@ fn window(
             if [0, 8, 20, 24, 32].contains(&ms) {
                 let p = s.r.peers.get_mut(&1).unwrap();
                 p.queue_at(AP, true, &pcm((p.audio.get().submitted % 255) as u8 + 1), t)?;
-                p.respond(&s.r.io, t, true, false)?;
+                p.respond(&s.r.io, t, true, s.r.split)?;
                 let sent = s.r.io.frames.take();
                 if sent.is_empty() {
                     assert_eq!(ms, 8);
@@ -145,6 +146,48 @@ fn radio() -> Wifi<Recording> {
 
 fn two_pads(r: &mut Wifi<Recording>) -> Sim<'_> {
     Session::new(r, false, Instant::now(), Bonds::fixture([FIRST, SECOND]))
+}
+
+#[test]
+fn motor_renewal_needs_live_stereo_but_no_station_or_card_preset() -> io::Result<()> {
+    let intel = intel_card().card_policy(TxCapabilities {
+        ap_uapsd: false,
+        ..FULL_TX
+    });
+    for mut r in [
+        radio(),
+        split::shared(intel),
+        split::shared(mt7922_card().card_policy(FULL_TX)),
+    ] {
+        let mut s = two_pads(&mut r);
+        let start = setup(&mut s, false)?;
+        let at = |ms| start + Duration::from_millis(ms);
+        assert!(!s.r.stations.replies.supported);
+        let split = s.r.split;
+        let motor = |seq| gip::packet(9, 0, seq, &[0, 15, 0, 0, 26, 26, 12, 0, 0]);
+        let pad = s.r.peers.get_mut(&2).unwrap();
+        pad.queue_at(AP, true, &motor(1), start)?;
+        pad.respond(&s.r.io, start, true, split)?;
+        assert_eq!(s.r.io.frames.take().len(), 1);
+        pad.queue_at(AP, true, &motor(2), at(25))?;
+        pad.respond(&s.r.io, at(25), true, split)?;
+        assert!(s.r.io.frames.take().is_empty());
+        assert!(pad.motor_handoff(at(25)).is_none());
+        input(&mut s, 2, at(30))?;
+
+        // A headset unplug ends the hold before the next real wake.
+        s.clients.0.get_mut(&1).unwrap().endpoints.remove(&1);
+        s.service_playback(at(35))?;
+        let pad = s.r.peers.get_mut(&2).unwrap();
+        pad.respond(&s.r.io, at(40), true, split)?;
+        assert_eq!(s.r.io.frames.take().len(), 1);
+        pad.queue_at(AP, true, &motor(3), at(50))?;
+        pad.respond(&s.r.io, at(50), true, split)?;
+        assert_eq!(s.r.io.frames.take().len(), 1);
+        assert!(s.r.io.changes.borrow().is_empty());
+        assert!(s.r.io.stations.borrow().is_empty());
+    }
+    Ok(())
 }
 
 #[test]

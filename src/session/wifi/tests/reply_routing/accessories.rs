@@ -5,6 +5,7 @@
 //! gamepad discovery. Only the AP, Linux input devices and PCM pipes
 //! are simulated.
 mod playback;
+mod rumble;
 
 use super::*;
 use crate::session::Route;
@@ -524,12 +525,19 @@ fn shared_xbox_one_input_keeps_one_stereo_send_in_flight_until_completion() -> i
         xbox_one_recovery: false,
         ..card
     };
-    for (policy, shared, mode, hold) in [
-        (card, true, recovery::Mode::Automatic, true),
-        (card, false, recovery::Mode::Automatic, false),
-        (card, true, recovery::Mode::Cold, false),
-        (sibling, true, recovery::Mode::Automatic, false),
-        (RadioPolicy::CARD, true, recovery::Mode::Automatic, false),
+    for (policy, shared, mode, motor, hold) in [
+        (card, true, recovery::Mode::Automatic, false, true),
+        (card, true, recovery::Mode::Automatic, true, true),
+        (card, false, recovery::Mode::Automatic, true, false),
+        (card, true, recovery::Mode::Cold, true, false),
+        (sibling, true, recovery::Mode::Automatic, true, false),
+        (
+            RadioPolicy::CARD,
+            true,
+            recovery::Mode::Automatic,
+            false,
+            false,
+        ),
     ] {
         let mut r = radio(policy);
         let mut s = Session::new(
@@ -549,6 +557,18 @@ fn shared_xbox_one_input_keeps_one_stereo_send_in_flight_until_completion() -> i
         let mut outstanding = None;
         for n in 0..6 {
             let t = 64 + n * 8;
+            if n == 4 && motor {
+                // Preserve the headset limit when a real motor write
+                // temporarily displaces the other player's station.
+                s.service_playback(at(t - 3))?;
+                let pulse = gip::packet(9, 0, 1, &[0, 15, 0, 0, 26, 26, 12, 0, 0]);
+                s.r.peers[&2].queue_at(AP, true, &pulse, at(t - 2))?;
+                update(&mut s, at(t - 2))?;
+                let pad = s.r.peers.get_mut(&2).unwrap();
+                assert!(!pad.route.installed);
+                pad.respond(&s.r.io, at(t - 1), true, false)?;
+                assert_eq!(s.r.io.frames.take()[0][0], 0x88);
+            }
             update(&mut s, at(t))?;
             let audio = gip::packet(0x60, SYSTEM | 1, n as u8 + 1, &[0; 1536]);
             let p = s.r.peers.get_mut(&1).unwrap();

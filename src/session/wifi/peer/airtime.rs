@@ -1,13 +1,14 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // SPDX-FileCopyrightText: 2026 Arcolous <talentboar@proton.me>
 
-//! Compare the normal stereo schedule with one outstanding transmission.
+//! Measure input during stereo playback. Generic radios can compare the
+//! normal schedule with a brief wait for a transmission to complete.
 //! All state belongs to the current stream. Do not apply a result to a
 //! different controller, association, audio endpoint or radio.
 use super::Peer;
 use crate::{
     audio::INTERVAL,
-    session::{Clients, diagnostics::Reception},
+    session::{Client, Clients, diagnostics::Reception},
     status::AudioDelivery,
 };
 use std::time::{Duration, Instant};
@@ -59,6 +60,17 @@ struct Player {
 }
 
 impl Player {
+    fn new(id: u8, c: &Client, now: Instant) -> Self {
+        Self {
+            id,
+            association: c.last_association,
+            delivered: c.rx_stats.report_count(),
+            last: now,
+            current: Input::default(),
+            before: Input::default(),
+        }
+    }
+
     fn sample(&mut self, start: Instant, now: Instant, rx: &Reception) -> bool {
         let count = rx.report_count();
         if count == self.delivered {
@@ -97,6 +109,54 @@ impl Player {
             .longest
             .max(now.saturating_duration_since(self.last))
             > self.before.longest + INTERVAL
+    }
+}
+
+// The adjustable preset keeps both driver slots. Measure the competing
+// gamepad separately from a timing comparison, which needs opportunities
+// to withhold a second transmission and changes how wakes are processed.
+pub(super) struct RateInput {
+    player: Player,
+    start: Instant,
+}
+
+impl RateInput {
+    fn new(id: u8, c: &Client, now: Instant) -> Self {
+        Self {
+            player: Player::new(id, c, now),
+            start: now,
+        }
+    }
+
+    fn update(&mut self, id: u8, c: &Client, now: Instant) {
+        let p = &mut self.player;
+        let elapsed = now.saturating_duration_since(self.start);
+        if p.id != id
+            || p.association != c.last_association
+            || elapsed >= WINDOW + INTERVAL * 2
+            || !p.sample(self.start, now, &c.rx_stats)
+        {
+            *self = Self::new(id, c, now);
+            return;
+        }
+        let silence = now.saturating_duration_since(p.last);
+        if silence >= IDLE || p.current.longest >= IDLE {
+            p.before = Input::default();
+        }
+        if elapsed >= WINDOW {
+            p.current.longest = p.current.longest.max(silence);
+            p.before = std::mem::take(&mut p.current);
+            self.start = now;
+        }
+    }
+
+    pub(super) fn competing(&self, now: Instant, trying: bool) -> bool {
+        let p = &self.player;
+        // Once the rate has changed, faster input is a good outcome.
+        // Silence or a newly associated controller cannot sustain a retry.
+        now.saturating_duration_since(p.last) < IDLE
+            && p.before.longest < IDLE
+            && (p.before.delayed() || trying && p.before.reports >= MIN_TRIGGER_REPORTS)
     }
 }
 
@@ -146,14 +206,7 @@ impl Comparison {
             players: clients
                 .0
                 .iter()
-                .map(|(&id, c)| Player {
-                    id,
-                    association: c.last_association,
-                    delivered: c.rx_stats.report_count(),
-                    last: now,
-                    current: Input::default(),
-                    before: Input::default(),
-                })
+                .map(|(&id, c)| Player::new(id, c, now))
                 .collect(),
             start: now,
             audio,
@@ -375,8 +428,18 @@ impl Peer {
     ) {
         let Some(clients) = clients else {
             self.stereo.comparison = None;
+            self.stereo.rate_input = None;
             return;
         };
+        if self.stereo.preset {
+            if let Some((&other, c)) = clients.0.iter().find(|(slot, _)| **slot != id) {
+                self.stereo
+                    .rate_input
+                    .get_or_insert_with(|| Box::new(RateInput::new(other, c, now)))
+                    .update(other, c, now);
+            }
+            return;
+        }
         let audio = self.audio.get();
         let fresh = self.stereo.recent(now, 3);
         self.stereo

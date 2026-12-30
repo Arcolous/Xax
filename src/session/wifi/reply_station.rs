@@ -17,6 +17,7 @@ use std::{
 
 type Request = (Mac, Option<u16>);
 pub(super) type Worker = super::super::worker::Worker<Request, io::Result<()>, Request>;
+pub(super) const STREAM_HOLDOFF: Duration = Duration::from_millis(200);
 
 #[derive(Default)]
 pub(super) struct Station {
@@ -359,7 +360,7 @@ impl Route {
                 now.saturating_duration_since(last) < Duration::from_millis(160)
             });
         let guard = if burst {
-            Duration::from_millis(200)
+            STREAM_HOLDOFF
         } else {
             cycle.map_or(Duration::from_millis(20), |p| p * 2)
         };
@@ -525,13 +526,14 @@ impl<T: Air> Session<'_, Wifi<T>> {
             && self.r.wake_timing == super::recovery::Mode::Automatic;
         // One headset and one active original Xbox One on the same radio.
         // Keep the second transmit slot free for the pad's uplink. Recheck
-        // both roles on every pass, including unplug, setup and teardown.
+        // both roles on every pass. A motor command temporarily removes
+        // the station while the same player's input is still arriving.
         let other_input = stereo_preset
             && !joining
             && self.r.peers.len() == 2
             && self.r.peers.iter().any(|(id, p)| {
                 p.route.access == Access::Alone
-                    && p.route.installed
+                    && (p.route.installed || p.motor_handoff(now).is_some())
                     && !p.route.failed
                     && self.xbox_one_recovery(p.mac)
                     && self

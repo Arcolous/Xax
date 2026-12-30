@@ -1918,14 +1918,22 @@ impl<T: Air> Session<'_, Wifi<T>> {
         PlaybackSettings::default()
     }
 
-    // Compare host scheduling only. A driver-owned queue, a rate preset,
-    // setup or another output stream would change what the sample measures.
+    // Generic cards compare host timing. An adjustable split-channel
+    // preset only measures the other pad for rate recovery. Never mix the
+    // two experiments or infer support from two channel numbers alone.
     fn can_compare_stereo(&self, now: Instant) -> bool {
         let policy = self.r.io.policy();
-        if !policy.adapt.timing
-            || policy.fixed_stereo.contains(&true)
-            || self.r.io.fast_playback()
-            || self.r.split
+        let split = self.r.split && self.r.shared && policy.split_stereo;
+        let timing = policy.adapt.timing
+            && !policy.fixed_stereo.contains(&true)
+            && !self.r.io.fast_playback()
+            && (!self.r.split || split);
+        let rate = split
+            && self.r.peers.len() == 2
+            && policy.stereo_36_5ghz
+            && pairing::band(self.r.channel()) == 1
+            && self.r.io.adjustable_rate().is_some();
+        if !(timing || rate)
             || self.r.wake_timing != recovery::Mode::Automatic
             || !self
                 .r
@@ -1941,7 +1949,8 @@ impl<T: Air> Session<'_, Wifi<T>> {
             let Some(c) = self.clients.0.get(&id) else {
                 return false;
             };
-            if p.delivery != ControllerDelivery::HostManaged
+            if c.mac != p.mac
+                || p.delivery != ControllerDelivery::HostManaged
                 || !c.gamepad_ready()
                 || !c.primary_gamepad()
                 || c.retirement().is_some()
@@ -1972,6 +1981,7 @@ impl<T: Air> Session<'_, Wifi<T>> {
         let enabled = self.can_time_playback();
         let joining = multiple && self.r.peers.values().any(|peer| peer.setup);
         let compare = enabled && multiple && !joining && self.can_compare_stereo(now);
+        let mut speaker = None;
         for (&id, peer) in &mut self.r.peers {
             let Some(index) = peer.stereo_endpoint() else {
                 continue;
@@ -1990,6 +2000,11 @@ impl<T: Air> Session<'_, Wifi<T>> {
                     .and_then(|ep| ep.audio.as_ref())
                     .is_some_and(crate::audio::Audio::stereo_playback)
             {
+                if peer.delivery == ControllerDelivery::HostManaged
+                    && (self.r.io.fast_playback() || peer.assisting_stereo(now))
+                {
+                    speaker = Some(id);
+                }
                 peer.compare_stereo(now, id, compare.then_some(&self.clients));
                 // A join can start while a one-shot deadline is pending,
                 // even on cards with no station worker to flag contention.
@@ -2003,6 +2018,28 @@ impl<T: Air> Session<'_, Wifi<T>> {
             } else {
                 peer.reset_stereo();
             }
+        }
+        // A monitored split or a card without a direct station can also
+        // combine redundant motor writes. Neither needs a station change.
+        let pair = self.r.peers.len() == 2
+            && !joining
+            && self.r.wake_timing == recovery::Mode::Automatic
+            && (!self.r.split || self.r.shared);
+        for (&id, peer) in &mut self.r.peers {
+            peer.share_rumble(
+                pair && speaker.is_some_and(|other| other != id)
+                    && peer.delivery == ControllerDelivery::HostManaged
+                    && self.clients.0.get(&id).is_some_and(|c| {
+                        c.mac == peer.mac
+                            && c.input_ready()
+                            && c.retirement().is_none()
+                            && c.reply_access() == reply_station::Access::Alone
+                            && c.endpoints
+                                .get(&0)
+                                .and_then(|ep| ep.identity)
+                                .is_some_and(|i| (i.vendor(), i.product()) == (0x045e, 0x02d1))
+                    }),
+            );
         }
         Ok(next)
     }
