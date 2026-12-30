@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
-// SPDX-FileCopyrightText: 2026 Arcolous <talentboar@proton.me>
+// SPDX-FileCopyrightText: 2026 Arcolous <arcolous@proton.me>
 
 //! Cross-vendor checks for the single entry point used by survey and report.
 use super::*;

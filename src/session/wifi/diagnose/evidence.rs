@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
-// SPDX-FileCopyrightText: 2026 Arcolous <talentboar@proton.me>
+// SPDX-FileCopyrightText: 2026 Arcolous <arcolous@proton.me>
 
 //! Live tests and offline replay use the same evidence and scoring rules.
 //! No wall clock, paths, untrusted text or device addresses in events.

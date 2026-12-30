@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
-// SPDX-FileCopyrightText: 2026 Arcolous <talentboar@proton.me>
+// SPDX-FileCopyrightText: 2026 Arcolous <arcolous@proton.me>
 
 //! GIP stereo/mono PCM over the wireless adapter's 8-ms audio queue.
 mod desktop;

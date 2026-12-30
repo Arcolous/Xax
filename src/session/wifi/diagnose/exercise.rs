@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
-// SPDX-FileCopyrightText: 2026 Arcolous <talentboar@proton.me>
+// SPDX-FileCopyrightText: 2026 Arcolous <arcolous@proton.me>
 
 //! Evidence for the guided movement test. Sample the decoded primary
 //! controls at the maintenance tick. Only milestones leave this process.

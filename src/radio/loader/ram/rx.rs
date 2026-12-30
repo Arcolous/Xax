@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
-// SPDX-FileCopyrightText: 2026 Arcolous <talentboar@proton.me>
+// SPDX-FileCopyrightText: 2026 Arcolous <arcolous@proton.me>
 
 //! One receive session on an external adapter. The host never writes
 //! radio registers after starting this image.

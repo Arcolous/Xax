@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
-// SPDX-FileCopyrightText: 2026 Arcolous <talentboar@proton.me>
+// SPDX-FileCopyrightText: 2026 Arcolous <arcolous@proton.me>
 
 //! The mt7921e driver spans multiple chips. Its wake hint applies to
 //! the family, while the shared-AP restrictions require exact device IDs.

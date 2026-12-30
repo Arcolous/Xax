@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
-// SPDX-FileCopyrightText: 2026 Arcolous <talentboar@proton.me>
+// SPDX-FileCopyrightText: 2026 Arcolous <arcolous@proton.me>
 
 //! Optional nl80211 delivery reports for AP management frames. The request
 //! socket stays synchronous and owns the AP. Losing this listener is harmless.

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-only
-# SPDX-FileCopyrightText: 2026 Arcolous <talentboar@proton.me>
+# SPDX-FileCopyrightText: 2026 Arcolous <arcolous@proton.me>
 
 # Stream only the build inputs into a disposable container. No host mounts,
 # package changes or privileged container are needed.

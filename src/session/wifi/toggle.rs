@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
-// SPDX-FileCopyrightText: 2026 Arcolous <talentboar@proton.me>
+// SPDX-FileCopyrightText: 2026 Arcolous <arcolous@proton.me>
 
 //! Systemd enablement selects the station. The mode survives turning Wi-Fi off.
 //! list-unit-files lists templates, not necessarily their enabled instances.

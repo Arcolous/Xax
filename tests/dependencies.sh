@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-only
-# SPDX-FileCopyrightText: 2026 Arcolous <talentboar@proton.me>
+# SPDX-FileCopyrightText: 2026 Arcolous <arcolous@proton.me>
 
 # Run the real entry point with simulated package databases and stop at the build.
 set -euo pipefail

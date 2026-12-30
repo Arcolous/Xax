@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-only
-# SPDX-FileCopyrightText: 2026 Arcolous <talentboar@proton.me>
+# SPDX-FileCopyrightText: 2026 Arcolous <arcolous@proton.me>
 
 # Isolate a pairing by default. Only --enroll uses the real writable profile.
 # Build as the ordinary user. Only the radio and service need administrator access.

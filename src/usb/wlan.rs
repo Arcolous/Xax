@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
-// SPDX-FileCopyrightText: 2026 Arcolous <talentboar@proton.me>
+// SPDX-FileCopyrightText: 2026 Arcolous <arcolous@proton.me>
 
 //! One usbfs-mapped bulk IN buffer, reused for the lifetime of the adapter.
 use super::{InputEndpoint, transfer_error};

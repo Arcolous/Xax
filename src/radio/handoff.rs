@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
-// SPDX-FileCopyrightText: 2026 Arcolous <talentboar@proton.me>
+// SPDX-FileCopyrightText: 2026 Arcolous <arcolous@proton.me>
 
 //! Hand external Xbox adapters back to Linux after sleep or a failed warm probe.
 //! The diagnostic stages are compiled only in the hardware test harness.

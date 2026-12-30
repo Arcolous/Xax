@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
-// SPDX-FileCopyrightText: 2026 Arcolous <talentboar@proton.me>
+// SPDX-FileCopyrightText: 2026 Arcolous <arcolous@proton.me>
 
 //! Orbit. Render the same vector artwork on each tray pixel grid. The badge
 //! is part of the pixmap, so panels need no separate overlay support.

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
-// SPDX-FileCopyrightText: 2026 Arcolous <talentboar@proton.me>
+// SPDX-FileCopyrightText: 2026 Arcolous <arcolous@proton.me>
 
 //! Choose the first stop of a closed reconnect scan from observed link health.
 //! Never interrupt a controller or retune a computer's Wi-Fi connection.

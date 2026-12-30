@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
-// SPDX-FileCopyrightText: 2026 Arcolous <talentboar@proton.me>
+// SPDX-FileCopyrightText: 2026 Arcolous <arcolous@proton.me>
 
 //! Project the inputs to the policy and role selectors. Rebuild synthetic
 //! nl80211 records offline, with no raw payloads or network identifiers.

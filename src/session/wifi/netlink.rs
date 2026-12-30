@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
-// SPDX-FileCopyrightText: 2026 Arcolous <talentboar@proton.me>
+// SPDX-FileCopyrightText: 2026 Arcolous <arcolous@proton.me>
 
 //! Small synchronous Linux UAPI client. Large radio capabilities span multiple messages.
 //! Keep asynchronous management TX feedback off the request socket.

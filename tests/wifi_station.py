@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-only
-# SPDX-FileCopyrightText: 2026 Arcolous <talentboar@proton.me>
+# SPDX-FileCopyrightText: 2026 Arcolous <arcolous@proton.me>
 
 """Build the GET_INTERFACE reply used by the two private sysfs test trees."""
 from pathlib import Path

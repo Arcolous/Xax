@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: GPL-3.0-only */
-/* SPDX-FileCopyrightText: 2026 Arcolous <talentboar@proton.me> */
+/* SPDX-FileCopyrightText: 2026 Arcolous <arcolous@proton.me> */
 
 /* The receive image reserves extra instruction space and dedicated
  * packet buffers. The upload never includes receive buffers or stack. */

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
-// SPDX-FileCopyrightText: 2026 Arcolous <talentboar@proton.me>
+// SPDX-FileCopyrightText: 2026 Arcolous <arcolous@proton.me>
 
 //! H001861 class messages and H001443 equation VM (opcode and operand tables).
 use evdev::{FFCondition, FFEffectData, FFEffectKind, FFEnvelope, FFWaveform};

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
-// SPDX-FileCopyrightText: 2026 Arcolous <talentboar@proton.me>
+// SPDX-FileCopyrightText: 2026 Arcolous <arcolous@proton.me>
 
 // RAM-only receiver bring-up. The host supplies synthetic traffic in DLM.
 // All suspend and wake decisions are local. No peripheral access here.

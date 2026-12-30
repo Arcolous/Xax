@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
-// SPDX-FileCopyrightText: 2026 Arcolous <talentboar@proton.me>
+// SPDX-FileCopyrightText: 2026 Arcolous <arcolous@proton.me>
 
 //! On some radios an AP entry makes empty replies fast, but its power-save
 //! queue can hold GIP data indefinitely. Keep the port closed and use

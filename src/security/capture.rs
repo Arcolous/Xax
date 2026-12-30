@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
-// SPDX-FileCopyrightText: 2026 Arcolous <talentboar@proton.me>
+// SPDX-FileCopyrightText: 2026 Arcolous <arcolous@proton.me>
 
 //! Opt-in Windows USB capture replays for Xbox One S and Elite Series 2 controllers.
 use super::{Exchange, Reply, prf};

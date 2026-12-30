@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
-// SPDX-FileCopyrightText: 2026 Arcolous <talentboar@proton.me>
+// SPDX-FileCopyrightText: 2026 Arcolous <arcolous@proton.me>
 
 //! Opt-in two-controller test. Limit the test process to 2.4 GHz Xbox
 //! beacons while the selected station stays on its current 5 GHz channel.
