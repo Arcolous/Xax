@@ -2949,6 +2949,48 @@ impl<'a, R: Wireless> Session<'a, R> {
         Ok(())
     }
 
+    // A Wi-Fi reassociation after an early departure needs a different
+    // reply on the air, but goes through exactly the same admission checks.
+    fn accept_association(
+        &mut self,
+        mac: Mac,
+        received: Instant,
+        now: Instant,
+        respond: impl FnOnce(&mut R, u8, Mac) -> io::Result<bool>,
+    ) -> io::Result<()> {
+        if !self.bonds.admits(mac, now) {
+            return Ok(());
+        }
+        if let Some(id) = self.clients.slot(mac, &self.reconnects) {
+            if self.clients.0.get(&id).is_some_and(|c| {
+                !matches!(c.link, Link::Open { .. })
+                    || received.saturating_duration_since(c.last_association) < ASSOCIATION_INTERVAL
+            }) {
+                return Ok(());
+            }
+            if !respond(self.r, id, mac)? {
+                return Ok(());
+            }
+            self.pair.activity(now);
+            self.clients
+                .0
+                .entry(id)
+                // A fresh association restarts discovery, even for the
+                // same Hello. Keep the original authentication deadline.
+                .and_modify(|client| client.endpoints.clear())
+                .or_insert_with(|| {
+                    let mut client = Client::new(mac, Link::open(now));
+                    client.history = self.archive.associate(id, mac, now);
+                    client
+                })
+                .last_association = received;
+            wifi::diagnose::associated();
+            self.r.led(self.pair.led(self.clients.0.len()))?;
+            session_info!("Slot {id}.0: wireless device associated");
+        }
+        Ok(())
+    }
+
     fn handle(&mut self, event: Option<Event<'_>>, received: Instant) -> io::Result<()> {
         let now = Instant::now();
         match event {
@@ -2966,35 +3008,8 @@ impl<'a, R: Wireless> Session<'a, R> {
                 session_info!("Pairing reply submitted. Waiting for the controller to associate.");
                 self.set_pairing(false)?;
             }
-            Some(Event::Associate(mac)) if self.bonds.admits(mac, now) => {
-                if let Some(id) = self.clients.slot(mac, &self.reconnects) {
-                    if self.clients.0.get(&id).is_some_and(|c| {
-                        !matches!(c.link, Link::Open { .. })
-                            || received.saturating_duration_since(c.last_association)
-                                < ASSOCIATION_INTERVAL
-                    }) {
-                        return Ok(());
-                    }
-                    if !self.r.associate(id, mac)? {
-                        return Ok(());
-                    }
-                    self.pair.activity(now);
-                    self.clients
-                        .0
-                        .entry(id)
-                        // A fresh association restarts discovery, even for the
-                        // same Hello. Keep the original authentication deadline.
-                        .and_modify(|client| client.endpoints.clear())
-                        .or_insert_with(|| {
-                            let mut client = Client::new(mac, Link::open(now));
-                            client.history = self.archive.associate(id, mac, now);
-                            client
-                        })
-                        .last_association = received;
-                    wifi::diagnose::associated();
-                    self.r.led(self.pair.led(self.clients.0.len()))?;
-                    session_info!("Slot {id}.0: wireless device associated");
-                }
+            Some(Event::Associate(mac)) => {
+                self.accept_association(mac, received, now, R::associate)?;
             }
             Some(Event::Gip(id, mac, protected, bytes, signal, pn)) => {
                 let Some(client) = self.clients.matched(id, mac, received) else {

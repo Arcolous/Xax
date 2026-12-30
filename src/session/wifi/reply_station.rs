@@ -523,6 +523,23 @@ impl<T: Air> Session<'_, Wifi<T>> {
             && self.r.io.fast_playback()
             && self.r.io.policy().series_wake_replies
             && self.r.wake_timing == super::recovery::Mode::Automatic;
+        // One headset and one active original Xbox One on the same radio.
+        // Keep the second transmit slot free for the pad's uplink. Recheck
+        // both roles on every pass, including unplug, setup and teardown.
+        let other_input = stereo_preset
+            && !joining
+            && self.r.peers.len() == 2
+            && self.r.peers.iter().any(|(id, p)| {
+                p.route.access == Access::Alone
+                    && p.route.installed
+                    && !p.route.failed
+                    && self.xbox_one_recovery(p.mac)
+                    && self
+                        .clients
+                        .0
+                        .get(id)
+                        .is_some_and(super::super::Client::input_ready)
+            });
         let stereo_busy = shared_stereo
             && !joining
             && self
@@ -539,6 +556,7 @@ impl<T: Air> Session<'_, Wifi<T>> {
         let mut protect = None;
         for (&id, p) in &mut self.r.peers {
             p.setup_contention = competing && joining && !p.setup;
+            p.share_with_gamepad(other_input && p.route.access == Access::Playback);
             p.route.render_busy = render_busy && !joining && p.route.access == Access::Alone;
             p.route.shared_stereo = shared_stereo && p.route.access == Access::Alone;
             p.route.stereo_busy = stereo_busy && p.route.shared_stereo;

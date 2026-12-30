@@ -285,6 +285,9 @@ pub(crate) fn command(args: &[String]) -> io::Result<()> {
     use nm::Decision;
     let mut waiting = false;
     let mut sharing = nm::Sharing::default();
+    // A failed trial must re-enter the regular planner exactly once.
+    // Never re-arm on a controller loss, station change or dongle handoff.
+    let mut split = automatic && !wake && mode == Mode::Share;
     let preference = roam::Preference::default();
     let mut card = || {
         if Path::new(power::SLEEP).is_dir() {
@@ -360,6 +363,9 @@ pub(crate) fn command(args: &[String]) -> io::Result<()> {
             .and_then(interface::Admission::from_error);
         match plan.and_then(|mut plan| {
             plan.preference = preference.clone();
+            if session_mode == Mode::Share {
+                plan.allow_audio_split = std::mem::take(&mut split);
+            }
             run(
                 plan,
                 name,

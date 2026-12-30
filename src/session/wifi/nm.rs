@@ -457,6 +457,8 @@ const END: u8 = u8::MAX;
 pub(super) enum Handoff {
     #[default]
     Release,
+    // Startup only. The trial owns the initial discovery timeout.
+    AudioTrial,
     SameChannel,
     Separate(Vec<u8>),
 }
@@ -465,7 +467,7 @@ impl Handoff {
     pub fn allows(&self, xbox: u8, station: u8) -> bool {
         xbox != 0
             && match self {
-                Self::Release => false,
+                Self::Release | Self::AudioTrial => false,
                 Self::SameChannel => station == xbox,
                 Self::Separate(channels) => channels.contains(&xbox) && channels.contains(&station),
             }
@@ -544,7 +546,7 @@ impl State {
                 .compare_exchange(30, 10, Ordering::AcqRel, Ordering::Acquire)
                 .is_ok();
         }
-        if self.handoff == Handoff::Release
+        if matches!(self.handoff, Handoff::Release | Handoff::AudioTrial)
             || channel == 0
             || u32::from(self.device.load(Ordering::Acquire)) != old
         {
@@ -618,11 +620,16 @@ impl StationWatch {
         self.state.handoff.allows(xbox, station)
     }
 
+    pub fn audio_trial(&self) -> bool {
+        self.state.handoff == Handoff::AudioTrial
+    }
+
     // A live handoff already checked both frequencies. A separate start
     // captured NO_IR at startup, which can change without a station roam.
     pub fn rejoin_when_idle(&self, xbox: u8, permitted: impl FnOnce(u8) -> bool) -> bool {
         let station = self.station_channel(xbox);
-        station != xbox
+        !self.audio_trial()
+            && station != xbox
             && self.live_channel().is_none()
             && (self.allows(xbox, station) || permitted(station))
     }
@@ -674,7 +681,7 @@ impl StationWatch {
     pub fn start(&self, name: &str) -> io::Result<()> {
         // At boot the bus can be ready before NetworkManager registers.
         let mut runtime = self.runtime.lock().unwrap();
-        if self.phase() != Phase::Sharing {
+        if self.phase() != Phase::Sharing || self.audio_trial() {
             return Err(super::station_changed());
         }
         self.state.station_channel.store(0, Ordering::Release);
@@ -1267,6 +1274,24 @@ mod tests {
         }
         assert!(Admission::from_error(&io::Error::other(super::super::ReceptionStalled)).is_none());
         assert!(Admission::from_error(&io::ErrorKind::PermissionDenied.into()).is_none());
+    }
+
+    #[test]
+    fn audio_split_waits_for_discovery_but_never_authorizes_a_live_handoff() -> io::Result<()> {
+        let watch = StationWatch::new(Handoff::AudioTrial).with_station(Some(149));
+        assert_eq!(watch.expected(36, Some(5180))?, Some(5745));
+        assert!(!watch.rejoin_when_idle(36, |_| panic!("trial owns timeout")));
+        assert!(!watch.allows(36, 149));
+        assert!(!watch.allows(36, 36));
+        watch.controller(Some(36));
+        assert!(
+            watch
+                .start("unused")
+                .as_ref()
+                .is_err_and(super::super::is_station_change)
+        );
+        assert_eq!(watch.station_channel(36), 149);
+        Ok(())
     }
 
     #[test]

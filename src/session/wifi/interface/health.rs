@@ -35,6 +35,47 @@ fn station_info(data: &[u8], parent: u32) -> Option<&[u8]> {
     peers.next().is_none().then_some(info)
 }
 
+// Only a fresh, unambiguous station signal above the supplicant's
+// roaming threshold can justify cutting short a network list refresh.
+pub(super) fn strong_station(nl: &Nl80211, parent: u32) -> bool {
+    station_dump(nl, parent)
+        .as_deref()
+        .and_then(|data| station_info(data, parent))
+        .is_some_and(strong_signal)
+}
+
+fn strong_signal(info: &[u8]) -> bool {
+    // NL80211_STA_INFO_INACTIVE_TIME, SIGNAL and SIGNAL_AVG.
+    let Some([Some(idle), Some([current]), average]) = super::netlink::fields(info, [1, 7, 13])
+    else {
+        return false;
+    };
+    let strong = |v: u8| (-64..=-1).contains(&(v as i8));
+    <[u8; 4]>::try_from(idle).is_ok_and(|v| u32::from_ne_bytes(v) < 5000)
+        && strong(*current)
+        && average.is_none_or(|v| matches!(v, [value] if strong(*value)))
+}
+
+#[test]
+fn play_scans_preserve_weak_stale_or_unknown_station_recovery() {
+    let allow = |ms, current: i8, avg: Option<i8>| {
+        let mut info = Attributes::default();
+        info.number(1, ms);
+        info.put(7, &[current as u8]);
+        if let Some(value) = avg {
+            info.put(13, &[value as u8]);
+        }
+        strong_signal(info.bytes())
+    };
+    assert!(allow(128, -59, Some(-58)));
+    assert!(allow(200, -64, None));
+    assert!(!allow(200, -65, Some(-59)));
+    assert!(!allow(200, -50, Some(-65)));
+    assert!(!allow(5000, -55, None));
+    assert!(!allow(0, 0, None));
+    assert!(!strong_signal(&[]));
+}
+
 fn beacon_interval(info: &[u8]) -> Option<u16> {
     let bytes = get(get(info, BSS_PARAM)?, BSS_BEACON_INTERVAL)?;
     let interval = u16::from_ne_bytes(bytes.try_into().ok()?);

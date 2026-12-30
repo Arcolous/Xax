@@ -21,6 +21,156 @@ fn network(primary: u32, center: u8, dbm: i32, age: u32, load: Option<u8>) -> in
 }
 
 #[test]
+fn audio_split_ranks_only_permitted_channels_outside_the_station_block() {
+    let mut history = History::default();
+    let legal = [149, 161, 153, 1, 36, 40, 44, 48];
+    let trials = Default::default();
+    let mut nearby = network(5745, 155, -51, 500, None);
+    assert_eq!(
+        history.split_channel(149, &legal, 100, &nearby, &trials),
+        Some(36)
+    );
+    assert_eq!(
+        history.split_channel(149, &legal[..4], 100, &nearby, &trials),
+        None
+    );
+    nearby.costs[0] = interface::STRONG_AP;
+    assert_eq!(
+        history.split_channel(149, &legal, 100, &nearby, &trials),
+        Some(40)
+    );
+    nearby.utilization[2] = Some(240);
+    assert_eq!(
+        history.split_channel(149, &legal, 100, &nearby, &trials),
+        Some(44)
+    );
+    let score = |loss| Score {
+        loss,
+        feedback: true,
+    };
+    history.update(48, score(30), 90);
+    assert_eq!(
+        history.split_channel(149, &legal, 100, &nearby, &trials),
+        Some(48)
+    );
+    assert_eq!(
+        history.split_channel(149, &legal[..7], 100, &nearby, &trials),
+        Some(44)
+    );
+    history.update(48, score(200), 99);
+    assert_eq!(
+        history.split_channel(149, &legal, 100, &nearby, &trials),
+        Some(44)
+    );
+    assert_eq!(
+        history.split_channel(
+            149,
+            &legal,
+            100,
+            &network(5180, 42, -51, 500, None),
+            &trials
+        ),
+        None
+    );
+}
+
+#[test]
+fn audio_split_learns_without_fixing_a_channel_or_overriding_live_congestion() {
+    use super::super::passive::{SplitOutcome, Trials};
+    let history = History::default();
+    let mut trials = Trials::default();
+    let legal = interface::CHANNELS;
+    let mut nearby = interface::Nearby::default();
+    let pick = |trials: &Trials, nearby: &interface::Nearby| {
+        history.split_channel(149, &legal, 200, nearby, trials)
+    };
+    assert_eq!(pick(&trials, &nearby), Some(36));
+    trials.record(36, SplitOutcome::Poor, 100);
+    assert_eq!(pick(&trials, &nearby), Some(40));
+    trials.record(40, SplitOutcome::Empty, 110);
+    assert_eq!(pick(&trials, &nearby), Some(44));
+    trials.record(48, SplitOutcome::Clean, 120);
+    assert_eq!(pick(&trials, &nearby), Some(48));
+    nearby.costs[6] = interface::STRONG_AP;
+    assert_eq!(pick(&trials, &nearby), Some(44));
+    nearby.utilization[4] = Some(200);
+    nearby.costs[2] = 5;
+    assert_eq!(pick(&trials, &nearby), Some(165));
+}
+
+#[test]
+fn audio_split_uses_fresh_airtime_and_rotates_only_exact_ties() {
+    use super::super::passive::{SplitOutcome, Trials};
+    let history = History::default();
+    let mut trials = Trials::default();
+    let legal = [149, 48, 44, 40, 36, 165];
+    let mut nearby = interface::Nearby::default();
+    let pick = |t, env: &interface::Nearby, trials: &Trials| {
+        history.split_channel(149, &legal, t, env, trials)
+    };
+    // No traffic data, including a driver which reports all zeros.
+    for i in 0..4 {
+        let choice = pick(i * 300, &nearby, &trials);
+        assert_eq!(choice, Some(36 + (i * 4) as u8));
+        nearby.airtime.fill(Some(0));
+        assert_eq!(pick(i * 300 + 299, &nearby, &trials), choice);
+    }
+    nearby.airtime[0] = Some(80);
+    nearby.airtime[2] = Some(60);
+    nearby.airtime[4] = Some(40);
+    nearby.airtime[6] = Some(2);
+    nearby.airtime[11] = Some(120);
+    trials.record(36, SplitOutcome::Clean, 10);
+    for i in 1..8 {
+        assert_eq!(pick(i * 300, &nearby, &trials), Some(48));
+    }
+    nearby.airtime[0] = None;
+    nearby.costs[0] = 3;
+    assert_eq!(pick(300, &nearby, &trials), Some(48));
+    nearby.costs[0] = 0;
+    assert_eq!(pick(300, &nearby, &trials), Some(36));
+    // A missing counter does not make an untested channel quieter
+    // than the channel that reported little activity.
+    assert_eq!(pick(300, &nearby, &Trials::default()), Some(48));
+    trials.record(36, SplitOutcome::Measured(250), 100);
+    trials.record(48, SplitOutcome::Measured(120), 110);
+    assert_eq!(pick(300, &nearby, &trials), Some(48));
+    assert!(!trials.cooling(300));
+    // A measured but imperfect channel remains usable when it is the only option.
+    assert_eq!(
+        history.split_channel(149, &[36], 300, &nearby, &trials),
+        Some(36)
+    );
+}
+
+#[test]
+fn audio_split_never_uses_an_unavailable_or_overlapping_channel_on_generic_radios() {
+    let history = History::default();
+    let trials = Default::default();
+    let nearby = interface::Nearby::default();
+    for mask in 0..(1u16 << interface::CHANNELS.len()) {
+        let legal: Vec<_> = interface::CHANNELS
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &ch)| (mask & (1 << i) != 0).then_some(ch))
+            .collect();
+        for &wifi in &legal {
+            let xbox = history.split_channel(wifi, &legal, u64::from(mask) * 300, &nearby, &trials);
+            let allowed = |&ch: &u8| match wifi {
+                36..=48 => ch >= 149,
+                149..=161 => matches!(ch, 36..=48 | 165),
+                165 => (36..=161).contains(&ch),
+                _ => ch >= 36,
+            };
+            assert_eq!(xbox.is_some(), legal.iter().any(allowed));
+            if let Some(ch) = xbox {
+                assert!(legal.contains(&ch) && allowed(&ch));
+            }
+        }
+    }
+}
+
+#[test]
 fn audio_channels_prefer_clear_spectrum_with_a_previously_healthy_saved_channel() {
     let mut a = Learning::new(Mode::Independent);
     let scan = [161, 149, 153, 157, 1, 36, 40, 44, 48];

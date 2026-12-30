@@ -124,7 +124,7 @@ fn confirmed_saved_channels_override_older_settings_even_without_a_writer() {
 }
 
 pub(super) fn run(
-    mut plan: Plan,
+    plan: Plan,
     name: &str,
     (port, watcher): (&str, Option<&watcher::Watcher>),
     start: Start,
@@ -132,6 +132,67 @@ pub(super) fn run(
     stop: &AtomicBool,
     role: Role<'_>,
 ) -> io::Result<Option<u8>> {
+    let mut service = Service {
+        port,
+        watcher,
+        held: None,
+    };
+    let phy = plan.phy;
+    let parent = plan.parent;
+    let preference = plan.preference.clone();
+    let result = run_once(plan, name, &mut service, start, pause, stop, role);
+    // Keep the station guard across this one retry. Dropping it can
+    // otherwise take Wi-Fi back to 6 GHz and force another roam.
+    let Some((wifi, connection)) = service.held.as_mut() else {
+        return result;
+    };
+    roam::wait_for_removal(phy)?;
+    if stop.load(Ordering::Relaxed)
+        || Path::new(power::SLEEP).is_dir()
+        || crate::watch::dongle_present(&usb::adapters()?)
+    {
+        return Ok(None);
+    }
+    if !connection.same_station()? {
+        return Err(station_changed());
+    }
+    let mut retry = Plan::inspect(name, Mode::Share, false).inspect_err(|e| {
+        if reception_stalled(e) || is_station_change(e) {
+            connection.suppress_return();
+        }
+    })?;
+    if retry.phy != phy || retry.parent != parent || !retry.direct_share(*wifi) {
+        return Err(station_changed());
+    }
+    retry.preference = preference;
+    println!("Falling back to shared Wi-Fi channel {wifi}.");
+    run_once(
+        retry,
+        name,
+        &mut service,
+        start,
+        pause,
+        stop,
+        Role::Supplement,
+    )
+}
+
+struct Service<'a> {
+    port: &'a str,
+    watcher: Option<&'a watcher::Watcher>,
+    held: Option<(u8, roam::SharedConnection)>,
+}
+
+fn run_once(
+    mut plan: Plan,
+    name: &str,
+    service: &mut Service<'_>,
+    start: Start,
+    pause: bool,
+    stop: &AtomicBool,
+    role: Role<'_>,
+) -> io::Result<Option<u8>> {
+    let (port, watcher) = (service.port, service.watcher);
     // Explicit --saved borrows an identity read-only. Automatic mode
     // owns the selected profile under the same reservation as a receiver.
     let native = plan.mac;
@@ -229,7 +290,11 @@ pub(super) fn run(
     if cancelled() {
         return Ok(None);
     }
-    shared = plan.prepare_share(name)?;
+    shared = match service.held.take() {
+        Some((_, connection)) if connection.same_station()? => Some(connection),
+        Some(_) => return Err(station_changed()),
+        None => plan.prepare_share(name)?,
+    };
     if cancelled() {
         return Ok(None);
     }
@@ -251,11 +316,35 @@ pub(super) fn run(
         }
         eprintln!("Saved Wi-Fi role unavailable ({e}). Using the current plan.");
     }
+    let wifi = plan.scan[0];
+    let split = plan.allow_audio_split
+        && start == Start::Automatic
+        && matches!(role, Role::Supplement)
+        && stalled.is_none()
+        && !bonds.paired().is_empty()
+        && plan
+            .history
+            .as_ref()
+            .is_some_and(|h| h.trials(wifi).is_some())
+        && plan.try_audio_split(|plan, channels, scan| {
+            audio_channels::split_channel(plan, &bonds, native, channels, scan)
+        });
+    // A two-frequency session must neither use nor overwrite ordinary
+    // role, delivery, timing or independent audio profiles.
+    let mut split_history = None;
+    let (cache, preferred, cooling) = if split {
+        split_history = plan.history.take();
+        (None, Vec::new(), Vec::new())
+    } else {
+        (cache, preferred, cooling)
+    };
+    let policy = plan.setup.policy;
     let channel = match mode {
-        Mode::Share if !start.read_only() => Some(saved::Channel::load(&bonds, native)),
+        Mode::Share if !start.read_only() && !split => Some(saved::Channel::load(&bonds, native)),
         _ => saved,
     };
-    let recover = policy.wake_recovery && !pinned && !matches!(mode, Mode::Receiver { .. });
+    let recover =
+        policy.wake_recovery && !pinned && !split && !matches!(mode, Mode::Receiver { .. });
     let cold = recover
         && matches!(start, Start::Saved | Start::Automatic)
         && std::env::var("XAX_WIFI_COLD_TIMING").as_deref() == Ok("1");
@@ -274,8 +363,11 @@ pub(super) fn run(
         reconnect = Some(ReconnectChannel::Confirmed);
     }
     let previous_channel = plan.scan[0];
-    let (audio_channels, audio) =
-        audio_channels::Learning::open(&mut plan, start, &bonds, native, reconnect);
+    let (audio_channels, audio) = if split {
+        (None, None)
+    } else {
+        audio_channels::Learning::open(&mut plan, start, &bonds, native, reconnect)
+    };
     let audio_fallback = (plan.scan[0] != previous_channel).then_some(previous_channel);
     let saved = (!start.read_only() && (channel.is_some() || cache.is_some() || timings.is_some()))
         .then(|| saved::Writer {
@@ -298,7 +390,9 @@ pub(super) fn run(
     let yield_card = || -> io::Result<bool> {
         Ok(cancelled() || (supplement && crate::watch::dongle_present(&usb::adapters()?)))
     };
-    let (interfaces, scan, go) = if adapt.role || adapt.channel || audio_fallback.is_some() {
+    let (interfaces, scan, go) = if !split
+        && (adapt.role || adapt.channel || audio_fallback.is_some())
+    {
         if yield_card()? {
             return Ok(None);
         }
@@ -316,9 +410,26 @@ pub(super) fn run(
             other => other?,
         }
     } else {
+        if split && yield_card()? {
+            return Ok(None);
+        }
         let scan = plan.scan.clone();
         let go = plan.is_go();
-        (plan.start()?, scan, go)
+        let interfaces = match plan.start() {
+            Err(e) if split && (interface::rejection(&e).is_some() || is_shared_fallback(&e)) => {
+                if let Some(history) = &mut split_history {
+                    history.remember_split(wifi, scan[0], passive::SplitOutcome::Refused);
+                }
+                service.held = shared.take().map(|connection| (wifi, connection));
+                return Err(if is_shared_fallback(&e) {
+                    e
+                } else {
+                    shared_fallback(e)
+                });
+            }
+            other => other?,
+        };
+        (interfaces, scan, go)
     };
     let channel = scan[0];
     let io = socket::Socket::bind(interfaces, mac)?;
@@ -374,6 +485,10 @@ pub(super) fn run(
         opt.audio_change(previous, channel, now);
     }
     let mut trial = (start == Start::TestWake).then(|| wake::Trial::new(now));
+    let mut split_watch = split.then(|| {
+        let shared = split_history.as_ref().and_then(|h| h.baseline(wifi));
+        audio_channels::SplitWatch::new(now, shared)
+    });
     session.read_only = start.read_only();
     if shared_radio && trial.is_none() {
         session.passive = Some(crate::session::channels::Passive::default());
@@ -419,6 +534,10 @@ pub(super) fn run(
     let diagnostics = watcher.map(|w| &w.diagnostics).or(receiver_pause.as_ref());
     let receiver = matches!(role, Role::Receiver(..));
     let result = channels.guard(role, saved, &mut shared, |guard| {
+        // Foreground and diagnostic runs can also use Role::Supplement.
+        guard
+            .protect_scans
+            .store(start == Start::Automatic, Ordering::Relaxed);
         if let Some(service) = watcher {
             service.live();
         }
@@ -436,6 +555,9 @@ pub(super) fn run(
             }) {
                 return Ok(true);
             }
+            if let Some(watch) = &mut split_watch {
+                watch.check(s, now)?;
+            }
             match &mut trial {
                 Some(test) => test.observe(s, now),
                 None => Ok(false),
@@ -450,7 +572,19 @@ pub(super) fn run(
     });
     let release = session.r.close_reply_station();
     let outputs_safe = release.is_ok();
-    let result = result.and(release);
+    let result = if split && result.as_ref().is_err_and(is_shared_fallback) {
+        if outputs_safe {
+            service.held = shared.take().map(|connection| (wifi, connection));
+        }
+        release.and(result)
+    } else {
+        result.and(release)
+    };
+    if let (Some(history), Some(watch)) = (&mut split_history, &split_watch)
+        && let Some(outcome) = watch.outcome(&result)
+    {
+        history.remember_split(wifi, channel, outcome);
+    }
     session.r.io.report_timing();
     if shared_mode {
         // The station guard owns the wait if it has settings to restore.

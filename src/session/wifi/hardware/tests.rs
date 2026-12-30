@@ -11,6 +11,7 @@ pub const FULL_TX: TxCapabilities = TxCapabilities {
     stereo_rates: [true; 2],
     stereo_18_5ghz: true,
     stereo_36_5ghz: true,
+    stereo_54_5ghz: true,
 };
 
 // Feed the production selector in the controller and sharing simulations.

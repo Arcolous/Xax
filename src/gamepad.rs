@@ -268,8 +268,8 @@ impl MotorCycle {
 const STICK_DEADZONE: i32 = 8000;
 const TRIGGER_DEADZONE: i32 = 30;
 
-// Sampled only during guided diagnostics. Exclude independently delivered
-// Guide, Share, paddle and profile events from evidence of primary input.
+// Main report axes and buttons for diagnostics and the idle check.
+// Guide, Share and paddle events can arrive independently.
 #[derive(Default)]
 pub(super) struct MainControls {
     buttons: [bool; BUTTONS.len()],
@@ -790,6 +790,16 @@ impl Pad {
         self.state.recent(now)
     }
 
+    // A held control need not generate repeat reports. A wheel or
+    // flight control has no universal resting position.
+    pub(crate) fn idle_for_handoff(&self, since: Instant) -> bool {
+        self.profile.layout == Layout::Gamepad
+            && self.cycle.is_none()
+            && self.last_activity().is_none_or(|at| at < since)
+            && self.state.held.iter().next().is_none()
+            && !self.main_controls().changed(&MainControls::default())
+    }
+
     pub fn auxiliary(&mut self, input: AuxiliaryInput) -> io::Result<()> {
         self.events.clear();
         input.append(&mut self.events);
@@ -1023,6 +1033,25 @@ pub(crate) mod tests {
         fresh.restore(replacement.into_recovery().1)?;
         assert!(fresh.take_events().is_empty());
         assert!(fresh.last_activity().is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn idle_for_handoff_checks_held_controls_and_short_taps_between_samples() -> io::Result<()> {
+        let profile = crate::metadata::profile(&crate::metadata::SAMPLE, (0, 0), (1, 0)).unwrap();
+        let mut pad = Pad::recording(profile);
+        for (offset, value) in [(0, 16), (1, 1), (2, 90), (9, 128)] {
+            let before = Instant::now();
+            let mut pressed = [0; 14];
+            pressed[offset] = value;
+            pad.input(0x20, &pressed)?;
+            assert!(!pad.idle_for_handoff(before + Duration::from_secs(90)));
+            pad.input(0x20, &[0; 14])?;
+            assert!(!pad.idle_for_handoff(before));
+            assert!(pad.idle_for_handoff(Instant::now() + Duration::from_secs(1)));
+        }
+        pad.auxiliary(AuxiliaryInput::Guide(true))?;
+        assert!(!pad.idle_for_handoff(Instant::now() + Duration::from_secs(90)));
         Ok(())
     }
 

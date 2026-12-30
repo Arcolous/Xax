@@ -33,6 +33,7 @@ pub(super) fn tx_capabilities(data: &[u8]) -> TxCapabilities {
         stereo_rates,
         stereo_18_5ghz: stereo_rates[1] && advertised_rate(data, LOWER_RATE)[1] == Some(true),
         stereo_36_5ghz: stereo_rates[1] && advertised_rate(data, HIGHER_RATE)[1] == Some(true),
+        stereo_54_5ghz: stereo_rates[1] && advertised_rate(data, HIGHEST_RATE)[1] == Some(true),
     }
 }
 
@@ -74,6 +75,28 @@ pub(super) enum SharedStart {
 }
 
 impl Radio<'_> {
+    pub(super) fn audio_split_channel(self, station: u8, xbox: u8) -> bool {
+        super::super::audio_channels::outside_station_block(station, xbox)
+            && self.channels.contains(&xbox)
+            && self.audio_split_supported(station)
+    }
+
+    // A trial needs a legal shared fallback on the original primary.
+    // Require an unambiguous 20/40/80 MHz station and a second GO
+    // context with no beacon interval restriction. Do not infer that
+    // two per-radio combinations can be used simultaneously.
+    pub(super) fn audio_split_supported(self, station: u8) -> bool {
+        self.channels.contains(&station)
+            && get(self.station, MLO_LINKS).is_none()
+            && number(self.station, FREQ) == Some(frequency(station))
+            && matches!(number(self.station, WIDTH), Some(0..=3))
+            && !self.multi()
+            && self.concurrent(P2P_GO)
+            && ModeSupport::for_role(self, Mode::Share, P2P_GO)
+                .check()
+                .is_ok()
+    }
+
     // An existing 5 GHz station can stay on a NO_IR channel. Only a GO
     // with two independent channel contexts may start elsewhere. Apply
     // the same hardware exclusions as a live two-channel handoff.
@@ -636,6 +659,10 @@ pub(super) mod tests {
         assert!(!tx_capabilities(phy.bytes()).stereo_36_5ghz);
         band(&mut phy, 1, 360);
         assert!(tx_capabilities(phy.bytes()).stereo_36_5ghz);
+        band(&mut phy, 0, 540);
+        assert!(!tx_capabilities(phy.bytes()).stereo_54_5ghz);
+        band(&mut phy, 1, 540);
+        assert!(tx_capabilities(phy.bytes()).stereo_54_5ghz);
         assert_eq!(
             Support::select(DEDICATED, tx)[pairing::band(6)],
             Support::ApOnly
@@ -949,6 +976,87 @@ pub(super) mod tests {
                 ModeSupport::read(profile(phy.bytes()), mode, SharedRole::Automatic).unavailable(),
                 Some("missing monitor mode")
             );
+        }
+    }
+
+    #[test]
+    fn audio_split_requires_two_go_contexts_monitor_and_legal_shared_fallback() {
+        let eligible = |count, width, flags: &[u16], roles: &[u32], extra: Option<u16>| {
+            let go = combination(&[(1, &[STATION]), (1, &[P2P_GO])], 2, count);
+            let mut phy = advertise(radio(&[&go], true), roles, None);
+            add_channel(&mut phy, 149, flags);
+            add_channel(&mut phy, 36, &[]);
+            let mut station = Attributes::default();
+            station.number(FREQ, frequency(149));
+            station.number(WIDTH, width);
+            if let Some(kind) = extra {
+                if kind == MLO_LINKS {
+                    station.put(kind, &[]);
+                } else {
+                    phy.put(kind, &[]);
+                }
+            }
+            let view = Radio {
+                data: phy.bytes(),
+                station: station.bytes(),
+                channels: &permitted_channels(phy.bytes()),
+            };
+            assert!(!view.audio_split_supported(153));
+            assert!(!view.audio_split_supported(36));
+            view.audio_split_supported(149)
+        };
+        let roles = &[STATION, P2P_GO, MONITOR];
+        assert!(eligible(2, 3, &[], roles, None));
+        assert!(!eligible(1, 3, &[], roles, None));
+        assert!(!eligible(2, 3, &[], &[STATION, AP, MONITOR], None));
+        assert!(!eligible(2, 3, &[], &[STATION, P2P_GO], None));
+        for kind in [
+            MLO_LINKS,
+            combinations::WIPHY_RADIOS,
+            combinations::WIPHY_INTERFACE_COMBINATIONS,
+        ] {
+            assert!(!eligible(2, 3, &[], roles, Some(kind)));
+        }
+        for flag in [2, 3, 5, 16] {
+            assert!(!eligible(2, 3, &[flag], roles, None));
+        }
+        for width in [4, 5, 6, 13, 255] {
+            assert!(!eligible(2, width, &[], roles, None));
+        }
+    }
+
+    #[test]
+    fn audio_split_rechecks_both_channels_and_never_borrows_ap_concurrency() {
+        let ap = combination(&[(1, &[STATION]), (1, &[AP])], 2, 2);
+        let mut station = Attributes::default();
+        station.number(FREQ, frequency(44));
+        station.number(WIDTH, 3);
+        for contexts in [1, 2] {
+            let go = combination(&[(1, &[STATION]), (1, &[P2P_GO])], 2, contexts);
+            for flag in [None, Some(2), Some(3), Some(5), Some(16)] {
+                let mut phy = advertise(
+                    radio(&[&go, &ap], true),
+                    &[STATION, AP, P2P_GO, MONITOR],
+                    None,
+                );
+                add_channel(&mut phy, 44, &[]);
+                add_channel(&mut phy, 36, &[]);
+                add_channel(&mut phy, 1, &[]);
+                add_channel(&mut phy, 153, flag.as_slice());
+                let view = Radio {
+                    data: phy.bytes(),
+                    station: station.bytes(),
+                    channels: &permitted_channels(phy.bytes()),
+                };
+                assert!(!view.audio_split_channel(44, 36));
+                assert!(!view.audio_split_channel(44, 44));
+                assert!(!view.audio_split_channel(44, 1));
+                assert!(!view.audio_split_channel(44, 149));
+                assert_eq!(
+                    view.audio_split_channel(44, 153),
+                    contexts == 2 && flag.is_none()
+                );
+            }
         }
     }
 

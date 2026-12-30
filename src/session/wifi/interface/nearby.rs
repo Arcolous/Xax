@@ -21,6 +21,8 @@ pub(in crate::session::wifi) struct Nearby {
     // Highest advertised utilization among the overlapping networks.
     // A missing report is not evidence of an idle channel.
     pub utilization: [Option<u8>; CHANNELS.len()],
+    // Optional driver counters for the startup scan only, in 1/255 units.
+    pub airtime: [Option<u8>; CHANNELS.len()],
     // Sum signal weights for ranking, but only link channels that were
     // actually covered by the same strong, wide BSS.
     wide: [u16; CHANNELS.len()],

@@ -42,6 +42,7 @@ fn busctl_bytes(args: &[&str]) -> io::Result<Zeroizing<Vec<u8>>> {
         let action = match args.first() {
             Some(&"set-property") => "update the temporary network setting",
             Some(&"call") if args.get(4) == Some(&"Roam") => "request the Wi-Fi roam",
+            Some(&"call") if args.get(4) == Some(&"AbortScan") => "stop the Wi-Fi list refresh",
             _ => "check the active Wi-Fi connection",
         };
         return Err(io::Error::other(format!(
@@ -719,6 +720,10 @@ pub(super) struct SharedConnection {
 }
 
 impl SharedConnection {
+    pub fn same_station(&self) -> io::Result<bool> {
+        self.changes.same_station(&self.name)
+    }
+
     pub fn start(
         name: &str,
         parent: u32,
@@ -940,6 +945,57 @@ impl SharedConnection {
         Ok(())
     }
 
+    // Only the supplicant that owns this activation can interrupt its
+    // current scan. Never issue a radio-wide abort on a connected card.
+    pub fn stop_refresh(&self, still_playing: impl FnOnce() -> bool) -> io::Result<bool> {
+        if !self.changes.same_station(&self.name)? {
+            return Ok(false);
+        }
+        let current;
+        let network = match self
+            .changes
+            .bgscan
+            .as_ref()
+            .or(self.changes.network.as_ref())
+        {
+            Some(network) => network,
+            None => {
+                current = Network::active(&self.name)?;
+                &current
+            }
+        };
+        // Multi-AP networks use the deferred policy. A single-AP
+        // NetworkManager connection can already have this interval.
+        if !network.matches(false)?
+            || !network.has_scan(PLAY_SCAN)?
+            || busctl(&[
+                "get-property",
+                &network.owner,
+                &network.interface,
+                IFACE,
+                "State",
+            ])? != r#"s "completed""#
+            || busctl(&[
+                "get-property",
+                &network.owner,
+                &network.interface,
+                IFACE,
+                "Scanning",
+            ])? != "b true"
+            || !still_playing()
+        {
+            return Ok(false);
+        }
+        busctl(&[
+            "call",
+            &network.owner,
+            &network.interface,
+            IFACE,
+            "AbortScan",
+        ])?;
+        Ok(true)
+    }
+
     fn move_to(&self, network: &Network, bssid: &str, source: Option<&str>) -> io::Result<Landing> {
         busctl(&[
             "call",
@@ -1153,17 +1209,34 @@ mod tests {
         assert!(network.has_scan(PLAY_SCAN)?);
         let state: Changes = serde_json::from_slice(&fs::read(&file)?)?;
         assert!(state.bgscan.is_some() && state.network.is_none());
+        // Only a live refresh on this activation, with play still active,
+        // may be cancelled. A missing AbortScan must leave bgscan usable.
+        assert!(!shared.stop_refresh(|| true)?);
+        fs::write("/tmp/list-refresh", "")?;
+        fs::write("/tmp/associating", "")?;
+        assert!(!shared.stop_refresh(|| true)?);
+        assert!(!shared.stop_refresh(|| false)?);
+        fs::write("/tmp/no-abort", "")?;
+        assert!(shared.stop_refresh(|| true).is_err());
+        fs::remove_file("/tmp/no-abort")?;
+        assert!(network.has_scan(PLAY_SCAN)?);
+        assert!(shared.stop_refresh(|| true)?);
+        assert!(!shared.stop_refresh(|| true)?);
+        fs::write("/tmp/list-refresh", "")?;
         // Recheck only the known default on the original connection. The
         // simulated supplicant rejects redundant writes of the play value.
         shared.set_playing(true)?;
         fs::write("/tmp/bgscan", "simple:10:-80:90")?;
         shared.set_playing(true)?;
         assert!(network.has_scan("simple:10:-80:90")?);
-        fs::write("/tmp/bgscan", NORMAL_SCAN)?;
+        assert!(!shared.stop_refresh(|| true)?);
+        fs::write("/tmp/bgscan", PLAY_SCAN)?;
         fs::write(
             "/tmp/activation",
             "/org/freedesktop/NetworkManager/ActiveConnection/12",
         )?;
+        assert!(!shared.stop_refresh(|| true)?);
+        fs::write("/tmp/bgscan", NORMAL_SCAN)?;
         shared.set_playing(true)?;
         assert!(network.has_scan(NORMAL_SCAN)?);
         fs::write("/tmp/activation", &state.activation)?;
@@ -1175,6 +1248,10 @@ mod tests {
         fs::remove_file("/tmp/reject-scan")?;
         shared.set_playing(false)?;
         assert!(network.has_scan(NORMAL_SCAN)?);
+        assert!(!shared.stop_refresh(|| true)?);
+        assert_eq!(fs::read_to_string("/tmp/play-aborts")?, "abort\n");
+        fs::remove_file("/tmp/list-refresh")?;
+        fs::remove_file("/tmp/completions")?;
         shared.set_playing(true)?;
         shared.prepare_wake()?;
         assert!(network.has_scan(NORMAL_SCAN)?);
@@ -1535,7 +1612,7 @@ mod tests {
         };
         let close = rows(neighbor);
         assert_eq!(choose(&close, &history, 0)?, 44);
-        history.remember(36, Stable);
+        history.remember(36, Stable, None);
         assert_eq!(choose(&close, &history, 0)?, 36);
         // A change of destination must also carry the role that made it
         // eligible. History must never promote an incompatible radio.
@@ -1573,9 +1650,9 @@ mod tests {
         }
         assert_eq!(choose(&close.replace("413AFF", "414AFF"), &history, 0)?, 44);
         assert!(choose(&close.replace("6135", "5220"), &history, 0).is_err());
-        history.remember(44, Stable);
+        history.remember(44, Stable, None);
         assert_eq!(choose(&close, &history, 0)?, 44);
-        history.remember(44, Degraded);
+        history.remember(44, Degraded, None);
         assert_eq!(choose(&close, &history, 0)?, 36);
         // Probes and the normal channel/signal checks are independent of history.
         assert_eq!(

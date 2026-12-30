@@ -5,6 +5,25 @@ use super::*;
 pub(super) use fixture::add_channel;
 
 #[test]
+fn voice_queue_changes_only_the_xbox_interfaces_voice_category() {
+    for (balanced, txop, min, max, aifs) in [(true, 0u16, 7u16, 15u16, 3u8), (false, 47, 3, 7, 2)] {
+        let request = voice_queue(73, balanced);
+        let data = request.bytes();
+        assert_eq!(attributes(data).count(), 2);
+        assert_eq!(number(data, IFINDEX), Some(73));
+        let queues = get(data, 37).unwrap();
+        assert_eq!(attributes(queues).count(), 1);
+        let voice = get(queues, 1).unwrap();
+        assert_eq!(attributes(voice).count(), 5);
+        assert_eq!(get(voice, 1), Some([0].as_slice()));
+        assert_eq!(get(voice, 2), Some(txop.to_ne_bytes().as_slice()));
+        assert_eq!(get(voice, 3), Some(min.to_ne_bytes().as_slice()));
+        assert_eq!(get(voice, 4), Some(max.to_ne_bytes().as_slice()));
+        assert_eq!(get(voice, 5), Some([aifs].as_slice()));
+    }
+}
+
+#[test]
 fn scan_timing_retries_each_transition_once_and_handles_cancellation() {
     let mut timing = ScanTiming::default();
     let mut attempts = Vec::new();

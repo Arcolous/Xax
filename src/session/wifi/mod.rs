@@ -38,6 +38,7 @@ mod stations;
 mod tests;
 mod timing;
 mod toggle;
+mod voice;
 mod wake;
 mod watcher;
 
@@ -86,18 +87,38 @@ pub(crate) fn reception_stalled(error: &io::Error) -> bool {
 // An expected change of station state starts a new plan. It must never
 // suppress the new connection as a failed attempt to share it.
 #[derive(Debug)]
-struct StationChanged;
+enum StationChanged {
+    Changed,
+    SharedFallback,
+}
 
 impl std::fmt::Display for StationChanged {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("Wi-Fi connection changed. Rechecking the station")
+        f.write_str(match self {
+            Self::Changed => "Wi-Fi connection changed. Rechecking the station",
+            Self::SharedFallback => "Rechecking Wi-Fi for shared-channel fallback",
+        })
     }
 }
 
 impl std::error::Error for StationChanged {}
 
 fn station_changed() -> io::Error {
-    io::Error::other(StationChanged)
+    io::Error::other(StationChanged::Changed)
+}
+
+fn shared_fallback(reason: impl std::fmt::Display) -> io::Error {
+    eprintln!("Ending separate-channel trial: {reason}.");
+    io::Error::other(StationChanged::SharedFallback)
+}
+
+fn is_shared_fallback(error: &io::Error) -> bool {
+    matches!(
+        error
+            .get_ref()
+            .and_then(|e| e.downcast_ref::<StationChanged>()),
+        Some(StationChanged::SharedFallback)
+    )
 }
 
 fn is_station_change(error: &io::Error) -> bool {
@@ -135,6 +156,22 @@ enum PlaybackRate {
     Normal,
     Lower,
     Higher,
+    Highest,
+}
+
+// Shared and Balanced require the same measured single-controller
+// configuration. Only Balanced has changed the private voice queue.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PlaybackQueue {
+    Standard,
+    Shared,
+    Balanced,
+}
+
+#[derive(Default)]
+struct PlaybackSettings {
+    rate: PlaybackRate,
+    voice: Option<status::AudioDelivery>,
 }
 
 // The hardware boundary also permits deterministic controller tests with
@@ -193,6 +230,14 @@ struct SetupRetry {
     late: bool,
 }
 
+// Some original Xbox One pads need two reassociations following a
+// single power-on. Carry the original deadline across both attempts.
+#[derive(Clone, Copy)]
+struct Rejoin {
+    until: Instant,
+    remaining: u8,
+}
+
 struct Wifi<T> {
     mac: Mac,
     scan: Vec<u8>,
@@ -218,6 +263,9 @@ struct Wifi<T> {
     // One retry per saved peer on this radio after a failure to confirm
     // encryption. Never persisted or used for admission.
     setup_retry: BTreeMap<Mac, SetupRetry>,
+    // A failed power-on can be followed by a reassociation instead of
+    // a new association. Keep no slot, command, key or timing prediction.
+    rejoins: BTreeMap<Mac, Rejoin>,
     trial_play: calibration::Play,
     defer_elite_poll: bool,
     target: Option<Mac>,
@@ -269,6 +317,7 @@ impl<T: Air> Wifi<T> {
             profiles: None,
             audio_channels: None,
             setup_retry: BTreeMap::new(),
+            rejoins: BTreeMap::new(),
             trial_play: calibration::Play::default(),
             defer_elite_poll: std::env::var("XAX_WIFI_DEFER_ELITE").as_deref() == Ok("1"),
             target: None,
@@ -311,6 +360,7 @@ impl<T: Air> Wifi<T> {
         };
         let tuned = self.io.tune(channel, pairing, scan)?;
         self.stations.ap_stopped();
+        self.rejoins.clear();
         if let Some(remaining) = tuned.remaining {
             self.scan = remaining;
         }
@@ -323,6 +373,81 @@ impl<T: Air> Wifi<T> {
             self.cancel_audio_trial();
         }
         Ok(())
+    }
+
+    fn association_reply(&mut self, id: u8, peer: Mac, rejoin: Option<Rejoin>) -> io::Result<bool> {
+        step(Step::Association);
+        let channel = self.channel();
+        let mut tx = self
+            .adaptive
+            .as_ref()
+            .filter(|a| a.permissions.delivery)
+            .map(|a| a.select(peer, channel));
+        // A repeat request must leave the existing station and its queues
+        // intact if the response is refused.
+        if let Some(current) = self.peers.get(&id) {
+            tx = current.tx;
+        }
+        let mut delivery = tx.map_or(self.io.policy().delivery, adaptive::Tx::delivery);
+        let playing = self.other_player(peer);
+        match self.stations.admit(&self.io, peer, delivery, playing)? {
+            stations::Admission::Ready => (),
+            stations::Admission::Unsupported
+                if tx == Some(adaptive::Tx::Uapsd) && !self.peers.contains_key(&id) =>
+            {
+                let Some(adaptive) = &mut self.adaptive else {
+                    return Ok(false);
+                };
+                tx = Some(adaptive.station_refused(peer, channel));
+                delivery = ControllerDelivery::HostManaged;
+            }
+            _ => return Ok(false),
+        }
+        let kind = if rejoin.is_some() { 0x30 } else { 0x10 };
+        let sent = self.reply(peer, kind, &wire::ASSOC_RESPONSE);
+        if !matches!(sent, Ok(Some(_))) {
+            // A refused repeat leaves the original station and deadline intact.
+            if !self.peers.contains_key(&id) {
+                self.stations.remove(&self.io, peer)?;
+            }
+            return sent.map(|_| false);
+        }
+        diagnose::milestone(diagnose::Milestone::AssociationReply);
+        // Only a submitted new association replaces the previous window.
+        if let Some(previous) = self.peers.get(&id)
+            && previous.mac == peer
+            && let Some(adaptive) = &mut self.adaptive
+            && let Some(rate) = adaptive.finish_poll_trial(previous, channel)
+        {
+            if delivery != rate.delivery() {
+                // The previous AP station is ours. Release it only after
+                // the new association response was actually submitted.
+                self.stations.remove(&self.io, peer)?;
+                delivery = rate.delivery();
+            }
+            tx = Some(rate);
+        }
+        let mut station = Peer::new(self.mac, peer, delivery);
+        station.rejoin = rejoin;
+        station.tx = tx;
+        // The old slot may be gone before its worker ACK arrives. No
+        // commands on a new association until that same MAC is released.
+        station.route.blocked = self.stations.replies.blocks(peer);
+        self.peers.insert(id, station);
+        // Do not leave even a short prediction armed until the next
+        // housekeeping pass once a second controller has joined.
+        if self.io.policy().wake_recovery && self.peers.len() > 1 {
+            let now = Instant::now();
+            if !self.stations.replies.supported {
+                self.setup_retry.clear();
+            }
+            for (&slot, peer) in &mut self.peers {
+                if !self.stations.replies.supported || peer.learning {
+                    peer.stop_recovery(slot, now);
+                }
+            }
+        }
+        Ok(true)
     }
 
     fn other_player(&self, peer: Mac) -> bool {
@@ -1087,6 +1212,9 @@ impl<T: Air> Wireless for Wifi<T> {
         self.submit_pairing(peer)
     }
     fn reset_pairing(&mut self, opening: bool, candidate: Option<Mac>) -> io::Result<()> {
+        if opening {
+            self.rejoins.clear();
+        }
         // Cancel on opening, even if no packet arrives before expiry or
         // a pending station install completes after the invitation closes.
         if opening && let Some(adaptive) = &mut self.adaptive {
@@ -1103,76 +1231,7 @@ impl<T: Air> Wireless for Wifi<T> {
         self.stations.release_hint(&self.io)
     }
     fn associate(&mut self, id: u8, peer: Mac) -> io::Result<bool> {
-        step(Step::Association);
-        let channel = self.channel();
-        let mut tx = self
-            .adaptive
-            .as_ref()
-            .filter(|a| a.permissions.delivery)
-            .map(|a| a.select(peer, channel));
-        // A repeat request must leave the existing station and its queues
-        // intact if the response is refused.
-        if let Some(current) = self.peers.get(&id) {
-            tx = current.tx;
-        }
-        let mut delivery = tx.map_or(self.io.policy().delivery, adaptive::Tx::delivery);
-        let playing = self.other_player(peer);
-        match self.stations.admit(&self.io, peer, delivery, playing)? {
-            stations::Admission::Ready => (),
-            stations::Admission::Unsupported
-                if tx == Some(adaptive::Tx::Uapsd) && !self.peers.contains_key(&id) =>
-            {
-                let Some(adaptive) = &mut self.adaptive else {
-                    return Ok(false);
-                };
-                tx = Some(adaptive.station_refused(peer, channel));
-                delivery = ControllerDelivery::HostManaged;
-            }
-            _ => return Ok(false),
-        }
-        let sent = self.reply(peer, 0x10, &wire::ASSOC_RESPONSE);
-        if !matches!(sent, Ok(Some(_))) {
-            // A refused repeat leaves the original station and deadline intact.
-            if !self.peers.contains_key(&id) {
-                self.stations.remove(&self.io, peer)?;
-            }
-            return sent.map(|_| false);
-        }
-        diagnose::milestone(diagnose::Milestone::AssociationReply);
-        // Only a submitted new association replaces the previous window.
-        if let Some(previous) = self.peers.get(&id)
-            && previous.mac == peer
-            && let Some(adaptive) = &mut self.adaptive
-            && let Some(rate) = adaptive.finish_poll_trial(previous, channel)
-        {
-            if delivery != rate.delivery() {
-                // The previous AP station is ours. Release it only after
-                // the new association response was actually submitted.
-                self.stations.remove(&self.io, peer)?;
-                delivery = rate.delivery();
-            }
-            tx = Some(rate);
-        }
-        let mut station = Peer::new(self.mac, peer, delivery);
-        station.tx = tx;
-        // The old slot may be gone before its worker ACK arrives. No
-        // commands on a new association until that same MAC is released.
-        station.route.blocked = self.stations.replies.blocks(peer);
-        self.peers.insert(id, station);
-        // Do not leave even a short prediction armed until the next
-        // housekeeping pass once a second controller has joined.
-        if self.io.policy().wake_recovery && self.peers.len() > 1 {
-            let now = Instant::now();
-            if !self.stations.replies.supported {
-                self.setup_retry.clear();
-            }
-            for (&slot, peer) in &mut self.peers {
-                if !self.stations.replies.supported || peer.learning {
-                    peer.stop_recovery(slot, now);
-                }
-            }
-        }
-        Ok(true)
+        self.association_reply(id, peer, None)
     }
     fn disassociate(&self, peer: Mac) -> io::Result<()> {
         // Always finish local teardown even if the peer cannot be notified.
@@ -1195,6 +1254,7 @@ impl<T: Air> Wireless for Wifi<T> {
             profiles.forget(peer);
         }
         self.setup_retry.remove(&peer);
+        self.rejoins.remove(&peer);
         self.stations.invalidate(peer);
         if self
             .delivery
@@ -1445,6 +1505,19 @@ impl<T: Air> Session<'_, Wifi<T>> {
         )
     }
 
+    fn xbox_one_recovery(&self, peer: Mac) -> bool {
+        self.r.shared
+            && !self.r.split
+            && self.r.wake_timing == recovery::Mode::Automatic
+            && self.r.io.policy().xbox_one_recovery
+            && pairing::band(self.r.channel()) == 1
+            && self.can_time_playback()
+            && self
+                .bonds
+                .credential(peer)
+                .is_some_and(|b| (b.vendor, b.product) == (0x045e, 0x02d1))
+    }
+
     fn wifi_frame(
         &mut self,
         frame: Incoming<'_>,
@@ -1515,8 +1588,12 @@ impl<T: Air> Session<'_, Wifi<T>> {
         if matches!(frame.kind, Kind::Pair { .. } | Kind::Disconnect) {
             self.r.stations.invalidate(peer);
         }
+        if matches!(frame.kind, Kind::Pair { .. } | Kind::Associate { .. }) {
+            self.r.rejoins.remove(&peer);
+        }
         let candidate = self.pair.candidate == Some(peer) && self.bonds.invited(peer, now);
         let invited = candidate && self.clients.existing_slot(peer).is_none();
+        let power_on = matches!(frame.kind, Kind::Associate { power_on: true });
         let event = match frame.kind {
             Kind::Sent(Reply::Pairing(tx), acked)
                 if invited || (acked && candidate && self.r.retry_missed()) =>
@@ -1533,7 +1610,7 @@ impl<T: Air> Session<'_, Wifi<T>> {
                 None
             }
             Kind::Sent(Reply::Playback { sequence, len }, acked) => {
-                if self.can_time_replies()
+                if self.can_time_playback()
                     && self.r.io.policy().observe_stereo()
                     && let Some(id) = self.clients.existing_slot(peer)
                     && let Some(station) = self.r.peers.get_mut(&id)
@@ -1608,13 +1685,36 @@ impl<T: Air> Session<'_, Wifi<T>> {
             // starting over. A management frame never resets the keys, CCMP
             // counters, input device or the deadline for fresh traffic.
             Kind::Reassociate if self.clients.existing_slot(peer).is_some() => {
+                // Management submissions temporarily restore the basic rate.
+                let shared_one = self.xbox_one_recovery(peer) && self.r.io.fast_playback();
                 self.r.reply(peer, 0x30, &wire::ASSOC_RESPONSE)?;
                 if self.can_recover_replies()
                     && let Some(station) = self.r.peers.values_mut().find(|p| p.mac == peer)
                 {
-                    station.reassociation(now);
+                    // During stereo a brief gap can prompt a reassociation
+                    // while the direct route still carries fresh reports.
+                    // Keep a proven path until the normal silence cutoff.
+                    if !(shared_one && station.route.shared_stereo && station.route.confirmed) {
+                        station.reassociation(now);
+                    }
                 }
                 None
+            }
+            // On a busy shared MT7922 an original Xbox One can leave just
+            // after the association response, then ask to rejoin in the
+            // next few seconds. A saved address alone is insufficient.
+            Kind::Reassociate => {
+                let dispatch = Instant::now();
+                if let Some(mut retry) = self.r.rejoins.remove(&peer)
+                    && now.max(dispatch) < retry.until
+                    && self.xbox_one_recovery(peer)
+                {
+                    retry.remaining -= 1;
+                    self.accept_association(peer, now, dispatch, |r, id, mac| {
+                        r.association_reply(id, mac, Some(retry))
+                    })?;
+                }
+                return Ok(());
             }
             Kind::Probe
                 if self
@@ -1643,6 +1743,23 @@ impl<T: Air> Session<'_, Wifi<T>> {
             _ => self.receive_wifi(frame, cookie, now)?,
         };
         if let Some(event) = event {
+            if let Event::Disassociate(id, _) = event
+                && let Some(p) = self.r.peers.get(&id)
+                && let Some(retry) = p.rejoin
+                && now < retry.until
+                && retry.remaining > 0
+                && p.setup
+                && p.polls <= 1
+                && p.no_setup_data()
+                && p.delivery == ControllerDelivery::HostManaged
+                && self.xbox_one_recovery(peer)
+                && let Some(c) = self.clients.matched(id, peer, now)
+                && matches!(c.link, super::Link::Open { .. })
+                && c.endpoints.is_empty()
+                && now.saturating_duration_since(c.last_association) < Duration::from_millis(80)
+            {
+                self.r.rejoins.insert(peer, retry);
+            }
             let resync = matches!(event, Event::Disassociate(..))
                 && self
                     .start_resync(peer, now, pairing::ResyncTrigger::LinkLost)
@@ -1661,6 +1778,17 @@ impl<T: Air> Session<'_, Wifi<T>> {
                 None
             };
             self.handle(Some(event), now)?;
+            if power_on
+                && self.xbox_one_recovery(peer)
+                && let Some(id) = self.clients.existing_slot(peer)
+                && self.clients.0[&id].last_association == now
+                && let Some(p) = self.r.peers.get_mut(&id)
+            {
+                p.rejoin = Some(Rejoin {
+                    until: now + Duration::from_secs(4),
+                    remaining: 2,
+                });
+            }
             if let Some((id, seq, previous, count)) = sample
                 && let Some(client) = self.clients.0.get(&id)
                 && client.rx_stats.report_count() > count
@@ -1718,18 +1846,19 @@ impl<T: Air> Session<'_, Wifi<T>> {
 
     // Changing the Xbox AP's basic rate affects every playback packet.
     // Require just one playing endpoint and no competing setup exchanges.
-    fn playback_rate(&mut self, now: Instant) -> PlaybackRate {
+    fn playback_settings(&mut self, now: Instant, balanced: bool) -> PlaybackSettings {
         let Some(current) = self.r.io.adjustable_rate() else {
-            return PlaybackRate::Normal;
+            return PlaybackSettings::default();
         };
         let policy = self.r.io.policy();
-        let allow_lower = policy.stereo_18_5ghz && self.r.peers.len() == 1;
+        let one_peer = self.r.peers.len() == 1;
+        let allow_lower = policy.stereo_18_5ghz && one_peer;
         if !(allow_lower || policy.stereo_36_5ghz)
             || pairing::band(self.r.channel()) != 1
-            || !self.can_time_replies()
+            || !self.can_time_playback()
             || self.r.peers.values().any(|p| p.setup)
         {
-            return PlaybackRate::Normal;
+            return PlaybackSettings::default();
         }
         let mut streams = self.clients.0.iter().flat_map(|(id, c)| {
             c.endpoints.iter().filter_map(move |(index, ep)| {
@@ -1739,7 +1868,7 @@ impl<T: Air> Session<'_, Wifi<T>> {
             })
         });
         let Some((id, client, index, audio)) = streams.next() else {
-            return PlaybackRate::Normal;
+            return PlaybackSettings::default();
         };
         if streams.next().is_none()
             && client.connected()
@@ -1751,9 +1880,24 @@ impl<T: Air> Session<'_, Wifi<T>> {
                 .stereo_36_5ghz
                 .then(|| client.rx_stats.recent_dbm(now, crate::audio::INTERVAL * 9))
                 .flatten();
-            return peer.playback_rate(now, current, allow_lower, signal);
+            let solo = policy.stereo_txq_5ghz
+                && self.r.shared
+                && !self.r.split
+                && one_peer
+                && peer.delivery == ControllerDelivery::HostManaged;
+            let queue = if !solo {
+                PlaybackQueue::Standard
+            } else if balanced {
+                PlaybackQueue::Balanced
+            } else {
+                PlaybackQueue::Shared
+            };
+            return PlaybackSettings {
+                rate: peer.playback_rate(now, current, allow_lower, signal, queue),
+                voice: solo.then(|| peer.audio.get()),
+            };
         }
-        PlaybackRate::Normal
+        PlaybackSettings::default()
     }
 
     fn service_playback(&mut self, now: Instant) -> io::Result<Option<Instant>> {
@@ -1762,7 +1906,7 @@ impl<T: Air> Session<'_, Wifi<T>> {
         }
         let mut next: Option<Instant> = None;
         let multiple = self.r.peers.len() > 1;
-        let enabled = self.can_time_replies();
+        let enabled = self.can_time_playback();
         let joining = multiple && self.r.peers.values().any(|peer| peer.setup);
         for (&id, peer) in &mut self.r.peers {
             let Some(index) = peer.stereo_endpoint() else {
@@ -1799,17 +1943,19 @@ impl<T: Air> Session<'_, Wifi<T>> {
     }
 
     fn can_recover_replies(&self) -> bool {
-        self.can_time_replies() && (self.r.peers.len() == 1 || self.r.stations.replies.supported)
+        !self.r.split
+            && self.can_time_playback()
+            && (self.r.peers.len() == 1 || self.r.stations.replies.supported)
     }
 
     // Stereo feedback does not need a direct station for empty replies.
-    fn can_time_replies(&self) -> bool {
+    fn can_time_playback(&self) -> bool {
         self.r.io.policy().wake_recovery
             && self.r.wake_timing != recovery::Mode::Fixed
             && !self.r.stopping
             && !self.r.diagnostic
             && !self.r.calibrate
-            && !self.r.split
+            && (!self.r.split || self.r.io.policy().split_stereo)
             && self.pair.opened_at.is_none()
             && self.pair.candidate.is_none()
     }
@@ -1828,6 +1974,7 @@ impl<T: Air> Session<'_, Wifi<T>> {
         let direct_only = recover && self.r.peers.len() > 1;
         let channel = recover.then(|| self.r.channel());
         self.r.setup_retry.retain(|_, retry| now < retry.until);
+        self.r.rejoins.retain(|_, retry| now < retry.until);
         for slot in 1..=super::MAX_SLOTS {
             let (Some(peer), Some(client)) =
                 (self.r.peers.get_mut(&slot), self.clients.0.get_mut(&slot))
@@ -2031,6 +2178,7 @@ impl Session<'_, Wifi<socket::Socket>> {
         let mut maintenance = super::Maintenance::start(&self.bonds, None)?;
         let mut next_power = Instant::now();
         let mut next_playback: Option<Instant> = None;
+        let mut voice = voice::Queue::default();
         let mut data = [0; 4096];
         while !stop.load(Ordering::Relaxed) && !guard.ended() {
             let now = Instant::now();
@@ -2120,10 +2268,17 @@ impl Session<'_, Wifi<socket::Socket>> {
             maintenance.poll(&mut self.bonds)?;
             self.tick()?;
             self.service(control.as_deref_mut(), Some(status), Instant::now())?;
-            let rate = self
+            let playback = self
                 .playback_rate_active()
-                .then(|| self.playback_rate(Instant::now()));
-            self.r.io.set_stereo(rate);
+                .then(|| self.playback_settings(Instant::now(), voice.balanced()));
+            voice.update(playback.as_ref().and_then(|p| p.voice), |balanced| {
+                self.r.io.interfaces.stereo_queue(balanced)
+            });
+            // The comparison can revert the queue on this very report.
+            self.r.io.set_stereo(playback.map(|p| match p.rate {
+                PlaybackRate::Highest if !voice.balanced() => PlaybackRate::Normal,
+                rate => rate,
+            }));
             next_playback = self.service_playback(Instant::now())?;
             // Process disconnects, expired invitations and control commands
             // before admitting a peer whose station ACK just arrived.

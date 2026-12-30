@@ -25,20 +25,31 @@ pub(crate) fn is_48khz_stereo_period(bytes: usize) -> bool {
     STEREO_48KHZ.accepts_render(bytes)
 }
 
-// The beginning of the skipped period is the natural continuation of
-// the previous one. Blend it into the next 2 ms of stereo S16LE without
-// changing the packet length, channel balance or the playback clock.
-pub(crate) fn join_stereo(skipped: &[u8], next: &mut [u8]) {
-    const FRAMES: usize = 96;
-    const LAST: i32 = (FRAMES - 1) as i32;
-    let (from, _) = skipped.as_chunks::<2>();
-    let (to, _) = next.as_chunks_mut::<2>();
-    for (i, (&a, b)) in from.iter().zip(to).take(2 * FRAMES).enumerate() {
-        let w = (i / 2) as i32; // Both channels of a frame use the same weight.
-        let prior = i32::from(i16::from_le_bytes(a));
-        let current = i32::from(i16::from_le_bytes(*b));
-        let mixed = (prior * (LAST - w) + current * w) / LAST;
-        *b = (mixed as i16).to_le_bytes();
+// Keep the natural continuation of the last submitted period. Reuse
+// storage from the first discarded packet, even across a burst of cuts.
+#[derive(PartialEq)]
+pub(crate) struct StereoJoin(Vec<u8>);
+
+impl StereoJoin {
+    const FRAMES: usize = 96; // 2 ms of stereo S16LE
+
+    pub(crate) fn new(mut packet: Vec<u8>, start: usize) -> Self {
+        packet.truncate(start + Self::FRAMES * STEREO_48KHZ.frame());
+        packet.drain(..start);
+        Self(packet)
+    }
+
+    pub(crate) fn apply(self, next: &mut [u8]) {
+        const LAST: i32 = (StereoJoin::FRAMES - 1) as i32;
+        let (from, _) = self.0.as_chunks::<2>();
+        let (to, _) = next.as_chunks_mut::<2>();
+        for (i, (&a, b)) in from.iter().zip(to).enumerate() {
+            let w = (i / 2) as i32; // Both channels use the same weight.
+            let prior = i32::from(i16::from_le_bytes(a));
+            let current = i32::from(i16::from_le_bytes(*b));
+            let mixed = (prior * (LAST - w) + current * w) / LAST;
+            *b = (mixed as i16).to_le_bytes();
+        }
     }
 }
 
@@ -322,9 +333,13 @@ impl Audio {
             .then_some(self.next_period)
     }
 
+    pub(crate) fn paused(&self) -> bool {
+        self.state == State::Paused
+    }
+
     // A paused headset can lend the Wi-Fi command path until the next START.
     pub(crate) fn allows_direct_replies(&self) -> bool {
-        self.state == State::Paused || (self.state == State::Streaming && self.selected[1] == 0)
+        self.paused() || (self.state == State::Streaming && self.selected[1] == 0)
     }
 
     pub(crate) fn stereo_playback(&self) -> bool {

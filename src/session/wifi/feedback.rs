@@ -7,13 +7,13 @@ use super::{
     Mac, Reply,
     frames::tx_reply,
     interface::{FRAME_DATA, IFINDEX, WIPHY},
-    netlink::{COOKIE, Nl80211, fields},
+    netlink::{self, COOKIE, Nl80211, fields},
     socket::attach_filter,
 };
 use nix::{
     errno::Errno,
     libc,
-    sys::socket::{self, AddressFamily, NetlinkAddr, SockFlag, SockProtocol, SockType},
+    sys::socket::{self, NetlinkAddr},
 };
 use std::{
     io,
@@ -22,7 +22,6 @@ use std::{
 
 const FRAME_TX_STATUS: u8 = 60;
 const ACK: u16 = 92;
-const NETLINK_ADD_MEMBERSHIP: i32 = 1;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) struct Report {
@@ -43,13 +42,7 @@ pub(super) struct Listener {
 impl Listener {
     pub fn open(nl: &Nl80211, phy: u32, ap: u32, mac: Mac) -> io::Result<Self> {
         let group = nl.mlme.ok_or(io::ErrorKind::Unsupported)?;
-        let fd = socket::socket(
-            AddressFamily::Netlink,
-            SockType::Raw,
-            SockFlag::SOCK_CLOEXEC | SockFlag::SOCK_NONBLOCK,
-            SockProtocol::NetlinkGeneric,
-        )?;
-        socket::bind(fd.as_raw_fd(), &NetlinkAddr::new(0, 0))?;
+        let fd = netlink::listener()?;
         // Do not queue any of the other MLME notifications. BPF reads
         // halfwords in network order, netlink writes in host order.
         use libc::{BPF_ABS, BPF_B, BPF_H, BPF_JEQ, BPF_JMP, BPF_K, BPF_LD, BPF_RET};
@@ -70,16 +63,7 @@ impl Listener {
                 op(BPF_RET | BPF_K, 0, 0),
             ],
         )?;
-        // SAFETY: setsockopt copies this group ID during the call.
-        Errno::result(unsafe {
-            libc::setsockopt(
-                fd.as_raw_fd(),
-                libc::SOL_NETLINK,
-                NETLINK_ADD_MEMBERSHIP,
-                std::ptr::from_ref(&group).cast(),
-                size_of_val(&group) as _,
-            )
-        })?;
+        netlink::subscribe(&fd, group)?;
         Ok(Self {
             fd,
             family: nl.family,

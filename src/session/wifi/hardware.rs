@@ -50,6 +50,8 @@ pub(super) struct TxCapabilities {
     pub stereo_18_5ghz: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub stereo_36_5ghz: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stereo_54_5ghz: bool,
 }
 
 impl TxCapabilities {
@@ -122,9 +124,15 @@ pub(super) struct RadioPolicy {
     pub driver_rate: bool,
     pub wake_recovery: bool,
     pub series_wake_replies: bool,
+    // Shared 5 GHz recovery measured on an original Xbox One (02d1).
+    pub xbox_one_recovery: bool,
     pub fixed_stereo: [bool; 2],
+    // Set only on an admitted, monitored second-channel audio trial.
+    pub split_stereo: bool,
     pub stereo_18_5ghz: bool,
     pub stereo_36_5ghz: bool,
+    // Measured private voice queue and its optional 54 Mb/s rate.
+    pub stereo_txq_5ghz: bool,
     pub prepare_first_pairing: bool,
     pub retry_missed_pairing: bool,
     pub feedback: Feedback,
@@ -155,9 +163,12 @@ impl RadioPolicy {
         driver_rate: false,
         wake_recovery: false,
         series_wake_replies: false,
+        xbox_one_recovery: false,
         fixed_stereo: [false; 2],
+        split_stereo: false,
         stereo_18_5ghz: false,
         stereo_36_5ghz: false,
+        stereo_txq_5ghz: false,
         prepare_first_pairing: false,
         retry_missed_pairing: false,
         feedback: Feedback::MonitorOnly,
@@ -176,9 +187,12 @@ impl RadioPolicy {
         driver_rate: false,
         wake_recovery: true,
         series_wake_replies: false,
+        xbox_one_recovery: false,
         fixed_stereo: [false; 2],
+        split_stereo: false,
         stereo_18_5ghz: false,
         stereo_36_5ghz: false,
+        stereo_txq_5ghz: false,
         prepare_first_pairing: false,
         retry_missed_pairing: false,
         feedback: Feedback::TryNl80211,

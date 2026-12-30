@@ -7,6 +7,7 @@ use super::{CLEAN, POOR, Score, Trial};
 use crate::session::wifi::{
     Bonds, Mac, Mode, Plan, adaptive,
     interface::{CHANNELS, Nearby, STRONG_AP},
+    passive::{SplitOutcome, Trials},
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -57,7 +58,7 @@ impl Rating {
 
 // Only the two complete 80 MHz groups on the Xbox channel list can
 // corroborate one another without width information. 165 is separate.
-fn same_80(a: u8, b: u8) -> bool {
+pub(super) fn same_80(a: u8, b: u8) -> bool {
     matches!((a, b), (36..=48, 36..=48) | (149..=161, 149..=161))
 }
 
@@ -65,6 +66,71 @@ fn same_80(a: u8, b: u8) -> bool {
 pub(in crate::session::wifi) struct History(Vec<Rating>);
 
 impl History {
+    // Keep clear of the whole station block even if the cache omits
+    // channel width. A successful split on this network is stronger
+    // evidence than playback with the station disconnected.
+    pub(in crate::session::wifi) fn split_channel(
+        &self,
+        station: u8,
+        channels: &[u8],
+        now: u64,
+        nearby: &Nearby,
+        trials: &Trials,
+    ) -> Option<u8> {
+        let mut ranked: Vec<_> = CHANNELS
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &ch)| {
+                let cost = nearby.costs[i];
+                if !super::outside_station_block(station, ch)
+                    || !channels.contains(&ch)
+                    || nearby.shares_wide(station, ch)
+                    || cost >= STRONG_AP
+                    || nearby.utilization[i].is_some_and(|load| load >= 192)
+                    || self.block_trouble(ch, now, nearby)
+                {
+                    return None;
+                }
+                let score = self.score(ch, now);
+                let outcome = trials.outcome(ch, now);
+                if score.is_some_and(|s| s.loss > CLEAN)
+                    || matches!(outcome, Some(SplitOutcome::Poor | SplitOutcome::Refused))
+                {
+                    return None;
+                }
+                // Current contention outranks yesterday's clean session.
+                // A brief survey is a hint only. Ignore small variations and
+                // never exclude a channel on driver counters alone.
+                let airtime = nearby.airtime[i].map_or(1, |v| v / 16);
+                let busy =
+                    cost >= 3 || nearby.utilization[i].is_some_and(|v| v >= 128) || airtime >= 2;
+                let playback = match outcome {
+                    Some(SplitOutcome::Clean) => (0, 0),
+                    Some(SplitOutcome::Measured(loss)) => (2, loss),
+                    _ => (1, score.map_or(CLEAN + 1, |s| s.loss)),
+                };
+                // Channel 165 is legal next to the upper 80 MHz block,
+                // but prefer a guard band when equally clear options exist.
+                let adjacent = matches!((station, ch), (149..=161, 165) | (165, 161));
+                let key = (
+                    busy,
+                    playback,
+                    cost,
+                    nearby.utilization[i].unwrap_or(128),
+                    airtime,
+                    outcome == Some(SplitOutcome::Empty),
+                    adjacent,
+                );
+                Some((ch, key))
+            })
+            .collect();
+        // A sparse cache can leave several equally plausible channels.
+        // Rotate exact ties only. Keep a stable choice during short retries.
+        let best = ranked.iter().map(|&(_, key)| key).min()?;
+        ranked.retain(|&(_, key)| key == best);
+        Some(ranked[((now / 300) % ranked.len() as u64) as usize].0)
+    }
+
     fn rating(&self, channel: u8, now: u64) -> Option<&Rating> {
         self.0.iter().find(|r| {
             r.channel == channel && now.checked_sub(r.updated).is_some_and(|age| age < DAY)

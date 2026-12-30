@@ -43,6 +43,7 @@ pub(in crate::session::wifi) struct Plan {
     pub wake: Option<wow::Trigger>,
     pub(super) ap_role: u32,
     pub(super) separate_station: Option<u8>,
+    pub allow_audio_split: bool,
     handoff: nm::Handoff,
     pub tx: TxCapabilities,
 }
@@ -310,6 +311,7 @@ impl Survey {
             wake: None,
             ap_role,
             separate_station: separate.map(|(station, _)| station),
+            allow_audio_split: false,
             handoff,
             tx: self.tx,
         })
@@ -317,6 +319,70 @@ impl Survey {
 }
 
 impl Plan {
+    // Only after normal sharing has settled on a permitted primary.
+    // A pending roam or NO_IR split has its own startup and handoff rules.
+    pub fn try_audio_split(
+        &mut self,
+        choose: impl FnOnce(&Self, &[u8], bool) -> Option<u8>,
+    ) -> bool {
+        let [wifi] = self.scan[..] else { return false };
+        if !self.allow_audio_split || !self.direct_share(wifi) || self.wake.is_some() {
+            return false;
+        }
+        let (Ok(station), Ok(data)) = (query(&self.nl, self.parent), hardware(&self.nl, self.phy))
+        else {
+            return false;
+        };
+        let radio = Radio {
+            data: &data,
+            station: &station,
+            channels: &permitted_channels(&data),
+        };
+        if number(&station, WIPHY) != Some(self.phy)
+            || self
+                .history
+                .as_ref()
+                .is_some_and(|h| Some(h.ssid()) != get(&station, SSID))
+            || !radio.audio_split_supported(wifi)
+        {
+            return false;
+        }
+        let scan = discovery::supported(&data);
+        let Some(channel) =
+            choose(self, radio.channels, scan).filter(|&ch| radio.audio_split_channel(wifi, ch))
+        else {
+            return false;
+        };
+        // A scan or a concurrent roam can replace the network even on
+        // the same primary. Do not apply its predecessor's history.
+        if let Some(history) = &self.history
+            && !query(&self.nl, self.parent).is_ok_and(|current| {
+                get(&current, SSID) == Some(history.ssid())
+                    && number(&current, FREQ) == Some(frequency(wifi))
+                    && number(&current, WIPHY) == Some(self.phy)
+            })
+        {
+            return false;
+        }
+        println!("Trying Xbox Wireless on channel {channel} while Wi-Fi stays on channel {wifi}.");
+        self.separate_station = Some(wifi);
+        self.scan[0] = channel;
+        self.handoff = nm::Handoff::AudioTrial;
+        self.ap_role = P2P_GO;
+        self.setup.policy.split_stereo = true;
+        self.setup.policy.adapt.learn = false;
+        self.setup.adapt.learn = false;
+        self.setup.adapt.role = false;
+        true
+    }
+
+    pub fn direct_share(&self, station: u8) -> bool {
+        self.mode == Mode::Share
+            && self.roam.is_none()
+            && self.separate_station.is_none()
+            && self.scan == [station]
+    }
+
     pub fn inspect(name: &str, mode: Mode, cache_only: bool) -> io::Result<Self> {
         Survey::read(name, mode, false)?.plan(name, mode, cache_only)
     }
@@ -865,6 +931,7 @@ impl Plan {
 
     pub fn start(mut self) -> io::Result<Interfaces> {
         let channel = self.scan[0];
+        let trial = self.handoff == nm::Handoff::AudioTrial;
         let monitor_name = format!("xax{}rx", self.phy);
         let watch = nm::StationWatch::new(std::mem::take(&mut self.handoff))
             .with_station(self.separate_station);
@@ -890,9 +957,17 @@ impl Plan {
                     station: &station,
                     channels: &permitted_channels(&data),
                 };
-                if !self.is_go()
-                    || radio.separate_channel(wifi, self.setup.policy.shared_role) != Some(channel)
-                {
+                let valid = if trial {
+                    radio.audio_split_channel(wifi, channel)
+                } else {
+                    radio.separate_channel(wifi, self.setup.policy.shared_role) == Some(channel)
+                };
+                if !self.is_go() || !valid {
+                    if trial {
+                        return Err(super::super::shared_fallback(
+                            "second channel no longer available",
+                        ));
+                    }
                     return Err(station_changed());
                 }
             }

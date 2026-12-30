@@ -171,9 +171,9 @@ impl<'a> Radio<'a> {
         if !self.concurrent(role) {
             return nm::Handoff::Release;
         }
-        // Only a GO can use separate channels. A multi-radio dump does not prove
-        // the two channels can be used together, and the MT7922 needs
-        // both roles on one channel even with two advertised contexts.
+        // Only a GO can retain separate channels during activation.
+        // A multi-radio dump cannot prove simultaneous use. The MT7922
+        // can try a second channel only at a guarded audio startup.
         if role == P2P_GO && !self.multi() && sharing == SharedRole::Automatic {
             nm::Handoff::Separate(self.channels.to_vec())
         } else {

@@ -6,12 +6,14 @@
 //! Only a disconnected station can be reserved for Xbox use.
 mod capabilities;
 mod combinations;
+mod discovery;
 mod evidence;
 pub(super) mod fixture;
 mod health;
 pub(super) mod isolation;
 mod nearby;
 mod plan;
+mod play_scans;
 pub(super) mod powersave;
 pub(super) mod report;
 #[cfg(test)]
@@ -35,11 +37,11 @@ pub(super) use plan::{Observer, Plan, rejection};
 pub(super) use report::report;
 use std::{
     fs, io,
+    os::unix::net::UnixStream,
     path::Path,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicU8, Ordering},
-        mpsc,
     },
     thread,
     time::{Duration, Instant},
@@ -48,6 +50,7 @@ use survey::Survey;
 pub(super) use survey::{Admission, probe};
 
 const GET_WIPHY: u8 = 1;
+const SET_WIPHY: u8 = 2;
 const GET_INTERFACE: u8 = 5;
 const SET_INTERFACE: u8 = 6;
 const NEW_INTERFACE: u8 = 7;
@@ -74,6 +77,7 @@ const BANDS: u16 = 22;
 const MONITOR_FLAGS: u16 = 23;
 const SUPPORTED: u16 = 32;
 const BASIC_RATES: u16 = 36;
+const WIPHY_TXQ_PARAMS: u16 = 37;
 const FREQ: u16 = 38;
 pub(super) const FRAME_DATA: u16 = 51;
 const SSID: u16 = 52;
@@ -106,6 +110,7 @@ pub(super) const SETUP_RATE: u8 = 12; // 6 Mb/s in 500 kb/s units
 pub(super) const LOWER_RATE: u8 = 36; // 18 Mb/s
 pub(super) const STEREO_RATE: u8 = 48; // 24 Mb/s
 pub(super) const HIGHER_RATE: u8 = 72; // 36 Mb/s
+pub(super) const HIGHEST_RATE: u8 = 108; // 54 Mb/s
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub(super) enum Mode {
@@ -817,6 +822,19 @@ impl Channels {
         let role = number(&info, IFTYPE);
         let same_address = get(&info, MAC) == Some(&self.mac);
         if mhz != Some(frequency(channel))
+            && self
+                .station
+                .watch()
+                .is_some_and(|watch| watch.audio_trial())
+            && number(&info, WIPHY) == Some(self.phy)
+            && role == Some(self.ap_role)
+            && same_address
+        {
+            return Err(super::shared_fallback(
+                "the driver did not keep the Xbox channel",
+            ));
+        }
+        if mhz != Some(frequency(channel))
             || number(&info, WIPHY) != Some(self.phy)
             || role != Some(self.ap_role)
             || !same_address
@@ -1047,12 +1065,14 @@ impl Channels {
             None
         };
         thread::scope(|scope| {
-            let (done, rx) = mpsc::channel::<()>();
+            // EOF wakes the watcher immediately, including while waiting
+            // for a scan notification. Keep netlink off the input thread.
+            let (done, rx) = UnixStream::pair()?;
             let guard = &guard;
             let watcher = scope.spawn(move || {
                 let mut playing = ScanTiming::default();
                 let result = self
-                    .watch(&mut role, &rx, guard, saved, || {
+                    .watch(&mut role, &rx, guard, saved, shared, |shared| {
                         self.check_reception(&nl, guard, &mut health, shared, &mut playing)
                     })
                     .and_then(|()| self.check_watch());
@@ -1074,17 +1094,19 @@ impl Channels {
     fn watch(
         &self,
         role: &mut super::Role<'_>,
-        rx: &mpsc::Receiver<()>,
+        rx: &UnixStream,
         guard: &Guard,
         mut saved: Option<saved::Writer>,
-        mut check_reception: impl FnMut() -> io::Result<Vec<u8>>,
+        shared: &mut Option<roam::SharedConnection>,
+        mut check_reception: impl FnMut(&mut Option<roam::SharedConnection>) -> io::Result<Vec<u8>>,
     ) -> io::Result<()> {
         use super::Role;
         let mut discovery = crate::watch::Discovery::default();
         let mut scans = nm::OfflineScans::default();
-        let defer_offline = matches!(role, Role::Supplement)
-            && saved.is_some()
+        let defer_scans = matches!(role, Role::Supplement)
             && std::env::var("XAX_WIFI_ALLOW_SCANS").as_deref() != Ok("1");
+        let defer_offline = defer_scans && saved.is_some();
+        let mut protection = play_scans::Protection::default();
         let mut check_at = Instant::now() + Duration::from_secs(1);
         loop {
             let interval = match role {
@@ -1092,7 +1114,10 @@ impl Channels {
                 Role::Supplement => Duration::from_millis(250),
                 Role::Receiver(None, _) | Role::Fixed => Duration::from_secs(1),
             };
-            let event = rx.recv_timeout(interval);
+            // A separate-channel trial has no profile writer. It still
+            // shares the physical radio with the managed station.
+            let connection = shared.as_ref().filter(|_| defer_scans);
+            let stopped = protection.wait(rx, interval, self, guard, connection)?;
             if let Some(writer) = &mut saved {
                 if !self.station.sharing()
                     && let Some(channel) = &mut writer.channel
@@ -1124,7 +1149,7 @@ impl Channels {
                     cache.remember(observations);
                 }
             }
-            if !matches!(event, Err(mpsc::RecvTimeoutError::Timeout)) {
+            if stopped {
                 return Ok(());
             }
             match role {
@@ -1168,7 +1193,7 @@ impl Channels {
                 continue;
             }
             let sharing = self.station.sharing();
-            let station = check_reception().inspect_err(|e| {
+            let station = check_reception(shared).inspect_err(|e| {
                 // The caller still stops the service. On a later explicit
                 // restart, prefer a different legal role on this channel.
                 if super::reception_stalled(e)
@@ -1199,7 +1224,14 @@ impl Channels {
                     // Split-channel timing isn't evidence for a future
                     // single-channel session on either frequency.
                     if self.station.channel(channel) == channel {
-                        network.remember(channel, quality);
+                        let score = guard
+                            .shared_audio
+                            .lock()
+                            .unwrap()
+                            .take()
+                            .filter(|&(ch, _)| ch == channel)
+                            .map(|(_, score)| score);
+                        network.remember(channel, quality, score);
                     }
                 }
             }
@@ -1221,12 +1253,14 @@ pub(super) struct Guard {
     pub button: AtomicBool,
     pub controller_timeout: AtomicBool,
     pub playing: AtomicBool,
+    pub protect_scans: AtomicBool,
     pub offline_setup: AtomicBool,
     pub station_rx: AtomicBool,
     transitioned: AtomicBool,
     pub observations: Mutex<Vec<super::adaptive::Observation>>,
     pub timings: Mutex<Option<Vec<super::profiles::Sample>>>,
     pub audio: Mutex<Option<super::audio_channels::History>>,
+    pub shared_audio: Mutex<Option<(u8, passive::Playback)>>,
     pub check_nearby: AtomicBool,
     pub nearby: Mutex<Nearby>,
     pub confirmed_channel: AtomicU8,
@@ -1243,6 +1277,7 @@ impl Guard {
 
     pub fn transition(&self, next: Transition) {
         self.transitioned.store(true, Ordering::Relaxed);
+        self.shared_audio.lock().unwrap().take();
         self.quality.store(0, Ordering::Relaxed);
         self.confirmed_channel.store(0, Ordering::Relaxed);
         *self.transition.lock().unwrap() = Some(next);
@@ -1400,6 +1435,11 @@ impl Interfaces {
         self.nl
             .apply_immediate(SET_BSS, &basic_rate(self.channels.ap, rate))
     }
+
+    pub(super) fn stereo_queue(&self, balanced: bool) -> io::Result<()> {
+        self.nl
+            .apply_immediate(SET_WIPHY, &voice_queue(self.channels.ap, balanced))
+    }
 }
 
 fn rate_error(channel: u8, e: io::Error, stop: impl FnOnce() -> io::Result<()>) -> io::Error {
@@ -1473,6 +1513,30 @@ fn basic_rate(ap: u32, rate: u8) -> Attributes {
     rates.number(IFINDEX, ap);
     rates.put(BASIC_RATES, &[rate]);
     rates
+}
+
+// NL80211_ATTR_WIPHY_TXQ_PARAMS targets the new Xbox group owner by
+// ifindex. Leave the station and all other access categories alone.
+fn voice_queue(ap: u32, balanced: bool) -> Attributes {
+    // One packet per opportunity and more room for the headset to reply.
+    // Restore mac80211's 5 GHz AC_VO defaults when leaving solo playback.
+    let (txop, min, max, aifs): (u16, u16, u16, u8) = if balanced {
+        (0, 7, 15, 3)
+    } else {
+        (47, 3, 7, 2)
+    };
+    let mut voice = Attributes::default();
+    voice.put(1, &[0]); // NL80211_TXQ_ATTR_AC = NL80211_AC_VO
+    voice.put(2, &txop.to_ne_bytes()); // 32 µs units
+    voice.put(3, &min.to_ne_bytes());
+    voice.put(4, &max.to_ne_bytes());
+    voice.put(5, &[aifs]);
+    let mut queues = Attributes::default();
+    queues.put(0x8000 | 1, voice.bytes());
+    let mut attrs = Attributes::default();
+    attrs.number(IFINDEX, ap);
+    attrs.put(0x8000 | WIPHY_TXQ_PARAMS, queues.bytes());
+    attrs
 }
 
 impl Channels {

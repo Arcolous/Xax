@@ -6,7 +6,9 @@
 use super::{
     Air, ControllerDelivery, PlaybackRate, feedback,
     hardware::{MonitorLayout, RadioPolicy},
-    interface::{GIP_PROTOCOL, HIGHER_RATE, Interfaces, LOWER_RATE, SETUP_RATE, STEREO_RATE},
+    interface::{
+        GIP_PROTOCOL, HIGHER_RATE, HIGHEST_RATE, Interfaces, LOWER_RATE, SETUP_RATE, STEREO_RATE,
+    },
     timing::{ReceiveClock, Timing},
 };
 use crate::wire::Mac;
@@ -83,6 +85,7 @@ impl StereoRate {
                     PlaybackRate::Normal => STEREO_RATE,
                     PlaybackRate::Lower => LOWER_RATE,
                     PlaybackRate::Higher => HIGHER_RATE,
+                    PlaybackRate::Highest => HIGHEST_RATE,
                 };
                 (value, Self::Active(wanted))
             }
@@ -90,7 +93,7 @@ impl StereoRate {
         };
         match apply(rate) {
             Ok(()) => next,
-            Err(err) if matches!(rate, HIGHER_RATE | LOWER_RATE) => {
+            Err(err) if matches!(rate, HIGHER_RATE | HIGHEST_RATE | LOWER_RATE) => {
                 // Reassert the known rate even on an ambiguous netlink error.
                 eprintln!(
                     "Could not set Xbox headset transmit rate to {} Mb/s: {err}",
@@ -775,8 +778,8 @@ mod tests {
 
     #[test]
     fn optional_rates_restore_playback_without_retrying_a_refused_change() {
-        use PlaybackRate::{Higher, Lower, Normal};
-        for (target, value) in [(Lower, 36), (Higher, 72)] {
+        use PlaybackRate::{Higher, Highest, Lower, Normal};
+        for (target, value) in [(Lower, 36), (Higher, 72), (Highest, 108)] {
             for refuse in [true, false] {
                 let mut changes = Vec::new();
                 let mut rate = StereoRate::Idle;

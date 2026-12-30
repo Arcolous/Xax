@@ -14,17 +14,48 @@ use std::{
 
 mod history;
 mod meter;
+mod split;
 pub(super) use history::{History, Store};
+pub(super) use split::SplitWatch;
+
+pub(super) fn outside_station_block(station: u8, xbox: u8) -> bool {
+    xbox >= 36 && xbox != station && !history::same_80(station, xbox)
+}
+
+// Read independent playback history only as a hint. A split result
+// depends on both channels and must never be written to that history.
+pub(super) fn split_channel(
+    plan: &Plan,
+    bonds: &Bonds,
+    native: Mac,
+    channels: &[u8],
+    scan: bool,
+) -> Option<u8> {
+    let wifi = plan.scan[0];
+    let trials = plan.history.as_ref()?.trials(wifi)?;
+    let now = history::time();
+    if trials.cooling(now) {
+        return None;
+    }
+    let history = Store::open(plan, bonds, native)
+        .and_then(|file| file.load().ok())
+        .unwrap_or_default();
+    // A scan can rule out more channels, but it cannot override a
+    // refusal, recent playback failure or the station's own block.
+    history.split_channel(wifi, channels, now, &interface::Nearby::default(), trials)?;
+    let nearby = plan.split_observations(channels, scan);
+    history.split_channel(wifi, channels, now, &nearby, trials)
+}
 
 // Hundredths of a percentage point. The gap between the thresholds
 // avoids chasing small changes on a working link.
 const CLEAN: u16 = 50;
 const POOR: u16 = 100;
 
-#[derive(Clone, Copy, Serialize, Deserialize)]
-struct Score {
-    loss: u16,
-    feedback: bool,
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct Score {
+    pub loss: u16,
+    pub feedback: bool,
 }
 
 pub(super) struct Trial {
@@ -335,8 +366,11 @@ impl<T: Air> Session<'_, Wifi<T>> {
         });
         if let Some(score) = learning.meter.sample(streams) {
             if self.r.shared {
-                // The router determines this channel. Only contribute to the
-                // existing same-network preference for a future startup.
+                // The watcher verifies the station and network before saving
+                // a baseline. Never write to the independent channel history.
+                if let Ok(mut pending) = guard.shared_audio.try_lock() {
+                    *pending = Some((channel, super::passive::Playback::new(score)));
+                }
                 if score.loss >= POOR
                     && let Some(passive) = &mut self.passive
                 {

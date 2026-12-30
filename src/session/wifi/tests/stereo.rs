@@ -26,7 +26,7 @@ fn complete(p: &mut Peer, io: &Recording, now: Instant) {
     p.playback_status(seq, f.len(), true, now);
 }
 
-fn attach_stereo(s: &mut Session<Wifi<Recording>>, start: Instant) -> io::Result<()> {
+pub(super) fn attach_stereo(s: &mut Session<Wifi<Recording>>, start: Instant) -> io::Result<()> {
     let mut audio = crate::audio::Audio::new(&[0, 16], (0, 0), start).unwrap();
     audio.tick(start)?;
     audio.control(&[2, 0, 16], start);
@@ -40,6 +40,79 @@ fn attach_stereo(s: &mut Session<Wifi<Recording>>, start: Instant) -> io::Result
         .entry(1)
         .or_default()
         .audio = Some(audio);
+    Ok(())
+}
+
+#[test]
+fn only_solo_preset_playback_limits_unconfirmed_sends_after_a_stall() -> io::Result<()> {
+    let card = mt7922_card().card_policy(FULL_TX);
+    for (policy, multiple, split, feedback, hold) in [
+        (card, false, false, true, true),
+        (card, true, false, true, false),
+        (
+            RadioPolicy {
+                split_stereo: true,
+                ..card
+            },
+            false,
+            true,
+            true,
+            false,
+        ),
+        (card, false, false, false, false),
+        (RadioPolicy::CARD, false, false, true, false),
+        (intel_card().card_policy(FULL_TX), false, false, true, false),
+        (
+            mt7922_card().card_policy(TxCapabilities::default()),
+            false,
+            false,
+            false,
+            false,
+        ),
+    ] {
+        let io = Recording {
+            fast_playback: policy.fixed_stereo[1],
+            policy,
+            ..Default::default()
+        };
+        let mut p = headset()?;
+        let start = Instant::now();
+        p.queue_at(AP, true, &pcm(1), start)?;
+        p.respond(&io, start, multiple, split)?;
+        if feedback {
+            complete(&mut p, &io, start + INTERVAL / 2);
+        } else {
+            io.frames.take();
+        }
+
+        // First allow the normal two slots and a recovery send. The
+        // fourth wake must still count even when it can't send audio.
+        let resume = start + INTERVAL;
+        for n in 0..4 {
+            let at = resume + INTERVAL * n;
+            p.queue_at(AP, true, &pcm(n as u8 + 2), at)?;
+            p.respond(&io, at, multiple, split)?;
+            assert_eq!(p.service_stereo(&io, at, multiple)?, None);
+            assert_eq!(p.last_seen, at);
+            assert_eq!(io.frames.take().len(), usize::from(!hold || n < 3));
+        }
+        assert_eq!(p.pending.borrow().len(), usize::from(hold));
+        if hold {
+            // A real command must get through even before the first send
+            // expires, without consuming the waiting stereo period twice.
+            let at = resume + INTERVAL * 4;
+            p.queue_at(
+                AP,
+                true,
+                &gip::packet(9, 0, 1, &crate::gamepad::stop_rumble()),
+                at,
+            )?;
+            p.respond(&io, at, false, false)?;
+            assert_eq!(io.frames.take().len(), 1);
+            assert_eq!(p.audio.get().submitted, 5);
+            assert_eq!(p.audio.get().dropped(), 0);
+        }
+    }
     Ok(())
 }
 
@@ -94,6 +167,72 @@ fn only_solo_lower_rate_spaces_a_timer_send_and_an_immediate_wake() -> io::Resul
 }
 
 #[test]
+fn private_voice_queue_requires_one_shared_host_stream_on_the_measured_radio() -> io::Result<()> {
+    let mut radio = Wifi::new(AP, vec![149, 1], Recording::default());
+    let mut s = Session::new(
+        &mut radio,
+        false,
+        Instant::now(),
+        Bonds::fixture([FIRST, SECOND]),
+    );
+    connect(&mut s, 1, FIRST, 1)?;
+    let start = Instant::now();
+    s.expire_wifi(start)?;
+    let card = mt7922_card().card_policy(FULL_TX);
+    s.r.io.policy = card;
+    s.r.io.fast_playback = true;
+    attach_stereo(&mut s, start)?;
+    s.r.io.frames.take();
+    let p = s.r.peers.get_mut(&1).unwrap();
+    p.queue_at(AP, true, &pcm(1), start)?;
+    p.respond(&s.r.io, start, false, false)?;
+    complete(p, &s.r.io, start + INTERVAL / 2);
+    let now = start + INTERVAL;
+    assert!(s.playback_settings(now, false).voice.is_none());
+    s.r.shared = true;
+    assert_eq!(
+        s.playback_settings(now, false).voice.unwrap().stereo_acked,
+        1
+    );
+    for policy in [
+        RadioPolicy::CARD,
+        hardware::Device::default().card_policy(FULL_TX),
+        intel_card().card_policy(FULL_TX),
+        mt7922_card().card_policy(TxCapabilities {
+            stereo_36_5ghz: false,
+            ..FULL_TX
+        }),
+        mt7922_card().card_policy(TxCapabilities {
+            stereo_54_5ghz: false,
+            ..FULL_TX
+        }),
+    ] {
+        s.r.io.policy = policy;
+        assert!(s.playback_settings(now, false).voice.is_none());
+    }
+    s.r.io.policy = RadioPolicy {
+        split_stereo: true,
+        ..card
+    };
+    s.r.split = true;
+    assert!(s.playback_settings(now, false).voice.is_none());
+    s.r.split = false;
+    s.r.selected = 1;
+    assert!(s.playback_settings(now, false).voice.is_none());
+    s.r.selected = 0;
+    s.r.io.fast_playback = false;
+    assert!(s.playback_settings(now, false).voice.is_none());
+    s.r.io.fast_playback = true;
+    s.r.peers.get_mut(&1).unwrap().delivery = ControllerDelivery::DriverUapsd;
+    assert!(s.playback_settings(now, false).voice.is_none());
+    s.r.peers.get_mut(&1).unwrap().delivery = ControllerDelivery::HostManaged;
+    assert!(s.playback_settings(now, false).voice.is_some());
+    connect(&mut s, 2, SECOND, 2)?;
+    assert!(s.playback_settings(now, false).voice.is_none());
+    Ok(())
+}
+
+#[test]
 fn solo_rate_fallback_requires_the_verified_radio_band_and_stream() -> io::Result<()> {
     use PlaybackRate::{Lower, Normal};
     let mut radio = Wifi::new(AP, vec![161, 1], Recording::default());
@@ -123,7 +262,7 @@ fn solo_rate_fallback_requires_the_verified_radio_band_and_stream() -> io::Resul
         let seq = u16::from_le_bytes([f[22], f[23]]);
         p.playback_status(seq, f.len(), n != 16, at + INTERVAL / 2);
         assert_eq!(
-            s.playback_rate(at + INTERVAL / 2),
+            s.playback_settings(at + INTERVAL / 2, false).rate,
             if n == 48 { Lower } else { Normal }
         );
     }
@@ -136,18 +275,18 @@ fn solo_rate_fallback_requires_the_verified_radio_band_and_stream() -> io::Resul
         }),
     ] {
         s.r.io.policy = policy;
-        assert_eq!(s.playback_rate(now), Normal);
+        assert_eq!(s.playback_settings(now, false).rate, Normal);
     }
     s.r.io.policy = card;
     s.r.selected = 1;
-    assert_eq!(s.playback_rate(now), Normal);
+    assert_eq!(s.playback_settings(now, false).rate, Normal);
     s.r.selected = 0;
     s.r.io.rate = Lower;
-    assert_eq!(s.playback_rate(now), Lower);
+    assert_eq!(s.playback_settings(now, false).rate, Lower);
     connect(&mut s, 2, SECOND, 2)?;
-    assert_eq!(s.playback_rate(now), Normal);
+    assert_eq!(s.playback_settings(now, false).rate, Normal);
     s.expire_wifi(Instant::now())?;
-    assert_eq!(s.playback_rate(now), Normal);
+    assert_eq!(s.playback_settings(now, false).rate, Normal);
     Ok(())
 }
 
@@ -335,6 +474,39 @@ fn join_cancels_pending_one_shot_without_a_station_worker() -> io::Result<()> {
 }
 
 #[test]
+fn audio_split_allows_only_session_local_stereo_feedback_after_admission() -> io::Result<()> {
+    let mut radio = Wifi::new(AP, vec![36], Recording::default());
+    let mut s = Session::new(&mut radio, false, Instant::now(), Bonds::fixture([FIRST]));
+    connect(&mut s, 1, FIRST, 1)?;
+    let start = Instant::now();
+    s.expire_wifi(start)?;
+    s.r.split = true;
+    s.r.io.policy = mt7922_card().card_policy(FULL_TX);
+    assert!(!s.can_time_playback());
+    s.r.io.policy.split_stereo = true;
+    s.r.io.fast_playback = true;
+    assert!(s.can_time_playback());
+    assert!(!s.can_recover_replies());
+    s.r.io.frames.take();
+    let peer = s.r.peers.get_mut(&1).unwrap();
+    for n in 0..4 {
+        let at = start + INTERVAL * n;
+        peer.queue_at(AP, true, &pcm(n as u8 + 1), at)?;
+        peer.respond(&s.r.io, at, false, true)?;
+        complete(peer, &s.r.io, at + INTERVAL / 2);
+    }
+    assert_eq!(peer.audio.get().stereo_acked, 4);
+    let next = start + INTERVAL * 4;
+    peer.queue_at(AP, true, &pcm(5), next)?;
+    peer.service_stereo(&s.r.io, next, false)?;
+    assert_eq!(peer.audio.get().stereo_assisted, 1);
+    assert!(s.r.timing_profile().is_none());
+    s.pair.start(next);
+    assert!(!s.can_time_playback());
+    Ok(())
+}
+
+#[test]
 fn native_stereo_requires_live_host_feedback() -> io::Result<()> {
     for (policy, delivery, split) in [
         (
@@ -466,6 +638,87 @@ fn missing_feedback_softens_actual_cuts_without_delaying_a_wake() -> io::Result<
         assert_eq!(&packet.payload[384..], &[255, 127, 0, 128].repeat(288));
         assert_eq!(p.audio.get().superseded, 1);
         assert_eq!(p.audio.get().stereo_assisted, 0);
+    }
+    Ok(())
+}
+
+#[test]
+fn stereo_burst_uses_one_fade_and_leaves_the_live_packet_on_time() -> io::Result<()> {
+    let io = Recording {
+        policy: RadioPolicy::CARD,
+        ..Default::default()
+    };
+    let before = [0, 128, 255, 127].repeat(384);
+    let after = [255, 127, 0, 128].repeat(384);
+    for cuts in [1, 2, 3, 5, 9] {
+        let mut p = headset()?;
+        let start = Instant::now();
+        p.queue_at(AP, true, &pcm(1), start)?;
+        p.respond(&io, start, false, false)?;
+        io.frames.take();
+        for n in 1..=cuts + 3 {
+            let data = if n == 1 { &before } else { &after };
+            let packet = gip::packet(0x60, SYSTEM | 1, n as u8 + 1, data);
+            p.queue_at(AP, true, &packet, start + INTERVAL * n)?;
+        }
+        let now = start + INTERVAL * (cuts + 3);
+        assert_eq!(p.pending.borrow().len(), 3);
+        p.respond(&io, now, false, false)?;
+        let mut frames = io.frames.take();
+        assert_eq!(frames.len(), 1);
+        let (head, body) = frames[0].split_first_chunk_mut::<26>().unwrap();
+        let key = ccmp::Key::new(&[9; 16], 1)?;
+        let (gip, rest) = gip::Frame::decode(key.open(head, body).unwrap().1).unwrap();
+        assert!(rest.is_empty());
+        assert_eq!(gip.sequence, cuts as u8 + 2);
+        assert_eq!(&gip.payload[..4], &before[..4]);
+        assert_eq!(&gip.payload[95 * 4..], &after[95 * 4..]);
+        for ch in [0, 2] {
+            let sample = |i: usize| {
+                i16::from_le_bytes([gip.payload[i * 4 + ch], gip.payload[i * 4 + ch + 1]])
+            };
+            let peak = (1..=95)
+                .map(|i| sample(i).abs_diff(sample(i - 1)))
+                .max()
+                .unwrap();
+            assert!(peak <= 690, "{cuts} cuts, channel {ch}, step {peak}");
+        }
+        assert_eq!(p.audio.get().dropped(), u64::from(cuts));
+        assert_eq!(p.audio.get().submitted, 2);
+    }
+    Ok(())
+}
+
+#[test]
+fn stereo_expiry_blends_only_an_adjacent_fresh_packet_on_the_same_stream() -> io::Result<()> {
+    let io = Recording {
+        policy: RadioPolicy::CARD,
+        ..Default::default()
+    };
+    for (endpoint, elapsed, blend) in [(1, 4, true), (2, 4, false), (1, 5, false)] {
+        let mut p = headset()?;
+        let start = Instant::now();
+        p.queue_at(AP, true, &pcm(1), start)?;
+        p.respond(&io, start, false, false)?;
+        io.frames.take();
+        p.queue_at(AP, true, &pcm(2), start + INTERVAL)?;
+        let packet = gip::packet(0x60, SYSTEM | endpoint, 3, &[3; 1536]);
+        p.queue_at(AP, true, &packet, start + INTERVAL * 3)?;
+        let stop = gip::packet(9, 0, 7, &crate::gamepad::stop_rumble());
+        p.queue_at(AP, true, &stop, start + INTERVAL * 3)?;
+        p.respond(&io, start + INTERVAL * elapsed, false, false)?;
+        let mut frames = io.frames.take();
+        assert_eq!(frames.len(), 1);
+        let (head, body) = frames[0].split_first_chunk_mut::<26>().unwrap();
+        let key = ccmp::Key::new(&[9; 16], 1)?;
+        let (gip, rest) = gip::Frame::decode(key.open(head, body).unwrap().1).unwrap();
+        assert_eq!(rest, stop);
+        assert_eq!(gip.sequence, 3);
+        assert_eq!(gip.endpoint(), endpoint);
+        assert_eq!(gip.payload[0], if blend { 2 } else { 3 });
+        assert!(gip.payload[384..].iter().all(|&b| b == 3));
+        assert_eq!(p.audio.get().expired, 1);
+        assert_eq!(p.audio.get().submitted, 2);
     }
     Ok(())
 }

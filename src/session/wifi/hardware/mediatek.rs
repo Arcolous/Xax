@@ -27,9 +27,15 @@ pub(super) fn policy(device: &Device, tx: TxCapabilities) -> Option<RadioPolicy>
             reception: ReceptionCheck::BeforeSharing("MT7922"),
             wake_recovery: true,
             series_wake_replies: true,
+            xbox_one_recovery: id == "0616",
             fixed_stereo: tx.stereo_rates,
             stereo_18_5ghz: tx.stereo_rates[1] && tx.stereo_18_5ghz,
             stereo_36_5ghz: tx.stereo_rates[1] && tx.stereo_36_5ghz,
+            // Only this device was measured with the shared GO voice queue.
+            stereo_txq_5ghz: id == "0616"
+                && tx.stereo_rates[1]
+                && tx.stereo_36_5ghz
+                && tx.stereo_54_5ghz,
             ..RadioPolicy::REFERENCE
         },
         Some(("0b48", "7922")) => RadioPolicy {
@@ -127,10 +133,17 @@ mod tests {
                 stereo_rates: [false, true],
                 stereo_18_5ghz: true,
                 stereo_36_5ghz: true,
+                stereo_54_5ghz: true,
                 ..TxCapabilities::default()
             });
             assert_eq!(policy.stereo_18_5ghz, guarded);
             assert_eq!(policy.stereo_36_5ghz, guarded);
+            assert_eq!(policy.stereo_txq_5ghz, guarded && card == "0x0616");
+            assert!(
+                !device
+                    .card_policy(TxCapabilities::default())
+                    .stereo_txq_5ghz
+            );
             assert_eq!(
                 policy.fixed_stereo,
                 [false, guarded || (vendor, card) == ("0x0b48", "0x7922")]
@@ -145,6 +158,7 @@ mod tests {
             );
             assert!(policy.wake_recovery);
             assert_eq!(policy.series_wake_replies, guarded);
+            assert_eq!(policy.xbox_one_recovery, guarded && card == "0x0616");
             assert_eq!(policy.delivery, ControllerDelivery::HostManaged);
             assert_eq!(
                 policy.monitor,

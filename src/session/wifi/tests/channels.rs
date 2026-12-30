@@ -794,6 +794,128 @@ fn audio_session(
     Ok(s)
 }
 
+#[test]
+fn audio_split_monitors_every_controller_without_learning_a_shared_profile() -> io::Result<()> {
+    use passive::SplitOutcome;
+    let now = Instant::now();
+    let mut radio = Wifi::new(AP, vec![44], Recording::default());
+    let mut s = audio_session(&mut radio, now)?;
+    s.r.shared = true;
+    s.r.io.policy = RadioPolicy::CARD;
+    s.r.io.policy.split_stereo = true;
+    s.passive = Some(Default::default());
+    let station = nm::StationWatch::new(nm::Handoff::AudioTrial).with_station(Some(149));
+    let guard = interface::Guard::new(Some(Arc::new(station)));
+    s.confirm_channel(&guard);
+    let mut watch = audio_channels::SplitWatch::new(now, None);
+    for i in 0..=70 {
+        let at = now + Duration::from_secs(i);
+        for peer in s.r.peers.values_mut() {
+            peer.last_seen = at;
+        }
+        s.r.peers[&2].audio.set(status::AudioDelivery {
+            submitted: i * 125,
+            stereo_acked: i * 125,
+            ..Default::default()
+        });
+        watch.check(&s, at)?;
+    }
+    assert_eq!(watch.outcome(&Ok(())), Some(SplitOutcome::Clean));
+    assert!(s.r.split && !s.can_recover_replies());
+    assert_eq!(guard.confirmed_channel.load(Ordering::Relaxed), 0);
+    assert!(guard.timings.lock().unwrap().is_none());
+    assert!(guard.audio.lock().unwrap().is_none());
+    let later = now + Duration::from_secs(71);
+    s.r.peers.get_mut(&1).unwrap().last_seen = later;
+    watch.check(&s, later)?;
+    // A late wake or even a real timeout on pad 2 cannot evict pad 1.
+    watch.check(&s, later + Duration::from_millis(500))?;
+    let timeout = later + Duration::from_secs(1);
+    s.expire_wifi(timeout)?;
+    watch.check(&s, timeout)?;
+    assert!(s.clients.0[&1].input_ready() && !s.clients.0.contains_key(&2));
+    assert_eq!(watch.outcome(&Ok(())), Some(SplitOutcome::Clean));
+    s.link_lost(1, "last player disconnected")?;
+    let grace = timeout + crate::session::gamepads::GRACE;
+    // link_lost normally uses Instant::now(). Match the simulated clock.
+    for p in &mut s.reconnects.0 {
+        p.pad.as_mut().unwrap().until = grace;
+    }
+    watch.check(&s, grace - Duration::from_millis(1))?;
+    let off = watch.check(&s, grace);
+    assert!(off.as_ref().is_err_and(is_shared_fallback));
+    assert_eq!(watch.outcome(&off), Some(SplitOutcome::Clean));
+    assert!(s.r.io.changes.borrow().is_empty());
+    Ok(())
+}
+
+#[test]
+fn audio_split_waits_for_a_full_idle_minute_on_every_pad() -> io::Result<()> {
+    let start = Instant::now();
+    let mut radio = Wifi::new(AP, vec![40], Recording::default());
+    let mut s = audio_session(&mut radio, start)?;
+    let shared = audio_channels::Score {
+        loss: 43,
+        feedback: true,
+    };
+    let mut watch =
+        audio_channels::SplitWatch::new(start, Some((shared, Duration::from_secs(3600))));
+    let mut check = |s: &mut Session<Wifi<Recording>>, seconds| {
+        let at = start + Duration::from_secs(seconds);
+        for peer in s.r.peers.values_mut() {
+            peer.last_seen = at;
+        }
+        watch.check(s, at)
+    };
+    // Ongoing playback exceeds the margin for much longer than one minute.
+    // Even a quiet controller must not lose the audio it is playing.
+    for i in 1..=20 {
+        s.r.peers[&1].audio.set(status::AudioDelivery {
+            submitted: i * 558,
+            expired: i * 67,
+            stereo_acked: i * 558,
+            ..Default::default()
+        });
+        check(&mut s, i * 5)?;
+    }
+    check(&mut s, 159)?;
+    // A held button on the *other* controller may generate no repeats.
+    let report = |sequence, pressed| {
+        let mut data = [0; 14];
+        data[0] = if pressed { 16 } else { 0 };
+        gip::packet(0x20, 0, sequence, &data)
+    };
+    s.wifi_packet(
+        &mut encrypted(SECOND, 2, 3, &report(2, true)),
+        Instant::now(),
+    )?;
+    check(&mut s, 160)?;
+    check(&mut s, 240)?;
+    s.wifi_packet(
+        &mut encrypted(SECOND, 2, 4, &report(3, false)),
+        Instant::now(),
+    )?;
+    check(&mut s, 241)?;
+    check(&mut s, 300)?;
+    // A restarted headset must reset the timer before the next
+    // five-second sample, even if it has not sent any packets yet.
+    super::stereo::attach_stereo(&mut s, start + Duration::from_secs(301))?;
+    check(&mut s, 301)?;
+    check(&mut s, 370)?;
+    s.clients.0.get_mut(&1).unwrap().endpoints.remove(&1);
+    check(&mut s, 371)?;
+    check(&mut s, 430)?;
+    assert!(
+        s.clients
+            .0
+            .values()
+            .all(crate::session::Client::input_ready)
+    );
+    assert!(s.r.io.changes.borrow().is_empty());
+    assert!(check(&mut s, 431).as_ref().is_err_and(is_shared_fallback));
+    Ok(())
+}
+
 // Five-second deltas from continuous Series X|S playback. Submitted,
 // dropped locally, reported failure, matched success. No audio payloads.
 fn play_windows(
@@ -1012,6 +1134,12 @@ fn audio_channels_only_rate_the_connected_station_and_ignore_a_split_radio() -> 
             guard.passive_quality(),
             (!split).then_some(status::ChannelQuality::Degraded)
         );
+        assert_eq!(
+            guard.shared_audio.lock().unwrap().as_ref().map(|v| v.0),
+            (!split).then_some(36)
+        );
+        guard.transition(interface::Transition::Independent(vec![36]));
+        assert!(guard.shared_audio.lock().unwrap().is_none());
         assert_eq!(guard.confirmed_channel.load(Ordering::Relaxed), 0);
         assert!(guard.audio.lock().unwrap().is_none());
         assert!(s.r.io.changes.borrow().is_empty());

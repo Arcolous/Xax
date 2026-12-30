@@ -397,6 +397,12 @@ case "$*" in
     "get-property :1.8 $interface fi.w1.wpa_supplicant1.Interface CurrentNetwork")
         [[ ! -e /tmp/no-current ]] || exit 1
         echo "o \"$current\"" ;;
+    "get-property :1.8 $interface fi.w1.wpa_supplicant1.Interface Scanning")
+        if [[ -e /tmp/list-refresh ]]; then echo 'b true'; else echo 'b false'; fi ;;
+    "call :1.8 $interface fi.w1.wpa_supplicant1.Interface AbortScan")
+        [[ -e /tmp/list-refresh && ! -e /tmp/no-abort ]] || exit 1
+        unlink /tmp/list-refresh
+        echo abort >> /tmp/play-aborts ;;
     "call :1.8 $interface fi.w1.wpa_supplicant1.Interface Roam s 02:00:00:00:00:02")
         [[ -f /tmp/roam-aps ]] || exit 99
         echo requested >> /tmp/roams

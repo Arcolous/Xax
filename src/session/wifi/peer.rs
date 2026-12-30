@@ -6,7 +6,8 @@ use super::calibration::{Meter, Play};
 use super::diagnose::SetupCommand;
 use super::recovery::Recovery;
 use super::{
-    Air, ControllerDelivery, Mac, PlaybackRate, adaptive::Tx, ccmp, timing, tx_rejected, wire,
+    Air, ControllerDelivery, Mac, PlaybackQueue, PlaybackRate, adaptive::Tx, ccmp, timing,
+    tx_rejected, wire,
 };
 use crate::gip::{Delivery, SYSTEM};
 use std::{
@@ -33,6 +34,7 @@ pub(super) struct Peer {
     pub(super) defer_first_poll: Cell<bool>,
     pub(super) protected_setup: OnceCell<Box<timing::ProtectedSetup>>,
     pub(super) setup: bool,
+    pub(super) rejoin: Option<super::Rejoin>,
     pub(super) more_data: bool,
     pub(super) series_default: bool,
     pub(super) setup_recovery: bool,
@@ -173,6 +175,7 @@ enum CommandKind {
     Audio {
         endpoint: u8,
         stereo_start: Option<usize>,
+        join: Option<crate::audio::StereoJoin>,
         expires: Instant,
     },
     Rumble {
@@ -221,16 +224,45 @@ impl Command {
         )
     }
 
-    fn stereo_samples(&mut self) -> Option<&mut [u8]> {
-        match (&self.kind, &mut self.frame) {
-            (
-                CommandKind::Audio {
-                    stereo_start: Some(start),
-                    ..
-                },
-                Outbound::Live { data, .. },
-            ) => data.get_mut(*start..),
-            _ => None,
+    // Called only when discarding this command. Carry the original
+    // continuation through consecutive cuts. Mixing on every removal
+    // would steepen the same fade each time the queue overflowed.
+    fn take_join(&mut self) -> Option<crate::audio::StereoJoin> {
+        if let CommandKind::Audio {
+            stereo_start: Some(start),
+            join,
+            ..
+        } = &mut self.kind
+            && let Outbound::Live { data, .. } = &mut self.frame
+        {
+            return join
+                .take()
+                .or_else(|| Some(crate::audio::StereoJoin::new(std::mem::take(data), *start)));
+        }
+        None
+    }
+
+    fn carry_join(&mut self, from: crate::audio::StereoJoin) {
+        if let CommandKind::Audio {
+            stereo_start: Some(_),
+            join,
+            ..
+        } = &mut self.kind
+        {
+            *join = Some(from);
+        }
+    }
+
+    fn finish_join(&mut self) {
+        if let CommandKind::Audio {
+            stereo_start: Some(start),
+            join,
+            ..
+        } = &mut self.kind
+            && let Outbound::Live { data, .. } = &mut self.frame
+            && let Some(from) = join.take()
+        {
+            from.apply(&mut data[*start..]);
         }
     }
 
@@ -245,9 +277,10 @@ impl Command {
         stream.skipped();
         if let Some(next) = pending.get_mut(index)
             && next.endpoint == skipped.endpoint
-            && let (Some(from), Some(to)) = (skipped.stereo_samples(), next.stereo_samples())
+            && next.stereo()
+            && let Some(from) = skipped.take_join()
         {
-            crate::audio::join_stereo(from, to);
+            next.carry_join(from);
         }
     }
 
@@ -430,6 +463,7 @@ impl Peer {
             defer_first_poll: Cell::new(false),
             protected_setup: OnceCell::new(),
             setup: true,
+            rejoin: None,
             more_data: false,
             series_default: false,
             setup_recovery: false,
@@ -970,6 +1004,10 @@ impl Peer {
         self.stereo = StereoPacing::default();
     }
 
+    pub(super) fn share_with_gamepad(&mut self, active: bool) {
+        self.stereo.competing_input = active;
+    }
+
     pub(super) fn stereo_busy(&self, now: Instant) -> bool {
         self.host_playback(false) && self.stereo.busy(now)
     }
@@ -984,9 +1022,10 @@ impl Peer {
         current: PlaybackRate,
         allow_lower: bool,
         signal: Option<i8>,
+        queue: PlaybackQueue,
     ) -> PlaybackRate {
         if self.host_playback(false) {
-            self.stereo.rate(now, current, allow_lower, signal)
+            self.stereo.rate(now, current, allow_lower, signal, queue)
         } else {
             PlaybackRate::Normal
         }
@@ -1112,14 +1151,18 @@ impl Peer {
             meter.wake(now);
         }
         self.awaiting_trigger = false;
-        let host_playback = self.host_playback(split);
+        let host_playback = self.host_playback(split && !io.policy().split_stereo);
         let paced = host_playback && (io.fast_playback() || self.stereo.active(now));
         if paced {
             self.stereo.wake(gap);
         }
         let pending = self.pending.get_mut();
         // Check both components before combining them. A stop has no expiry.
-        pending.retain(|command| {
+        let mut expired_join = None;
+        pending.retain_mut(|command| {
+            // Only the immediately adjacent fresh period may take the
+            // splice. A control or another endpoint breaks continuity.
+            let prior = expired_join.take();
             !matches!(command.delivery, Delivery::Query { expires, .. } if now >= expires)
                 && match command.kind {
                     CommandKind::Rumble {
@@ -1127,11 +1170,22 @@ impl Peer {
                     } => now < end,
                     CommandKind::Audio { expires, .. } if now >= expires => {
                         self.audio.get_mut().expired += 1;
+                        if command.endpoint == self.stereo.endpoint()
+                            && now - expires < crate::audio::INTERVAL
+                        {
+                            expired_join = command.take_join();
+                        }
                         false
                     }
                     CommandKind::Audio { .. } if command.wire_len() > self.audio_frame_limit => {
                         self.audio.get_mut().oversized += 1;
                         false
+                    }
+                    CommandKind::Audio { .. } if command.endpoint == self.stereo.endpoint() => {
+                        if let Some(from) = prior {
+                            command.carry_join(from);
+                        }
+                        true
                     }
                     _ => true,
                 }
@@ -1185,7 +1239,9 @@ impl Peer {
             && pending
                 .iter()
                 .all(|cmd| cmd.endpoint == self.stereo.endpoint() && cmd.stereo())
-            && (self.stereo.full(now, self.setup_contention)
+            && (self
+                .stereo
+                .full(now, self.setup_contention, !multiple && !split)
                 || !multiple
                     && io.adjustable_rate() == Some(PlaybackRate::Lower)
                     && self.stereo.assisted_in_flight(now, previous))
@@ -1330,6 +1386,17 @@ impl Peer {
             let cmd = command.as_ref().filter(|c| c.protected())?;
             Some(cmd.diagnostic_kind())
         });
+        // A control at the front can share the next stereo period.
+        // Apply the fade once, before combining or sealing either form.
+        if let Some(cmd) = &mut command {
+            cmd.finish_join();
+            if let Some(next) = self.pending.get_mut().front_mut()
+                && cmd.can_follow_audio(next)
+                && next.fits_with(cmd, self.audio_frame_limit)
+            {
+                next.finish_join();
+            }
+        }
         let combined = command
             .as_ref()
             .and_then(|cmd| cmd.combined(self.pending.get_mut(), self.audio_frame_limit));
@@ -1345,7 +1412,7 @@ impl Peer {
             });
         // Only standalone time-limited PCM can forgo radio retries.
         // A control command always needs retries, even when paired.
-        let host_playback = self.host_playback(split);
+        let host_playback = self.host_playback(split && !io.policy().split_stereo);
         let payload = if combined.is_some() {
             Payload::Playback
         } else if command
@@ -1705,6 +1772,7 @@ impl Peer {
                 CommandKind::Audio {
                     endpoint,
                     stereo_start,
+                    join: None,
                     expires: now + periods * crate::audio::INTERVAL,
                 }
             }

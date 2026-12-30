@@ -209,6 +209,7 @@ pub(in crate::session::wifi) fn radio_fingerprint(
         hardware::TxCapabilities {
             stereo_18_5ghz: false,
             stereo_36_5ghz: false,
+            stereo_54_5ghz: false,
             ..caps
         },
     );
@@ -834,6 +835,7 @@ mod tests {
         let legacy: hardware::TxCapabilities = serde_json::from_str(previous)?;
         assert!(!legacy.stereo_18_5ghz);
         assert!(!legacy.stereo_36_5ghz);
+        assert!(!legacy.stereo_54_5ghz);
         assert_eq!(serde_json::to_string(&legacy)?, previous);
         assert_eq!(fingerprint(&dir, legacy), Some(initial));
         assert_eq!(

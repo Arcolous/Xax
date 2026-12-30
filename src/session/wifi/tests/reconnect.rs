@@ -4,6 +4,253 @@
 use super::*;
 
 #[test]
+fn early_xbox_one_departure_allows_bounded_rejoins_without_reserving_a_slot() -> io::Result<()> {
+    for playing in [false, true] {
+        let mut r = Wifi::new(AP, vec![149], Recording::default());
+        r.io.policy = mt7922_card().card_policy(FULL_TX);
+        r.shared = true;
+        let mut s = Session::new(
+            &mut r,
+            false,
+            Instant::now(),
+            Bonds::fixture([FIRST, SECOND]),
+        );
+        if playing {
+            connect(&mut s, 1, FIRST, 1)?;
+            s.expire_wifi(Instant::now())?;
+            super::stereo::attach_stereo(&mut s, Instant::now())?;
+            s.r.io.fast_playback = true;
+        }
+        let id = if playing { 2 } else { 1 };
+        let t = Instant::now();
+        let at = |us| t + Duration::from_micros(us);
+        // On 149 the pad left 8.574 ms after requesting association, then
+        // asked to rejoin at 548.599 ms. Its first attempt had no polls.
+        s.r.io.frames.take();
+        s.wifi_packet(&mut power_on_request(SECOND), t)?;
+        s.wifi_packet(&mut packet(SECOND, 0xa0, &[0; 4]), at(8574))?;
+        assert_eq!(
+            s.r.io.frames.take(),
+            [wire::frame(0x10, AP, SECOND, &wire::ASSOC_RESPONSE)]
+        );
+        assert!(!s.r.peers.contains_key(&id));
+        assert!(!s.clients.0.contains_key(&id));
+        if playing {
+            s.wifi_packet(
+                &mut encrypted(FIRST, 1, 3, &gip::packet(0x20, 0, 2, &[1; 14])),
+                at(16000),
+            )?;
+            assert_eq!(s.clients.0[&1].rx_stats.report_count(), 2);
+            assert!(s.playback_rate_active());
+        }
+        s.r.io.frames.take();
+        s.wifi_packet(&mut packet(SECOND, 0x20, &[0; 14]), at(548599))?;
+        assert_eq!(
+            s.r.io.frames.take(),
+            [wire::frame(0x30, AP, SECOND, &wire::ASSOC_RESPONSE)]
+        );
+        assert!(s.r.peers[&id].key.is_none());
+        assert!(matches!(s.clients.0[&id].link, Link::Open { .. }));
+        assert!(!s.clients.0[&id].connected());
+        // A repeat while the slot exists only resends its reply. During
+        // playback another departure and a second fresh request followed.
+        let first = s.clients.0[&id].last_association;
+        s.wifi_packet(&mut packet(SECOND, 0x20, &[0; 14]), at(550000))?;
+        assert_eq!(s.clients.0[&id].last_association, first);
+        s.r.io.frames.take();
+        s.wifi_packet(&mut packet(SECOND, 0xa0, &[0; 4]), at(571644))?;
+        s.wifi_packet(&mut packet(SECOND, 0x20, &[0; 14]), at(698533))?;
+        assert_eq!(
+            s.r.io.frames.take(),
+            [wire::frame(0x30, AP, SECOND, &wire::ASSOC_RESPONSE)]
+        );
+        assert_eq!(s.clients.0[&id].last_association, at(698533));
+        s.wifi_packet(&mut packet(SECOND, 0xa0, &[0; 4]), at(710000))?;
+        s.wifi_packet(&mut packet(SECOND, 0x20, &[0; 14]), at(780000))?;
+        assert!(s.r.io.frames.take().is_empty());
+        assert!(!s.r.peers.contains_key(&id));
+        assert!(s.r.io.changes.borrow().is_empty());
+    }
+    Ok(())
+}
+
+#[test]
+fn saved_xbox_one_can_finish_discovery_on_the_reassociation_reply() -> io::Result<()> {
+    let mut r = Wifi::new(AP, vec![149], Recording::default());
+    r.io.policy = mt7922_card().card_policy(FULL_TX);
+    r.shared = true;
+    let mut s = Session::new(
+        &mut r,
+        false,
+        Instant::now(),
+        Bonds::fixture([FIRST, SECOND]),
+    );
+    let t = Instant::now();
+    let at = |ms| t + Duration::from_millis(ms);
+    s.wifi_packet(&mut power_on_request(FIRST), t)?;
+    s.wifi_packet(&mut packet(FIRST, 0x11c8, &[1, 0]), at(10))?;
+    s.wifi_packet(&mut packet(FIRST, 0xa0, &[0; 4]), at(23))?;
+    // A different controller can take the vacated slot.
+    s.wifi_packet(&mut power_on_request(SECOND), at(40))?;
+    s.wifi_packet(&mut packet(FIRST, 0x20, &[0; 14]), at(1818))?;
+    assert_eq!(s.clients.0[&1].mac, SECOND);
+    assert_eq!(s.clients.0[&2].mac, FIRST);
+    let input = gip::packet(0x20, 0, 1, &[0; 14]);
+    s.wifi_packet(&mut encrypted(FIRST, 1, 2, &input), at(1820))?;
+    assert_eq!(s.clients.0[&2].rx_stats.report_count(), 0);
+    let identify = gip::packet(4, SYSTEM, 2, &metadata::SAMPLE);
+    for body in [hello(0, 0x045e, 0x02d1, [1, 0, 0, 0]), identify.clone()] {
+        s.wifi_packet(&mut packet(FIRST, 0x1188, &body), at(1830))?;
+        drain_at(&mut s, 2, at(1830))?;
+    }
+    confirm_key(&mut s, 2, FIRST, 2, 1, at(1840))?;
+    drain_at(&mut s, 2, at(1840))?;
+    s.wifi_packet(&mut encrypted(FIRST, 2, 1, &identify), at(1850))?;
+    drain_at(&mut s, 2, at(1850))?;
+    s.wifi_packet(&mut encrypted(FIRST, 2, 2, &input), at(1860))?;
+    assert!(s.clients.0[&2].input_ready());
+    assert_eq!(s.clients.0[&2].rx_stats.report_count(), 1);
+    assert_eq!(s.clients.0[&1].rx_stats.report_count(), 0);
+    Ok(())
+}
+
+#[test]
+fn early_departure_never_enables_slotless_reassociation_on_other_paths() -> io::Result<()> {
+    let card = mt7922_card().card_policy(FULL_TX);
+    for (policy, channel, shared, split, mode) in [
+        (
+            RadioPolicy::CARD,
+            149,
+            true,
+            false,
+            recovery::Mode::Automatic,
+        ),
+        (
+            intel_card().card_policy(FULL_TX),
+            149,
+            true,
+            false,
+            recovery::Mode::Automatic,
+        ),
+        (
+            receiver("02e6").receiver_policy(42, 42)?,
+            149,
+            true,
+            false,
+            recovery::Mode::Automatic,
+        ),
+        (card, 6, true, false, recovery::Mode::Automatic),
+        (card, 149, false, false, recovery::Mode::Automatic),
+        (card, 36, true, true, recovery::Mode::Automatic),
+        (card, 149, true, false, recovery::Mode::Fixed),
+        (card, 149, true, false, recovery::Mode::Cold),
+    ] {
+        let mut r = Wifi::new(
+            AP,
+            vec![channel],
+            Recording {
+                policy,
+                ..Default::default()
+            },
+        );
+        r.shared = shared;
+        r.split = split;
+        r.wake_timing = mode;
+        let t = Instant::now();
+        let mut s = Session::new(&mut r, false, t, Bonds::fixture([FIRST]));
+        s.wifi_packet(&mut power_on_request(FIRST), t)?;
+        assert!(s.clients.0.contains_key(&1));
+        s.wifi_packet(
+            &mut packet(FIRST, 0xa0, &[0; 4]),
+            t + Duration::from_millis(10),
+        )?;
+        s.r.io.frames.take();
+        s.wifi_packet(
+            &mut packet(FIRST, 0x20, &[0; 14]),
+            t + Duration::from_millis(380),
+        )?;
+        assert!(s.r.io.frames.take().is_empty());
+        assert!(s.r.peers.is_empty());
+        assert!(s.clients.0.is_empty());
+    }
+    Ok(())
+}
+
+#[test]
+fn rejoin_never_survives_setup_progress_explicit_reset_or_refused_reply() -> io::Result<()> {
+    for case in [
+        "ordinary", "late", "polls", "hello", "forget", "pair", "busy", "removed",
+    ] {
+        let t = Instant::now();
+        let at = |ms| t + Duration::from_millis(ms);
+        let mut r = Wifi::new(AP, vec![149], Recording::default());
+        r.io.policy = mt7922_card().card_policy(FULL_TX);
+        r.shared = true;
+        let mut s = Session::new(&mut r, false, t, Bonds::fixture([FIRST]));
+        if case == "ordinary" {
+            s.wifi_packet(&mut packet(FIRST, 0, &[0; 14]), t)?;
+        } else {
+            s.wifi_packet(&mut power_on_request(FIRST), t)?;
+        }
+        if case == "polls" {
+            for ms in [4, 12] {
+                s.wifi_packet(&mut packet(FIRST, 0x11c8, &[1, 0]), at(ms))?;
+            }
+        } else if case == "hello" {
+            let data = hello(0, 0x045e, 0x02d1, [1, 1, 279, 2]);
+            s.wifi_packet(&mut packet(FIRST, 0x1188, &data), at(5))?;
+        }
+        s.wifi_packet(
+            &mut packet(FIRST, 0xa0, &[0; 4]),
+            at(if case == "late" { 80 } else { 20 }),
+        )?;
+        match case {
+            "forget" => s.r.forget(FIRST),
+            "pair" => s.r.reset_pairing(true, None)?,
+            "busy" => s.r.io.error.set(Some(nix::libc::EBUSY)),
+            "removed" => s.bonds = Bonds::fixture([]),
+            _ => (),
+        }
+        s.r.io.frames.take();
+        for ms in [300, 600] {
+            s.wifi_packet(&mut packet(FIRST, 0x20, &[0; 14]), at(ms))?;
+            assert!(s.r.io.frames.take().is_empty(), "{case}");
+            assert!(s.clients.0.is_empty(), "{case}");
+            assert!(s.r.peers.is_empty(), "{case}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn rejoin_requires_the_same_saved_pad_and_the_original_window() -> io::Result<()> {
+    let mut r = Wifi::new(AP, vec![149], Recording::default());
+    r.io.policy = mt7922_card().card_policy(FULL_TX);
+    r.shared = true;
+    let t = Instant::now();
+    let mut s = Session::new(&mut r, false, t, Bonds::fixture([FIRST, SECOND]));
+    let at = |ms| t + Duration::from_millis(ms);
+    s.wifi_packet(&mut power_on_request(FIRST), t)?;
+    s.wifi_packet(&mut packet(FIRST, 0xa0, &[0; 4]), at(10))?;
+    s.r.io.frames.take();
+    s.wifi_packet(&mut packet(SECOND, 0x20, &[0; 14]), at(200))?;
+    assert!(s.r.io.frames.take().is_empty());
+    s.wifi_packet(&mut packet(FIRST, 0x20, &[0; 14]), at(3750))?;
+    assert!(s.clients.0.contains_key(&1));
+    s.wifi_packet(&mut packet(FIRST, 0xa0, &[0; 4]), at(3760))?;
+    s.r.io.frames.take();
+    s.wifi_packet(&mut packet(FIRST, 0x20, &[0; 14]), at(4010))?;
+    assert!(s.r.io.frames.take().is_empty());
+    assert!(s.clients.0.is_empty());
+    s.wifi_packet(&mut power_on_request(FIRST), at(4200))?;
+    assert_eq!(
+        s.r.io.frames.take(),
+        [wire::frame(0x10, AP, FIRST, &wire::ASSOC_RESPONSE)]
+    );
+    Ok(())
+}
+
+#[test]
 fn late_confirmation_and_first_input_recover_in_the_same_association() -> io::Result<()> {
     for confirmation in [true, false] {
         let policy = receiver("02e6").receiver_policy(42, 42)?;

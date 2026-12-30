@@ -19,6 +19,53 @@ pub(super) fn restricted(data: &[u8]) -> bool {
         .is_some_and(|&phy| number(data, WIPHY) == Some(phy))
 }
 
+// Unlike saved_controllers this checks the real permission set and does
+// not install a test restriction. Can run while the service is active.
+#[test]
+#[ignore = "read-only admission check with XAX_TEST_SPLIT_WIFI and a connected upper 5 GHz station"]
+fn audio_split_plan() -> io::Result<()> {
+    let name = std::env::var("XAX_TEST_SPLIT_WIFI").unwrap_or_default();
+    if !valid_name(&name) {
+        return Err(invalid());
+    }
+    let path = Path::new("/sys/class/net").join(&name);
+    let before = connection(&path)?;
+    let mut plan = Survey::read(&name, Mode::Share, true)?.plan(&name, Mode::Share, true)?;
+    let wifi = plan.scan[0];
+    assert!(!plan.try_audio_split(|_, _, _| panic!("requires automatic sharing")));
+    plan.allow_audio_split = true;
+    let chosen = plan.try_audio_split(|plan, channels, scan| {
+        let nearby = plan.split_observations(channels, false);
+        println!("Passive scan support {scan}.");
+        discovery::probe(plan, channels, &nearby);
+        let history = super::super::audio_channels::History::default();
+        let mut trials = passive::Trials::default();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let xbox = history.split_channel(wifi, channels, now, &nearby, &trials)?;
+        trials.record(xbox, passive::SplitOutcome::Poor, now);
+        let next = history.split_channel(wifi, channels, now, &nearby, &trials);
+        assert_ne!(next, Some(xbox));
+        println!("Simulated failure on {xbox}, next choice {next:?}.");
+        Some(xbox)
+    });
+    assert!(chosen && plan.is_go());
+    assert_eq!(plan.separate_station, Some(wifi));
+    assert!(super::super::audio_channels::outside_station_block(
+        wifi,
+        plan.scan[0]
+    ));
+    assert!(!plan.setup.adapt.learn);
+    assert_eq!(connection(&path)?, before);
+    println!(
+        "Read-only Wi-Fi {wifi}, Xbox {}. No radio changes.",
+        plan.scan[0]
+    );
+    Ok(())
+}
+
 fn check_inputs(port: &str, xbox: u8, stop: &AtomicBool) -> io::Result<()> {
     let start = Instant::now();
     let mut both = None;

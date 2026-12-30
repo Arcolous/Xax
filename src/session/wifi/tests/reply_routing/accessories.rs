@@ -518,6 +518,134 @@ fn a_held_or_unbound_keyboard_does_not_qualify() -> io::Result<()> {
 }
 
 #[test]
+fn shared_xbox_one_input_keeps_one_stereo_send_in_flight_until_completion() -> io::Result<()> {
+    let card = mt7922_card().card_policy(FULL_TX);
+    let sibling = RadioPolicy {
+        xbox_one_recovery: false,
+        ..card
+    };
+    for (policy, shared, mode, hold) in [
+        (card, true, recovery::Mode::Automatic, true),
+        (card, false, recovery::Mode::Automatic, false),
+        (card, true, recovery::Mode::Cold, false),
+        (sibling, true, recovery::Mode::Automatic, false),
+        (RadioPolicy::CARD, true, recovery::Mode::Automatic, false),
+    ] {
+        let mut r = radio(policy);
+        let mut s = Session::new(
+            &mut r,
+            false,
+            Instant::now(),
+            Bonds::fixture([FIRST, SECOND]),
+        );
+        let start = two_pads(&mut s, [230, 5500])?;
+        s.r.shared = shared;
+        s.r.wake_timing = mode;
+        let at = |ms| start + Duration::from_millis(ms);
+        update(&mut s, start)?;
+        let _speaker = start_headset(&mut s, &mut 3, 16, start)?;
+        s.r.io.fast_playback = policy.fixed_stereo[1];
+        s.r.io.frames.take();
+        let mut outstanding = None;
+        for n in 0..6 {
+            let t = 64 + n * 8;
+            update(&mut s, at(t))?;
+            let audio = gip::packet(0x60, SYSTEM | 1, n as u8 + 1, &[0; 1536]);
+            let p = s.r.peers.get_mut(&1).unwrap();
+            p.queue_at(AP, true, &audio, at(t))?;
+            p.respond(&s.r.io, at(t), true, false)?;
+            let frames = s.r.io.frames.take();
+            if n == 5 {
+                assert_eq!(frames.is_empty(), hold);
+                break;
+            }
+            assert_eq!(frames.len(), 1);
+            let f = &frames[0];
+            let seq = u16::from_le_bytes([f[22], f[23]]);
+            if n == 4 {
+                outstanding = Some((seq, f.len()));
+            } else {
+                p.playback_status(seq, f.len(), true, at(t + 4));
+            }
+        }
+        // A real input between the wake and TX status must pass at once.
+        let before = s.clients.0[&2].rx_stats.report_count();
+        s.wifi_packet(
+            &mut encrypted(SECOND, 2, 4, &gip::packet(0x20, 0, 2, &[1; 14])),
+            at(105),
+        )?;
+        assert_eq!(s.clients.0[&2].rx_stats.report_count(), before + 1);
+        s.r.io.frames.take();
+        let (seq, len) = outstanding.unwrap();
+        s.r.peers
+            .get_mut(&1)
+            .unwrap()
+            .playback_status(seq, len, true, at(106));
+        s.service_playback(at(106))?;
+        assert_eq!(s.r.io.frames.take().len(), usize::from(hold));
+        let audio = s.r.peers[&1].audio.get();
+        assert_eq!((audio.submitted, audio.dropped()), (6, 0));
+        assert!(s.r.io.changes.borrow().is_empty());
+        s.r.close_reply_station()?;
+    }
+    Ok(())
+}
+
+#[test]
+fn brief_reassociation_during_stereo_preserves_only_a_proven_xbox_one_route() -> io::Result<()> {
+    let card = mt7922_card().card_policy(FULL_TX);
+    for (policy, confirmed, keep) in [
+        (card, true, true),
+        (card, false, false),
+        (RadioPolicy::CARD, true, false),
+        (
+            intel_card().card_policy(TxCapabilities::default()),
+            true,
+            false,
+        ),
+    ] {
+        let mut r = radio(policy);
+        let mut s = Session::new(
+            &mut r,
+            false,
+            Instant::now(),
+            Bonds::fixture([FIRST, SECOND]),
+        );
+        let start = two_pads(&mut s, [230, 5500])?;
+        s.r.wake_timing = recovery::Mode::Automatic;
+        let at = |ms| start + Duration::from_millis(ms);
+        update(&mut s, start)?;
+        let _speaker = start_headset(&mut s, &mut 3, 16, start)?;
+        s.r.io.fast_playback = policy.fixed_stereo[1];
+        update(&mut s, at(48))?;
+        let p = s.r.peers.get_mut(&2).unwrap();
+        assert!(p.route.installed);
+        p.route.confirmed = confirmed;
+        let seen = p.last_seen;
+        for ms in [80, 86] {
+            s.wifi_packet(&mut packet(SECOND, 0x20, &[0; 14]), at(ms))?;
+            update(&mut s, at(ms))?;
+            assert_eq!(s.r.peers[&2].route.installed, keep);
+            assert_eq!(s.r.peers[&2].last_seen, seen);
+        }
+        let before = s.clients.0[&2].rx_stats.report_count();
+        s.wifi_packet(
+            &mut encrypted(SECOND, 2, 4, &gip::packet(0x20, 0, 2, &[1; 14])),
+            at(100),
+        )?;
+        assert_eq!(s.clients.0[&2].rx_stats.report_count(), before + 1);
+        assert!(s.playback_rate_active() || !policy.fixed_stereo[1]);
+        // No number of management requests can extend the silence limit.
+        s.wifi_packet(&mut packet(SECOND, 0x20, &[0; 14]), at(599))?;
+        update(&mut s, at(600))?;
+        assert!(!s.r.peers[&2].route.installed);
+        assert!(!s.r.peers[&1].route.blocked);
+        s.r.close_reply_station()?;
+    }
+    Ok(())
+}
+
+#[test]
 fn playback_gap_allows_one_recheck_only_after_the_other_players_fresh_input() -> io::Result<()> {
     for rejoin in [false, true] {
         let mut r = radio(RadioPolicy::CARD);

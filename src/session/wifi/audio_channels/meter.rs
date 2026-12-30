@@ -6,7 +6,7 @@ use crate::{session::MAX_SLOTS, status::AudioDelivery};
 use std::time::Instant;
 
 #[derive(Clone, Copy, Default)]
-struct Counts {
+pub(super) struct Counts {
     periods: u64,
     dropped: u64,
     submitted: u64,
@@ -30,6 +30,16 @@ impl Counts {
             failed,
             reported: failed + b.stereo_acked.checked_sub(a.stereo_acked)?,
         })
+    }
+
+    // A shared sample without reliable TX feedback cannot establish
+    // that its over-the-air delivery was better. Compare local losses only.
+    pub(super) fn comparable_loss(self, shared: Score) -> u16 {
+        if shared.feedback {
+            self.score().loss
+        } else {
+            (self.dropped * 10_000 / self.periods) as u16
+        }
     }
 
     fn score(self) -> Score {
@@ -60,7 +70,7 @@ impl Stream {
         self.affected = 0;
     }
 
-    fn sample(&mut self, associated: Instant, audio: AudioDelivery) {
+    fn sample(&mut self, associated: Instant, audio: AudioDelivery) -> Option<Counts> {
         let interval = self
             .previous
             .replace((associated, audio))
@@ -70,7 +80,7 @@ impl Stream {
         // Exclude a paused stream, setup tail or discontinuous counters.
         let Some(c) = interval.filter(|c| (400..=800).contains(&c.periods)) else {
             self.clear();
-            return;
+            return None;
         };
         self.total.periods += c.periods;
         self.total.submitted += c.submitted;
@@ -80,6 +90,7 @@ impl Stream {
         self.affected = self
             .affected
             .saturating_add(u16::from(c.score().loss > CLEAN));
+        Some(c)
     }
 }
 
@@ -93,11 +104,21 @@ impl Meter {
         &mut self,
         streams: impl Iterator<Item = (u8, Instant, AudioDelivery)>,
     ) -> Option<Score> {
+        self.sample_with(streams, |_, _| {})
+    }
+
+    pub(super) fn sample_with(
+        &mut self,
+        streams: impl Iterator<Item = (u8, Instant, AudioDelivery)>,
+        mut window: impl FnMut(usize, Counts),
+    ) -> Option<Score> {
         let mut present = [false; MAX_SLOTS as usize];
         for (slot, associated, audio) in streams {
             let i = usize::from(slot - 1);
             present[i] = true;
-            self.streams[i].sample(associated, audio);
+            if let Some(counts) = self.streams[i].sample(associated, audio) {
+                window(i, counts);
+            }
         }
         let mut worst = Score {
             loss: 0,

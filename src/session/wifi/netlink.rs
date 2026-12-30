@@ -152,7 +152,7 @@ impl Socket {
         bytes.extend(header);
         bytes.extend(attrs.bytes());
         let fd = self.fd.as_raw_fd();
-        // The FRAME cookie and SET_BSS ACK are produced in the request
+        // The FRAME cookie and immediate ACKs are produced in the request
         // handler. Never wait for a lost reply on the controller input loop.
         let (flags, timeout) = if matches!(reply, Reply::Frame | Reply::ImmediateAck) {
             (MsgFlags::MSG_DONTWAIT, 0u16)
@@ -274,15 +274,42 @@ pub(super) struct Nl80211 {
     socket: Socket,
     pub family: u16,
     pub mlme: Option<u32>,
+    pub scan: Option<u32>,
 }
 
 // CTRL_ATTR_MCAST_GROUPS contains nested NAME/ID pairs. The group ID
 // is dynamically assigned, independent of the nl80211 family ID.
-fn mlme_group(data: &[u8]) -> Option<u32> {
+fn group_id(data: &[u8], name: &[u8]) -> Option<u32> {
     attributes(get(data, libc::CTRL_ATTR_MCAST_GROUPS as u16)?)
-        .find(|(_, group)| get(group, 1) == Some(b"mlme\0"))
+        .find(|(_, group)| get(group, 1) == Some(name))
         .and_then(|(_, group)| number(group, 2))
         .filter(|&id| id != 0)
+}
+
+pub(super) fn listener() -> io::Result<OwnedFd> {
+    let fd = socket::socket(
+        AddressFamily::Netlink,
+        SockType::Raw,
+        SockFlag::SOCK_CLOEXEC | SockFlag::SOCK_NONBLOCK,
+        SockProtocol::NetlinkGeneric,
+    )?;
+    socket::bind(fd.as_raw_fd(), &NetlinkAddr::new(0, 0))?;
+    Ok(fd)
+}
+
+pub(super) fn subscribe(fd: &OwnedFd, group: u32) -> io::Result<()> {
+    const NETLINK_ADD_MEMBERSHIP: i32 = 1;
+    // SAFETY: setsockopt copies this group ID during the call.
+    nix::errno::Errno::result(unsafe {
+        libc::setsockopt(
+            fd.as_raw_fd(),
+            libc::SOL_NETLINK,
+            NETLINK_ADD_MEMBERSHIP,
+            std::ptr::from_ref(&group).cast(),
+            size_of_val(&group) as _,
+        )
+    })?;
+    Ok(())
 }
 
 impl Nl80211 {
@@ -327,7 +354,8 @@ impl Nl80211 {
         Ok(Self {
             socket,
             family,
-            mlme: mlme_group(&data),
+            mlme: group_id(&data, b"mlme\0"),
+            scan: group_id(&data, b"scan\0"),
         })
     }
 
@@ -336,6 +364,7 @@ impl Nl80211 {
             socket: Socket::new(SockProtocol::NetlinkGeneric)?,
             family: self.family,
             mlme: self.mlme,
+            scan: self.scan,
         })
     }
 
@@ -547,9 +576,10 @@ mod tests {
             groups.put(i as u16, group.bytes());
         }
         let mut family = Attributes::default();
-        assert_eq!(mlme_group(family.bytes()), None);
+        assert_eq!(group_id(family.bytes(), b"mlme\0"), None);
         family.put(libc::CTRL_ATTR_MCAST_GROUPS as u16, groups.bytes());
-        assert_eq!(mlme_group(family.bytes()), Some(110));
+        assert_eq!(group_id(family.bytes(), b"mlme\0"), Some(110));
+        assert_eq!(group_id(family.bytes(), b"scan\0"), Some(55));
     }
 
     #[test]
