@@ -32,9 +32,17 @@ pub(super) fn split_channel(
     scan: bool,
 ) -> Option<u8> {
     let wifi = plan.scan[0];
-    let trials = plan.history.as_ref()?.trials(wifi)?;
+    // The first startup has no rating or prior attempts. A stable shared
+    // link must still respect a refusal on a previous separate channel.
+    let empty = super::passive::Trials::default();
+    let trials = plan
+        .history
+        .as_ref()
+        .and_then(|h| h.trials(wifi))
+        .unwrap_or(&empty);
     let now = history::time();
-    if trials.cooling(now) {
+    let shared_degraded_at = plan.history.as_ref().and_then(|h| h.degraded_at(wifi));
+    if trials.cooling(now, shared_degraded_at) {
         return None;
     }
     let history = Store::open(plan, bonds, native)
@@ -43,7 +51,7 @@ pub(super) fn split_channel(
     // A scan can rule out more channels, but it cannot override a
     // refusal, recent playback failure or the station's own block.
     history.split_channel(wifi, channels, now, &interface::Nearby::default(), trials)?;
-    let nearby = plan.split_observations(channels, scan);
+    let nearby = plan.split_observations(channels, scan)?;
     history.split_channel(wifi, channels, now, &nearby, trials)
 }
 

@@ -710,8 +710,10 @@ mod tests {
     }
 
     #[test]
-    fn stale_associated_beacons_cover_a_freeze_without_tx_failures_or_a_pad() {
+    fn stale_associated_beacons_cover_a_freeze_without_tx_failures() {
         for (tx, timeout, age, expected) in [
+            // MT7922 on 149 with an idle Series controller and P2P-GO.
+            (3, true, Some(8886), true),
             (58, false, Some(8100), true),
             (0, true, Some(8000), true),
             (0, false, Some(8100), false),

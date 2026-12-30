@@ -266,6 +266,8 @@ struct Wifi<T> {
     // A failed power-on can be followed by a reassociation instead of
     // a new association. Keep no slot, command, key or timing prediction.
     rejoins: BTreeMap<Mac, Rejoin>,
+    // A saved pad can join and leave entirely between split startup checks.
+    split_setup_departure: Option<Instant>,
     trial_play: calibration::Play,
     defer_elite_poll: bool,
     target: Option<Mac>,
@@ -318,6 +320,7 @@ impl<T: Air> Wifi<T> {
             audio_channels: None,
             setup_retry: BTreeMap::new(),
             rejoins: BTreeMap::new(),
+            split_setup_departure: None,
             trial_play: calibration::Play::default(),
             defer_elite_poll: std::env::var("XAX_WIFI_DEFER_ELITE").as_deref() == Ok("1"),
             target: None,
@@ -1217,6 +1220,7 @@ impl<T: Air> Wireless for Wifi<T> {
     fn reset_pairing(&mut self, opening: bool, candidate: Option<Mac>) -> io::Result<()> {
         if opening {
             self.rejoins.clear();
+            self.split_setup_departure = None;
         }
         // Cancel on opening, even if no packet arrives before expiry or
         // a pending station install completes after the invitation closes.
@@ -1509,8 +1513,10 @@ impl<T: Air> Session<'_, Wifi<T>> {
     }
 
     fn xbox_one_recovery(&self, peer: Mac) -> bool {
+        // The bounded retry before Hello needs no direct reply station.
+        // can_time_playback admits only monitored splits. Direct replies
+        // still require can_recover_replies on a single channel.
         self.r.shared
-            && !self.r.split
             && self.r.wake_timing == recovery::Mode::Automatic
             && self.r.io.policy().xbox_one_recovery
             && pairing::band(self.r.channel()) == 1
@@ -1747,21 +1753,30 @@ impl<T: Air> Session<'_, Wifi<T>> {
         };
         if let Some(event) = event {
             if let Event::Disassociate(id, _) = event
-                && let Some(p) = self.r.peers.get(&id)
-                && let Some(retry) = p.rejoin
-                && now < retry.until
-                && retry.remaining > 0
-                && p.setup
-                && p.polls <= 1
-                && p.no_setup_data()
-                && p.delivery == ControllerDelivery::HostManaged
-                && self.xbox_one_recovery(peer)
                 && let Some(c) = self.clients.matched(id, peer, now)
                 && matches!(c.link, super::Link::Open { .. })
-                && c.endpoints.is_empty()
-                && now.saturating_duration_since(c.last_association) < Duration::from_millis(80)
             {
-                self.r.rejoins.insert(peer, retry);
+                if self.r.split
+                    && self.pair.opened_at.is_none()
+                    && self.pair.candidate.is_none()
+                    && self.bonds.paired().contains_key(&peer)
+                {
+                    self.r.split_setup_departure = Some(now);
+                }
+                if c.endpoints.is_empty()
+                    && now.saturating_duration_since(c.last_association) < Duration::from_millis(80)
+                    && let Some(p) = self.r.peers.get(&id)
+                    && let Some(retry) = p.rejoin
+                    && now < retry.until
+                    && retry.remaining > 0
+                    && p.setup
+                    && p.polls <= 1
+                    && p.no_setup_data()
+                    && p.delivery == ControllerDelivery::HostManaged
+                    && self.xbox_one_recovery(peer)
+                {
+                    self.r.rejoins.insert(peer, retry);
+                }
             }
             let resync = matches!(event, Event::Disassociate(..))
                 && self

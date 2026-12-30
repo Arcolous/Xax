@@ -170,22 +170,14 @@ struct Trial {
     reply: Option<Reply>,
 }
 
-// Reuse the same five-second health windows and local delay exclusions
-// as channel selection. Never treat an idle controller as packet loss.
+// Stop at the first unscored window, just like the live channel rating.
 pub(super) fn quality(client: &crate::session::Client, channel: u8) -> Option<bool> {
     let mut windows = client
         .history
         .health
         .iter()
-        .take_while(|(at, w)| {
-            *at >= client.last_association
-                && channel == w.channel
-                && w.window_ms >= 5000
-                && w.max_driver_delay_us.is_none_or(|d| d < 10_000)
-                && w.wake_hz.is_some_and(|n| n > 0.)
-                && w.max_wake_interval_us.is_some()
-        })
-        .map(|(_, w)| crate::session::channels::stalled(w));
+        .take_while(|(at, w)| *at >= client.last_association && channel == w.channel)
+        .map_while(|(_, w)| crate::session::channels::rated_stall(w));
     match (windows.next()?, windows.next()?) {
         (true, true) => Some(false),
         (false, false) if !windows.next()? => Some(true),

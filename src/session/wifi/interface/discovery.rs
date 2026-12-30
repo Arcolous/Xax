@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // SPDX-FileCopyrightText: 2026 Arcolous <talentboar@proton.me>
 
-//! A single passive listen before an automatic audio trial. During play
+//! A single passive listen before automatic channel selection. During play
 //! use the same scan notifications to protect the managed connection.
 use super::*;
 use crate::session::wifi::audio_channels::outside_station_block;
@@ -247,17 +247,20 @@ fn observations(
     channels: &[u8],
     scan: bool,
     refresh: impl FnOnce(&Attributes) -> io::Result<Nearby>,
-) -> Nearby {
-    if !scan {
-        return cache;
-    }
+) -> Option<Nearby> {
     let Some(attrs) = request(parent, wifi, channels, &cache) else {
-        return cache;
+        return Some(cache);
     };
-    refresh(&attrs).unwrap_or_else(|e| {
-        eprintln!("Skipping optional Wi-Fi audio scan ({e}). Using existing observations.");
-        cache
-    })
+    // With only the station in the cache, a failed scan says nothing
+    // about alternatives. A completed passive listen can be quiet.
+    if !scan {
+        return None;
+    }
+    refresh(&attrs)
+        .inspect_err(|e| {
+            eprintln!("Cannot survey separate Xbox channels ({e}). Keeping shared Wi-Fi.");
+        })
+        .ok()
 }
 
 impl Plan {
@@ -265,7 +268,7 @@ impl Plan {
         &self,
         channels: &[u8],
         scan: bool,
-    ) -> Nearby {
+    ) -> Option<Nearby> {
         let cache = cached_channels(self.parent);
         observations(cache, self.parent, self.scan[0], channels, scan, |attrs| {
             let nl = self.nl.independent()?;
@@ -294,7 +297,7 @@ impl Plan {
                 }
             }
             println!(
-                "Passive Wi-Fi audio scan completed in {} ms.",
+                "Passive Wi-Fi channel scan completed in {} ms.",
                 start.elapsed().as_millis()
             );
             Ok(nearby)
@@ -392,9 +395,12 @@ mod tests {
 
         let mut cache = Nearby::default();
         cache.costs[7] = 20; // the connected station alone is not a scan
-        observations(cache, 12, 149, &CHANNELS, false, |_| {
-            panic!("unsupported card")
-        });
+        assert!(
+            observations(cache, 12, 149, &CHANNELS, false, |_| {
+                panic!("unsupported card")
+            })
+            .is_none()
+        );
         observations(cache, 12, 149, &[1, 11, 149, 161], true, |_| {
             panic!("no legal candidates")
         });
@@ -405,17 +411,21 @@ mod tests {
             io::ErrorKind::Interrupted,
             io::ErrorKind::Unsupported,
         ] {
-            let kept = observations(cache, 12, 149, &CHANNELS, true, |_| Err(error.into()));
-            assert_eq!(kept.costs, cache.costs);
+            assert!(observations(cache, 12, 149, &CHANNELS, true, |_| Err(error.into())).is_none());
         }
+        assert!(observations(cache, 12, 149, &CHANNELS, true, |_| Ok(cache)).is_some());
         let refreshed = observations(cache, 12, 149, &CHANNELS, true, |_| {
             cache.costs[4] = 8;
             Ok(cache)
-        });
+        })
+        .unwrap();
         assert_eq!(refreshed.costs[4], 8);
-        observations(refreshed, 12, 149, &CHANNELS, true, |_| {
-            panic!("recent results")
-        });
+        assert!(
+            observations(refreshed, 12, 149, &CHANNELS, true, |_| {
+                panic!("recent results")
+            })
+            .is_some()
+        );
     }
 
     #[test]

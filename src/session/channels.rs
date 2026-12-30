@@ -84,14 +84,37 @@ pub(super) struct Optimizer {
     last_change: Option<(Instant, ChannelChange)>,
 }
 
-pub(super) fn stalled(sample: &HealthSample) -> bool {
-    // A quiet gamepad can stop sending input. Polls continue at rest. Avoid
-    // penalizing a slower polling cadence.
-    let (Some(hz), Some(gap)) = (sample.wake_hz, sample.max_wake_interval_us) else {
-        return false;
-    };
+fn wake_gap(sample: &HealthSample, min_us: u64, min_periods: f64) -> Option<bool> {
+    let hz = sample.wake_hz.filter(|&hz| hz > 0.)?;
+    let gap = sample.max_wake_interval_us?;
     let periods = gap as f64 / 1_000_000. * hz;
-    gap >= 50_000 && periods >= 5.
+    Some(gap >= min_us && periods >= min_periods)
+}
+
+// The reconnect optimizer already has a confirmed loss. Keep the raw
+// wake evidence available there even if input stopped before the loss.
+fn stalled(sample: &HealthSample) -> bool {
+    wake_gap(sample, 50_000, 5.).unwrap_or(false)
+}
+
+// None breaks this pad's streak in both the live rating and Wi-Fi learning.
+pub(super) fn rated_stall(sample: &HealthSample) -> Option<bool> {
+    if Duration::from_millis(sample.window_ms) < HEALTH_PERIOD
+        || sample
+            .max_driver_delay_us
+            .is_some_and(|delay| delay >= LOCAL_DELAY_US)
+    {
+        return None;
+    }
+    // A half-second pause consumes a quarter of the link timeout. Repeated
+    // pauses can pull the average wake rate down, but even then require
+    // three periods so a steady slow cadence doesn't count as a stall.
+    if wake_gap(sample, 500_000, 3.)? {
+        return Some(true);
+    }
+    // Polls can be uneven at rest. An occasional button press or release
+    // is too little input to judge ordinary gaps or establish recovery.
+    (sample.report_hz >= 1.).then(|| stalled(sample))
 }
 
 // Shared sessions can measure a channel but never request a retune. Count
@@ -119,17 +142,10 @@ impl Passive {
         window: Option<HealthSample>,
         now: Instant,
     ) {
-        let Some(sample) = window.filter(|s| {
-            Duration::from_millis(s.window_ms) >= HEALTH_PERIOD
-                && s.max_driver_delay_us
-                    .is_none_or(|delay| delay < LOCAL_DELAY_US)
-                && s.wake_hz.is_some_and(|hz| hz > 0.)
-                && s.max_wake_interval_us.is_some()
-        }) else {
+        let Some(stalled) = window.as_ref().and_then(rated_stall) else {
             self.streaks.remove(&slot);
             return;
         };
-        let stalled = stalled(&sample);
         self.stats.windows += 1;
         self.stats.stalled_windows += u64::from(stalled);
         let streak = self.streaks.entry(slot).or_insert(Streak {
@@ -339,13 +355,120 @@ mod tests {
         }
     }
 
+    fn playing(wake_gap: u64) -> HealthSample {
+        HealthSample {
+            report_hz: 123.,
+            max_report_interval_us: Some(wake_gap),
+            ..sample(44, wake_gap)
+        }
+    }
+
+    #[test]
+    fn ordinary_gaps_require_activity_and_five_wake_intervals() {
+        let rating = |reports, wakes, gap| {
+            rated_stall(&HealthSample {
+                report_hz: reports,
+                wake_hz: Some(wakes),
+                ..sample(44, gap)
+            })
+        };
+        assert_eq!(rating(0.8, 100., 50_000), None);
+        assert_eq!(rating(1., 100., 50_000), Some(true));
+        assert_eq!(rating(1., 125., 49_999), Some(false));
+        assert_eq!(rating(1., 15., 65_000), Some(false));
+        assert_eq!(rating(0., 100., 499_999), None);
+    }
+
+    #[test]
+    fn resting_pad_neither_downgrades_play_nor_proves_recovery() {
+        let mut passive = Passive::default();
+        let start = Instant::now();
+        let at = |secs| start + Duration::from_secs(secs);
+        // Xbox One resting alongside a Series controller with headset audio.
+        let idle = HealthSample {
+            wake_hz: Some(55.8),
+            ..sample(44, 138_589)
+        };
+        let single = HealthSample {
+            report_hz: 0.2,
+            wake_hz: Some(47.1),
+            ..sample(44, 140_142)
+        };
+        for (t, quiet) in [(5, idle), (10, single), (15, idle)] {
+            passive.observe(1, start, Some(playing(8_000)), at(t));
+            passive.observe(2, start, Some(quiet), at(t));
+        }
+        assert_eq!(passive.stats.quality, Some(ChannelQuality::Stable));
+        assert_eq!(passive.stats.windows, 3);
+        assert_eq!(passive.stats.stalled_windows, 0);
+
+        // Two active stalls separated by rest cannot form a pair.
+        for (t, window) in [(20, playing(80_000)), (25, idle), (30, playing(80_000))] {
+            passive.observe(1, start, Some(window), at(t));
+        }
+        assert_eq!(passive.stats.quality, Some(ChannelQuality::Stable));
+        passive.observe(1, start, Some(playing(80_000)), at(35));
+        assert_eq!(passive.stats.quality, Some(ChannelQuality::Degraded));
+        for t in (40..=170).step_by(5) {
+            passive.observe(1, start, Some(sample(44, 8_000)), at(t));
+        }
+        assert_eq!(passive.stats.quality, Some(ChannelQuality::Degraded));
+        assert_eq!(passive.stats.windows, 6);
+        assert_eq!(passive.stats.stalled_windows, 3);
+    }
+
+    #[test]
+    fn severe_irregular_silence_counts_even_with_little_or_no_input() {
+        let mut passive = Passive::default();
+        let start = Instant::now();
+        let quiet = HealthSample {
+            wake_hz: Some(6.),
+            ..sample(44, 500_000)
+        };
+        for excluded in [
+            HealthSample {
+                wake_hz: Some(2.),
+                ..quiet
+            },
+            HealthSample {
+                max_driver_delay_us: Some(10_000),
+                ..quiet
+            },
+            HealthSample {
+                window_ms: 4999,
+                ..quiet
+            },
+            HealthSample {
+                wake_hz: None,
+                ..quiet
+            },
+            HealthSample {
+                max_wake_interval_us: None,
+                ..quiet
+            },
+        ] {
+            assert_eq!(rated_stall(&excluded), None);
+        }
+        passive.observe(1, start, Some(quiet), start + HEALTH_PERIOD);
+        assert_eq!(passive.stats.quality, None);
+        let sparse = HealthSample {
+            report_hz: 0.2,
+            wake_hz: Some(2.8),
+            ..sample(44, 1_300_698)
+        };
+        passive.observe(1, start, Some(sparse), start + HEALTH_PERIOD * 2);
+        assert_eq!(passive.stats.quality, Some(ChannelQuality::Degraded));
+        assert_eq!(passive.stats.stalled_windows, 2);
+        assert_eq!(passive.stats.link_losses, 0);
+    }
+
     #[test]
     fn passive_windows_do_not_bridge_slots_reconnections_or_local_delays() {
         let mut passive = Passive::default();
         let start = Instant::now();
         let at = |secs| start + Duration::from_secs(secs);
-        let bad = sample(44, 80_000);
-        let good = sample(44, 8_000);
+        let bad = playing(80_000);
+        let good = playing(8_000);
         passive.observe(1, start, Some(bad), at(5));
         passive.observe(2, start, Some(bad), at(5));
         let reconnected = at(6);

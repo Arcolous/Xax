@@ -93,8 +93,10 @@ impl History {
                 }
                 let score = self.score(ch, now);
                 let outcome = trials.outcome(ch, now);
+                let recent = trials.recent_outcome(ch, now);
                 if score.is_some_and(|s| s.loss > CLEAN)
-                    || matches!(outcome, Some(SplitOutcome::Poor | SplitOutcome::Refused))
+                    || outcome == Some(SplitOutcome::Refused)
+                    || recent == Some(SplitOutcome::Poor)
                 {
                     return None;
                 }
@@ -104,9 +106,18 @@ impl History {
                 let airtime = nearby.airtime[i].map_or(1, |v| v / 16);
                 let busy =
                     cost >= 3 || nearby.utilization[i].is_some_and(|v| v >= 128) || airtime >= 2;
+                // A minute of heavy loss can outlast a cancelled idle move.
+                // Within the same load class, try a different channel before
+                // repeating it, even if that alternative failed hours ago.
+                // This preference alone must never force a shared channel.
+                let recent_loss = matches!(recent, Some(SplitOutcome::Measured(loss))
+                    if loss >= CLEAN + super::split::MARGIN);
                 let playback = match outcome {
                     Some(SplitOutcome::Clean) => (0, 0),
                     Some(SplitOutcome::Measured(loss)) => (2, loss),
+                    // A bad interval can affect the whole band. Once the
+                    // cooldown ends, allow new observations to break the tie.
+                    Some(SplitOutcome::Poor) => (3, 0),
                     _ => (1, score.map_or(CLEAN + 1, |s| s.loss)),
                 };
                 // Channel 165 is legal next to the upper 80 MHz block,
@@ -114,10 +125,11 @@ impl History {
                 let adjacent = matches!((station, ch), (149..=161, 165) | (165, 161));
                 let key = (
                     busy,
-                    playback,
+                    airtime,
+                    recent_loss,
                     cost,
                     nearby.utilization[i].unwrap_or(128),
-                    airtime,
+                    playback,
                     outcome == Some(SplitOutcome::Empty),
                     adjacent,
                 );

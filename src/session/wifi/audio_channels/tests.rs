@@ -91,11 +91,103 @@ fn audio_split_learns_without_fixing_a_channel_or_overriding_live_congestion() {
     assert_eq!(pick(&trials, &nearby), Some(44));
     trials.record(48, SplitOutcome::Clean, 120);
     assert_eq!(pick(&trials, &nearby), Some(48));
+    nearby.costs[6] = 1;
+    assert_eq!(pick(&trials, &nearby), Some(44));
     nearby.costs[6] = interface::STRONG_AP;
     assert_eq!(pick(&trials, &nearby), Some(44));
     nearby.utilization[4] = Some(200);
     nearby.costs[2] = 5;
     assert_eq!(pick(&trials, &nearby), Some(165));
+}
+
+#[test]
+fn audio_split_reconsiders_a_quiet_band_after_poor_trials_expire_from_cooldown() {
+    use super::super::passive::{SplitOutcome, Trials};
+    let history = History::default();
+    let mut trials = Trials::default();
+    let legal = [36, 40, 44, 48, 149, 153, 157, 161, 165];
+    let mut nearby = network(5745, 155, -48, 300, Some(35));
+    let pick = |now, nearby: &interface::Nearby, trials: &Trials| {
+        history.split_channel(149, &legal, now, nearby, trials)
+    };
+    for ch in [36, 40, 44, 48, 165] {
+        trials.record(ch, SplitOutcome::Poor, 100);
+    }
+    assert_eq!(pick(1899, &nearby, &trials), None);
+    assert!(matches!(
+        pick(1900, &nearby, &trials),
+        Some(36 | 40 | 44 | 48)
+    ));
+    // A clear 165 outranks the guard band when the low block is occupied.
+    for i in [0, 2, 4, 6] {
+        nearby.costs[i] = interface::STRONG_AP;
+    }
+    assert_eq!(pick(1900, &nearby, &trials), Some(165));
+    trials.record(165, SplitOutcome::Refused, 100);
+    assert_eq!(pick(1900, &nearby, &trials), None);
+}
+
+#[test]
+fn audio_split_tries_another_clear_channel_when_sharing_is_also_degraded() {
+    use super::super::passive::{SplitOutcome, Trials};
+    let history = History::default();
+    let mut trials = Trials::default();
+    let mut nearby = interface::Nearby::default();
+    let legal = [149, 153, 157, 161, 36, 40, 44];
+    let time = 2000;
+    trials.record(36, SplitOutcome::Poor, 900);
+    trials.record(40, SplitOutcome::Poor, 1999);
+    assert!(trials.cooling(time, None));
+    assert!(trials.cooling(time, Some(200)));
+    assert!(trials.cooling(time, Some(2001)));
+    assert!(!trials.cooling(time, Some(1200)));
+    assert_eq!(
+        history.split_channel(149, &legal, time, &nearby, &trials),
+        Some(44)
+    );
+    nearby.costs[4] = interface::STRONG_AP;
+    assert_eq!(
+        history.split_channel(149, &legal, time, &nearby, &trials),
+        None
+    );
+    for result in [SplitOutcome::Poor, SplitOutcome::Refused] {
+        trials.record(44, result, time);
+        assert!(trials.cooling(time, Some(1200)));
+    }
+    trials.record(36, SplitOutcome::Empty, time);
+    trials.record(40, SplitOutcome::Clean, time);
+    assert!(trials.cooling(time, Some(1200)));
+}
+
+#[test]
+fn audio_split_prefers_a_clear_alternative_after_sustained_headset_loss() {
+    use super::super::passive::{SplitOutcome, Trials};
+    let history = History::default();
+    let legal = [149, 153, 157, 161, 36, 40, 44, 48, 165];
+    let mut trials = Trials::default();
+    let mut nearby = interface::Nearby::default();
+    // The last completed minute on 40 measured 6.56% loss. A brief
+    // recovery had cancelled the idle fallback. The older failures on
+    // 44, 48 and 165 were all outside their half-hour cooldowns.
+    let now = 30_000;
+    for (ch, age) in [(48, 27_772), (44, 24_962), (165, 22_805), (36, 1305)] {
+        trials.record(ch, SplitOutcome::Poor, now - age);
+    }
+    trials.record(40, SplitOutcome::Measured(656), now - 45);
+    let pick = |at, env: &interface::Nearby| history.split_channel(149, &legal, at, env, &trials);
+    assert!(matches!(pick(now, &nearby), Some(44 | 48)));
+    // Do not permanently blacklist a measured channel or move toward
+    // high current utilization just because playback was bad earlier.
+    assert_eq!(pick(now + 1800, &nearby), Some(40));
+    for i in [4, 6, 11] {
+        nearby.utilization[i] = Some(160);
+    }
+    assert_eq!(pick(now, &nearby), Some(40));
+    assert_eq!(
+        history.split_channel(149, &[36, 40, 149], now, &nearby, &trials),
+        Some(40)
+    );
+    assert!(!trials.cooling(now, None));
 }
 
 #[test]
@@ -128,14 +220,14 @@ fn audio_split_uses_fresh_airtime_and_rotates_only_exact_ties() {
     nearby.costs[0] = 3;
     assert_eq!(pick(300, &nearby, &trials), Some(48));
     nearby.costs[0] = 0;
-    assert_eq!(pick(300, &nearby, &trials), Some(36));
+    assert_eq!(pick(300, &nearby, &trials), Some(48));
     // A missing counter does not make an untested channel quieter
     // than the channel that reported little activity.
     assert_eq!(pick(300, &nearby, &Trials::default()), Some(48));
     trials.record(36, SplitOutcome::Measured(250), 100);
     trials.record(48, SplitOutcome::Measured(120), 110);
     assert_eq!(pick(300, &nearby, &trials), Some(48));
-    assert!(!trials.cooling(300));
+    assert!(!trials.cooling(300, None));
     // A measured but imperfect channel remains usable when it is the only option.
     assert_eq!(
         history.split_channel(149, &[36], 300, &nearby, &trials),

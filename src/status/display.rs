@@ -106,13 +106,10 @@ impl Adapter {
                     Some(super::ChannelQuality::Degraded) => "degraded",
                     None => "learning",
                 };
+                writeln!(out, "  Passive channel optimization · {quality}")?;
                 writeln!(
                     out,
-                    "  Passive channel optimization · {quality} · shared channel fixed"
-                )?;
-                writeln!(
-                    out,
-                    "  Wake gaps in {} of {} windows · {} link losses",
+                    "  Long wake gaps in {} of {} scored windows · {} link losses",
                     passive.stalled_windows, passive.windows, passive.link_losses
                 )?;
             }

@@ -4,11 +4,83 @@
 use super::*;
 
 #[test]
+fn split_startup_keeps_the_retry_window_for_joins_between_checks() -> io::Result<()> {
+    let start = Instant::now();
+    let at = |ms| start + Duration::from_millis(ms);
+    let mut r = Wifi::new(AP, vec![36], Recording::default());
+    r.io.policy = mt7922_card().card_policy(FULL_TX);
+    r.io.policy.split_stereo = true;
+    r.shared = true;
+    r.split = true;
+    let mut s = Session::new(&mut r, false, start, Bonds::fixture([FIRST]));
+    let mut watch = audio_channels::SplitWatch::new(start, None);
+    // On 149 + 36 the check saw the penultimate association, then
+    // missed the entire 2 ms attempt about four seconds later.
+    s.wifi_packet(&mut power_on_request(FIRST), at(10_720))?;
+    watch.check(&s, at(10_780))?;
+    s.wifi_packet(&mut packet(FIRST, 0xa0, &[0; 4]), at(10_798))?;
+    watch.check(&s, at(14_900))?;
+    s.wifi_packet(&mut power_on_request(FIRST), at(14_944))?;
+    s.wifi_packet(&mut packet(FIRST, 0xa0, &[0; 4]), at(14_946))?;
+    assert!(s.clients.0.is_empty());
+    watch.check(&s, at(15_000))?;
+    watch.check(&s, at(15_830))?;
+    watch.check(&s, at(19_000))?;
+    // Another power-on cannot pin the trial beyond the setup budget.
+    s.wifi_packet(&mut power_on_request(FIRST), at(19_140))?;
+    s.wifi_packet(&mut packet(FIRST, 0xa0, &[0; 4]), at(19_143))?;
+    watch.check(&s, at(21_999))?;
+    let expired = watch.check(&s, at(22_000));
+    assert!(expired.as_ref().is_err_and(is_shared_fallback));
+    let failed = watch.outcome(&expired).unwrap();
+    assert_eq!(failed, passive::SplitOutcome::SetupFailed);
+    let mut history = passive::Trials::default();
+    history.record(36, failed, 22);
+    assert_eq!(
+        history.recent_outcome(36, 23),
+        Some(passive::SplitOutcome::Poor)
+    );
+    Ok(())
+}
+
+#[test]
+fn split_startup_times_the_gap_from_departure_and_ignores_probes() -> io::Result<()> {
+    let start = Instant::now();
+    let at = |ms| start + Duration::from_millis(ms);
+    let mut r = Wifi::new(AP, vec![36], Recording::default());
+    r.io.policy = mt7922_card().card_policy(FULL_TX);
+    r.io.policy.split_stereo = true;
+    r.shared = true;
+    r.split = true;
+    let mut s = Session::new(&mut r, false, start, Bonds::fixture([FIRST]));
+    let mut watch = audio_channels::SplitWatch::new(start, None);
+    s.wifi_packet(&mut power_on_request(FIRST), at(13_011))?;
+    s.wifi_packet(&mut packet(FIRST, 0xa0, &[0; 4]), at(13_015))?;
+    watch.check(&s, at(13_100))?;
+    watch.check(&s, at(14_000))?;
+    s.wifi_packet(&mut packet(FIRST, 0x40, &[]), at(17_001))?;
+    s.wifi_packet(&mut packet(FIRST, 0xa0, &[0; 4]), at(17_005))?;
+    s.wifi_packet(&mut power_on_request(SECOND), at(17_100))?;
+    s.wifi_packet(&mut packet(SECOND, 0xa0, &[0; 4]), at(17_102))?;
+    assert!(s.clients.0.is_empty());
+    watch.check(&s, at(18_014))?;
+    let expired = watch.check(&s, at(18_015));
+    assert!(expired.as_ref().is_err_and(is_shared_fallback));
+    assert_eq!(
+        watch.outcome(&expired),
+        Some(passive::SplitOutcome::SetupFailed)
+    );
+    Ok(())
+}
+
+#[test]
 fn early_xbox_one_departure_allows_bounded_rejoins_without_reserving_a_slot() -> io::Result<()> {
-    for playing in [false, true] {
-        let mut r = Wifi::new(AP, vec![149], Recording::default());
+    for (playing, split) in [(false, false), (true, false), (false, true), (true, true)] {
+        let mut r = Wifi::new(AP, vec![if split { 36 } else { 149 }], Recording::default());
         r.io.policy = mt7922_card().card_policy(FULL_TX);
+        r.io.policy.split_stereo = split;
         r.shared = true;
+        r.split = split;
         let mut s = Session::new(
             &mut r,
             false,
@@ -22,6 +94,9 @@ fn early_xbox_one_departure_allows_bounded_rejoins_without_reserving_a_slot() ->
             s.r.io.fast_playback = true;
         }
         let id = if playing { 2 } else { 1 };
+        if split {
+            assert!(!s.can_recover_replies());
+        }
         let t = Instant::now();
         let at = |us| t + Duration::from_micros(us);
         // On 149 the pad left 8.574 ms after requesting association, then

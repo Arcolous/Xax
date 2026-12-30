@@ -355,13 +355,11 @@ impl Plan {
         };
         // A scan or a concurrent roam can replace the network even on
         // the same primary. Do not apply its predecessor's history.
-        if let Some(history) = &self.history
-            && !query(&self.nl, self.parent).is_ok_and(|current| {
-                get(&current, SSID) == Some(history.ssid())
-                    && number(&current, FREQ) == Some(frequency(wifi))
-                    && number(&current, WIPHY) == Some(self.phy)
-            })
-        {
+        if !query(&self.nl, self.parent).is_ok_and(|current| {
+            get(&current, SSID) == get(&station, SSID)
+                && number(&current, FREQ) == Some(frequency(wifi))
+                && number(&current, WIPHY) == Some(self.phy)
+        }) {
             return false;
         }
         println!("Trying Xbox Wireless on channel {channel} while Wi-Fi stays on channel {wifi}.");

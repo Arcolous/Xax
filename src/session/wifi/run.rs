@@ -322,10 +322,6 @@ fn run_once(
         && matches!(role, Role::Supplement)
         && stalled.is_none()
         && !bonds.paired().is_empty()
-        && plan
-            .history
-            .as_ref()
-            .is_some_and(|h| h.trials(wifi).is_some())
         && plan.try_audio_split(|plan, channels, scan| {
             audio_channels::split_channel(plan, &bonds, native, channels, scan)
         });

@@ -16,7 +16,7 @@ use crate::{
 // A full minute on the same station must predict a material improvement
 // for four consecutive five-second windows on the *same* headset.
 const WINDOWS: u8 = 4;
-const MARGIN: u16 = 300; // three percentage points, or half the shared loss
+pub(super) const MARGIN: u16 = 300; // three percentage points
 const DISCOVERY: Duration = Duration::from_secs(14);
 const SETUP: Duration = Duration::from_secs(22);
 const REJOIN: Duration = Duration::from_secs(5);
@@ -32,6 +32,7 @@ struct Pending {
 pub(in crate::session::wifi) struct SplitWatch {
     started: Instant,
     retry_until: Instant,
+    attempted: bool,
     joined: bool,
     shared: Option<(Score, Duration)>,
     worse: [u8; MAX_SLOTS as usize],
@@ -51,6 +52,7 @@ impl SplitWatch {
         Box::new(Self {
             started,
             retry_until: started + DISCOVERY,
+            attempted: false,
             joined: false,
             shared,
             worse: [0; MAX_SLOTS as usize],
@@ -61,6 +63,11 @@ impl SplitWatch {
             pending: None,
             idle_since: None,
         })
+    }
+
+    fn attempt(&mut self, at: Instant) {
+        self.attempted = true;
+        self.retry_until = self.retry_until.max(at + REJOIN).min(self.started + SETUP);
     }
 
     fn progress(&mut self, now: Instant, setup: Option<Instant>, ready: bool) -> io::Result<()> {
@@ -75,7 +82,7 @@ impl SplitWatch {
         // repeated associations cannot keep the trial alive indefinitely.
         let limit = self.started + SETUP;
         let deadline = if let Some(at) = setup.filter(|at| *at < limit) {
-            self.retry_until = self.retry_until.max(now + REJOIN).min(limit);
+            self.attempt(now);
             limit.max(at + (SETUP - DISCOVERY))
         } else {
             self.retry_until
@@ -93,6 +100,8 @@ impl SplitWatch {
         match result {
             Err(e) if is_shared_fallback(e) && !self.disconnected => Some(if self.joined {
                 SplitOutcome::Poor
+            } else if self.attempted {
+                SplitOutcome::SetupFailed
             } else {
                 SplitOutcome::Empty
             }),
@@ -232,6 +241,13 @@ impl SplitWatch {
             self.idle_since = None;
             return Ok(());
         }
+        // The Xbox One sometimes leaves in 2 ms, well before the next
+        // 100 ms check. Anchor the gap to the event, never to this tick.
+        if !self.joined
+            && let Some(at) = session.r.split_setup_departure
+        {
+            self.attempt(at);
+        }
         self.progress(now, setup, ready)?;
         if self.pending.as_ref().is_some_and(|p| {
             session
@@ -294,6 +310,54 @@ mod tests {
             stereo_unacked: unacked,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn audio_split_failed_setup_preserves_the_last_playback_comparison() -> io::Result<()> {
+        use crate::session::wifi::{interface, passive::Trials};
+        let mut trials = Trials::default();
+        let history = super::super::History::default();
+        let pick = |time, trials: &Trials| {
+            history.split_channel(
+                149,
+                &[36, 40, 149],
+                time,
+                &interface::Nearby::default(),
+                trials,
+            )
+        };
+        trials.record(36, SplitOutcome::Measured(198), 100);
+        trials.record(40, SplitOutcome::Measured(656), 110);
+        assert_eq!(pick(120, &trials), Some(36));
+        // Silent discovery followed by a saved controller leaving before Hello.
+        for (at, attempted) in [(130, false), (150, true)] {
+            let start = Instant::now();
+            let mut watch = SplitWatch::new(start, None);
+            watch.progress(start, attempted.then_some(start), false)?;
+            let result = watch.progress(start + SETUP, None, false);
+            trials.record(36, watch.outcome(&result).unwrap(), at);
+        }
+        assert_eq!(pick(1949, &trials), Some(40));
+        assert_eq!(pick(1950, &trials), Some(36));
+        assert_eq!(trials.outcome(36, 1950), Some(SplitOutcome::Measured(198)));
+        // A failed join cannot refresh the measurement's 24-hour lifetime.
+        assert_eq!(trials.outcome(36, 86500), None);
+        Ok(())
+    }
+
+    #[test]
+    fn audio_split_distinguishes_a_silent_channel_from_failed_setup() -> io::Result<()> {
+        let start = Instant::now();
+        for (setup, expected) in [
+            (None, SplitOutcome::Empty),
+            (Some(start), SplitOutcome::SetupFailed),
+        ] {
+            let mut watch = SplitWatch::new(start, None);
+            watch.progress(start, setup, false)?;
+            let result = watch.progress(start + SETUP, None, false);
+            assert_eq!(watch.outcome(&result), Some(expected));
+        }
+        Ok(())
     }
 
     #[test]

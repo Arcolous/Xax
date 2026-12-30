@@ -513,9 +513,14 @@ fn shared_mode_measures_stable_and_stalled_windows_without_retuning() -> io::Res
     connect(&mut s, 1, FIRST, 1)?;
     let start = Instant::now();
     let guard = interface::Guard::default();
-    for n in 0..=3125 {
+    // Three clean windows of play, two with only polls, then two with
+    // input again. All four later windows have the same 88 ms wake gap.
+    for n in 0u64..=4375 {
         let now = start + Duration::from_millis(n * 8);
-        if n > 0 && (n < 1875 || !(20..30).contains(&(n % 625))) {
+        if n % 25 == 1 && !(1875..3125).contains(&n) {
+            let input = gip::packet(0x20, 0, (n / 25 + 2) as u8, &[0; 14]);
+            s.wifi_packet(&mut encrypted(FIRST, 1, n / 25 + 3, &input), now)?;
+        } else if n > 0 && (n < 1875 || !(20..30).contains(&(n % 625))) {
             s.wifi_packet(&mut packet(FIRST, 0x11c8, &[1, 0]), now)?;
         }
         if n % 25 == 0 {
@@ -526,10 +531,14 @@ fn shared_mode_measures_stable_and_stalled_windows_without_retuning() -> io::Res
         if n % 625 == 0 {
             let view = s.snapshot(now);
             let passive = view.passive_channel.unwrap();
-            assert_eq!(passive.windows, n / 625);
-            let expected = match n / 625 {
+            let completed = n / 625;
+            assert_eq!(
+                passive.windows,
+                completed.min(3) + completed.saturating_sub(5)
+            );
+            let expected = match completed {
                 0..=2 => None,
-                3 | 4 => Some(Stable),
+                3..=6 => Some(Stable),
                 _ => Some(Degraded),
             };
             assert_eq!(passive.quality, expected);
@@ -537,9 +546,9 @@ fn shared_mode_measures_stable_and_stalled_windows_without_retuning() -> io::Res
             let rating = adaptive::quality(&s.clients.0[&1], 161);
             assert_eq!(
                 rating,
-                match n / 625 {
+                match completed {
                     3 => Some(true),
-                    5 => Some(false),
+                    7 => Some(false),
                     _ => None,
                 }
             );
@@ -549,8 +558,19 @@ fn shared_mode_measures_stable_and_stalled_windows_without_retuning() -> io::Res
             assert!(s.pair.next_scan.is_none());
         }
     }
-    let view = s.snapshot(start + Duration::from_secs(25));
+    let view = s.snapshot(start + Duration::from_secs(35));
     assert_eq!(view.passive_channel.unwrap().stalled_windows, 2);
+    let history = &view.devices[0]
+        .wireless
+        .as_ref()
+        .unwrap()
+        .history
+        .health_history;
+    assert_eq!(history.len(), 7);
+    for idle in &history[2..4] {
+        assert_eq!(idle.report_hz, 0.);
+        assert_eq!(idle.max_wake_interval_us, Some(88_000));
+    }
     assert_eq!(guard.confirmed_channel.load(Ordering::Relaxed), 0);
     assert!(s.r.io.changes.borrow().is_empty());
     assert_eq!(view.connected, 1);

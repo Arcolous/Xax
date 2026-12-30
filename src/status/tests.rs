@@ -846,10 +846,8 @@ fn native_wifi_is_explicit_and_keeps_usb_status_separate() -> io::Result<()> {
                 "{text}"
             );
             assert!(!text.contains("Automatic channel optimization"));
-            assert!(
-                text.contains("Passive channel optimization · degraded · shared channel fixed")
-            );
-            assert!(text.contains("Wake gaps in 3 of 9 windows · 2 link losses"));
+            assert!(text.contains("Passive channel optimization · degraded\n"));
+            assert!(text.contains("Long wake gaps in 3 of 9 scored windows · 2 link losses"));
             assert!(text.contains("124.8 Hz wake · 123.0 Hz input over 10.0 s"));
             assert!(text.contains("8.00 ms p50 · 8.20 ms p95 · 16.10 ms max (n=256)"));
             assert!(text.contains("Before loss · 124.8 Hz wake · 56.0 Hz input"));

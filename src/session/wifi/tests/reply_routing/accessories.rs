@@ -592,6 +592,71 @@ fn shared_xbox_one_input_keeps_one_stereo_send_in_flight_until_completion() -> i
 }
 
 #[test]
+fn split_stereo_keeps_the_second_wake_available_during_xbox_one_input() -> io::Result<()> {
+    let mut r = radio(RadioPolicy {
+        split_stereo: true,
+        ..mt7922_card().card_policy(FULL_TX)
+    });
+    // An admitted second channel has neither a reply worker nor a direct route.
+    r.stations.replies = Station::default();
+    r.split = true;
+    let mut s = Session::new(
+        &mut r,
+        false,
+        Instant::now(),
+        Bonds::fixture([FIRST, SECOND]),
+    );
+    let start = two_pads(&mut s, [230, 5500])?;
+    let at = |ms| start + Duration::from_millis(ms);
+    s.r.wake_timing = recovery::Mode::Automatic;
+    s.r.io.fast_playback = true;
+    super::super::stereo::attach_stereo(&mut s, start)?;
+    s.r.io.frames.take();
+    let play = |s: &mut Session<Wifi<Recording>>, n: u8| -> io::Result<_> {
+        let t = at(u64::from(n) * 8);
+        s.service_playback(t)?;
+        let audio = gip::packet(0x60, SYSTEM | 1, n, &[0; 1536]);
+        let p = s.r.peers.get_mut(&1).unwrap();
+        p.queue_at(AP, true, &audio, t)?;
+        p.respond(&s.r.io, t, true, true)?;
+        Ok(s.r.io.frames.take())
+    };
+    for n in 1..=4 {
+        let frames = play(&mut s, n)?;
+        assert_eq!(frames.len(), 1);
+        let f = &frames[0];
+        let seq = u16::from_le_bytes([f[22], f[23]]);
+        s.r.peers.get_mut(&1).unwrap().playback_status(
+            seq,
+            f.len(),
+            true,
+            at(u64::from(n) * 8 + 4),
+        );
+    }
+    // On 149 + 40 the one-outstanding limit diverted nearly every
+    // submission to TX feedback. A real wake must still send period six
+    // while period five is waiting for that feedback.
+    let input = gip::packet(0x20, 0, 2, &[1; 14]);
+    s.wifi_packet(&mut encrypted(SECOND, 2, 3, &input), at(38))?;
+    s.clients
+        .0
+        .get_mut(&2)
+        .unwrap()
+        .rx_stats
+        .set_test_report_time(at(38));
+    s.r.io.frames.take();
+    assert!(!s.can_recover_replies());
+    assert_eq!(s.clients.0[&2].rx_stats.report_count(), 2);
+    assert_eq!(play(&mut s, 5)?.len(), 1);
+    assert_eq!(play(&mut s, 6)?.len(), 1);
+    let audio = s.r.peers[&1].audio.get();
+    assert_eq!((audio.submitted, audio.dropped()), (6, 0));
+    assert!(s.r.io.stations.borrow().is_empty());
+    assert!(s.r.io.changes.borrow().is_empty());
+    Ok(())
+}
+
+#[test]
 fn brief_reassociation_during_stereo_preserves_only_a_proven_xbox_one_route() -> io::Result<()> {
     let card = mt7922_card().card_policy(FULL_TX);
     for (policy, confirmed, keep) in [
