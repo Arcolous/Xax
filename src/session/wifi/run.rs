@@ -316,15 +316,27 @@ fn run_once(
         }
         eprintln!("Saved Wi-Fi role unavailable ({e}). Using the current plan.");
     }
+    let supplement = matches!(role, Role::Supplement);
+    let yield_card = || -> io::Result<bool> {
+        Ok(cancelled() || (supplement && crate::watch::dongle_present(&usb::adapters()?)))
+    };
     let wifi = plan.scan[0];
-    let split = plan.allow_audio_split
+    let may_split = plan.allow_audio_split
         && start == Start::Automatic
-        && matches!(role, Role::Supplement)
+        && supplement
         && stalled.is_none()
-        && !bonds.paired().is_empty()
+        && !bonds.paired().is_empty();
+    // The station scan can outlast a USB receiver's reservation timeout.
+    // Yield during the wait on confirmed hotplug and recheck before setup.
+    let split = may_split
         && plan.try_audio_split(|plan, channels, scan| {
-            audio_channels::split_channel(plan, &bonds, native, channels, scan)
+            audio_channels::split_channel(plan, &bonds, native, channels, scan, || {
+                yield_card().unwrap_or(false)
+            })
         });
+    if may_split && yield_card()? {
+        return Ok(None);
+    }
     // A two-frequency session must neither use nor overwrite ordinary
     // role, delivery, timing or independent audio profiles.
     let mut split_history = None;
@@ -382,10 +394,6 @@ fn run_once(
         wait: shared_mode || paused.is_some() || lowered.is_some(),
     });
     let planned_channel = plan.scan[0];
-    let supplement = matches!(role, Role::Supplement);
-    let yield_card = || -> io::Result<bool> {
-        Ok(cancelled() || (supplement && crate::watch::dongle_present(&usb::adapters()?)))
-    };
     let (interfaces, scan, go) = if !split
         && (adapt.role || adapt.channel || audio_fallback.is_some())
     {

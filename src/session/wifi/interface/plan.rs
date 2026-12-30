@@ -319,6 +319,16 @@ impl Survey {
 }
 
 impl Plan {
+    pub(super) fn can_split(&self, radio: Radio<'_>, wifi: u8) -> bool {
+        number(radio.station, WIPHY) == Some(self.phy)
+            && number(radio.station, IFTYPE) == Some(STATION)
+            && self
+                .history
+                .as_ref()
+                .is_none_or(|h| Some(h.ssid()) == get(radio.station, SSID))
+            && radio.audio_split_supported(wifi)
+    }
+
     // Only after normal sharing has settled on a permitted primary.
     // A pending roam or NO_IR split has its own startup and handoff rules.
     pub fn try_audio_split(
@@ -338,13 +348,7 @@ impl Plan {
             station: &station,
             channels: &permitted_channels(&data),
         };
-        if number(&station, WIPHY) != Some(self.phy)
-            || self
-                .history
-                .as_ref()
-                .is_some_and(|h| Some(h.ssid()) != get(&station, SSID))
-            || !radio.audio_split_supported(wifi)
-        {
+        if !self.can_split(radio, wifi) {
             return false;
         }
         let scan = discovery::supported(&data);

@@ -30,6 +30,7 @@ pub(super) fn split_channel(
     native: Mac,
     channels: &[u8],
     scan: bool,
+    cancelled: impl Fn() -> bool,
 ) -> Option<u8> {
     let wifi = plan.scan[0];
     // The first startup has no rating or prior attempts. A stable shared
@@ -51,7 +52,7 @@ pub(super) fn split_channel(
     // A scan can rule out more channels, but it cannot override a
     // refusal, recent playback failure or the station's own block.
     history.split_channel(wifi, channels, now, &interface::Nearby::default(), trials)?;
-    let nearby = plan.split_observations(channels, scan)?;
+    let nearby = plan.split_observations(channels, scan, cancelled)?;
     history.split_channel(wifi, channels, now, &nearby, trials)
 }
 

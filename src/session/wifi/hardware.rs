@@ -142,10 +142,12 @@ pub(super) struct RadioPolicy {
 }
 
 impl RadioPolicy {
-    // Timing feedback does not require changing the basic rate. On a
-    // capable card, the actual delivery choice is still per association.
+    // A monitored split can lose several wakes at a time even with
+    // pinned controller timing. Allow stereo feedback independently of
+    // rate and setup trials. Only host-managed peers can use the reports.
     pub(super) fn observe_stereo(self) -> bool {
-        self.wake_recovery && (self.adapt.timing || self.fixed_stereo.contains(&true))
+        self.wake_recovery
+            && (self.split_stereo || self.adapt.timing || self.fixed_stereo.contains(&true))
     }
 
     pub(super) fn retry_missed(self, adaptive: bool) -> bool {

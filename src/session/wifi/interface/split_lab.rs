@@ -35,7 +35,9 @@ fn audio_split_plan() -> io::Result<()> {
     assert!(!plan.try_audio_split(|_, _, _| panic!("requires automatic sharing")));
     plan.allow_audio_split = true;
     let chosen = plan.try_audio_split(|plan, channels, scan| {
-        let nearby = plan.split_observations(channels, false).unwrap_or_default();
+        let nearby = plan
+            .split_observations(channels, false, || false)
+            .unwrap_or_default();
         println!("Passive scan support {scan}.");
         discovery::probe(plan, channels, &nearby);
         let history = super::super::audio_channels::History::default();

@@ -508,6 +508,97 @@ fn audio_split_allows_only_session_local_stereo_feedback_after_admission() -> io
 }
 
 #[test]
+fn monitored_split_recovers_stereo_without_changing_controller_policy() -> io::Result<()> {
+    let intel = intel_43f0().card_policy(FULL_TX);
+    assert!(!intel.adapt.timing && !intel.observe_stereo());
+    // A monitored split can also run without the MT7922 rate preset
+    // when the driver does not advertise the required basic rates.
+    for card in [
+        intel,
+        RadioPolicy::CARD,
+        mt7922_card().card_policy(TxCapabilities::default()),
+    ] {
+        let io = Recording {
+            policy: RadioPolicy {
+                split_stereo: true,
+                ..card
+            },
+            ..Default::default()
+        };
+        let mut p = headset()?;
+        let start = Instant::now();
+        // Establish a clean run, then lose three wakes while the station
+        // is on its own channel. One assisted send waits for its report.
+        for n in 0..4 {
+            let at = start + INTERVAL * n;
+            p.queue_at(AP, true, &pcm(n as u8 + 1), at)?;
+            p.respond(&io, at, false, true)?;
+            complete(&mut p, &io, at + INTERVAL / 4);
+        }
+        let last = start + INTERVAL * 3;
+        p.queue_at(AP, true, &pcm(5), last + INTERVAL)?;
+        let due = p.service_stereo(&io, last + INTERVAL, false)?.unwrap();
+        assert_eq!(due, last + Duration::from_millis(12));
+        p.service_stereo(&io, due, false)?;
+        for n in 2..=3 {
+            let at = last + INTERVAL * n;
+            p.queue_at(AP, true, &pcm(n as u8 + 4), at)?;
+            assert_eq!(p.service_stereo(&io, at, false)?, None);
+        }
+        assert_eq!(p.last_seen, last);
+        let back = last + INTERVAL * 4;
+        complete(&mut p, &io, back);
+        p.queue_at(AP, true, &pcm(8), back)?;
+        p.respond(&io, back, false, true)?;
+        complete(&mut p, &io, back + INTERVAL / 4);
+        assert!(p.assisting_stereo(back + INTERVAL / 4));
+        p.service_stereo(&io, back + INTERVAL / 4, false)?;
+        complete(&mut p, &io, back + INTERVAL / 2);
+        assert_eq!(p.last_seen, back);
+        let stats = p.audio.get();
+        assert_eq!(
+            (stats.stereo_acked, stats.stereo_assisted, stats.dropped()),
+            (7, 2, 0)
+        );
+        assert!(
+            io.rates
+                .borrow()
+                .iter()
+                .all(|&driver| driver == card.driver_rate)
+        );
+        assert!(io.stations.borrow().is_empty());
+        assert!(!p.assisting_stereo(back + INTERVAL * 13));
+    }
+    Ok(())
+}
+
+#[test]
+fn monitored_split_without_reports_keeps_the_normal_queue() -> io::Result<()> {
+    let io = Recording {
+        policy: RadioPolicy {
+            split_stereo: true,
+            ..intel_43f0().card_policy(FULL_TX)
+        },
+        ..Default::default()
+    };
+    let mut p = headset()?;
+    let start = Instant::now();
+    for n in 0..8 {
+        let at = start + INTERVAL * n;
+        p.queue_at(AP, true, &pcm(n as u8 + 1), at)?;
+        if n < 4 {
+            p.respond(&io, at, false, true)?;
+        }
+        assert_eq!(p.service_stereo(&io, at, false)?, None);
+    }
+    assert_eq!(io.frames.borrow().len(), 4);
+    assert_eq!(p.pending.borrow().len(), 3);
+    assert_eq!(p.audio.get().superseded, 1);
+    assert_eq!(p.audio.get().stereo_assisted, 0);
+    Ok(())
+}
+
+#[test]
 fn native_stereo_requires_live_host_feedback() -> io::Result<()> {
     for (policy, delivery, split) in [
         (
@@ -524,6 +615,22 @@ fn native_stereo_requires_live_host_feedback() -> io::Result<()> {
             intel_card().card_policy(FULL_TX),
             ControllerDelivery::DriverUapsd,
             false,
+        ),
+        (
+            RadioPolicy {
+                split_stereo: true,
+                ..intel_card().card_policy(FULL_TX)
+            },
+            ControllerDelivery::DriverUapsd,
+            true,
+        ),
+        (
+            RadioPolicy {
+                split_stereo: true,
+                ..RadioPolicy::REFERENCE
+            },
+            ControllerDelivery::HostManaged,
+            true,
         ),
         (RadioPolicy::CARD, ControllerDelivery::HostManaged, true),
     ] {

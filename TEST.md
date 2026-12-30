@@ -185,7 +185,7 @@ Start Xax and identify the adapter with `xax probe`. Have `evtest` and a game or
 | Shared roam recovery | Run `bash tests/wifi-toggle.sh` to simulate a 6 GHz station that completes authentication on channel 6 after a request for 5 GHz. | Xax checks the resulting connection without waiting for another carrier change, requesting another roam, pinning an AP or forcing a new scan. |
 | Dedicated card | Select Dedicated in the tray or run `sudo xax wifi mode dedicated`. With NetworkManager and nmcli 1.58+, start automatic mode on a disconnected card. Test a dongle handoff, normal stop and forced service exit. Repeat with an already unmanaged card and an older NetworkManager. | The eligible station is paused before AP creation. An idle, unmanaged station temporarily brought down by Xax is restored before the pause is released. Check that a station already down stays down. A connecting card and a replacement interface are left alone. Restore shared mode after the test. |
 | Dedicated channel scan | With a saved controller off, run `sudo xax wifi run INTERFACE --auto --dedicated` on an idle card. Follow `xax status 1 --port wifi:INTERFACE --watch` for a minute. Repeat with A turned on during the scan, then restart and compare the card and dongle. | Empty stops visit permitted channels with pairing closed and return to the starting channel. Encrypted input ends the scan. The card remembers the new channel across restarts. The dongle retains its own preference. |
-| Separate channel at startup | Start automatic sharing on a dual-channel station with a saved controller and no shared rating. Repeat with a stable rating and with all alternative channels rated poor more than 30 minutes ago. Verify both channels with `iw dev` and record station carrier changes. | At most one passive scan precedes setup. With Wi-Fi on 149 at 80 MHz, Xbox Wireless can use 36–48 or 165 when permitted. A failed scan with no observations, a driver refusal or unsuccessful discovery leaves a working shared fallback. No scan repeats during play. |
+| Separate channel at startup | Start automatic sharing on a dual-channel station with a saved controller and no shared rating. Repeat with a stable rating and with all alternative channels rated poor more than 30 minutes ago. Verify both channels with `iw dev` and record station carrier changes. | At most one Xax passive scan starts before setup. After a busy rejection, Xax waits for the station scan and rechecks the cache before retrying once if needed. With Wi-Fi on 149 at 80 MHz, Xbox Wireless can use 36–48 or 165 when permitted. A failed scan with no observations, a driver refusal or unsuccessful discovery leaves a working shared fallback. No scan repeats during play. |
 | Fixed channels | Repeat the idle scan, pairing and repeated link loss checks in manual connected shared mode and with a manual `--channel N` on a dedicated card. | The channel remains the station’s primary channel or the requested channel respectively. Neither session reports an automatic channel switch or changes the dedicated preference. |
 | Passive channel quality | Start a same-channel session with Wi-Fi connected. Follow `xax status 1 --watch` with two controllers. Move one stick for 20 seconds, switch players for 20 seconds, then rest both for 20 seconds. Repeat with headset playback and check the last-controller timeout test. Record both channels and carrier changes. | Ordinary idle windows remain in health history and leave the scored counters unchanged. Check [wake gap thresholds](WIFI.md#passive-optimization-in-shared-mode) and repeated timeouts separately. The optimizer leaves the Xbox radio on the station’s primary channel and requests no scan or roam. A read-only `--saved` run leaves the shared history file untouched. |
 | Passive access point choice | With multiple compatible 5 GHz access points, compare a required startup move from 6 GHz with and without history. Repeat with an expired preferred access point. | A better-rated candidate may win within five signal points of the strongest. A weaker, incompatible or stale candidate outside the selection rules cannot cause a new scan or move. The original return procedure is unchanged. |
@@ -344,6 +344,64 @@ On a connected NetworkManager station, run `XAX_TEST_WIFI=INTERFACE cargo test -
 With the selected card already sharing, run `XAX_TEST_WIFI=INTERFACE cargo test --offline --locked --bin xax -- --ignored linux_wifi_shared_reception --nocapture`. This reads nine seconds of station and Xax monitor counters and checks for advancing beacons or fresh observations of the associated access point. It does not request scans, transmit traffic or change the session. Test connectivity separately using the [Wi-Fi route checks](WIFI.md#checking-the-link).
 
 To check [background scan timing](WIFI.md#background-scans-during-play), start `iw event -t` before turning on a saved controller. Confirm the service logs “Deferred periodic Wi-Fi scans” during pairing or setup. Cancel pairing with no controllers connected and check for restoration, then repeat through encrypted input. Observe at least two previous scan intervals with a strong station signal and record scan start and finish times alongside `xax status 1` wake gaps and Wi-Fi-bound gateway replies. Leave the desktop network picker closed. After the last controller disconnects, check for “Restored Wi-Fi background scan timing” and the return of the original cadence. A weak signal or a separate scan request can still trigger a scan. No forced scan, roam or service restart is needed.
+
+### Startup while Wi-Fi is scanning
+
+Run `cargo test --offline --locked --bin xax -- audio_split_busy audio_split_scan audio_split_requires audio_split_rechecks` for offline coverage of the busy wait, cache hits and misses, retry limit, timeouts and radio capability checks.
+
+For a live survey, use an idle, connected 5 GHz station that supports two channel contexts with a Wi-Fi Direct group owner and a monitor. Build the test binary as a regular user with `cargo test --offline --locked --bin xax --no-run`. Use the executable path printed by Cargo in place of `TEST_BINARY` below. The test needs `CAP_NET_ADMIN` to request passive scans. They can briefly interrupt Wi-Fi or controller input. The test does not create a controller network, change the Wi-Fi connection or restart a service.
+
+```sh
+sudo env XAX_TEST_SPLIT_WIFI=INTERFACE TEST_BINARY --ignored --exact session::wifi::interface::discovery::tests::linux_wifi_busy_scan --nocapture
+```
+
+The test starts a passive scan on the station frequency if another scan is not already running. The first request to survey the alternatives must return `EBUSY`. Expect either reuse of fresh observations or one retry. Compare the output with `iw event -t` and check that the station frequency and carrier change count stay the same.
+
+On a Killer AX1650s (`iwlwifi`, Fedora 45, Linux 7.3.11) with a group owner active, a passive scan of five channels took 6.33 seconds and exceeded the previous 3.5-second deadline. With the new deadlines a real station scan was already running. Xax waited 24.4 seconds, found no usable alternatives in the cache and retried once. Linux completed the scan of 36, 40, 44, 48 and 165 in 6.34 seconds. The planner selected 48 with an empty trial history. Wi-Fi stayed on 149 at 80 MHz with no carrier change. This checks discovery and selection only. The running controller network stayed on 149.
+
+### Killer AX1650s on channels 149 and 36
+
+On the same laptop, the installed service completed its startup survey in 805 ms on the first attempt. It started a 20 MHz group owner on 36 while the Wi-Fi station stayed on 149 at 80 MHz. A saved Series X|S controller (`045e:0b12`) and its wired headset connected. The controller reported inactive once and reconnected before measurement.
+
+Across 141 samples spanning 140 seconds, the controller stayed encrypted. Neither channel changed and the station had no carrier transitions. Xax delivered 3,622 input reports. Linux emitted 367 gamepad `SYN_REPORT` events. Unchanged input need not produce a new Linux event.
+
+| Playback interval | Input reports | Local drops / total periods | Drop rate |
+| --- | ---: | ---: | ---: |
+| 36 seconds of continuous stick movement | 3,581 (99.5 Hz) | 192 / 4,506 | 4.26% |
+| 55 seconds at rest | 0 | 623 / 6,884 | 9.05% |
+| Full 140 seconds including transitions | 3,622 | 1,361 / 17,499 | 7.78% |
+
+Xax replaced 1,357 unsent periods and four expired. The previous shared-channel session on 149 had a saved loss score of 0.26%. The runs were sequential and lacked stereo acknowledgment coverage. The comparison measures local skips and cannot establish how many submitted packets reached the headset. PipeWire reported zero errors in 93 overlapping samples, and a 100-second Wi-Fi event watch saw no scan or roam.
+
+At rest, gaps between controller wakes reached 40.4 ms, exceeding the [normal three-period stereo limit](WIFI.md#adaptive-wi-fi-stereo) of 24 ms. In a separate 16-second check, 137 gaps longer than 16 ms in the monitor receive counter had a median spacing of 102.7 ms. The station beacon interval was 102.4 ms. This is consistent with one radio dividing time between channels. Xax updates the public audio counters on a maintenance tick, so these samples cannot locate individual drops within a beacon interval.
+
+### Killer AX1650s stereo recovery
+
+On the same AX1650s, a temporary build selected 36 for the comparison while retaining the normal channel permission, concurrency and station checks. The release build still ranks channels automatically. Both tests used a single encrypted Series controller and a wired headset. A silent 48 kHz stereo stream kept playback active through application pauses.
+
+With recovery enabled, Xax dropped zero of 7,370 periods during 59 seconds of stick movement (5,722 reports, 97.0 Hz) and zero of 6,871 periods during 55 seconds at rest. These steady intervals exclude startup and playback transitions. The first run recorded 36 local drops before the movement interval.
+
+To isolate the effect on input, a second temporary build alternated three schedules during continuous stick movement on one connection. Each schedule ran for three measured windows of about five seconds each. The first 0.9 seconds after each change were excluded. The order was standard, off, delayed, off, delayed, standard, delayed, standard, off. The delayed variant gave real wakes up to 12 ms from the previous send to carry a single waiting period.
+
+| Schedule | Local drops / periods | Assisted sends | Input reports/s | Longest input gap |
+| --- | ---: | ---: | ---: | ---: |
+| Recovery off | 118 / 1,883 (6.27%) | 0 | 97.30 | 34.71 ms |
+| Standard recovery | 0 / 1,883 | 1,272 | 97.51 | 34.46 ms |
+| Delayed recovery | 0 / 1,882 | 234 | 97.59 | 34.29 ms |
+
+The standard schedule matched 1,882 successful acknowledgments during its windows with no reported failures. Assisted sends count toward the submitted total. Both recovery schedules kept input rates and gaps close to the original schedule, so Xax retains the existing timing. Wi-Fi stayed on 149 with no carrier change. The controller stayed on 36 without reconnecting. PipeWire reported two errors after the comparison ended. These measurements cover delivery to Linux and local playback scheduling. They cannot establish what the listener heard.
+
+**Heavy Wi-Fi traffic can still interrupt playback.** Later on the same connection, the controller was at rest and recovery was enabled. Both channels stayed unchanged. Traffic varied independently of the test, so these observations cannot establish a bandwidth threshold.
+
+| Interval in time order | Incoming Wi-Fi traffic | Matched acknowledgments / submissions | Local drops / periods |
+| --- | ---: | ---: | ---: |
+| 40 seconds | 26.8 MB/s | 381 / 1,189 | 3,817 / 5,006 (76.25%) |
+| 40 seconds | 14.7 MB/s | 4,575 / 4,998 | 10 / 5,008 (0.20%) |
+| 30 seconds | 29.4 MB/s | 594 / 1,013 | 2,734 / 3,747 (72.97%) |
+
+Wake gaps reached 206 ms in the first interval. Missing or late reports cannot authorize an extra send. PipeWire also reported errors outside the controlled input comparison.
+
+Run `cargo test --offline --locked --bin xax -- monitored_split_ native_stereo_ audio_split_allows_only_session_local` to check missed wakes, missing reports, driver-managed delivery, receiver exclusions and ordinary single-channel behavior.
 
 ### Two saved controllers on a separate channel
 

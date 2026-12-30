@@ -9,7 +9,7 @@ use nix::{
     poll::{PollFd, PollFlags, poll},
     sys::socket::{self, NetlinkAddr},
 };
-use std::os::fd::{AsFd, AsRawFd};
+use std::os::fd::{AsFd, AsRawFd, OwnedFd};
 
 const TRIGGER_SCAN: u8 = 33;
 const MAX_NUM_SCAN_SSIDS: u16 = 43;
@@ -20,6 +20,9 @@ const GET_SURVEY: u8 = 50;
 const SURVEY_INFO: u16 = 84;
 const SCAN_SSIDS: u16 = 45;
 const WAIT: Duration = Duration::from_millis(1200);
+// A full station scan took 25.9 s on the AX1650s with a GO active.
+// EBUSY can have other causes too, so never depend on seeing a completion.
+const BUSY_WAIT: Duration = Duration::from_secs(30);
 
 // An associated radio may need to visit its home channel between dwells.
 // Extend the deadline only when the driver announces the expected scan.
@@ -33,8 +36,10 @@ fn budget(requested: &[u8], observed: &[u8]) -> Duration {
     {
         return WAIT;
     }
+    // The same radio needed 1.28 s for one channel and 6.33 s for five.
+    // Always return immediately on completion, even on faster cards.
     let channels = attributes(requested).take(5).count() as u64;
-    Duration::from_millis(500 + 600 * channels).max(WAIT)
+    Duration::from_millis(500 + 1500 * channels).max(WAIT)
 }
 
 pub(super) fn supported(phy: &[u8]) -> bool {
@@ -120,41 +125,121 @@ pub(super) fn event(bytes: &[u8], family: u16, phy: u32, parent: u32) -> Option<
     }
 }
 
-pub(super) fn subscribe(nl: &Nl80211) -> io::Result<std::os::fd::OwnedFd> {
+pub(super) fn subscribe(nl: &Nl80211) -> io::Result<OwnedFd> {
     let group = nl.scan.ok_or(io::ErrorKind::Unsupported)?;
     let events = netlink::listener()?;
     netlink::subscribe(&events, group)?;
     Ok(events)
 }
 
-fn listen(nl: &Nl80211, parent: u32, phy: u32, attrs: &Attributes) -> io::Result<()> {
-    let events = subscribe(nl)?;
-    let requested = get(attrs.bytes(), SCAN_FREQUENCIES).ok_or(io::ErrorKind::InvalidInput)?;
-    let start = Instant::now();
-    let mut limit = WAIT;
-    nl.apply(TRIGGER_SCAN, attrs)?;
-    let mut buf = [0u8; 4096];
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Scan {
+    Busy,
+    Passive,
+}
+
+impl Scan {
+    fn completed(
+        self,
+        event: Event<'_>,
+        requested: &[u8],
+        limit: &mut Duration,
+    ) -> io::Result<bool> {
+        match (self, event) {
+            (_, Event::Done) | (Self::Busy, Event::Aborted) => return Ok(true),
+            (Self::Passive, Event::Aborted) => return Err(io::ErrorKind::Interrupted.into()),
+            (Self::Passive, Event::Passive(list)) => *limit = budget(requested, list),
+            _ => (),
+        }
+        Ok(false)
+    }
+}
+
+struct Attempt {
+    events: OwnedFd,
+    started: Instant,
+    before: Option<Survey>,
+}
+
+fn wait(
+    plan: &Plan,
+    attempt: &Attempt,
+    scan: Scan,
+    requested: &[u8],
+    cancelled: &impl Fn() -> bool,
+) -> io::Result<()> {
+    let mut limit = match scan {
+        Scan::Busy => BUSY_WAIT,
+        Scan::Passive => WAIT,
+    };
+    let mut buf = [0u8; 8192];
     loop {
-        let remaining = limit.saturating_sub(start.elapsed()).as_millis() as u16;
-        if remaining == 0
-            || poll(
-                &mut [PollFd::new(events.as_fd(), PollFlags::POLLIN)],
-                remaining,
-            )? == 0
-        {
+        if cancelled() {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+        let remaining = limit.saturating_sub(attempt.started.elapsed()).as_millis();
+        if remaining == 0 {
             return Err(io::ErrorKind::TimedOut.into());
         }
-        let (n, sender) = socket::recvfrom::<NetlinkAddr>(events.as_raw_fd(), &mut buf)?;
-        if sender.is_some_and(|addr| addr.pid() == 0)
-            && let Some(event) = event(&buf[..n], nl.family, phy, parent)
+        if poll(
+            &mut [PollFd::new(attempt.events.as_fd(), PollFlags::POLLIN)],
+            remaining.min(200) as u16,
+        )? == 0
         {
-            match event {
-                Event::Passive(list) => limit = budget(requested, list),
-                Event::Done => return Ok(()),
-                Event::Aborted => return Err(io::ErrorKind::Interrupted.into()),
-                Event::Other | Event::Refresh => (),
-            }
+            continue;
         }
+        let (n, sender) = socket::recvfrom::<NetlinkAddr>(attempt.events.as_raw_fd(), &mut buf)?;
+        if sender.is_some_and(|addr| addr.pid() == 0)
+            && let Some(event) = event(&buf[..n], plan.nl.family, plan.phy, plan.parent)
+            && scan.completed(event, requested, &mut limit)?
+        {
+            return Ok(());
+        }
+    }
+}
+
+// Only a rejected TRIGGER_SCAN is safe to resubmit. Subscribe before the
+// request so even a completion racing the busy reply is already queued.
+fn passive_scan<T>(
+    mut prepare: impl FnMut(bool) -> io::Result<T>,
+    mut trigger: impl FnMut() -> io::Result<()>,
+    mut wait: impl FnMut(&T, Scan) -> io::Result<()>,
+    mut fresh: impl FnMut() -> Option<Nearby>,
+    finish: impl FnOnce(T) -> io::Result<Nearby>,
+) -> io::Result<Nearby> {
+    let mut attempt = prepare(false)?;
+    let submitted = match trigger() {
+        Err(e) if e.kind() == io::ErrorKind::ResourceBusy => {
+            println!("Wi-Fi scan busy. Waiting for the station scan to finish.");
+            if let Err(e) = wait(&attempt, Scan::Busy) {
+                if e.kind() != io::ErrorKind::TimedOut {
+                    return Err(e);
+                }
+                println!("No station scan completion received. Checking the Wi-Fi cache.");
+            }
+            // Another scan, even a completed one, may have covered only
+            // the station's own band. Never infer quiet channels from it.
+            if let Some(nearby) = fresh() {
+                println!("Using updated Wi-Fi observations after the busy scan.");
+                return Ok(nearby);
+            }
+            // Discard queued notifications and survey counters from the
+            // other scan. Keep the exact same passive frequency list.
+            drop(attempt);
+            attempt = prepare(true)?;
+            println!("Retrying the passive Wi-Fi channel scan once.");
+            trigger()
+        }
+        result => result,
+    };
+    match submitted.and_then(|()| wait(&attempt, Scan::Passive)) {
+        Ok(()) => finish(attempt),
+        Err(e) if e.kind() == io::ErrorKind::TimedOut => {
+            let nearby = fresh().ok_or(e)?;
+            println!("Using refreshed Wi-Fi observations without a scan completion event.");
+            Ok(nearby)
+        }
+        Err(e) => Err(e),
     }
 }
 
@@ -238,8 +323,7 @@ pub(super) fn probe(plan: &Plan, channels: &[u8], cache: &Nearby) {
     println!("Scan subscription {listener}, survey rows {count:?}, needs refresh {stale}.");
 }
 
-// No second scan attempt on a busy, missing or slow driver. Failure of
-// this optional measurement cannot invalidate a working shared plan.
+// Failure of this optional measurement cannot invalidate a working shared plan.
 fn observations(
     cache: Nearby,
     parent: u32,
@@ -268,46 +352,308 @@ impl Plan {
         &self,
         channels: &[u8],
         scan: bool,
+        cancelled: impl Fn() -> bool,
     ) -> Option<Nearby> {
         let cache = cached_channels(self.parent);
         observations(cache, self.parent, self.scan[0], channels, scan, |attrs| {
-            let nl = self.nl.independent()?;
-            let before = survey(&nl, self.parent);
-            let start = Instant::now();
-            let result = listen(&nl, self.parent, self.phy, attrs);
-            // A driver can update the cache without delivering the completion
-            // notification. Accept only newly observed alternatives on timeout.
-            if let Err(e) = result {
-                if e.kind() == io::ErrorKind::TimedOut
-                    && let Ok(rows) = scan_cache(&nl, self.parent)
-                    && let fresh = nearby_channels(&rows)
-                    && request(self.parent, self.scan[0], channels, &fresh).is_none()
-                {
-                    println!("Using refreshed Wi-Fi observations without a scan completion event.");
-                    return Ok(fresh);
-                }
-                return Err(e);
-            }
-            let mut nearby = nearby_channels(&scan_cache(&nl, self.parent)?);
-            if let Some(before) = before
-                && let Some(after) = survey(&nl, self.parent)
-            {
-                for (i, load) in nearby.airtime.iter_mut().enumerate() {
-                    *load = after[i].zip(before[i]).and_then(|(a, b)| a.utilization(b));
-                }
-            }
-            println!(
-                "Passive Wi-Fi channel scan completed in {} ms.",
-                start.elapsed().as_millis()
-            );
-            Ok(nearby)
+            self.listen(channels, attrs, cancelled, |nl| {
+                nl.apply(TRIGGER_SCAN, attrs)
+            })
         })
+    }
+
+    fn listen(
+        &self,
+        channels: &[u8],
+        attrs: &Attributes,
+        cancelled: impl Fn() -> bool,
+        mut trigger: impl FnMut(&Nl80211) -> io::Result<()>,
+    ) -> io::Result<Nearby> {
+        let nl = self.nl.independent()?;
+        let requested = get(attrs.bytes(), SCAN_FREQUENCIES).ok_or_else(invalid)?;
+        passive_scan(
+            |retry| {
+                if cancelled() {
+                    return Err(io::ErrorKind::Interrupted.into());
+                }
+                if retry {
+                    self.check_scan_retry(&nl, channels)?;
+                }
+                Ok(Attempt {
+                    before: survey(&nl, self.parent),
+                    events: subscribe(&nl)?,
+                    started: Instant::now(),
+                })
+            },
+            || trigger(&nl),
+            |attempt, scan| wait(self, attempt, scan, requested, &cancelled),
+            || {
+                let fresh = nearby_channels(&scan_cache(&nl, self.parent).ok()?);
+                request(self.parent, self.scan[0], channels, &fresh)
+                    .is_none()
+                    .then_some(fresh)
+            },
+            |attempt| attempt.results(&nl, self.parent),
+        )
+    }
+
+    fn check_scan_retry(&self, nl: &Nl80211, channels: &[u8]) -> io::Result<()> {
+        let station = query(nl, self.parent)?;
+        let data = hardware(nl, self.phy)?;
+        let current = Radio {
+            data: &data,
+            station: &station,
+            channels: &permitted_channels(&data),
+        };
+        let wifi = self.scan[0];
+        if !self.can_split(current, wifi)
+            || !supported(&data)
+            || channels
+                .iter()
+                .any(|&ch| outside_station_block(wifi, ch) && !current.channels.contains(&ch))
+        {
+            return Err(super::super::station_changed());
+        }
+        Ok(())
+    }
+}
+
+impl Attempt {
+    fn results(self, nl: &Nl80211, parent: u32) -> io::Result<Nearby> {
+        let mut nearby = nearby_channels(&scan_cache(nl, parent)?);
+        if let Some(before) = self.before
+            && let Some(after) = survey(nl, parent)
+        {
+            for (i, load) in nearby.airtime.iter_mut().enumerate() {
+                *load = after[i].zip(before[i]).and_then(|(a, b)| a.utilization(b));
+            }
+        }
+        println!(
+            "Passive Wi-Fi channel scan completed in {} ms.",
+            self.started.elapsed().as_millis()
+        );
+        Ok(nearby)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Run only by name with CAP_NET_ADMIN. If the radio is idle, start a
+    // passive listen on the station's own frequency to produce a real EBUSY.
+    #[test]
+    #[ignore = "two passive scans on a connected, idle 5 GHz station with XAX_TEST_SPLIT_WIFI"]
+    fn linux_wifi_busy_scan() -> io::Result<()> {
+        let name = std::env::var("XAX_TEST_SPLIT_WIFI").unwrap_or_default();
+        if !valid_name(&name) {
+            return Err(invalid());
+        }
+        let path = Path::new("/sys/class/net").join(&name);
+        let before = connection(&path)?;
+        let mut plan =
+            super::super::Survey::read(&name, Mode::Share, true)?.plan(&name, Mode::Share, true)?;
+        let wifi = plan.scan[0];
+        let mut requests = 0;
+        let mut busy = false;
+        plan.allow_audio_split = true;
+        let chosen = plan.try_audio_split(|plan, channels, scan| {
+            assert!(scan && wifi >= 36);
+            let mut home = Attributes::default();
+            let mut frequency_list = Attributes::default();
+            frequency_list.number(1, frequency(wifi));
+            home.number(IFINDEX, plan.parent);
+            home.put(SCAN_FREQUENCIES | 0x8000, frequency_list.bytes());
+            let attrs = request(plan.parent, wifi, channels, &Nearby::default())?;
+            let started = Instant::now();
+            let nearby = plan
+                .listen(
+                    channels,
+                    &attrs,
+                    || false,
+                    |nl| {
+                        if requests == 0
+                            && let Err(e) = nl.apply(TRIGGER_SCAN, &home)
+                        {
+                            if e.kind() != io::ErrorKind::ResourceBusy {
+                                return Err(e);
+                            }
+                            println!("Station scan already in progress.");
+                        }
+                        requests += 1;
+                        let result = nl.apply(TRIGGER_SCAN, &attrs);
+                        if requests == 1 {
+                            busy = result
+                                .as_ref()
+                                .is_err_and(|e| e.raw_os_error() == Some(nix::libc::EBUSY));
+                        }
+                        result
+                    },
+                )
+                .expect("survey after station scan");
+            println!(
+                "Survey took {:?} with {requests} Xax request(s).",
+                started.elapsed()
+            );
+            crate::session::wifi::audio_channels::History::default().split_channel(
+                wifi,
+                channels,
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_secs(),
+                &nearby,
+                &passive::Trials::default(),
+            )
+        });
+        assert_eq!(connection(&path)?, before);
+        check_station(&query(&plan.nl, plan.parent)?, Some(frequency(wifi)))?;
+        assert!(busy, "first passive request must get EBUSY");
+        assert!((1..=2).contains(&requests));
+        println!(
+            "Wi-Fi stayed on {wifi}, carrier count {}. Separate channel available {chosen}.",
+            before.1
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn audio_split_busy_wait_ignores_starts_and_accepts_abort_only_for_the_other_scan() {
+        let attrs = request(27, 149, &CHANNELS, &Nearby::default()).unwrap();
+        let list = get(attrs.bytes(), SCAN_FREQUENCIES).unwrap();
+        let mut limit = BUSY_WAIT;
+        for event in [Event::Refresh, Event::Passive(list), Event::Other] {
+            assert!(!Scan::Busy.completed(event, list, &mut limit).unwrap());
+            assert_eq!(limit, BUSY_WAIT);
+        }
+        for end in [Event::Done, Event::Aborted] {
+            assert!(Scan::Busy.completed(end, list, &mut limit).unwrap());
+        }
+        assert!(
+            Scan::Passive
+                .completed(Event::Aborted, list, &mut limit)
+                .is_err()
+        );
+        assert!(
+            Scan::Passive
+                .completed(Event::Done, list, &mut limit)
+                .unwrap()
+        );
+    }
+
+    #[test]
+    fn audio_split_busy_scan_reuses_only_eligible_observations_before_retry() {
+        use std::cell::Cell;
+        for (index, reused) in [(0, true), (2, false), (7, false), (10, false)] {
+            for timeout in [false, true] {
+                let mut cache = Nearby::default();
+                cache.costs[index] = 3; // 36, 40 (not permitted here), 149 or 161
+                let waited = Cell::new(false);
+                let checked = Cell::new(false);
+                let mut requests = 0;
+                let result = passive_scan(
+                    |retry| {
+                        assert_eq!(retry, checked.get());
+                        Ok(retry)
+                    },
+                    || {
+                        requests += 1;
+                        if requests == 1 {
+                            return Err(io::Error::from_raw_os_error(nix::libc::EBUSY));
+                        }
+                        assert!(checked.get());
+                        Ok(())
+                    },
+                    |&retry, scan| {
+                        if retry {
+                            assert_eq!(scan, Scan::Passive);
+                            return Ok(());
+                        }
+                        assert_eq!(scan, Scan::Busy);
+                        waited.set(true);
+                        if timeout {
+                            Err(io::ErrorKind::TimedOut.into())
+                        } else {
+                            Ok(())
+                        }
+                    },
+                    || {
+                        assert!(waited.get());
+                        assert!(!checked.replace(true));
+                        request(27, 149, &[36, 149, 161], &cache)
+                            .is_none()
+                            .then_some(cache)
+                    },
+                    |retry| {
+                        assert!(retry);
+                        Ok(Nearby::default()) // a completed passive scan can be quiet
+                    },
+                )
+                .unwrap();
+                assert!(checked.get());
+                assert_eq!(requests, if reused { 1 } else { 2 });
+                assert_eq!(result.costs[index], if reused { 3 } else { 0 });
+            }
+        }
+    }
+
+    #[test]
+    fn audio_split_busy_scan_never_retries_an_accepted_or_twice_rejected_request() {
+        use io::ErrorKind::{Interrupted, PermissionDenied, ResourceBusy, TimedOut, Unsupported};
+        for (first, busy_wait, second, passive_wait, expected, reads) in [
+            (ResourceBusy, None, Some(ResourceBusy), None, 2, 1),
+            (ResourceBusy, Some(Interrupted), None, None, 1, 0),
+            (ResourceBusy, None, None, Some(TimedOut), 2, 2),
+            (ResourceBusy, None, None, Some(Interrupted), 2, 1),
+            (PermissionDenied, None, None, None, 1, 0),
+            (Unsupported, None, None, None, 1, 0),
+            (TimedOut, None, None, None, 1, 1),
+        ] {
+            let mut requests = 0;
+            let mut checks = 0;
+            let result = passive_scan(
+                |_| Ok(()),
+                || {
+                    requests += 1;
+                    [Some(first), second][requests - 1].map_or(Ok(()), |e| Err(e.into()))
+                },
+                |_, scan| {
+                    let error = match scan {
+                        Scan::Busy => busy_wait,
+                        Scan::Passive => passive_wait,
+                    };
+                    error.map_or(Ok(()), |e| Err(e.into()))
+                },
+                || {
+                    checks += 1;
+                    None
+                },
+                |_| panic!("incomplete survey"),
+            );
+            assert!(result.is_err());
+            assert_eq!((requests, checks), (expected, reads));
+        }
+    }
+
+    #[test]
+    fn audio_split_busy_scan_stops_if_the_plan_changed_during_the_wait() {
+        let mut requests = 0;
+        let result = passive_scan(
+            |retry| if retry { Err(invalid()) } else { Ok(()) },
+            || {
+                requests += 1;
+                Err(io::ErrorKind::ResourceBusy.into())
+            },
+            |_, scan| {
+                assert_eq!(scan, Scan::Busy);
+                Ok(())
+            },
+            || None,
+            |_| panic!("invalidated plan"),
+        );
+        assert!(result.is_err());
+        assert_eq!(requests, 1);
+    }
 
     #[test]
     fn audio_split_scan_wait_scales_only_after_the_driver_starts() {
@@ -321,15 +667,18 @@ mod tests {
         assert_eq!(budget(requested, &[]), WAIT);
         assert_eq!(budget(requested, &list[..32]), WAIT);
         assert_eq!(budget(requested, &list[8..]), WAIT);
-        assert_eq!(budget(&requested[..8], &list[..8]), WAIT);
+        assert_eq!(budget(&requested[..8], &list[..8]), Duration::from_secs(2));
         assert_eq!(
             budget(&requested[..32], &list[..32]),
-            Duration::from_millis(2900)
+            Duration::from_millis(6500)
         );
-        let elapsed = Duration::from_millis(1750);
-        assert_eq!(budget(requested, list).saturating_sub(elapsed), elapsed);
+        let elapsed = Duration::from_millis(6333);
+        assert_eq!(
+            budget(requested, list).saturating_sub(elapsed),
+            Duration::from_millis(1667)
+        );
         let many = [list, list].concat();
-        assert_eq!(budget(&many, &many), Duration::from_millis(3500));
+        assert_eq!(budget(&many, &many), Duration::from_secs(8));
     }
 
     #[test]
